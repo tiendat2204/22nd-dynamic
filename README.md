@@ -1,4 +1,4 @@
-# dynamic-rust
+# 22nd Dynamic
 
 Native macOS Dynamic Island, written in Rust, with a Rex-inspired UI.
 
