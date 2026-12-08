@@ -140,6 +140,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-widgets"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "dyn-win-media"
 version = "0.1.0"
 dependencies = [
