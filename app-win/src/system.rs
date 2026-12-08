@@ -17,9 +17,6 @@
 //!
 //! Integration (the lines the controller adds) is described in the Task 6 report.
 
-// The controller wires this module in; until then nothing calls it.
-#![allow(dead_code)]
-
 mod foreground;
 
 use dyn_core::status::{battery_label, load_label};
@@ -110,8 +107,6 @@ pub struct SystemState {
     seq: u64,
     /// Generation of the current activity; a scheduled clear only applies to its own.
     gen: u64,
-    /// CPU/RAM sampling currently requested from the monitor.
-    load_on: bool,
 }
 
 impl SystemState {
@@ -119,6 +114,7 @@ impl SystemState {
         SystemState { settings, ..Default::default() }
     }
 
+    #[cfg(test)]
     pub fn settings(&self) -> Settings {
         self.settings
     }
@@ -131,10 +127,6 @@ impl SystemState {
     /// Latest audio state (default output, volume), for the lyric offset.
     pub fn audio(&self) -> Option<&AudioState> {
         self.audio.as_ref()
-    }
-
-    pub fn power(&self) -> Option<&PowerState> {
-        self.power.as_ref()
     }
 
     /// The island must stay hidden: a fullscreen app is frontmost and auto-hide is on.
@@ -278,19 +270,11 @@ impl SystemState {
 
     // ------------------------------------------------------------ load sampling
 
-    /// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it.
+    /// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it (and the
+    /// island is not hidden for a fullscreen app). Hand the answer to
+    /// [`SystemHooks::set_load_sampling`] after every refresh; it forwards changes only.
     pub fn wants_load_sampling(&self, floating_idle_visible: bool) -> bool {
-        self.settings.show_cpu_ram && floating_idle_visible
-    }
-
-    /// The new sampling request to send to the monitor when it differs from the last one
-    /// (`SystemHooks::set_load_sampling`); `None` = unchanged. Call after every refresh.
-    pub fn load_sampling_change(&mut self, floating_idle_visible: bool) -> Option<bool> {
-        let want = self.wants_load_sampling(floating_idle_visible);
-        (want != self.load_on).then(|| {
-            self.load_on = want;
-            want
-        })
+        self.settings.show_cpu_ram && floating_idle_visible && !self.suppressed()
     }
 }
 
@@ -380,6 +364,8 @@ pub struct SystemHooks {
     // Field order is drop order: the hook thread first.
     _fullscreen: foreground::FullscreenWatcher,
     monitor: dyn_win_system::SystemMonitor,
+    /// Sampling as last told to the monitor (`None` = never told; it starts off).
+    load_on: std::cell::Cell<Option<bool>>,
 }
 
 impl SystemHooks {
@@ -390,14 +376,23 @@ impl SystemHooks {
     pub fn start(sink: EventSink, panel_hwnd: isize) -> SystemHooks {
         let monitor = dyn_win_system::SystemMonitor::start(sink.clone());
         let fullscreen = foreground::FullscreenWatcher::start(sink, panel_hwnd);
-        SystemHooks { _fullscreen: fullscreen, monitor }
+        SystemHooks { _fullscreen: fullscreen, monitor, load_on: std::cell::Cell::new(None) }
     }
 
     /// Turn CPU/RAM sampling (every 2 s, `Event::Load`) on or off; see
-    /// [`SystemState::load_sampling_change`].
+    /// [`SystemState::wants_load_sampling`]. Only a change reaches the monitor.
     pub fn set_load_sampling(&self, on: bool) {
-        self.monitor.set_load_sampling(on);
+        if load_change(&self.load_on, on) {
+            self.monitor.set_load_sampling(on);
+        }
     }
+}
+
+/// Record `on` as the sampling state; true if it differs from the last one (the monitor
+/// starts with sampling off, so a first `false` is no change).
+fn load_change(last: &std::cell::Cell<Option<bool>>, on: bool) -> bool {
+    let was = last.replace(Some(on)).unwrap_or(false);
+    was != on
 }
 
 /// Scroll over the island = volume, in 1/16 steps. Reads the *live* default device, sets the
@@ -665,6 +660,8 @@ mod tests {
 
     #[test]
     fn audio_events_track_the_bluetooth_route() {
+        // First sample: only Bluetooth counts as a change (its lyric offset differs).
+        assert!(state().handle(&Event::Audio(audio(Some(1), AudioDeviceKind::Bluetooth, 0.4))).audio_route_changed);
         let mut s = state();
         let r = s.handle(&Event::Audio(audio(Some(1), AudioDeviceKind::BuiltInSpeaker, 0.4)));
         assert!(!r.audio_route_changed && !r.refresh);
@@ -782,26 +779,33 @@ mod tests {
 
     #[test]
     fn load_sampling_only_while_the_idle_pill_shows_it() {
-        let mut s = with(|c| c.show_cpu_ram = true);
+        let s = with(|c| c.show_cpu_ram = true);
         assert!(s.wants_load_sampling(true));
         assert!(!s.wants_load_sampling(false));
-        assert_eq!(s.load_sampling_change(false), None);
-        assert_eq!(s.load_sampling_change(true), Some(true));
-        assert_eq!(s.load_sampling_change(true), None);
-        assert_eq!(s.load_sampling_change(false), Some(false));
-        assert_eq!(s.load_sampling_change(false), None);
         // Setting off: never wanted, even on the idle pill.
-        let mut s = state();
-        assert!(!s.wants_load_sampling(true));
-        assert_eq!(s.load_sampling_change(true), None);
+        assert!(!state().wants_load_sampling(true));
     }
 
     #[test]
-    fn disabling_the_setting_stops_sampling() {
+    fn disabling_the_setting_or_fullscreen_stops_sampling() {
         let mut s = with(|c| c.show_cpu_ram = true);
-        assert_eq!(s.load_sampling_change(true), Some(true));
+        assert!(s.wants_load_sampling(true));
+        s.handle(&Event::Fullscreen(true));
+        assert!(!s.wants_load_sampling(true), "hidden for a fullscreen app");
+        s.handle(&Event::Fullscreen(false));
+        assert!(s.wants_load_sampling(true));
         s.apply_settings(Settings { show_cpu_ram: false, ..s.settings() });
-        assert_eq!(s.load_sampling_change(true), Some(false));
+        assert!(!s.wants_load_sampling(true));
+    }
+
+    #[test]
+    fn only_sampling_changes_reach_the_monitor() {
+        let last = std::cell::Cell::new(None);
+        assert!(!load_change(&last, false), "the monitor starts off");
+        assert!(load_change(&last, true));
+        assert!(!load_change(&last, true));
+        assert!(load_change(&last, false));
+        assert!(!load_change(&last, false));
     }
 
     // ---- display

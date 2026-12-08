@@ -29,7 +29,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer, PeekMessageW,
     PostThreadMessageW, SetTimer, TranslateMessage, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, MSG,
-    OBJID_WINDOW, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER, WM_USER,
+    OBJID_WINDOW, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER, WM_USER,
 };
 
 /// Re-check this long after a foreground change (the new window may still be resizing).
@@ -97,17 +97,25 @@ impl FullscreenWatcher {
 
 impl Drop for FullscreenWatcher {
     fn drop(&mut self) {
-        if self.thread_id != 0 {
-            // SAFETY: posts WM_QUIT to our own thread's queue.
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
+        // A thread that never announced itself can't be told to quit: leave it detached
+        // rather than block the app's exit on it.
+        if self.thread_id == 0 {
+            return;
+        }
+        // SAFETY: posts WM_QUIT to our own thread's queue.
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
+
+/// The island's own windows move with every spring: the location hook never wakes for them.
+/// (Tests keep own-process events: the live harness's probe window is in-process.)
+const LOCATION_FLAGS: u32 =
+    if cfg!(test) { WINEVENT_OUTOFCONTEXT } else { WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS };
 
 fn run(sink: EventSink, panel: isize, ready: mpsc::Sender<u32>) {
     // SAFETY: message-queue and hook calls on this thread; the callback is a plain function and
@@ -234,7 +242,7 @@ fn set_location_hook(w: &mut Watch, pid: u32) {
                 Some(on_event),
                 pid,
                 0,
-                WINEVENT_OUTOFCONTEXT,
+                LOCATION_FLAGS,
             )
         };
         if !hook.0.is_null() {
