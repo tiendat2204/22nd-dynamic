@@ -171,7 +171,7 @@ impl Default for Island {
     fn default() -> Self {
         Island {
             hover_open: true,
-            hover_delay_ms: 120,
+            hover_delay_ms: 90,
             scale: 1.0,
             show_clock: true,
             show_battery: true,

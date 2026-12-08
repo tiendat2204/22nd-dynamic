@@ -19,7 +19,7 @@ use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThrea
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
     NSFontWeightMedium, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
+    NSEventPhase, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
     NSStatusWindowLevel, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowStyleMask,
@@ -131,6 +131,10 @@ pub struct Island {
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     /// Darkening over the glass (0 = clear glass, 1 = solid). "Glass Opacity" setting.
     glass_dim: Cell<f32>,
+    /// Trackpad scroll → volume steps.
+    scroll: RefCell<dyn_core::input::ScrollAccumulator>,
+    /// Cancels a pending hover-open when the pointer leaves first.
+    hover_gen: Cell<u64>,
 }
 
 thread_local! {
@@ -173,8 +177,17 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, e: &NSEvent) {
-            let dy = e.scrollingDeltaY();
-            self.fire(if dy > 0.0 { "volume-up" } else if dy < 0.0 { "volume-down" } else { return });
+            // Trackpad: one volume step per 26 pt of travel, glide ignored. Wheel: one per notch.
+            if e.phase().contains(NSEventPhase::Began) {
+                with(|i| i.scroll.borrow_mut().reset());
+            }
+            let momentum = e.momentumPhase() != NSEventPhase::None;
+            let steps = with(|i| i.scroll.borrow_mut().feed(e.scrollingDeltaY(), e.hasPreciseScrollingDeltas(), momentum))
+                .unwrap_or(0);
+            let name = if steps > 0 { "volume-up" } else { "volume-down" };
+            for _ in 0..steps.unsigned_abs() {
+                self.fire(name);
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -184,6 +197,17 @@ define_class!(
             }
             if e.clickCount() == 2 {
                 self.fire("activate-source");
+            } else if e.clickCount() == 1 {
+                // Click opens the island (the only way when "Open on hover" is off).
+                with(|i| i.open_on_click());
+            }
+        }
+
+        /// Middle click anywhere on the island = play / pause.
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, e: &NSEvent) {
+            if e.buttonNumber() == 2 {
+                self.fire("toggle");
             }
         }
 
@@ -700,6 +724,8 @@ impl Island {
             display: RefCell::new(Display::default()),
             tracking: RefCell::new(None),
             glass_dim: Cell::new(0.55),
+            scroll: RefCell::new(dyn_core::input::ScrollAccumulator::default()),
+            hover_gen: Cell::new(0),
         }
     }
 
@@ -769,10 +795,36 @@ impl Island {
         if std::env::var_os("DYN_DEBUG").is_some() {
             eprintln!("hover inside={inside} mode={:?}", self.mode());
         }
+        let gen = self.hover_gen.get() + 1;
+        self.hover_gen.set(gen);
         match (inside, self.mode()) {
-            (true, Mode::Idle | Mode::Compact | Mode::Activity) => self.apply(Mode::Expanded, true),
+            (true, Mode::Idle | Mode::Compact | Mode::Activity) => {
+                let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
+                if !open {
+                    return;
+                }
+                if delay_ms == 0 {
+                    self.apply(Mode::Expanded, true);
+                    return;
+                }
+                // Open only if the pointer is still there after the delay.
+                dispatch_after(f64::from(delay_ms) / 1000.0, move || {
+                    with(|i| {
+                        if i.hover_gen.get() == gen && i.mode() != Mode::Expanded && i.mouse_inside() {
+                            i.apply(Mode::Expanded, true);
+                        }
+                    });
+                });
+            }
             (false, Mode::Expanded) => self.apply(self.resting_mode(), true),
             _ => {}
+        }
+    }
+
+    fn open_on_click(&self) {
+        if self.mode() != Mode::Expanded {
+            self.hover_gen.set(self.hover_gen.get() + 1);
+            self.apply(Mode::Expanded, true);
         }
     }
 
