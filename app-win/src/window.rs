@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, PM_REMOVE,
     QS_ALLINPUT, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+    SW_SHOWNOACTIVATE, CS_DBLCLKS, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
     WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -123,6 +123,7 @@ pub fn single_instance() -> Option<SingleInstance> {
 pub fn clear_handler() {
     let old = HANDLER.with(|h| h.borrow_mut().take());
     drop(old);
+    crate::input::clear(); // hook: input (drops the input sink and its island reference)
 }
 
 /// Shut the thread's DispatcherQueue down: let it drain (pumping messages,
@@ -188,6 +189,7 @@ unsafe fn create(
     owner: Option<HWND>,
 ) -> Result<HWND> {
     RegisterClassW(&WNDCLASSW {
+        style: CS_DBLCLKS, // hook: input (WM_LBUTTONDBLCLK for double-click)
         lpfnWndProc: Some(proc),
         hInstance: hinstance,
         lpszClassName: class,
@@ -236,6 +238,11 @@ impl Panel {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// The hit window (takes the island's mouse input). // hook: input
+    pub fn hit_hwnd(&self) -> HWND {
+        self.hit
     }
 
     /// DIP → pixel factor (1.0 at 96 DPI).
@@ -376,9 +383,12 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
     }
 }
 
-/// The hit window: takes the island's clicks without activating. (Mouse
-/// handling — hover, click, scroll — lands here.)
+/// The hit window: takes the island's clicks without activating. Mouse
+/// handling (hover, click, scroll) is in `input::hit_message`.
 extern "system" fn hit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(r) = crate::input::hit_message(hwnd, msg, wparam, lparam) { // hook: input
+        return r;
+    }
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
