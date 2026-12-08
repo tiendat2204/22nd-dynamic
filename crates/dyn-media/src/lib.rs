@@ -29,10 +29,12 @@ mod activate;
 mod adapter;
 mod applescript;
 mod dedup;
+pub mod guard;
 mod noise;
 
 pub use adapter::{artwork_id, AdapterState};
 pub use dedup::Deduper;
+pub use guard::MusicGuard;
 pub use noise::{is_browser, is_noise};
 
 use dyn_core::{Event, EventSink, MediaCommand, NowPlaying};
