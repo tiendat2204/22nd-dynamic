@@ -5,6 +5,7 @@ mod island;
 mod motion;
 mod screen;
 mod tint;
+mod widgets;
 
 use std::cell::OnceCell;
 
@@ -39,6 +40,13 @@ define_class!(
             let args: Vec<String> = std::env::args().collect();
             let fake_notch = args.iter().any(|a| a == "--fake-notch");
             let demo = args.iter().any(|a| a == "--demo");
+
+            // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
+            if let Some(kind) = widgets::Preview::from_args(&args) {
+                let window = widgets::open_preview(mtm, kind);
+                std::mem::forget(window);
+                return;
+            }
 
             let geo = screen::detect(mtm, fake_notch);
             let island = Island::install(mtm, geo);
