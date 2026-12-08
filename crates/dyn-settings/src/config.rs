@@ -1,13 +1,11 @@
 //! The persisted settings model.
 //!
-//! Stored as pretty JSON at `~/Library/Application Support/22nd Dynamic/config.json`.
+//! Stored as pretty JSON at [`default_path`] (`~/Library/Application Support/22nd Dynamic/`
+//! on macOS, `%APPDATA%\22nd Dynamic\` on Windows).
 //! Loading is forgiving: unknown fields are ignored, missing fields take their
 //! defaults, and a field holding a value this build does not understand (a newer
 //! enum variant, a wrong type) falls back to its default without discarding the
 //! rest of the file. Every numeric field is clamped to its documented range.
-
-// Some accessors exist for the island / lyrics integration and are not called yet.
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -468,14 +466,17 @@ impl Config {
     }
 }
 
-/// `~/Library/Application Support/22nd Dynamic/config.json`.
+/// Where the settings live: `~/Library/Application Support/22nd Dynamic/config.json` on
+/// macOS, `%APPDATA%\22nd Dynamic\config.json` on Windows, `~/.config/22nd Dynamic/config.json`
+/// elsewhere. `None` if the base environment variable is not set.
 pub fn default_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library/Application Support/22nd Dynamic")
-            .join("config.json"),
-    )
+    #[cfg(target_os = "macos")]
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
+    #[cfg(target_os = "windows")]
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join(".config");
+    Some(dir.join("22nd Dynamic").join("config.json"))
 }
 
 /// Overlay `input` onto `default` one leaf at a time, keeping only the leaves
@@ -597,6 +598,14 @@ mod tests {
         c.system.language = Language::Vi;
         let back = Config::from_json(&c.to_json());
         assert_eq!(c, back);
+    }
+
+    #[test]
+    fn default_path_is_in_the_app_folder() {
+        // `None` only when HOME / APPDATA is unset; otherwise the layout is fixed.
+        if let Some(p) = default_path() {
+            assert!(p.ends_with("22nd Dynamic/config.json"), "{}", p.display());
+        }
     }
 
     #[test]

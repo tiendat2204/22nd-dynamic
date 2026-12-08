@@ -13,6 +13,7 @@ path = "src/main.rs"
 dyn-core.workspace = true
 dyn-media.workspace = true
 dyn-lyrics.workspace = true
+dyn-settings.workspace = true
 dyn-system.workspace = true
 dyn-hud.workspace = true
 serde_json.workspace = true

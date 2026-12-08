@@ -1,0 +1,15 @@
+//! The settings model and UI strings shared by every platform build of 22nd Dynamic.
+//!
+//! * [`config`] — the persisted [`Config`] (JSON on disk, lenient loading, clamping).
+//! * [`i18n`] — the string table (English, Vietnamese, Simplified Chinese) and [`i18n::t_in`].
+//!
+//! No UI toolkit appears here. Platform glue (main-thread state, change
+//! notification, "current language", the settings window) lives in each app.
+
+pub mod config;
+pub mod i18n;
+
+pub use config::{
+    track_key, Accent, Align, Config, Glass, GlassPreset, Island, Language, Lyrics, Media,
+    PillWidth, System, Transition,
+};

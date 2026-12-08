@@ -112,6 +112,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-settings"
+version = "0.1.0"
+dependencies = [
+ "dyn-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dyn-system"
 version = "0.1.0"
 dependencies = [
@@ -743,6 +752,7 @@ dependencies = [
  "dyn-hud",
  "dyn-lyrics",
  "dyn-media",
+ "dyn-settings",
  "dyn-system",
  "objc2",
  "objc2-app-kit",

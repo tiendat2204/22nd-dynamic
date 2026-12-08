@@ -38,7 +38,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
 use super::config::{Accent, Align, Config, GlassPreset, Language, PillWidth, Transition};
-use super::i18n::t;
+use super::t;
 use super::login;
 
 const GITHUB_URL: &str = "https://github.com/tiendat2204/22nd-dynamic";

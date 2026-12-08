@@ -1,9 +1,10 @@
 //! UI strings in English, Vietnamese and Simplified Chinese.
 //!
-//! `t("key")` looks a key up in the current language. Strings with a `{n}`
-//! placeholder are filled by the caller (`.replace("{n}", …)`).
+//! [`t_in`] looks a key up in a given language; each app's `t("key")` calls it
+//! with the current settings language. Strings with a `{n}` placeholder are
+//! filled by the caller (`.replace("{n}", …)`).
 
-use super::config::Language;
+use crate::config::Language;
 
 /// (key, English, Tiếng Việt, 中文)
 const STRINGS: &[(&str, &str, &str, &str)] = &[
@@ -164,7 +165,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Look `key` up in `lang`. Unknown keys return the key itself (and assert in debug).
-pub fn tr(lang: Language, key: &'static str) -> &'static str {
+pub fn t_in(lang: Language, key: &'static str) -> &'static str {
     match STRINGS.iter().find(|row| row.0 == key) {
         Some(&(_, en, vi, zh)) => match lang {
             Language::En => en,
@@ -178,9 +179,32 @@ pub fn tr(lang: Language, key: &'static str) -> &'static str {
     }
 }
 
-/// Look `key` up in the current settings language.
-pub fn t(key: &'static str) -> &'static str {
-    tr(super::language(), key)
+/// Whether `key` is in the string table.
+pub fn has_key(key: &str) -> bool {
+    STRINGS.iter().any(|row| row.0 == key)
+}
+
+/// The string literals in `src` that look like i18n keys (`"section.name"`:
+/// lowercase, dotted, no spaces, first segment shared with a real key).
+/// Lets each app lint its own sources: every returned literal should satisfy [`has_key`].
+pub fn key_literals(src: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (i, _) in src.match_indices('"') {
+        let rest = &src[i + 1..];
+        let Some(end) = rest.find('"') else { continue };
+        let lit = &rest[..end];
+        let looks_like_key = lit.contains('.')
+            && !lit.contains(' ')
+            && !lit.contains('/')
+            && lit
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_' || c.is_ascii_digit())
+            && STRINGS.iter().any(|r| r.0.split('.').next() == lit.split('.').next());
+        if looks_like_key {
+            found.push(lit);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -203,41 +227,27 @@ mod tests {
         }
     }
 
-    /// Every `t("…")` / `tr(_, "…")` / `.key()` string used in the code exists.
+    /// Every key literal used in this crate's own sources exists. (Each app lints
+    /// its own sources the same way; see `settings::key_lint` in the app crate.)
     #[test]
     fn every_used_key_exists() {
-        let sources = [
-            include_str!("studio.rs"),
-            include_str!("mod.rs"),
-            include_str!("config.rs"),
-            include_str!("../main.rs"),
-        ];
-        let known: HashSet<&str> = STRINGS.iter().map(|r| r.0).collect();
-        let mut checked = 0;
-        for src in sources {
-            for (i, _) in src.match_indices('"') {
-                // A key literal looks like "section.name" — lowercase, dotted, no spaces.
-                let rest = &src[i + 1..];
-                let Some(end) = rest.find('"') else { continue };
-                let lit = &rest[..end];
-                let looks_like_key = lit.contains('.')
-                    && !lit.contains(' ')
-                    && !lit.contains('/')
-                    && lit.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_' || c.is_ascii_digit())
-                    && STRINGS.iter().any(|r| r.0.split('.').next() == lit.split('.').next());
-                if looks_like_key {
-                    assert!(known.contains(lit), "i18n key {lit:?} used but not defined");
-                    checked += 1;
-                }
-            }
+        for lit in key_literals(include_str!("config.rs")) {
+            assert!(has_key(lit), "i18n key {lit:?} used but not defined");
         }
-        assert!(checked > 50, "scanner found too few keys ({checked})");
+    }
+
+    #[test]
+    fn key_scanner_finds_keys() {
+        let src = r#"t("section.glass"); "not a key"; "section.nope"; "a/b.c"; "x.y""#;
+        assert_eq!(key_literals(src), ["section.glass", "section.nope"]);
+        assert!(has_key("section.glass"));
+        assert!(!has_key("section.nope"));
     }
 
     #[test]
     fn vietnamese_has_diacritics() {
-        assert_eq!(tr(Language::Vi, "section.system"), "Hệ thống");
-        assert_eq!(tr(Language::Zh, "section.lyrics"), "歌词");
-        assert_eq!(tr(Language::En, "island.not_playing"), "Not Playing");
+        assert_eq!(t_in(Language::Vi, "section.system"), "Hệ thống");
+        assert_eq!(t_in(Language::Zh, "section.lyrics"), "歌词");
+        assert_eq!(t_in(Language::En, "island.not_playing"), "Not Playing");
     }
 }

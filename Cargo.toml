@@ -11,6 +11,7 @@ license = "GPL-3.0-only"
 dyn-core = { path = "crates/dyn-core" }
 dyn-lyrics = { path = "crates/dyn-lyrics" }
 dyn-media = { path = "crates/dyn-media" }
+dyn-settings = { path = "crates/dyn-settings" }
 dyn-system = { path = "crates/dyn-system" }
 dyn-hud = { path = "crates/dyn-hud" }
 serde = { version = "1", features = ["derive"] }
