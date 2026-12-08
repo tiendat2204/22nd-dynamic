@@ -40,6 +40,8 @@ mod render;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod system;
+#[cfg(windows)]
 mod tint;
 #[cfg(windows)]
 mod transition;
