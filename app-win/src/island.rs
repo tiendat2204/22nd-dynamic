@@ -19,7 +19,8 @@
 //! Content is drawn by [`crate::render`] only when it changes. Everything that
 //! moves runs on the compositor: content cross-fades (outgoing 0.10 s,
 //! incoming 0.28 s after 0.10 s, as on macOS), the equalizer (looping
-//! keyframes, only while playing and visible), the progress fill (one linear
+//! keyframes, only while playing and visible), the title / lyric text
+//! transitions (Fade / Slide / Wipe, see [`crate::transition`]), the progress fill (one linear
 //! `Scale.X` keyframe animation over the remaining time, only while expanded)
 //! and the glint sweep on expand.
 
@@ -27,7 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use dyn_settings::Config;
+use dyn_settings::{Config, Transition};
 use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
 use windows::Win32::Foundation::RECT;
@@ -39,11 +40,13 @@ use windows::UI::Composition::{
 use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Glass};
+use crate::defaults::GlassLook;
 use crate::icons::glyph_str;
 use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
 use crate::motion::{self, Spring};
 use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
+use crate::transition::{self, Leg, OpacityCurve};
 use crate::window::Panel;
 
 /// A transient live activity.
@@ -205,12 +208,14 @@ fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&windo
 
 // ---------------------------------------------------------------- artwork
 
-/// Album art with a placeholder glyph: rounded container, faint background,
-/// a glyph (music note / timer) and the image on top when there is one.
+/// Album art with a placeholder glyph: rounded container, a placeholder
+/// (faint background + music note / timer glyph) and the image on top when
+/// there is one. The placeholder's own container carries its visibility, so
+/// a label redraw (DPI change) can't bring it back over the image.
 struct Artwork {
     root: ContainerVisual,
     clip: CompositionRoundedRectangleGeometry,
-    bg: SpriteVisual,
+    placeholder: ContainerVisual,
     glyph: TextSurface,
     image: ImageSurface,
 }
@@ -220,14 +225,16 @@ impl Artwork {
         let c = r.compositor();
         let root = container(c, parent)?;
         let clip = round_clip(c, &root, (1.0, 1.0), 0.0)?;
-        let (bg, _) = solid(c, &root, bg)?;
+        let placeholder = container(c, &root)?;
+        placeholder.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let (bg, _) = solid(c, &placeholder, bg)?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let glyph = TextSurface::new(r, TextStyle::icon(glyph_size, WHITE(glyph_alpha)))?;
         glyph.set_text(&glyph_str("music.note"))?;
-        add(&root, glyph.visual())?;
+        add(&placeholder, glyph.visual())?;
         let image = ImageSurface::new(r)?;
         add(&root, image.visual())?;
-        Ok(Artwork { root, clip, bg, glyph, image })
+        Ok(Artwork { root, clip, placeholder, glyph, image })
     }
 
     fn set_frame(&self, r: Rect, radius: f32, scale: f32) -> Result<()> {
@@ -241,16 +248,144 @@ impl Artwork {
     /// Image bytes (or none → glyph). `show_image` false keeps the glyph
     /// (timer-only compact).
     fn set_image(&self, bytes: Option<Rc<[u8]>>, show_image: bool) -> Result<()> {
-        let shown = self.image.set(bytes)? && show_image;
-        self.image.visual().SetIsVisible(shown)?;
-        self.glyph.visual().SetIsVisible(!shown)?;
-        self.bg.SetIsVisible(!shown)
+        self.image.set_hidden(!show_image)?;
+        self.image.set(bytes)?;
+        self.placeholder.SetIsVisible(!self.image.shown())
     }
 
     fn set_glyph(&self, symbol: &str, tint: Rgba) -> Result<()> {
         self.glyph.set_text(&glyph_str(symbol))?;
         self.glyph.set_color(tint)
     }
+}
+
+// ---------------------------------------------------------------- text transitions
+
+/// A label whose text changes with a transition (the compact title / lyric,
+/// the expanded lyric row; macOS `push_transition`): two text surfaces in a
+/// box clipped to the text rect. On a change the incoming label gets the new
+/// text and both run their [`transition::legs`] on the compositor — no CPU
+/// per frame.
+struct CrossText {
+    /// Positioned at the text rect, clipped to it (Slide / Wipe move inside).
+    root: ContainerVisual,
+    slots: [ContainerVisual; 2],
+    labels: [TextSurface; 2],
+    /// The label showing the current text.
+    front: Cell<usize>,
+    style: Cell<TextStyle>,
+    size: Cell<(f32, f32)>,
+}
+
+impl CrossText {
+    fn new(r: &Renderer, parent: &ContainerVisual, style: TextStyle) -> Result<CrossText> {
+        let c = r.compositor();
+        let root = container(c, parent)?;
+        root.SetClip(&c.CreateInsetClip()?)?;
+        let slot = || -> Result<(ContainerVisual, TextSurface)> {
+            let s = container(c, &root)?;
+            let label = TextSurface::new(r, style)?;
+            add(&s, label.visual())?;
+            Ok((s, label))
+        };
+        let (s0, l0) = slot()?;
+        let (s1, l1) = slot()?;
+        s1.SetOpacity(0.0)?;
+        Ok(CrossText {
+            root,
+            slots: [s0, s1],
+            labels: [l0, l1],
+            front: Cell::new(0),
+            style: Cell::new(style),
+            size: Cell::new((0.0, 0.0)),
+        })
+    }
+
+    fn local(&self) -> Rect {
+        let (w, h) = self.size.get();
+        Rect::new(0.0, 0.0, w, h)
+    }
+
+    /// Text rect (DIPs in the parent). Only the current label is re-laid
+    /// out; an outgoing one finishes inside the new clip.
+    fn set_frame(&self, r: Rect, scale: f32) -> Result<()> {
+        frame(&self.root, r, scale)?;
+        self.size.set((r.w, r.h));
+        self.labels[self.front.get()].set_frame(self.local())
+    }
+
+    fn set_style(&self, style: TextStyle) -> Result<()> {
+        self.style.set(style);
+        self.labels[self.front.get()].set_style(style)
+    }
+
+    fn set_color(&self, color: Rgba) -> Result<()> {
+        let mut s = self.style.get();
+        s.color = color;
+        self.set_style(s)
+    }
+
+    /// New text; `transition` = (kind, seconds), or `None` to swap at once
+    /// (also used while the label isn't on screen).
+    fn set_text(&self, c: &Compositor, text: &str, transition: Option<(Transition, f64)>) -> Result<()> {
+        let front = self.front.get();
+        if self.labels[front].text() == text {
+            return Ok(());
+        }
+        let (w, h) = self.size.get();
+        let plan = transition.and_then(|(kind, secs)| transition::legs(kind, w, h).map(|l| (l, secs)));
+        let Some(((out, inn), secs)) = plan else {
+            for s in &self.slots {
+                for p in ["Opacity", "Offset.X", "Offset.Y"] {
+                    motion::stop(s, p)?;
+                }
+                s.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
+            }
+            self.slots[front].SetOpacity(1.0)?;
+            self.slots[1 - front].SetOpacity(0.0)?;
+            return self.labels[front].set_content(text, self.style.get(), self.local());
+        };
+        let back = 1 - front;
+        self.labels[back].set_content(text, self.style.get(), self.local())?;
+        self.front.set(back);
+        // The incoming text is drawn above the outgoing one (Wipe moves over it).
+        let kids = self.root.Children()?;
+        kids.Remove(&self.slots[back])?;
+        kids.InsertAtTop(&self.slots[back])?;
+        run_leg(c, &self.slots[front], out, secs, true)?;
+        run_leg(c, &self.slots[back], inn, secs, false)
+    }
+}
+
+/// Animate a slot's opacity and offset along `leg` (ease-in-out). The
+/// outgoing slot starts from wherever it is (it may be mid-transition),
+/// except an opacity held until the end ([`OpacityCurve::AtEnd`], Wipe),
+/// which shows the old text fully until the new one has moved in.
+fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool) -> Result<()> {
+    let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
+    for (prop, from, to) in [
+        ("Opacity", leg.opacity.0, leg.opacity.1),
+        ("Offset.X", leg.from.0, leg.to.0),
+        ("Offset.Y", leg.from.1, leg.to.1),
+    ] {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        let held = prop == "Opacity" && leg.curve == OpacityCurve::AtEnd;
+        if held {
+            a.InsertKeyFrame(0.0, from)?;
+            a.InsertKeyFrame(0.99, from)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &c.CreateLinearEasingFunction()?)?;
+        } else {
+            if from_current {
+                a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+            } else {
+                a.InsertKeyFrame(0.0, from)?;
+            }
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
+        }
+        a.SetDuration(secs(duration))?;
+        v.StartAnimation(&HSTRING::from(prop), &a)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- equalizer
@@ -355,6 +490,7 @@ impl Progress {
                     a.track == track && a.duration == d.duration,
                     a.playing == d.playing,
                     a.rate == rate,
+                    d.playing,
                 )
             }
         };
@@ -413,7 +549,8 @@ struct CompactView {
     root: ContainerVisual,
     art: Artwork,
     eq: Equalizer,
-    text: TextSurface,
+    /// Title or lyric line(s), with the lyric transition.
+    text: CrossText,
     wing: TextSurface,
 }
 
@@ -434,7 +571,7 @@ struct ExpandedView {
     prev: TextSurface,
     toggle: TextSurface,
     next: TextSurface,
-    lyric: TextSurface,
+    lyric: CrossText,
     /// Placeholders until Task 9 builds the Shelf and Timer pages.
     shelf: ContainerVisual,
     _shelf_glyph: TextSurface,
@@ -450,6 +587,8 @@ struct ActivityView {
     track_clip: CompositionRoundedRectangleGeometry,
     fill: SpriteVisual,
     fill_brush: CompositionColorBrush,
+    /// Level the fill springs to (a repeat of the same level doesn't restart it).
+    level: Cell<Option<f32>>,
 }
 
 struct BubbleView {
@@ -498,7 +637,7 @@ impl Views {
             let root = container(c, content)?;
             let art = Artwork::new(r, &root, 12.0, 0.8, WHITE(0.08))?;
             let eq = Equalizer::new(c, &root)?;
-            let text_s = text(COMPACT_TEXT, &root)?;
+            let text_s = CrossText::new(r, &root, COMPACT_TEXT)?;
             let wing = text(COMPACT_WING, &root)?;
             CompactView { root, art, eq, text: text_s, wing }
         };
@@ -529,7 +668,7 @@ impl Views {
             let prev = icon("backward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
             let toggle = icon("play.fill", BUTTON_BIG, WHITE(0.95), &media_root)?;
             let next = icon("forward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
-            let lyric = text(LYRIC, &media_root)?;
+            let lyric = CrossText::new(r, &media_root, LYRIC)?;
 
             let page = |symbol: &str| -> Result<(ContainerVisual, TextSurface)> {
                 let p = container(c, &root)?;
@@ -576,7 +715,7 @@ impl Views {
             let (fill, fill_brush) = solid(c, &track, WHITE(1.0))?;
             fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
-            ActivityView { root, icon: icon_s, text: text_s, track, track_clip, fill, fill_brush }
+            ActivityView { root, icon: icon_s, text: text_s, track, track_clip, fill, fill_brush, level: Cell::new(None) }
         };
 
         let bubble = {
@@ -586,9 +725,8 @@ impl Views {
             round_clip(c, &root, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
             let (bg, _) = solid(c, &root, (0.0, 0.0, 0.0, 0.92))?;
             bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            // Framed for the current scale by `Island::layout_bubble_art`.
             let art = Artwork::new(r, &root, 11.0, 0.85, (0.0, 0.0, 0.0, 0.0))?;
-            let inner = BUBBLE - 10.0;
-            art.set_frame(Rect::new(5.0, 5.0, inner, inner), inner / 2.0, 1.0)?;
             // 1 DIP border (white 0.16), like the macOS layer border.
             let rim = c.CreateShapeVisual()?;
             rim.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
@@ -642,13 +780,15 @@ pub struct Island {
     mode: Cell<Mode>,
     page: Cell<Page>,
     display: RefCell<Display>,
-    /// Settings (defaults until the settings store is wired up).
+    /// Settings as last applied ([`Island::apply_settings`]; defaults until then).
     cfg: RefCell<Config>,
     /// Current artwork bytes (shared by the compact, expanded and bubble art).
     artwork: RefCell<Option<Rc<[u8]>>>,
     /// Pointer over the island (set by the input handling).
     hover_inside: Cell<bool>,
     shown_playing: Cell<Option<bool>>,
+    /// Told when the mode or the expanded page changed ([`Island::on_mode_change`]).
+    mode_listener: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Island {
@@ -672,10 +812,66 @@ impl Island {
             artwork: RefCell::new(None),
             hover_inside: Cell::new(false),
             shown_playing: Cell::new(None),
+            mode_listener: RefCell::new(None),
         };
+        island.layout_bubble_art()?;
         island.render_content()?;
         island.apply(Mode::Idle, false)?;
         Ok(island)
+    }
+
+    /// Call `f` whenever the mode or the expanded page changes. `f` runs
+    /// inside island calls: it must not call back into the island (post).
+    pub fn on_mode_change(&self, f: impl Fn() + 'static) {
+        *self.mode_listener.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn mode_changed(&self) {
+        if let Some(f) = self.mode_listener.borrow().as_ref() {
+            f();
+        }
+    }
+
+    /// Drop the mode listener (and what it captured). Call at shutdown.
+    pub fn clear_mode_listener(&self) {
+        let old = self.mode_listener.borrow_mut().take();
+        drop(old);
+    }
+
+    pub fn page(&self) -> Page {
+        self.page.get()
+    }
+
+    /// New settings (glass look, lyric pill, clock, transitions…): restyle
+    /// and re-lay out what they touch.
+    pub fn apply_settings(&self, cfg: &Config) -> Result<()> {
+        let mode = self.mode();
+        let old_size = self.size_for(mode)?;
+        let old = self.cfg.replace(cfg.clone());
+        if old.glass != cfg.glass {
+            self.glass.set_look(&GlassLook::from_settings(&cfg.glass))?;
+        }
+        self.render_content()?;
+        if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
+            self.apply(mode, true)?;
+        }
+        Ok(())
+    }
+
+    /// The configured text transition for a label, or `None` (swap) while
+    /// it isn't on screen.
+    fn text_transition(&self, on_screen: bool) -> Option<(Transition, f64)> {
+        if !on_screen {
+            return None;
+        }
+        let cfg = self.cfg.borrow();
+        Some((cfg.lyrics.transition, transition::duration(cfg.lyrics.transition_speed)))
+    }
+
+    /// The bubble's artwork, framed for the current DPI scale.
+    fn layout_bubble_art(&self) -> Result<()> {
+        let inner = BUBBLE - 10.0;
+        self.views.bubble.art.set_frame(Rect::new(5.0, 5.0, inner, inner), inner / 2.0, self.scale())
     }
 
     pub fn panel(&self) -> &Panel {
@@ -780,7 +976,7 @@ impl Island {
         self.render_content()?;
         let mode = self.mode();
         let rearm = self.views.expanded.progress.observe(&self.display.borrow());
-        if rearm && mode == Mode::Expanded {
+        if rearm && mode == Mode::Expanded && self.page.get() == Page::Media {
             self.views.expanded.progress.arm(self.compositor())?;
         }
         self.update_eq()?;
@@ -825,9 +1021,18 @@ impl Island {
         }
     }
 
-    /// New artwork (encoded image bytes, e.g. from GSMTC), or none.
-    pub fn set_artwork(&self, bytes: Option<&[u8]>) -> Result<()> {
-        *self.artwork.borrow_mut() = bytes.map(Rc::from);
+    /// New artwork (encoded image bytes, e.g. from GSMTC), or none. The same
+    /// `Rc` again is a no-op.
+    pub fn set_artwork(&self, bytes: Option<Rc<[u8]>>) -> Result<()> {
+        let same = match (&*self.artwork.borrow(), &bytes) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        *self.artwork.borrow_mut() = bytes;
         self.render_artwork()
     }
 
@@ -842,6 +1047,9 @@ impl Island {
         }
         if self.mode() == Mode::Expanded {
             self.apply(Mode::Expanded, true)?;
+        }
+        if prev != page {
+            self.mode_changed();
         }
         Ok(())
     }
@@ -888,6 +1096,9 @@ impl Island {
         self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
         self.layout_dots(mode, rect, spring)?;
         self.update_hit_rect(rect);
+        if prev != mode {
+            self.mode_changed();
+        }
         Ok(())
     }
 
@@ -897,6 +1108,7 @@ impl Island {
         if self.panel.anchor() {
             self.glass.set_scale(self.scale())?;
             self.renderer.set_scale(self.scale())?;
+            self.layout_bubble_art()?;
             self.apply(self.mode(), false)?;
         }
         Ok(())
@@ -955,7 +1167,7 @@ impl Island {
                 let mut style = COMPACT_TEXT.align(align);
                 style.lines = r.lines;
                 c.text.set_style(style)?;
-                c.text.set_frame(r.text)?;
+                c.text.set_frame(r.text, k)?;
             }
             Mode::Expanded => {
                 let page = self.page.get();
@@ -972,8 +1184,8 @@ impl Island {
                 e.prev.set_frame(media::PREV)?;
                 e.toggle.set_frame(media::TOGGLE)?;
                 e.next.set_frame(media::NEXT)?;
-                e.lyric.set_frame(media::LYRIC)?;
-                e.lyric.visual().SetIsVisible(lyric_row)?;
+                e.lyric.set_frame(media::LYRIC, k)?;
+                e.lyric.root.SetIsVisible(lyric_row)?;
                 // Page visibility is faded by `set_page`.
                 for (n, t) in e.tabs.iter().enumerate() {
                     t.set_color(WHITE(if n == page as usize { 0.95 } else { 0.38 }))?;
@@ -1046,8 +1258,10 @@ impl Island {
     /// Push the display into the labels (each redraws only if it changed).
     fn render_content(&self) -> Result<()> {
         let v = &self.views;
+        let comp = self.compositor();
         v.idle.clock.set_text(&self.idle_text())?;
-        v.compact.text.set_text(&self.compact_text())?;
+        let compact_on = self.mode() == Mode::Compact;
+        v.compact.text.set_text(comp, &self.compact_text(), self.text_transition(compact_on))?;
 
         let d = self.display.borrow().clone();
         // Timer-only compact: timer icon on the left, countdown on the right wing.
@@ -1073,7 +1287,8 @@ impl Island {
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             e.toggle.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
         }
-        e.lyric.set_text(d.lyric.as_deref().unwrap_or(""))?;
+        let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
+        e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
         e.progress.fill_brush.SetColor(color(rgb_a((r, g, b), 0.95)))?;
         let mix = |x: f64| (x * 0.35 + 0.65) as f32;
@@ -1088,14 +1303,17 @@ impl Island {
         let tint = rgb_a(act.tint, 1.0);
         a.icon.set_text(&glyph_str(&act.icon))?;
         a.icon.set_color(tint)?;
-        a.text.set_text(&act.text)?;
         let has_level = act.level.is_some();
+        // A level bar replaces the text (an empty label hides itself).
+        a.text.set_text(if has_level { "" } else { &act.text })?;
         a.track.SetIsVisible(has_level)?;
-        a.text.visual().SetIsVisible(!has_level)?;
         if let Some(level) = act.level {
             a.fill_brush.SetColor(color(tint))?;
-            let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
-            motion::spring_to(&a.fill, "Scale.X", level.clamp(0.0, 1.0), &anim)?;
+            let level = level.clamp(0.0, 1.0);
+            if a.level.replace(Some(level)) != Some(level) {
+                let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
+                motion::spring_to(&a.fill, "Scale.X", level, &anim)?;
+            }
         }
         Ok(())
     }

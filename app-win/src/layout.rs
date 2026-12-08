@@ -372,9 +372,22 @@ pub fn extrapolate(pos: f64, rate: f64, playing: bool, elapsed: f64, duration: f
 /// counts as a seek (re-arm); closer ones are just the player's clock ticking.
 pub const SEEK_TOLERANCE_S: f64 = 1.5;
 
-/// The progress animation must be re-armed: seek, pause/play, rate or track change.
-pub fn needs_rearm(expected_pos: f64, new_pos: f64, same_track: bool, same_playing: bool, same_rate: bool) -> bool {
-    !same_track || !same_playing || !same_rate || (expected_pos - new_pos).abs() > SEEK_TOLERANCE_S
+/// While paused nothing runs, so any position change beyond float noise is
+/// a seek of the still bar.
+pub const PAUSED_TOLERANCE_S: f64 = 0.01;
+
+/// The progress animation must be re-armed: seek, pause/play, rate or track
+/// change. `playing` is the new state.
+pub fn needs_rearm(
+    expected_pos: f64,
+    new_pos: f64,
+    same_track: bool,
+    same_playing: bool,
+    same_rate: bool,
+    playing: bool,
+) -> bool {
+    let tolerance = if playing { SEEK_TOLERANCE_S } else { PAUSED_TOLERANCE_S };
+    !same_track || !same_playing || !same_rate || (expected_pos - new_pos).abs() > tolerance
 }
 
 #[cfg(test)]
@@ -548,13 +561,16 @@ mod tests {
         // 3 s after arming at 84 s, playing at 1×: the player says 87.4 → keep.
         let expected = extrapolate(84.0, 1.0, true, 3.0, 243.0);
         assert_eq!(expected, 87.0);
-        assert!(!needs_rearm(expected, 87.4, true, true, true));
+        assert!(!needs_rearm(expected, 87.4, true, true, true, true));
         // Seek.
-        assert!(needs_rearm(expected, 120.0, true, true, true));
+        assert!(needs_rearm(expected, 120.0, true, true, true, true));
         // Pause, rate change, new track.
-        assert!(needs_rearm(expected, 87.0, true, false, true));
-        assert!(needs_rearm(expected, 87.0, true, true, false));
-        assert!(needs_rearm(expected, 87.0, false, true, true));
+        assert!(needs_rearm(expected, 87.0, true, false, true, false));
+        assert!(needs_rearm(expected, 87.0, true, true, false, true));
+        assert!(needs_rearm(expected, 87.0, false, true, true, true));
+        // Paused: even a small seek moves the still bar; the same position doesn't.
+        assert!(needs_rearm(84.0, 85.0, true, true, true, false));
+        assert!(!needs_rearm(84.0, 84.0, true, true, true, false));
         // Paused clocks don't advance; the end clamps.
         assert_eq!(extrapolate(84.0, 1.0, false, 30.0, 243.0), 84.0);
         assert_eq!(extrapolate(240.0, 1.0, true, 30.0, 243.0), 243.0);

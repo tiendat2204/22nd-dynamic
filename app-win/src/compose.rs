@@ -32,7 +32,8 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     AnimationDelayBehavior, CompositionBrush, CompositionLinearGradientBrush, CompositionMappingMode,
-    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
+    CompositionColorBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ShapeVisual,
+    SpriteVisual,
 };
 use windows_numerics::{Vector2, Vector3};
 
@@ -126,6 +127,7 @@ pub struct Glass {
     rim: ShapeVisual,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    tint_brush: CompositionColorBrush,
     dim: SpriteVisual,
     host: Option<CompositionBrush>,
     solid: CompositionBrush,
@@ -165,7 +167,8 @@ impl Glass {
         let backdrop = fill(host.as_ref().unwrap_or(&solid))?;
 
         let (tr, tg, tb, ta) = look.tint;
-        let tint = fill(&compositor.CreateColorBrushWithColor(color(tr, tg, tb, ta))?.cast()?)?;
+        let tint_brush = compositor.CreateColorBrushWithColor(color(tr, tg, tb, ta))?;
+        let tint = fill(&tint_brush.cast()?)?;
         let dim = fill(&compositor.CreateColorBrushWithColor(color(0.0, 0.0, 0.0, 1.0))?.cast()?)?;
         dim.SetOpacity(look.dim.clamp(0.0, 1.0))?;
 
@@ -225,6 +228,7 @@ impl Glass {
             rim,
             backdrop,
             tint,
+            tint_brush,
             dim,
             host,
             solid,
@@ -279,6 +283,16 @@ impl Glass {
         fade.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
         self.glint.StartAnimation(&HSTRING::from("Opacity"), &fade)?;
         Ok(())
+    }
+
+    /// New glass settings (preset tint, dim, rim light). The glint is read
+    /// by the island when it expands.
+    pub fn set_look(&self, look: &GlassLook) -> Result<()> {
+        let (r, g, b, a) = look.tint;
+        self.tint_brush.SetColor(color(r, g, b, a))?;
+        self.dim.SetOpacity(look.dim.clamp(0.0, 1.0))?;
+        self.rim.SetOpacity(look.rim_intensity.clamp(0.0, 1.0))?;
+        self.rim.SetIsVisible(look.rim_light)
     }
 
     /// Blurred glass + tint + dim, or (no blur available) a solid pill.

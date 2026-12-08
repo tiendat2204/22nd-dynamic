@@ -3,12 +3,18 @@
 //! The shape is a Composition visual tree driven by compositor springs (see
 //! `motion`), so the app does no per-frame work: it only reacts to events.
 //!
+//! Without flags the island shows what is playing (media sessions, synced
+//! lyrics) — see `controller`.
+//!
 //! Flags: `--demo` cycles Idle → Compact → Expanded → Activity every 1.5 s
 //! with the macOS demo content; `--demo-activity` shows the demo content and a
 //! volume activity (0.62) after 0.8 s; `--demo-mode=<idle|compact|expanded|activity>`
 //! holds one mode (screenshots); `--page=<media|shelf|timer>` picks the
 //! expanded page; `--simulate-device-lost` replaces the
 //! rendering device after 3 s (device-lost recovery check).
+//! `--action=<name>` hands an action to the running instance and exits
+//! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`,
+//! `mode:<name>`, `page:<name>`; see `controller::action`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -17,6 +23,8 @@ use dyn_core as _;
 
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+mod controller;
 #[cfg(windows)]
 mod defaults;
 #[cfg(windows)]
@@ -29,6 +37,14 @@ mod layout;
 mod motion;
 #[cfg(windows)]
 mod render;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod tint;
+#[cfg(windows)]
+mod transition;
+#[cfg(windows)]
+mod ui;
 #[cfg(windows)]
 mod window;
 
@@ -119,15 +135,24 @@ fn run() -> windows::core::Result<()> {
     let demo_activity = has("--demo-activity");
     let cycle = has("--demo") && hold.is_none() && !demo_activity;
     let demo = cycle || demo_activity || hold.is_some();
+    if let Some(action) = args.iter().find_map(|a| a.strip_prefix("--action=")) {
+        if !ui::send_action(action) {
+            eprintln!("22nd Dynamic is not running (or not answering)");
+        }
+        return Ok(());
+    }
     let Some(_instance) = window::single_instance() else {
         return Ok(()); // already running
     };
     window::set_dpi_awareness();
     let queue = window::dispatcher_queue()?;
+    ui::init()?;
+    let cfg = settings::load();
 
     let panel = Panel::create()?;
-    let glass = compose::Glass::new(panel.hwnd(), &defaults::glass())?;
+    let glass = compose::Glass::new(panel.hwnd(), &defaults::GlassLook::from_settings(&cfg.glass))?;
     let island = Rc::new(Island::new(panel, glass)?);
+    island.apply_settings(&cfg)?;
     let started = Instant::now();
     // Demo song position: 84 s at launch, advancing in real time.
     let demo_pos = move || 84.0 + started.elapsed().as_secs_f64() % 150.0;
@@ -197,7 +222,7 @@ fn run() -> windows::core::Result<()> {
 
     let (clock, next_ms) = clock_now();
     if demo {
-        island.set_artwork(Some(DEMO_ART))?;
+        island.set_artwork(Some(Rc::from(DEMO_ART)))?;
         let d = if hold == Some(Mode::Idle) || cycle {
             island::Display { clock, ..Default::default() }
         } else {
@@ -228,12 +253,24 @@ fn run() -> windows::core::Result<()> {
     if has("--simulate-device-lost") {
         island.panel().start_timer(timers::DEVICE, 3000);
     }
+    // Actions work in the demo too (quit, mode, page, settings); media ones
+    // need the controller's backends.
+    ui::set_action_handler(|a| controller::action(&a));
+    controller::attach(island.clone());
+    if !demo {
+        controller::start();
+    }
 
     window::run_loop();
 
-    // Orderly teardown: the handler (and its island reference) first, then
-    // the island (surfaces, visual tree, then both windows), then the
+    // Orderly teardown: the backends and every closure holding the island
+    // first (controller, settings listeners, UI timers, the panel handler),
+    // then the island (surfaces, visual tree, then both windows), then the
     // DispatcherQueue.
+    controller::shutdown();
+    settings::flush();
+    settings::clear_listeners();
+    ui::shutdown();
     window::clear_handler();
     debug_assert_eq!(Rc::strong_count(&island), 1);
     drop(island);
