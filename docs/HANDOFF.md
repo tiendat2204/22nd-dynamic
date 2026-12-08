@@ -37,6 +37,8 @@ web browsing mode, HUD/charging/Bluetooth toggles, island strings via `settings:
 
 - macOS-only: `app` and the `dyn-*` system crates link AppKit/CoreAudio/IOKit and will
   not build on Windows/Linux. `dyn-core` and `dyn-lyrics` are platform-neutral.
+- From Windows/Linux, `bash scripts/check-macos.sh` runs clippy (`-D warnings`) for the macOS
+  target without a Mac (zig as C compiler; `pip install ziglang`). Type-check only — it does not link or run.
 - GitHub Actions is blocked by an account billing lock (not a code failure).
 - The `rtk` shell hook filters cargo output; use `rtk proxy cargo …` to see raw output.
 - Dev flags: `--demo`, `--demo-activity`, `--expanded`, `--fake-notch`, `--page=media|shelf|timer`,
