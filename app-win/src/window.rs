@@ -109,7 +109,12 @@ impl Drop for SingleInstance {
 /// `None` when another instance already runs (in this session).
 pub fn single_instance() -> Option<SingleInstance> {
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\22ndDynamic.SingleInstance")).ok()?;
+        // hook: dev - `DYN_INSTANCE=<tag>` runs a second instance next to a running one.
+        let name: Vec<u16> = format!("Local\\22ndDynamic.SingleInstance{}", std::env::var("DYN_INSTANCE").unwrap_or_default())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
             return None;
