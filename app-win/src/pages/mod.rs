@@ -67,7 +67,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, SetCoalescableTimer, SetCursor, HTCLIENT, IDC_HAND, MB_OK, TIMERV_NO_COALESCING,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
 };
 
 use self::dnd::DropSink;
@@ -569,6 +569,17 @@ impl Inner {
         true
     }
 
+    /// `WM_LBUTTONDBLCLK`: true when the pages took it (see [`DoubleClick`]).
+    fn on_double_down(&self, px: (i32, i32)) -> bool {
+        let page = self.page_point(px);
+        let on_control = page.and_then(|p| self.target_at(p)).is_some();
+        match double_click_route(self.visible.get().is_some(), page.is_some(), on_control) {
+            DoubleClick::Press => self.on_down(px),
+            DoubleClick::Swallow => true,
+            DoubleClick::Pass => false,
+        }
+    }
+
     /// Left button up: a click if still over the control that was pressed.
     fn on_up(&self, hwnd: HWND, px: (i32, i32)) -> bool {
         let Some(press) = self.input.borrow_mut().press.take() else { return false };
@@ -764,6 +775,28 @@ fn point_of(lparam: LPARAM) -> (i32, i32) {
     (i32::from(lparam.0 as i16), i32::from((lparam.0 >> 16) as i16))
 }
 
+/// What the pages do with `WM_LBUTTONDBLCLK`, the second press of a quick pair.
+#[derive(Debug, PartialEq, Eq)]
+enum DoubleClick {
+    /// On a control: the same as `WM_LBUTTONDOWN` (the click happens on release).
+    Press,
+    /// On the page, off any control: swallowed. Left to the input layer it would be
+    /// the island's double click, "activate the source app".
+    Swallow,
+    /// Not ours: the input layer decides (tab row, page hidden).
+    Pass,
+}
+
+/// Where a double click goes. `on_page`: over the page area; `on_control`: over a
+/// shelf or timer control.
+fn double_click_route(page_shown: bool, on_page: bool, on_control: bool) -> DoubleClick {
+    match (page_shown, on_page, on_control) {
+        (false, ..) | (_, false, _) => DoubleClick::Pass,
+        (true, true, true) => DoubleClick::Press,
+        (true, true, false) => DoubleClick::Swallow,
+    }
+}
+
 /// The window procedure layered over the hit window's own.
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
@@ -783,6 +816,13 @@ unsafe extern "system" fn subclass_proc(
         WM_MOUSELEAVE => inner.on_leave(),
         WM_LBUTTONDOWN => {
             if inner.on_down(point_of(lparam)) {
+                return LRESULT(0);
+            }
+        }
+        // A fast second click on a control is one more press; anywhere else on the page
+        // it must not fall through to the island's double click (activate source).
+        WM_LBUTTONDBLCLK => {
+            if inner.on_double_down(point_of(lparam)) {
                 return LRESULT(0);
             }
         }
@@ -833,4 +873,27 @@ unsafe extern "system" fn subclass_proc(
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_click_on_a_control_is_a_press() {
+        assert_eq!(double_click_route(true, true, true), DoubleClick::Press);
+    }
+
+    #[test]
+    fn double_click_on_the_page_never_reaches_activate_source() {
+        assert_eq!(double_click_route(true, true, false), DoubleClick::Swallow);
+    }
+
+    #[test]
+    fn double_click_elsewhere_is_the_input_layers() {
+        // Tab row / top pad, and every double click while no page is shown.
+        assert_eq!(double_click_route(true, false, false), DoubleClick::Pass);
+        assert_eq!(double_click_route(false, false, false), DoubleClick::Pass);
+        assert_eq!(double_click_route(false, true, true), DoubleClick::Pass);
+    }
 }
