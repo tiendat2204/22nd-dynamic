@@ -175,9 +175,17 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, e: &NSEvent) {
+            if with(|i| i.seek_from_event(e)).unwrap_or(false) {
+                return;
+            }
             if e.clickCount() == 2 {
                 self.fire("activate-source");
             }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, e: &NSEvent) {
+            with(|i| i.seek_from_event(e));
         }
 
         #[unsafe(method(actionPrev:))]
@@ -772,10 +780,18 @@ impl Island {
         *self.display.borrow_mut() = d;
         self.render_content();
         let mode = self.mode();
-        if mode == Mode::Expanded {
+        let new_activity = activity_changed && self.display.borrow().activity.is_some();
+        if mode == Mode::Expanded && new_activity {
+            // A HUD / charging / Bluetooth activity must be visible even while
+            // expanded (the system HUD is swallowed); it settles back after.
+            self.apply(Mode::Activity, true);
+        } else if mode == Mode::Expanded {
             if lyrics_changed {
                 self.apply(Mode::Expanded, true);
             }
+        } else if mode == Mode::Activity && self.resting_mode() != Mode::Activity && self.mouse_inside() {
+            // Activity ended with the pointer still over the island: reopen.
+            self.apply(Mode::Expanded, true);
         } else if self.resting_mode() != mode {
             self.apply(self.resting_mode(), true);
         } else if mode == Mode::Activity && activity_changed {
@@ -1098,13 +1114,47 @@ impl Island {
 
     /// Tracking areas get no enter/exit during a drag; watch the pointer until
     /// it leaves the island, then settle back.
-    fn collapse_when_mouse_leaves(&self) {
+    /// Is the pointer over the (expanded) island area?
+    fn mouse_inside(&self) -> bool {
         let p = NSEvent::mouseLocation();
         let frame = self.panel.frame();
         let r = self.rect_for(Mode::Expanded);
-        let inside = p.x >= frame.origin.x + r.origin.x
+        p.x >= frame.origin.x + r.origin.x
             && p.x <= frame.origin.x + r.origin.x + r.size.width
-            && p.y >= frame.origin.y + r.origin.y - 4.0;
+            && p.y >= frame.origin.y + r.origin.y - 4.0
+            && p.y <= frame.origin.y + PANEL.height
+    }
+
+    /// Click / drag on the progress bar (expanded media page) → seek.
+    /// Returns true when the event was consumed.
+    fn seek_from_event(&self, e: &NSEvent) -> bool {
+        if self.mode() != Mode::Expanded || self.page.get() != Page::Media {
+            return false;
+        }
+        let duration = self.display.borrow().duration;
+        if duration <= 0.0 {
+            return false;
+        }
+        let track = &self.expanded.track;
+        let p = track.convertPoint_fromView(e.locationInWindow(), None);
+        let size = track.frame().size;
+        // Generous vertical slop: the bar is only 4pt tall.
+        if p.y < -8.0 || p.y > size.height + 8.0 || p.x < -6.0 || p.x > size.width + 6.0 {
+            return false;
+        }
+        let frac = (p.x / size.width).clamp(0.0, 1.0);
+        let secs = frac * duration;
+        {
+            let mut d = self.display.borrow_mut();
+            d.position = secs;
+        }
+        self.render_content();
+        self.host.fire(&format!("seek:{secs:.3}"));
+        true
+    }
+
+    fn collapse_when_mouse_leaves(&self) {
+        let inside = self.mouse_inside();
         if !inside {
             if self.mode() == Mode::Expanded {
                 self.apply(self.resting_mode(), true);
@@ -1118,8 +1168,8 @@ impl Island {
 
     /// Hide the island while a fullscreen app is frontmost (fades out/in).
     pub fn set_suppressed(&self, hide: bool) {
-        let bl = layer(&self.body);
-        motion::fade(&bl, if hide { 0.0 } else { 1.0 }, 0.2, 0.0);
+        // Fade the host (body *and* the minimal bubble), not just the body.
+        motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, 0.2, 0.0);
         self.panel.setIgnoresMouseEvents(hide);
     }
 

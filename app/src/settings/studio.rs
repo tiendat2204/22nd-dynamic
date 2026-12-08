@@ -1,0 +1,1564 @@
+//! Studio — the settings window.
+//!
+//! ```text
+//! StudioWindow (titled, transparent full-size titlebar, fixed size)
+//! └─ root FillView
+//!    ├─ sidebar  NSVisualEffectView(.sidebar) → section rows (icon tile + label)
+//!    └─ pane     NSScrollView → document FillView: header, preview, grouped cards of rows
+//! ```
+//!
+//! Every control is described by a [`Binding`] (getter + setter on [`Config`]).
+//! Control actions write through `settings::update`; a settings subscription
+//! pushes the new config back into every control (so a slider and its text
+//! field, or a preset and its dim level, always agree). A language change
+//! rebuilds the window contents.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton,
+    NSColor, NSControl, NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
+    NSEventModifierFlags, NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageSymbolConfiguration, NSImageView,
+    NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSlider, NSSwitch,
+    NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
+};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, NSURL,
+};
+use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
+
+use super::config::{Accent, Align, Config, GlassPreset, Language, PillWidth, Transition};
+use super::i18n::t;
+use super::login;
+
+const GITHUB_URL: &str = "https://github.com/tiendat2204/22nd-dynamic";
+
+const WIN_W: CGFloat = 780.0;
+const WIN_H: CGFloat = 580.0;
+const SIDEBAR_W: CGFloat = 212.0;
+const PANE_W: CGFloat = WIN_W - SIDEBAR_W;
+/// Horizontal margin of the content pane.
+const MARGIN: CGFloat = 28.0;
+/// Inner padding of a card row.
+const PAD: CGFloat = 14.0;
+const CARD_W: CGFloat = PANE_W - 2.0 * MARGIN;
+
+// ================================================================== sections
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Glass,
+    Island,
+    Lyrics,
+    Media,
+    System,
+    About,
+}
+
+impl Section {
+    const ALL: [Section; 6] = [Self::Glass, Self::Island, Self::Lyrics, Self::Media, Self::System, Self::About];
+
+    fn title(self) -> &'static str {
+        t(match self {
+            Self::Glass => "section.glass",
+            Self::Island => "section.island",
+            Self::Lyrics => "section.lyrics",
+            Self::Media => "section.media",
+            Self::System => "section.system",
+            Self::About => "section.about",
+        })
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Glass => "drop.halffull",
+            Self::Island => "capsule.fill",
+            Self::Lyrics => "quote.bubble.fill",
+            Self::Media => "play.fill",
+            Self::System => "gearshape.fill",
+            Self::About => "info",
+        }
+    }
+
+    /// Icon tile colour (top, bottom) — System Settings style.
+    fn tile(self) -> ((f64, f64, f64), (f64, f64, f64)) {
+        match self {
+            Self::Glass => ((0.36, 0.80, 1.00), (0.10, 0.55, 0.95)),
+            Self::Island => ((0.30, 0.30, 0.33), (0.08, 0.08, 0.09)),
+            Self::Lyrics => ((1.00, 0.42, 0.62), (0.93, 0.17, 0.42)),
+            Self::Media => ((1.00, 0.55, 0.30), (0.98, 0.30, 0.22)),
+            Self::System => ((0.66, 0.67, 0.71), (0.44, 0.45, 0.49)),
+            Self::About => ((0.35, 0.62, 1.00), (0.10, 0.42, 0.96)),
+        }
+    }
+}
+
+// ================================================================== views
+
+/// How a [`FillView`] paints itself. Resolved in `updateLayer`, so it follows
+/// light / dark appearance changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fill {
+    Clear,
+    /// A grouped-settings card.
+    Card,
+    /// Selected sidebar row.
+    Selection,
+}
+
+pub struct FillIvars {
+    fill: Cell<Fill>,
+    on_click: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+define_class!(
+    /// Flipped, layer-backed container that paints an appearance-aware fill and
+    /// optionally reacts to clicks.
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DynStudioFillView"]
+    #[ivars = FillIvars]
+    pub struct FillView;
+
+    unsafe impl NSObjectProtocol for FillView {}
+
+    impl FillView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            self.paint();
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) {
+            let cb = self.ivars().on_click.borrow().clone();
+            match cb {
+                Some(cb) => cb(),
+                None => unsafe { msg_send![super(self), mouseDown: e] },
+            }
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool {
+            true
+        }
+    }
+);
+
+impl FillView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, fill: Fill) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(FillIvars { fill: Cell::new(fill), on_click: RefCell::new(None) });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setWantsLayer(true);
+        v
+    }
+
+    fn on_click(&self, f: impl Fn() + 'static) {
+        *self.ivars().on_click.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn is_dark(&self) -> bool {
+        is_dark(&self.effectiveAppearance())
+    }
+
+    fn paint(&self) {
+        let fill = self.ivars().fill.get();
+        // Clear views own their layer styling (preview, tiles).
+        if fill == Fill::Clear {
+            return;
+        }
+        let Some(layer) = self.layer() else { return };
+        let dark = self.is_dark();
+        let (bg, border) = match fill {
+            Fill::Clear => (None, None),
+            Fill::Card if dark => (Some(rgba(1.0, 1.0, 1.0, 0.045)), Some(rgba(1.0, 1.0, 1.0, 0.07))),
+            Fill::Card => (Some(rgba(1.0, 1.0, 1.0, 0.72)), Some(rgba(0.0, 0.0, 0.0, 0.07))),
+            Fill::Selection if dark => (Some(rgba(1.0, 1.0, 1.0, 0.11)), None),
+            Fill::Selection => (Some(rgba(0.0, 0.0, 0.0, 0.08)), None),
+        };
+        layer.setBackgroundColor(bg.map(|c| c.CGColor()).as_deref());
+        layer.setBorderColor(border.as_ref().map(|c| c.CGColor()).as_deref());
+        layer.setBorderWidth(if border.is_some() { 1.0 } else { 0.0 });
+        let radius = match self.ivars().fill.get() {
+            Fill::Clear => 0.0,
+            Fill::Card => 12.0,
+            Fill::Selection => 8.0,
+        };
+        layer.setCornerRadius(radius);
+        layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    }
+}
+
+fn is_dark(appearance: &objc2_app_kit::NSAppearance) -> bool {
+    let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
+    appearance
+        .bestMatchFromAppearancesWithNames(&names)
+        .is_some_and(|n| &*n == unsafe { NSAppearanceNameDarkAqua })
+}
+
+define_class!(
+    /// The Studio window: adds ⌘W and the standard editing shortcuts, which an
+    /// accessory app (no visible main menu) does not get for free.
+    #[unsafe(super = NSWindow)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DynStudioWindow"]
+    pub struct StudioWindow;
+
+    unsafe impl NSObjectProtocol for StudioWindow {}
+
+    impl StudioWindow {
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, e: &NSEvent) -> bool {
+            self.handle_shortcut(e) || unsafe { msg_send![super(self), performKeyEquivalent: e] }
+        }
+    }
+);
+
+define_class!(
+    /// Target for every control action; the control's `tag` indexes `Studio::bindings`.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DynStudioTarget"]
+    pub struct Target;
+
+    unsafe impl NSObjectProtocol for Target {}
+
+    impl Target {
+        #[unsafe(method(controlChanged:))]
+        fn control_changed(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            on_control(tag as usize, Some(sender));
+        }
+
+        #[unsafe(method(openGitHub:))]
+        fn open_github(&self, _sender: Option<&AnyObject>) {
+            if let Some(url) = NSURL::URLWithString(&NSString::from_str(GITHUB_URL)) {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+        }
+
+        #[unsafe(method(clearOffsets:))]
+        fn clear_offsets(&self, _sender: Option<&AnyObject>) {
+            super::update(|c| c.lyrics.per_track_offsets.clear());
+        }
+    }
+);
+
+impl StudioWindow {
+    /// ⌘W closes; ⌘A/C/V/X/Z go to the first responder (text fields).
+    fn handle_shortcut(&self, e: &NSEvent) -> bool {
+        let flags = e.modifierFlags();
+        if !flags.contains(NSEventModifierFlags::Command) {
+            return false;
+        }
+        let key = e.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
+        let shift = flags.contains(NSEventModifierFlags::Shift);
+        let action = match key.as_str() {
+            "w" => {
+                self.performClose(None);
+                return true;
+            }
+            "a" => sel!(selectAll:),
+            "c" => sel!(copy:),
+            "v" => sel!(paste:),
+            "x" => sel!(cut:),
+            "z" if shift => sel!(redo:),
+            "z" => sel!(undo:),
+            _ => return false,
+        };
+        let app = NSApplication::sharedApplication(self.mtm());
+        unsafe { app.sendAction_to_from(action, None, Some(self)) }
+    }
+}
+
+impl Target {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
+
+// ================================================================== bindings
+
+type GetB = fn(&Config) -> bool;
+type SetB = fn(&mut Config, bool);
+type GetF = fn(&Config) -> f64;
+type SetF = fn(&mut Config, f64);
+type GetI = fn(&Config) -> usize;
+type SetI = fn(&mut Config, usize);
+
+#[derive(Clone, Copy)]
+enum Unit {
+    Percent,
+    Times,
+    Key(&'static str),
+}
+
+/// Range and display format of a numeric setting. Display value = value × `scale`.
+#[derive(Clone, Copy)]
+struct NumSpec {
+    min: f64,
+    max: f64,
+    decimals: usize,
+    scale: f64,
+    unit: Unit,
+}
+
+impl NumSpec {
+    fn display(&self, v: f64) -> f64 {
+        round_to(v * self.scale, self.decimals)
+    }
+
+    fn format(&self, v: f64) -> String {
+        let d = self.display(v);
+        let s = format!("{d:.*}", self.decimals);
+        // Avoid "-0.0".
+        if d == 0.0 { s.trim_start_matches('-').to_string() } else { s }
+    }
+
+    /// Display value → stored value, snapped to the displayed precision and clamped.
+    fn store(&self, display: f64) -> f64 {
+        let lo = self.min * self.scale;
+        let hi = self.max * self.scale;
+        round_to(display.clamp(lo, hi), self.decimals) / self.scale
+    }
+
+    fn parse(&self, text: &str) -> Option<f64> {
+        let cleaned: String = text
+            .trim()
+            .replace(',', ".")
+            .replace('−', "-")
+            .chars()
+            .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+            .collect();
+        cleaned.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| self.store(v))
+    }
+}
+
+fn round_to(v: f64, decimals: usize) -> f64 {
+    let p = 10f64.powi(decimals as i32);
+    (v * p).round() / p
+}
+
+enum Choice {
+    Segmented(Retained<objc2_app_kit::NSSegmentedControl>),
+    Popup(Retained<NSPopUpButton>),
+}
+
+enum Binding {
+    Toggle { get: GetB, set: SetB, after: Option<fn(bool)>, view: Retained<NSSwitch> },
+    Number { get: GetF, set: SetF, spec: NumSpec, slider: Retained<NSSlider>, field: Retained<NSTextField> },
+    Choice { get: GetI, set: SetI, view: Choice },
+    Swatch { accent: Accent, ring: Retained<CALayer> },
+    Enabled { when: GetB, views: Vec<Retained<NSControl>> },
+    Text { get: fn(&Config) -> String, view: Retained<NSTextField> },
+}
+
+// ================================================================== studio
+
+struct Preview {
+    pill: Retained<NSView>,
+    glass: Retained<NSView>,
+    dim: Retained<CALayer>,
+    rim: Retained<CALayer>,
+    bars: Vec<Retained<CALayer>>,
+}
+
+struct Studio {
+    mtm: MainThreadMarker,
+    window: Retained<StudioWindow>,
+    target: Retained<Target>,
+    root: Retained<FillView>,
+    scroll: Retained<NSScrollView>,
+    sidebar: RefCell<Option<Retained<NSView>>>,
+    section: Cell<Section>,
+    lang: Cell<Language>,
+    bindings: RefCell<Vec<Binding>>,
+    preview: RefCell<Option<Preview>>,
+    rebuild_pending: Cell<bool>,
+}
+
+thread_local! {
+    static STUDIO: RefCell<Option<Rc<Studio>>> = const { RefCell::new(None) };
+    /// Last launch-at-login error, shown under the switch until the next change.
+    static LOGIN_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Section shown when the window is first built.
+    static INITIAL: Cell<Section> = const { Cell::new(Section::Glass) };
+}
+
+fn studio() -> Option<Rc<Studio>> {
+    STUDIO.with(|s| s.borrow().clone())
+}
+
+/// Open on a given section: "glass", "island", "lyrics", "media", "system" or "about".
+pub fn open_section(mtm: MainThreadMarker, name: &str) {
+    if let Some(section) = Section::ALL.iter().copied().find(|s| format!("{s:?}").eq_ignore_ascii_case(name)) {
+        if let Some(s) = studio() {
+            s.select(section);
+        } else {
+            INITIAL.with(|i| i.set(section));
+        }
+    }
+    open(mtm);
+}
+
+pub fn open(mtm: MainThreadMarker) {
+    let s = match studio() {
+        Some(s) => s,
+        None => {
+            let s = Rc::new(Studio::build(mtm));
+            STUDIO.with(|slot| *slot.borrow_mut() = Some(s.clone()));
+            super::subscribe(Box::new(|cfg| {
+                if let Some(s) = studio() {
+                    s.on_settings(cfg);
+                }
+            }));
+            s.window.center();
+            s
+        }
+    };
+    // Refresh state that may have changed outside the app (login item approval).
+    s.sync(&super::current());
+    let app = NSApplication::sharedApplication(mtm);
+    app.activate();
+    s.window.makeKeyAndOrderFront(None);
+    s.window.orderFrontRegardless();
+    // Don't start with a numeric field focused (and its text selected).
+    s.window.makeFirstResponder(None);
+}
+
+impl Studio {
+    fn build(mtm: MainThreadMarker) -> Studio {
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::FullSizeContentView;
+        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(WIN_W, WIN_H));
+        let window: Retained<StudioWindow> = unsafe {
+            msg_send![StudioWindow::alloc(mtm), initWithContentRect: frame, styleMask: style,
+                backing: NSBackingStoreType::Buffered, defer: false]
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitle(&NSString::from_str("22nd Dynamic Studio"));
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        window.setTitlebarAppearsTransparent(true);
+
+        let root = FillView::new(mtm, frame, Fill::Clear);
+        window.setContentView(Some(&root));
+
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            NSRect::new(NSPoint::new(SIDEBAR_W, 0.0), NSSize::new(PANE_W, WIN_H)),
+        );
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setAutomaticallyAdjustsContentInsets(false);
+        scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+        root.addSubview(&scroll);
+
+        let studio = Studio {
+            mtm,
+            window,
+            target: Target::new(mtm),
+            root,
+            scroll,
+            sidebar: RefCell::new(None),
+            section: Cell::new(INITIAL.with(Cell::get)),
+            lang: Cell::new(super::language()),
+            bindings: RefCell::new(Vec::new()),
+            preview: RefCell::new(None),
+            rebuild_pending: Cell::new(false),
+        };
+        studio.rebuild();
+        studio
+    }
+
+    fn on_settings(&self, cfg: &Config) {
+        if cfg.system.language != self.lang.get() {
+            self.lang.set(cfg.system.language);
+            self.schedule_rebuild();
+        } else {
+            self.sync(cfg);
+        }
+    }
+
+    /// Rebuild on the next run-loop turn: never tear down a control inside its own action.
+    fn schedule_rebuild(&self) {
+        if self.rebuild_pending.replace(true) {
+            return;
+        }
+        super::dispatch_after(0.0, || {
+            if let Some(s) = studio() {
+                s.rebuild_pending.set(false);
+                s.rebuild();
+            }
+        });
+    }
+
+    fn select(&self, section: Section) {
+        if self.section.get() != section {
+            self.section.set(section);
+            self.schedule_rebuild();
+        }
+    }
+
+    fn rebuild(&self) {
+        self.build_sidebar();
+        self.build_pane();
+        self.sync(&super::current());
+    }
+
+    // ------------------------------------------------------------ sidebar
+
+    fn build_sidebar(&self) {
+        let mtm = self.mtm;
+        if let Some(old) = self.sidebar.borrow_mut().take() {
+            old.removeFromSuperview();
+        }
+        let fx = NSVisualEffectView::initWithFrame(
+            NSVisualEffectView::alloc(mtm),
+            NSRect::new(NSPoint::ZERO, NSSize::new(SIDEBAR_W, WIN_H)),
+        );
+        fx.setMaterial(NSVisualEffectMaterial::Sidebar);
+        fx.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        fx.setState(NSVisualEffectState::FollowsWindowActiveState);
+        fx.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+
+        let list = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(SIDEBAR_W, WIN_H)), Fill::Clear);
+        list.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+        fx.addSubview(&list);
+
+        // Brand line under the traffic lights.
+        let brand = label(mtm, t("app.name"), 11.0, unsafe { NSFontWeightSemibold }, &NSColor::tertiaryLabelColor());
+        place(&list, &brand, 22.0, 54.0, SIDEBAR_W - 40.0);
+
+        let mut y = 74.0;
+        for section in Section::ALL {
+            let selected = section == self.section.get();
+            let row = FillView::new(
+                mtm,
+                NSRect::new(NSPoint::new(10.0, y), NSSize::new(SIDEBAR_W - 20.0, 32.0)),
+                if selected { Fill::Selection } else { Fill::Clear },
+            );
+            row.on_click(move || {
+                if let Some(s) = studio() {
+                    s.select(section);
+                }
+            });
+            let tile = icon_tile(mtm, section.symbol(), section.tile(), 22.0, 12.0);
+            tile.setFrameOrigin(NSPoint::new(8.0, 5.0));
+            row.addSubview(&tile);
+            let weight = if selected { unsafe { NSFontWeightSemibold } } else { unsafe { NSFontWeightRegular } };
+            let name = label(mtm, section.title(), 13.0, weight, &NSColor::labelColor());
+            place_v_center(&row, &name, 38.0, 32.0, SIDEBAR_W - 20.0 - 46.0);
+            list.addSubview(&row);
+            y += 34.0;
+        }
+
+        let version = label(
+            mtm,
+            &format!("v{}", env!("CARGO_PKG_VERSION")),
+            11.0,
+            unsafe { NSFontWeightRegular },
+            &NSColor::tertiaryLabelColor(),
+        );
+        place(&list, &version, 22.0, WIN_H - 30.0, SIDEBAR_W - 40.0);
+
+        let sep = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::new(SIDEBAR_W - 1.0, 0.0), NSSize::new(1.0, WIN_H)));
+        sep.setBoxType(NSBoxType::Separator);
+        sep.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+        fx.addSubview(&sep);
+
+        self.root.addSubview(&fx);
+        *self.sidebar.borrow_mut() = Some(Retained::into_super(fx));
+    }
+
+    // ------------------------------------------------------------ pane
+
+    fn build_pane(&self) {
+        self.bindings.borrow_mut().clear();
+        *self.preview.borrow_mut() = None;
+        let mut page = Page::new(self);
+        let cfg = super::current();
+        match self.section.get() {
+            Section::Glass => glass_page(&mut page, &cfg),
+            Section::Island => island_page(&mut page),
+            Section::Lyrics => lyrics_page(&mut page),
+            Section::Media => media_page(&mut page),
+            Section::System => system_page(&mut page),
+            Section::About => about_page(&mut page),
+        }
+        let doc = page.finish();
+        self.scroll.setDocumentView(Some(&doc));
+        doc.scrollPoint(NSPoint::ZERO);
+        self.window.makeFirstResponder(None);
+    }
+
+    /// Push `cfg` into every control.
+    fn sync(&self, cfg: &Config) {
+        for b in self.bindings.borrow().iter() {
+            match b {
+                Binding::Toggle { get, view, .. } => {
+                    view.setState(if get(cfg) { NSControlStateValueOn } else { NSControlStateValueOff });
+                }
+                Binding::Number { get, spec, slider, field, .. } => {
+                    let v = get(cfg);
+                    slider.setDoubleValue(spec.display(v));
+                    if field.currentEditor().is_none() {
+                        field.setStringValue(&NSString::from_str(&spec.format(v)));
+                    }
+                }
+                Binding::Choice { get, view, .. } => {
+                    let i = get(cfg) as isize;
+                    match view {
+                        Choice::Segmented(s) => s.setSelectedSegment(i),
+                        Choice::Popup(p) => p.selectItemAtIndex(i),
+                    }
+                }
+                Binding::Swatch { accent, ring } => {
+                    ring.setOpacity(if cfg.accent == *accent { 1.0 } else { 0.0 });
+                }
+                Binding::Enabled { when, views } => {
+                    let on = when(cfg);
+                    for v in views {
+                        v.setEnabled(on);
+                    }
+                }
+                Binding::Text { get, view } => view.setStringValue(&NSString::from_str(&get(cfg))),
+            }
+        }
+        if let Some(p) = self.preview.borrow().as_ref() {
+            p.update(cfg);
+        }
+    }
+
+    fn bind(&self, b: Binding) -> isize {
+        let mut v = self.bindings.borrow_mut();
+        v.push(b);
+        (v.len() - 1) as isize
+    }
+}
+
+/// A control changed. Read its value, then write through `settings::update`
+/// (with no `bindings` borrow held — the update re-enters `sync`).
+fn on_control(tag: usize, sender: Option<&AnyObject>) {
+    let Some(s) = studio() else { return };
+    enum Job {
+        Bool(SetB, bool, Option<fn(bool)>),
+        Float(SetF, f64),
+        Index(SetI, usize),
+        Accent(Accent),
+        Resync,
+    }
+    let job = {
+        let bindings = s.bindings.borrow();
+        match bindings.get(tag) {
+            Some(Binding::Toggle { set, after, view, .. }) => Job::Bool(*set, view.state() == NSControlStateValueOn, *after),
+            Some(Binding::Number { set, spec, slider, field, .. }) => {
+                let from_field = sender.is_some_and(|s| std::ptr::eq(s as *const AnyObject, Retained::as_ptr(field).cast()));
+                let v = if from_field {
+                    spec.parse(&field.stringValue().to_string())
+                } else {
+                    Some(spec.store(slider.doubleValue()))
+                };
+                match v {
+                    Some(v) => Job::Float(*set, v),
+                    None => Job::Resync,
+                }
+            }
+            Some(Binding::Choice { set, view, .. }) => {
+                let i = match view {
+                    Choice::Segmented(c) => c.selectedSegment(),
+                    Choice::Popup(p) => p.indexOfSelectedItem(),
+                };
+                if i < 0 { Job::Resync } else { Job::Index(*set, i as usize) }
+            }
+            Some(Binding::Swatch { accent, .. }) => Job::Accent(*accent),
+            _ => return,
+        }
+    };
+    match job {
+        Job::Bool(set, on, after) => {
+            super::update(|c| set(c, on));
+            if let Some(after) = after {
+                after(on);
+            }
+        }
+        Job::Float(set, v) => super::update(|c| set(c, v)),
+        Job::Index(set, i) => super::update(|c| set(c, i)),
+        Job::Accent(a) => super::update(|c| c.accent = a),
+        Job::Resync => {}
+    }
+    // Reformat the edited field even if the value did not change (e.g. "abc" → "0.55").
+    s.sync(&super::current());
+}
+
+// ================================================================== page builder
+
+struct Page<'a> {
+    studio: &'a Studio,
+    mtm: MainThreadMarker,
+    doc: Retained<FillView>,
+    y: CGFloat,
+    card: Option<(Retained<FillView>, CGFloat)>,
+}
+
+impl<'a> Page<'a> {
+    fn new(studio: &'a Studio) -> Self {
+        let mtm = studio.mtm;
+        let doc = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(PANE_W, WIN_H)), Fill::Clear);
+        Page { studio, mtm, doc, y: 40.0, card: None }
+    }
+
+    fn target(&self) -> &AnyObject {
+        &self.studio.target
+    }
+
+    fn header(&mut self, title: &str, subtitle: &str) {
+        let mtm = self.mtm;
+        let h = label(mtm, title, 24.0, unsafe { NSFontWeightBold }, &NSColor::labelColor());
+        place(&self.doc, &h, MARGIN, self.y, CARD_W);
+        self.y += h.fittingSize().height + 2.0;
+        let s = label(mtm, subtitle, 13.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor());
+        place(&self.doc, &s, MARGIN, self.y, CARD_W);
+        self.y += s.fittingSize().height + 22.0;
+    }
+
+    /// Start a card, optionally with a small heading above it.
+    fn card(&mut self, heading: Option<&str>) {
+        self.end_card();
+        if let Some(text) = heading {
+            let l = label(self.mtm, text, 13.0, unsafe { NSFontWeightSemibold }, &NSColor::labelColor());
+            place(&self.doc, &l, MARGIN + 4.0, self.y, CARD_W);
+            self.y += l.fittingSize().height + 8.0;
+        }
+        let card = FillView::new(self.mtm, NSRect::new(NSPoint::new(MARGIN, self.y), NSSize::new(CARD_W, 0.0)), Fill::Card);
+        self.card = Some((card, 0.0));
+    }
+
+    fn end_card(&mut self) {
+        if let Some((card, h)) = self.card.take() {
+            card.setFrameSize(NSSize::new(CARD_W, h));
+            self.doc.addSubview(&card);
+            self.y += h + 22.0;
+        }
+    }
+
+    /// Add a row to the current card: title (+ description) on the left,
+    /// `control` right-aligned. Returns the description label, if any.
+    fn row(&mut self, title: &str, desc: Option<&str>, control: Option<&NSView>) -> Option<Retained<NSTextField>> {
+        let mtm = self.mtm;
+        let (card, h) = self.card.as_mut().expect("row outside card");
+        if *h > 0.0 {
+            let sep = NSBox::initWithFrame(NSBox::alloc(mtm), NSRect::new(NSPoint::new(PAD, *h), NSSize::new(CARD_W - 2.0 * PAD, 1.0)));
+            sep.setBoxType(NSBoxType::Separator);
+            card.addSubview(&sep);
+        }
+        let control_w = control.map(|c| c.frame().size.width).unwrap_or(0.0);
+        let text_w = CARD_W - 2.0 * PAD - if control_w > 0.0 { control_w + 16.0 } else { 0.0 };
+
+        let title_l = label(mtm, title, 13.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor());
+        let title_h = title_l.fittingSize().height;
+        let mut desc_l = None;
+        let row_h = match desc {
+            Some(d) => {
+                // Descriptions wrap to two lines rather than truncate. An empty
+                // description is filled live later, so reserve both lines.
+                let dl = label(mtm, if d.is_empty() { "X\nX" } else { d }, 11.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor());
+                dl.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+                dl.setMaximumNumberOfLines(2);
+                dl.setPreferredMaxLayoutWidth(text_w);
+                let dh = dl.fittingSize().height;
+                if d.is_empty() {
+                    dl.setStringValue(&NSString::from_str(""));
+                }
+                let row_h = (title_h + 2.0 + dh + 22.0).max(56.0).round();
+                let top = *h + (row_h - title_h - dh - 2.0) / 2.0;
+                place(card, &title_l, PAD, top, text_w);
+                dl.setFrame(NSRect::new(NSPoint::new(PAD, (top + title_h + 2.0).round()), NSSize::new(text_w, dh)));
+                card.addSubview(&dl);
+                desc_l = Some(dl);
+                row_h
+            }
+            None => {
+                place(card, &title_l, PAD, *h + (44.0 - title_h) / 2.0, text_w);
+                44.0
+            }
+        };
+        if let Some(c) = control {
+            let size = c.frame().size;
+            c.setFrameOrigin(NSPoint::new(CARD_W - PAD - size.width, *h + ((row_h - size.height) / 2.0).round()));
+            card.addSubview(c);
+        }
+        *h += row_h;
+        desc_l
+    }
+
+    /// A free-standing view spanning the card width (outside any card).
+    fn block(&mut self, view: &NSView, height: CGFloat) {
+        self.end_card();
+        view.setFrame(NSRect::new(NSPoint::new(MARGIN, self.y), NSSize::new(CARD_W, height)));
+        self.doc.addSubview(view);
+        self.y += height + 22.0;
+    }
+
+    fn finish(mut self) -> Retained<FillView> {
+        self.end_card();
+        let h = (self.y + 8.0).max(WIN_H);
+        self.doc.setFrameSize(NSSize::new(PANE_W, h));
+        self.doc
+    }
+
+    // ------------------------------------------------------------ controls
+
+    fn toggle(&mut self, title: &str, desc: Option<&str>, get: GetB, set: SetB) -> Retained<NSSwitch> {
+        self.toggle_with(title, desc, get, set, None)
+    }
+
+    fn toggle_with(&mut self, title: &str, desc: Option<&str>, get: GetB, set: SetB, after: Option<fn(bool)>) -> Retained<NSSwitch> {
+        let sw = NSSwitch::new(self.mtm);
+        sw.setControlSize(NSControlSize::Small);
+        sw.setFrameSize(sw.fittingSize());
+        let tag = self.studio.bind(Binding::Toggle { get, set, after, view: sw.clone() });
+        self.wire(&sw, tag);
+        self.row(title, desc, Some(&sw));
+        sw
+    }
+
+    /// Slider + editable field (+ unit). Returns both controls (for enabling).
+    fn number(&mut self, title: &str, desc: Option<&str>, spec: NumSpec, get: GetF, set: SetF) -> Vec<Retained<NSControl>> {
+        let mtm = self.mtm;
+        let (slider_w, field_w, unit_w) = (170.0, 56.0, 30.0);
+        let box_h = 24.0;
+        let container = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(slider_w + 10.0 + field_w + 4.0 + unit_w, box_h)), Fill::Clear);
+
+        let slider = unsafe {
+            NSSlider::sliderWithValue_minValue_maxValue_target_action(
+                spec.display(spec.min),
+                spec.min * spec.scale,
+                spec.max * spec.scale,
+                None,
+                None,
+                mtm,
+            )
+        };
+        slider.setControlSize(NSControlSize::Small);
+        slider.setContinuous(true);
+        slider.setFrame(NSRect::new(NSPoint::new(0.0, 2.0), NSSize::new(slider_w, 20.0)));
+        container.addSubview(&slider);
+
+        let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+        field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+        field.setAlignment(NSTextAlignment::Right);
+        field.setControlSize(NSControlSize::Small);
+        field.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular })));
+        if let Some(cell) = field.cell() {
+            cell.setSendsActionOnEndEditing(true);
+        }
+        field.setFrame(NSRect::new(NSPoint::new(slider_w + 10.0, 2.0), NSSize::new(field_w, 20.0)));
+        container.addSubview(&field);
+
+        let unit = match spec.unit {
+            Unit::Percent => "%",
+            Unit::Times => "×",
+            Unit::Key(k) => t(k),
+        };
+        let unit_l = label(mtm, unit, 11.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor());
+        place_v_center(&container, &unit_l, slider_w + 10.0 + field_w + 4.0, box_h, unit_w);
+
+        let tag = self.studio.bind(Binding::Number { get, set, spec, slider: slider.clone(), field: field.clone() });
+        self.wire(&slider, tag);
+        self.wire(&field, tag);
+        self.row(title, desc, Some(&container));
+        vec![Retained::into_super(slider), Retained::into_super(field)]
+    }
+
+    fn segmented(&mut self, title: &str, desc: Option<&str>, labels: &[&str], get: GetI, set: SetI) -> Retained<NSControl> {
+        let strings: Vec<Retained<NSString>> = labels.iter().map(|l| NSString::from_str(l)).collect();
+        let arr = NSArray::from_retained_slice(&strings);
+        let seg = unsafe {
+            objc2_app_kit::NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &arr,
+                NSSegmentSwitchTracking::SelectOne,
+                None,
+                None,
+                self.mtm,
+            )
+        };
+        seg.setControlSize(NSControlSize::Small);
+        seg.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        // Equal-width segments read as a proper picker.
+        let widest = labels.iter().map(|l| text_width(l, 11.0)).fold(0.0, f64::max);
+        for i in 0..labels.len() {
+            seg.setWidth_forSegment((widest + 18.0).max(44.0), i as isize);
+        }
+        seg.setFrameSize(seg.fittingSize());
+        let tag = self.studio.bind(Binding::Choice { get, set, view: Choice::Segmented(seg.clone()) });
+        self.wire(&seg, tag);
+        self.row(title, desc, Some(&seg));
+        Retained::into_super(seg)
+    }
+
+    fn popup(&mut self, title: &str, desc: Option<&str>, items: &[&str], get: GetI, set: SetI) {
+        let pop = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), NSRect::ZERO, false);
+        let strings: Vec<Retained<NSString>> = items.iter().map(|l| NSString::from_str(l)).collect();
+        pop.addItemsWithTitles(&NSArray::from_retained_slice(&strings));
+        pop.setControlSize(NSControlSize::Small);
+        pop.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        pop.sizeToFit();
+        let size = pop.frame().size;
+        pop.setFrameSize(NSSize::new(size.width.max(120.0), size.height));
+        let tag = self.studio.bind(Binding::Choice { get, set, view: Choice::Popup(pop.clone()) });
+        self.wire(&pop, tag);
+        self.row(title, desc, Some(&pop));
+    }
+
+    fn wire(&self, control: &NSControl, tag: isize) {
+        control.setTag(tag);
+        unsafe {
+            control.setTarget(Some(self.target()));
+            control.setAction(Some(sel!(controlChanged:)));
+        }
+    }
+
+    fn enable_when(&self, when: GetB, views: Vec<Retained<NSControl>>) {
+        self.studio.bind(Binding::Enabled { when, views });
+    }
+}
+
+// ================================================================== pages
+
+fn glass_page(p: &mut Page, cfg: &Config) {
+    p.header(t("section.glass"), t("glass.subtitle"));
+
+    let (view, preview) = build_preview(p.mtm);
+    p.block(&view, 150.0);
+    preview.update(cfg);
+    *p.studio.preview.borrow_mut() = Some(preview);
+
+    p.card(Some(t("glass.group.material")));
+    let presets: Vec<&str> = GlassPreset::ALL
+        .iter()
+        .map(|g| match g {
+            GlassPreset::Liquid => t("glass.liquid"),
+            GlassPreset::Crystal => t("glass.crystal"),
+            GlassPreset::Frosted => t("glass.frosted"),
+            GlassPreset::Smoked => t("glass.smoked"),
+        })
+        .collect();
+    p.segmented(
+        t("glass.preset"),
+        Some(t("glass.preset.desc")),
+        &presets,
+        |c| GlassPreset::ALL.iter().position(|g| *g == c.glass.preset).unwrap_or(0),
+        |c, i| {
+            let preset = GlassPreset::ALL[i.min(3)];
+            if preset != c.glass.preset {
+                c.glass.preset = preset;
+                c.glass.dim = preset.default_dim();
+            }
+        },
+    );
+    p.number(t("glass.dim"), Some(t("glass.dim.desc")), PERCENT, |c| c.glass.dim, |c, v| c.glass.dim = v);
+    p.toggle(t("glass.shadow"), None, |c| c.glass.shadow, |c, v| c.glass.shadow = v);
+
+    p.card(Some(t("glass.group.light")));
+    p.toggle(t("glass.rim"), Some(t("glass.rim.desc")), |c| c.glass.rim_light, |c, v| c.glass.rim_light = v);
+    let intensity = p.number(t("glass.rim_intensity"), None, PERCENT, |c| c.glass.rim_intensity, |c, v| c.glass.rim_intensity = v);
+    p.enable_when(|c| c.glass.rim_light, intensity);
+    p.toggle(t("glass.glint"), Some(t("glass.glint.desc")), |c| c.glass.glint, |c, v| c.glass.glint = v);
+
+    p.card(Some(t("glass.group.color")));
+    let swatches = build_swatches(p);
+    let desc = p.row(t("glass.accent"), Some(t(cfg.accent.key())), Some(&swatches));
+    if let Some(desc) = desc {
+        p.studio.bind(Binding::Text { get: |c| t(c.accent.key()).to_string(), view: desc });
+    }
+}
+
+const PERCENT: NumSpec = NumSpec { min: 0.0, max: 1.0, decimals: 0, scale: 100.0, unit: Unit::Percent };
+
+fn island_page(p: &mut Page) {
+    p.header(t("section.island"), t("island.subtitle"));
+
+    p.card(Some(t("island.group.behavior")));
+    p.toggle(t("island.hover_open"), None, |c| c.island.hover_open, |c, v| c.island.hover_open = v);
+    let delay = p.number(
+        t("island.hover_delay"),
+        None,
+        NumSpec { min: 0.0, max: Config::HOVER_DELAY_MAX_MS as f64, decimals: 0, scale: 1.0, unit: Unit::Key("unit.ms") },
+        |c| c.island.hover_delay_ms as f64,
+        |c, v| c.island.hover_delay_ms = v.round() as u32,
+    );
+    p.enable_when(|c| c.island.hover_open, delay);
+    let (lo, hi) = Config::SCALE_RANGE;
+    p.number(
+        t("island.scale"),
+        None,
+        NumSpec { min: lo, max: hi, decimals: 2, scale: 1.0, unit: Unit::Times },
+        |c| c.island.scale,
+        |c, v| c.island.scale = v,
+    );
+
+    p.card(Some(t("island.group.show")));
+    p.toggle(t("island.show_clock"), None, |c| c.island.show_clock, |c, v| c.island.show_clock = v);
+    p.toggle(t("island.show_battery"), None, |c| c.island.show_battery, |c, v| c.island.show_battery = v);
+    p.toggle(t("island.show_cpu_ram"), None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v);
+    p.toggle(t("island.privacy_dots"), None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v);
+
+    p.card(Some(t("island.group.visibility")));
+    p.toggle(t("island.fullscreen_autohide"), None, |c| c.island.fullscreen_autohide, |c, v| c.island.fullscreen_autohide = v);
+    p.toggle(t("island.ghost_mode"), Some(t("island.ghost_mode.desc")), |c| c.island.ghost_mode, |c, v| c.island.ghost_mode = v);
+    p.toggle(
+        t("island.auto_hide_top_edge"),
+        Some(t("island.auto_hide_top_edge.desc")),
+        |c| c.island.auto_hide_top_edge,
+        |c, v| c.island.auto_hide_top_edge = v,
+    );
+
+    p.card(Some(t("island.group.developer")));
+    p.toggle(t("island.fake_notch"), Some(t("island.fake_notch.desc")), |c| c.island.fake_notch, |c, v| c.island.fake_notch = v);
+}
+
+fn lyrics_page(p: &mut Page) {
+    p.header(t("section.lyrics"), t("lyrics.subtitle"));
+
+    p.card(None);
+    p.toggle(t("lyrics.enabled"), None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v);
+
+    p.card(Some(t("lyrics.group.pill")));
+    p.segmented(t("lyrics.pill_lines"), None, &["1", "2", "3"], |c| (c.lyrics.pill_lines.max(1) - 1) as usize, |c, i| {
+        c.lyrics.pill_lines = (i + 1) as u8
+    });
+    p.segmented(
+        t("lyrics.pill_width"),
+        None,
+        &[t("lyrics.width.auto"), t("lyrics.width.fixed")],
+        |c| matches!(c.lyrics.pill_width, PillWidth::Fixed(_)) as usize,
+        |c, i| {
+            c.lyrics.pill_width = match (i, c.lyrics.pill_width) {
+                (0, _) => PillWidth::Auto,
+                (_, PillWidth::Fixed(px)) => PillWidth::Fixed(px),
+                (_, PillWidth::Auto) => PillWidth::Fixed(PillWidth::DEFAULT_FIXED),
+            }
+        },
+    );
+    let width = p.number(
+        t("lyrics.fixed_width"),
+        None,
+        NumSpec { min: PillWidth::MIN, max: PillWidth::MAX, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+        |c| match c.lyrics.pill_width {
+            PillWidth::Fixed(px) => px,
+            PillWidth::Auto => PillWidth::DEFAULT_FIXED,
+        },
+        |c, v| c.lyrics.pill_width = PillWidth::Fixed(v),
+    );
+    p.enable_when(|c| matches!(c.lyrics.pill_width, PillWidth::Fixed(_)), width);
+    const ALIGNS: [Align; 3] = [Align::Left, Align::Center, Align::Right];
+    p.segmented(
+        t("lyrics.align"),
+        None,
+        &[t("lyrics.align.left"), t("lyrics.align.center"), t("lyrics.align.right")],
+        |c| ALIGNS.iter().position(|a| *a == c.lyrics.align).unwrap_or(1),
+        |c, i| c.lyrics.align = ALIGNS[i.min(2)],
+    );
+    p.toggle(t("lyrics.show_icon"), None, |c| c.lyrics.show_icon, |c, v| c.lyrics.show_icon = v);
+
+    p.card(Some(t("lyrics.group.motion")));
+    const TRANSITIONS: [Transition; 4] = [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant];
+    let transition = p.segmented(
+        t("lyrics.transition"),
+        None,
+        &[
+            t("lyrics.transition.fade"),
+            t("lyrics.transition.slide"),
+            t("lyrics.transition.wipe"),
+            t("lyrics.transition.instant"),
+        ],
+        |c| TRANSITIONS.iter().position(|x| *x == c.lyrics.transition).unwrap_or(0),
+        |c, i| c.lyrics.transition = TRANSITIONS[i.min(3)],
+    );
+    let _ = transition;
+    let (lo, hi) = Config::SPEED_RANGE;
+    let speed = p.number(
+        t("lyrics.transition_speed"),
+        None,
+        NumSpec { min: lo, max: hi, decimals: 1, scale: 1.0, unit: Unit::Times },
+        |c| c.lyrics.transition_speed,
+        |c, v| c.lyrics.transition_speed = v,
+    );
+    p.enable_when(|c| c.lyrics.transition != Transition::Instant, speed);
+
+    p.card(Some(t("lyrics.group.timing")));
+    let (lo, hi) = super::config::Lyrics::OFFSET_RANGE;
+    p.number(
+        t("lyrics.global_offset"),
+        Some(t("lyrics.global_offset.desc")),
+        NumSpec { min: lo, max: hi, decimals: 1, scale: 1.0, unit: Unit::Key("unit.s") },
+        |c| c.lyrics.global_offset_s,
+        |c, v| c.lyrics.global_offset_s = v,
+    );
+    let clear = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(t("lyrics.per_track.clear")),
+            Some(p.target()),
+            Some(sel!(clearOffsets:)),
+            p.mtm,
+        )
+    };
+    clear.setControlSize(NSControlSize::Small);
+    clear.setBezelStyle(NSBezelStyle::Push);
+    clear.setFrameSize(clear.fittingSize());
+    if let Some(desc) = p.row(t("lyrics.per_track"), Some(""), Some(&clear)) {
+        p.studio.bind(Binding::Text {
+            get: |c| match c.lyrics.per_track_offsets.len() {
+                0 => t("lyrics.per_track.none").to_string(),
+                n => t("lyrics.per_track.count").replace("{n}", &n.to_string()),
+            },
+            view: desc,
+        });
+    }
+    p.enable_when(|c| !c.lyrics.per_track_offsets.is_empty(), vec![Retained::into_super(clear)]);
+}
+
+fn media_page(p: &mut Page) {
+    p.header(t("section.media"), t("media.subtitle"));
+    p.card(Some(t("media.group.sources")));
+    p.toggle(
+        t("media.web_browsing_mode"),
+        Some(t("media.web_browsing_mode.desc")),
+        |c| c.media.web_browsing_mode,
+        |c, v| c.media.web_browsing_mode = v,
+    );
+}
+
+fn system_page(p: &mut Page) {
+    p.header(t("section.system"), t("system.subtitle"));
+
+    p.card(Some(t("system.group.activities")));
+    p.toggle(t("system.replace_hud"), Some(t("system.replace_hud.desc")), |c| c.system.replace_system_hud, |c, v| {
+        c.system.replace_system_hud = v
+    });
+    p.toggle(t("system.charging"), Some(t("system.charging.desc")), |c| c.system.charging_activity, |c, v| {
+        c.system.charging_activity = v
+    });
+    p.toggle(t("system.bluetooth"), Some(t("system.bluetooth.desc")), |c| c.system.bluetooth_activity, |c, v| {
+        c.system.bluetooth_activity = v
+    });
+
+    p.card(Some(t("system.group.general")));
+    p.toggle_with(
+        t("system.launch_at_login"),
+        Some(""),
+        |c| match login::status() {
+            login::Status::Enabled | login::Status::RequiresApproval => true,
+            login::Status::NotRegistered => false,
+            login::Status::Unavailable => c.system.launch_at_login,
+        },
+        |c, v| c.system.launch_at_login = v,
+        Some(apply_launch_at_login),
+    );
+    // The description label of the row just added shows the live status.
+    let desc = last_row_desc(p);
+    if let Some(desc) = desc {
+        p.studio.bind(Binding::Text { get: |_| login_status_text(), view: desc });
+    }
+    let names: Vec<&str> = Language::ALL.iter().map(|l| l.native_name()).collect();
+    p.popup(
+        t("system.language"),
+        None,
+        &names,
+        |c| Language::ALL.iter().position(|l| *l == c.system.language).unwrap_or(0),
+        |c, i| c.system.language = Language::ALL[i.min(2)],
+    );
+}
+
+/// Description label of the last row of the open card.
+fn last_row_desc(p: &Page) -> Option<Retained<NSTextField>> {
+    let (card, _) = p.card.as_ref()?;
+    let subviews = card.subviews();
+    // Row = [separator], title, desc, control → desc is second to last.
+    let n = subviews.count();
+    if n < 2 {
+        return None;
+    }
+    let v = subviews.objectAtIndex(n - 2);
+    v.downcast::<NSTextField>().ok()
+}
+
+fn apply_launch_at_login(on: bool) {
+    let result = login::set(on);
+    LOGIN_ERROR.with(|e| {
+        *e.borrow_mut() = match &result {
+            Ok(_) => None,
+            Err(msg) if msg.is_empty() => Some(t("login.unavailable").to_string()),
+            Err(msg) => Some(t("login.error").replace("{n}", msg)),
+        }
+    });
+    if result.is_err() {
+        // Could not change it: settle the switch on the real state.
+        let real = login::status() == login::Status::Enabled;
+        super::update(|c| c.system.launch_at_login = real);
+    }
+}
+
+fn login_status_text() -> String {
+    if let Some(err) = LOGIN_ERROR.with(|e| e.borrow().clone()) {
+        return err;
+    }
+    t(match login::status() {
+        login::Status::Enabled => "login.enabled",
+        login::Status::NotRegistered => "login.off",
+        login::Status::RequiresApproval => "login.approval",
+        login::Status::Unavailable => "login.unavailable",
+    })
+    .to_string()
+}
+
+fn about_page(p: &mut Page) {
+    let mtm = p.mtm;
+    let hero = FillView::new(mtm, NSRect::ZERO, Fill::Clear);
+    hero.setFrameSize(NSSize::new(CARD_W, 236.0));
+    let icon = icon_tile(mtm, "capsule.fill", ((0.22, 0.22, 0.25), (0.02, 0.02, 0.03)), 88.0, 34.0);
+    icon.setFrameOrigin(NSPoint::new((CARD_W - 88.0) / 2.0, 8.0));
+    hero.addSubview(&icon);
+    let centered = |text: &str, size: CGFloat, weight: CGFloat, color: &NSColor, y: CGFloat| {
+        let l = label(mtm, text, size, weight, color);
+        l.setAlignment(NSTextAlignment::Center);
+        place(&hero, &l, 0.0, y, CARD_W);
+    };
+    centered(t("app.name"), 24.0, unsafe { NSFontWeightBold }, &NSColor::labelColor(), 108.0);
+    centered(
+        &t("about.version").replace("{n}", env!("CARGO_PKG_VERSION")),
+        12.0,
+        unsafe { NSFontWeightRegular },
+        &NSColor::secondaryLabelColor(),
+        140.0,
+    );
+    centered(t("about.tagline"), 13.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor(), 162.0);
+
+    let gh = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(t("about.github")),
+            Some(p.target()),
+            Some(sel!(openGitHub:)),
+            mtm,
+        )
+    };
+    gh.setBezelStyle(NSBezelStyle::Push);
+    if let Some(img) = symbol("arrow.up.right", 11.0, unsafe { NSFontWeightSemibold }) {
+        gh.setImage(Some(&img));
+        gh.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageTrailing);
+    }
+    gh.setToolTip(Some(&NSString::from_str(GITHUB_URL)));
+    let size = gh.fittingSize();
+    gh.setFrame(NSRect::new(NSPoint::new(((CARD_W - size.width) / 2.0).round(), 194.0), size));
+    hero.addSubview(&gh);
+    p.y = 28.0;
+    p.block(&hero, 236.0);
+
+    p.card(Some(t("about.group.credits")));
+    p.row(t("about.mediaremote"), Some(t("about.mediaremote.desc")), None);
+    p.row(t("about.lyrics_credit"), Some("lrclib.net · music.163.com"), None);
+    p.row(t("about.license"), Some(t("about.license.desc")), None);
+}
+
+// ================================================================== preview
+
+fn build_preview(mtm: MainThreadMarker) -> (Retained<NSView>, Preview) {
+    let w = CARD_W;
+    let h = 150.0;
+    let frame = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(w, h)), Fill::Clear);
+    let root = frame.layer().expect("layer");
+    root.setCornerRadius(12.0);
+    root.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    root.setMasksToBounds(true);
+
+    // A colourful "wallpaper" so the glass has something to refract.
+    let wall = CAGradientLayer::new();
+    wall.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(w, h)));
+    set_gradient(&wall, &[rgba(0.98, 0.55, 0.36, 1.0), rgba(0.77, 0.30, 0.62, 1.0), rgba(0.23, 0.30, 0.78, 1.0)]);
+    wall.setStartPoint(CGPoint::new(0.0, 0.0));
+    wall.setEndPoint(CGPoint::new(1.0, 1.0));
+    root.addSublayer(&wall);
+    for (x, y, r, a) in [(0.18, 0.75, 70.0, 0.35), (0.78, 0.30, 90.0, 0.25), (0.55, 0.85, 50.0, 0.30)] {
+        let blob = CALayer::new();
+        blob.setFrame(CGRect::new(CGPoint::new(w * x - r, h * y - r), CGSize::new(r * 2.0, r * 2.0)));
+        blob.setCornerRadius(r);
+        blob.setBackgroundColor(Some(&rgba(1.0, 0.95, 0.85, a).CGColor()));
+        root.addSublayer(&blob);
+    }
+    // Menu bar strip.
+    let bar = CALayer::new();
+    bar.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(w, 22.0)));
+    bar.setBackgroundColor(Some(&rgba(1.0, 1.0, 1.0, 0.18).CGColor()));
+    root.addSublayer(&bar);
+
+    // The island pill (flipped parent → y from top).
+    let pill_size = NSSize::new(300.0, 52.0);
+    let pill = FillView::new(mtm, NSRect::new(NSPoint::new(((w - pill_size.width) / 2.0).round(), 30.0), pill_size), Fill::Clear);
+    let pl = pill.layer().expect("layer");
+    pl.setShadowColor(Some(&rgba(0.0, 0.0, 0.0, 1.0).CGColor()));
+    pl.setShadowOffset(CGSize::new(0.0, -6.0));
+    pl.setShadowRadius(14.0);
+
+    let clip = FillView::new(mtm, NSRect::new(NSPoint::ZERO, pill_size), Fill::Clear);
+    let cl = clip.layer().expect("layer");
+    cl.setCornerRadius(pill_size.height / 2.0);
+    cl.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    cl.setMasksToBounds(true);
+    pill.addSubview(&clip);
+
+    let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some() {
+        let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, pill_size));
+        g.setCornerRadius(pill_size.height / 2.0);
+        Retained::into_super(g)
+    } else {
+        let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, pill_size));
+        v.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        v.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
+        v.setState(NSVisualEffectState::Active);
+        Retained::into_super(v)
+    };
+    clip.addSubview(&glass);
+
+    let overlay = FillView::new(mtm, NSRect::new(NSPoint::ZERO, pill_size), Fill::Clear);
+    let ol = overlay.layer().expect("layer");
+    let dim = CALayer::new();
+    dim.setFrame(CGRect::new(CGPoint::ZERO, pill_size));
+    dim.setBackgroundColor(Some(&rgba(0.0, 0.0, 0.0, 1.0).CGColor()));
+    ol.addSublayer(&dim);
+
+    // Artwork, title, artist, equaliser — white on glass like the island.
+    let art = CAGradientLayer::new();
+    art.setFrame(CGRect::new(CGPoint::new(10.0, 10.0), CGSize::new(32.0, 32.0)));
+    set_gradient(&art, &[rgba(0.99, 0.36, 0.52, 1.0), rgba(0.45, 0.20, 0.85, 1.0)]);
+    art.setCornerRadius(8.0);
+    art.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    ol.addSublayer(&art);
+    clip.addSubview(&overlay);
+    let title = label(mtm, "Midnight City", 13.0, unsafe { NSFontWeightSemibold }, &rgba(1.0, 1.0, 1.0, 0.95));
+    place(&clip, &title, 52.0, 9.0, 170.0);
+    let artist = label(mtm, "M83", 11.0, unsafe { NSFontWeightMedium }, &rgba(1.0, 1.0, 1.0, 0.6));
+    place(&clip, &artist, 52.0, 27.0, 170.0);
+
+    let mut bars = Vec::new();
+    let heights = [10.0, 18.0, 13.0, 20.0];
+    for (i, bh) in heights.iter().enumerate() {
+        let b = CALayer::new();
+        // Overlay layer is not flipped (plain sublayer of a flipped view's layer → flipped geometry).
+        b.setFrame(CGRect::new(CGPoint::new(pill_size.width - 46.0 + i as f64 * 6.0, 26.0 - bh / 2.0), CGSize::new(3.0, *bh)));
+        b.setCornerRadius(1.5);
+        ol.addSublayer(&b);
+        bars.push(b);
+    }
+
+    let rim = CALayer::new();
+    rim.setFrame(CGRect::new(CGPoint::ZERO, pill_size));
+    rim.setCornerRadius(pill_size.height / 2.0);
+    rim.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    rim.setBorderWidth(1.0);
+    rim.setZPosition(10.0);
+    cl.addSublayer(&rim);
+
+    frame.addSubview(&pill);
+    (
+        Retained::into_super(frame),
+        Preview { pill: Retained::into_super(pill), glass, dim, rim, bars },
+    )
+}
+
+impl Preview {
+    fn update(&self, cfg: &Config) {
+        let (r, g, b, a) = cfg.glass.preset.tint();
+        if let Ok(glass) = self.glass.clone().downcast::<NSGlassEffectView>() {
+            glass.setTintColor(Some(&rgba(r, g, b, a)));
+        }
+        self.dim.setOpacity((cfg.glass.dim * 0.9) as f32);
+        self.rim.setHidden(!cfg.glass.rim_light);
+        self.rim.setBorderColor(Some(&rgba(1.0, 1.0, 1.0, 0.12 + 0.6 * cfg.glass.rim_intensity).CGColor()));
+        if let Some(l) = self.pill.layer() {
+            l.setShadowOpacity(if cfg.glass.shadow { 0.45 } else { 0.0 });
+        }
+        let (r, g, b) = cfg.accent.rgb().unwrap_or((0.99, 0.36, 0.52));
+        for bar in &self.bars {
+            bar.setBackgroundColor(Some(&rgba(r, g, b, 1.0).CGColor()));
+        }
+    }
+}
+
+// ================================================================== swatches
+
+fn build_swatches(p: &mut Page) -> Retained<NSView> {
+    let mtm = p.mtm;
+    let d = 24.0;
+    let gap = 5.0;
+    let all: Vec<Accent> = Accent::NAMED.iter().copied().chain([Accent::AlbumArt]).collect();
+    let w = all.len() as f64 * d + (all.len() - 1) as f64 * gap;
+    let strip = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(w, d)), Fill::Clear);
+    for (i, accent) in all.iter().copied().enumerate() {
+        let sw = FillView::new(mtm, NSRect::new(NSPoint::new(i as f64 * (d + gap), 0.0), NSSize::new(d, d)), Fill::Clear);
+        let l = sw.layer().expect("layer");
+        let inset = 4.0;
+        let dot_frame = CGRect::new(CGPoint::new(inset, inset), CGSize::new(d - 2.0 * inset, d - 2.0 * inset));
+        let ring_color = match accent.rgb() {
+            Some((r, g, b)) => {
+                let dot = CALayer::new();
+                dot.setFrame(dot_frame);
+                dot.setCornerRadius(dot_frame.size.width / 2.0);
+                dot.setBackgroundColor(Some(&rgba(r, g, b, 1.0).CGColor()));
+                dot.setBorderWidth(0.5);
+                dot.setBorderColor(Some(&rgba(0.0, 0.0, 0.0, 0.12).CGColor()));
+                l.addSublayer(&dot);
+                rgba(r, g, b, 1.0)
+            }
+            None => {
+                let dot = CAGradientLayer::new();
+                dot.setFrame(dot_frame);
+                unsafe { dot.setType(objc2_quartz_core::kCAGradientLayerConic) };
+                dot.setStartPoint(CGPoint::new(0.5, 0.5));
+                dot.setEndPoint(CGPoint::new(0.5, 0.0));
+                set_gradient(&dot, &[
+                    rgba(1.0, 0.27, 0.23, 1.0),
+                    rgba(1.0, 0.84, 0.04, 1.0),
+                    rgba(0.19, 0.82, 0.35, 1.0),
+                    rgba(0.04, 0.52, 1.0, 1.0),
+                    rgba(0.69, 0.32, 0.87, 1.0),
+                    rgba(1.0, 0.27, 0.23, 1.0),
+                ]);
+                dot.setCornerRadius(dot_frame.size.width / 2.0);
+                dot.setMasksToBounds(true);
+                l.addSublayer(&dot);
+                NSColor::secondaryLabelColor()
+            }
+        };
+        let ring = CALayer::new();
+        ring.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(d, d)));
+        ring.setCornerRadius(d / 2.0);
+        ring.setBorderWidth(2.0);
+        ring.setBorderColor(Some(&ring_color.CGColor()));
+        ring.setOpacity(0.0);
+        l.addSublayer(&ring);
+        sw.setToolTip(Some(&NSString::from_str(t(accent.key()))));
+        let tag = p.studio.bind(Binding::Swatch { accent, ring });
+        sw.on_click(move || on_control(tag as usize, None));
+        strip.addSubview(&sw);
+    }
+    Retained::into_super(strip)
+}
+
+// ================================================================== helpers
+
+fn rgba(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
+}
+
+fn label(mtm: MainThreadMarker, text: &str, size: CGFloat, weight: CGFloat, color: &NSColor) -> Retained<NSTextField> {
+    let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    l.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+    l.setTextColor(Some(color));
+    l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    l
+}
+
+/// Put `view` at (x, y) in a flipped parent, `width` wide, at its natural height.
+fn place(parent: &NSView, view: &NSView, x: CGFloat, y: CGFloat, width: CGFloat) {
+    let h = view.fittingSize().height;
+    view.setFrame(NSRect::new(NSPoint::new(x, y.round()), NSSize::new(width, h)));
+    parent.addSubview(view);
+}
+
+fn place_v_center(parent: &NSView, view: &NSView, x: CGFloat, height: CGFloat, width: CGFloat) {
+    let h = view.fittingSize().height;
+    place(parent, view, x, ((height - h) / 2.0).round(), width);
+}
+
+fn text_width(text: &str, size: CGFloat) -> CGFloat {
+    let l = NSTextField::labelWithString(&NSString::from_str(text), MainThreadMarker::new().expect("main thread"));
+    l.setFont(Some(&NSFont::systemFontOfSize(size)));
+    l.fittingSize().width.ceil()
+}
+
+fn symbol(name: &str, points: CGFloat, weight: CGFloat) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
+    img.imageWithSymbolConfiguration(&cfg)
+}
+
+/// Rounded gradient tile with a white SF Symbol — System Settings style.
+fn icon_tile(
+    mtm: MainThreadMarker,
+    symbol_name: &str,
+    (top, bottom): ((f64, f64, f64), (f64, f64, f64)),
+    size: CGFloat,
+    glyph: CGFloat,
+) -> Retained<NSView> {
+    let tile = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(size, size)), Fill::Clear);
+    let l = tile.layer().expect("layer");
+    let g = CAGradientLayer::new();
+    g.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(size, size)));
+    set_gradient(&g, &[rgba(top.0, top.1, top.2, 1.0), rgba(bottom.0, bottom.1, bottom.2, 1.0)]);
+    // Flipped host: start = top.
+    g.setStartPoint(CGPoint::new(0.5, 0.0));
+    g.setEndPoint(CGPoint::new(0.5, 1.0));
+    g.setCornerRadius(size * 0.225);
+    g.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    g.setBorderWidth(0.5);
+    g.setBorderColor(Some(&rgba(0.0, 0.0, 0.0, 0.12).CGColor()));
+    l.addSublayer(&g);
+    if let Some(img) = symbol(symbol_name, glyph, unsafe { NSFontWeightSemibold }) {
+        let iv = NSImageView::imageViewWithImage(&img, mtm);
+        iv.setContentTintColor(Some(&rgba(1.0, 1.0, 1.0, 1.0)));
+        iv.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(size, size)));
+        tile.addSubview(&iv);
+    }
+    Retained::into_super(tile)
+}
+
+fn set_gradient(layer: &CAGradientLayer, colors: &[Retained<NSColor>]) {
+    let cg: Vec<Retained<AnyObject>> = colors
+        .iter()
+        .map(|c| unsafe { Retained::cast_unchecked::<AnyObject>(c.CGColor()) })
+        .collect();
+    unsafe { layer.setColors(Some(&NSArray::from_retained_slice(&cg))) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numspec_round_trip() {
+        let pct = PERCENT;
+        assert_eq!(pct.format(0.554), "55");
+        assert_eq!(pct.store(55.4), 0.55);
+        assert_eq!(pct.parse("72 %"), Some(0.72));
+        assert_eq!(pct.parse("150"), Some(1.0));
+        assert_eq!(pct.parse("abc"), None);
+        let off = NumSpec { min: -5.0, max: 5.0, decimals: 1, scale: 1.0, unit: Unit::Key("unit.s") };
+        assert_eq!(off.parse("-1,25"), Some(-1.3));
+        assert_eq!(off.parse("−2"), Some(-2.0));
+        assert_eq!(off.format(-0.01), "0.0");
+        assert_eq!(off.store(-9.0), -5.0);
+    }
+}

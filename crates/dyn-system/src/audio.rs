@@ -300,10 +300,11 @@ pub fn set_default_output(id: u32) -> Result<(), AudioError> {
     )
 }
 
-/// Sets the default output's volume (0..=1). Unmutes when raising above 0.
+/// Sets the default output's volume (0..=1). Unmutes only when raising the volume.
 pub fn set_volume(v: f32) -> Result<(), AudioError> {
     let dev = default_output().ok_or(AudioError(-1))?;
     let v = v.clamp(0.0, 1.0);
+    let before = device_volume(dev);
     let res = if settable(dev, VMVC) {
         set(dev, VMVC, v)
     } else if settable(dev, channel_volume(0)) {
@@ -317,7 +318,9 @@ pub fn set_volume(v: f32) -> Result<(), AudioError> {
         }
         any
     };
-    if res.is_ok() && v > 0.0 && device_muted(dev) {
+    // Only *raising* the volume unmutes; lowering a muted device stays silent.
+    let raising = before.is_none_or(|b| v > b + 1e-4);
+    if res.is_ok() && v > 0.0 && raising && device_muted(dev) {
         let _ = set_muted(false);
     }
     res

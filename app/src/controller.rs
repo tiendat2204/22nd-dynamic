@@ -314,20 +314,22 @@ fn short(s: &str, max: usize) -> String {
 /// Scroll over the island = volume, in 1/16 steps, shown as a HUD activity.
 fn nudge_volume(up: bool) {
     let cur = STATE.with(|s| s.borrow().audio.as_ref().map(|a| (a.volume, a.muted)));
-    let (vol, _muted) = cur.unwrap_or_else(|| {
+    let (vol, muted) = cur.unwrap_or_else(|| {
         let a = dyn_system::read_audio_state();
         (a.volume, a.muted)
     });
     let step = 1.0 / 16.0;
     let target = ((vol / step).round() * step + if up { step } else { -step }).clamp(0.0, 1.0);
     if dyn_system::set_volume(target).is_ok() {
+        // `set_volume` unmutes only when raising; lowering keeps a muted device muted.
+        let still_muted = muted && !up;
         STATE.with(|s| {
             if let Some(a) = s.borrow_mut().audio.as_mut() {
                 a.volume = target;
-                a.muted = false;
+                a.muted = still_muted;
             }
         });
-        on_hud(HudState { kind: HudKind::Volume, level: target, muted: false });
+        on_hud(HudState { kind: HudKind::Volume, level: target, muted: still_muted });
     }
 }
 
@@ -386,6 +388,21 @@ pub fn action(name: &str) {
         "volume-up" => return nudge_volume(true),
         "volume-down" => return nudge_volume(false),
         _ => {}
+    }
+    if let Some(secs) = name.strip_prefix("seek:").and_then(|v| v.parse::<f64>().ok()) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(m) = s.media.as_ref() {
+                m.send(MediaCommand::Seek(secs));
+            }
+            // Optimistic local update so the bar and lyrics don't jump back.
+            if let Some(n) = s.now.as_mut() {
+                n.elapsed = secs;
+                n.timestamp = std::time::SystemTime::now();
+            }
+        });
+        schedule_lyrics();
+        return;
     }
     let cmd = match name {
         "prev" => Some(MediaCommand::Previous),

@@ -323,10 +323,11 @@ fn changed(full_sync: bool) {
 }
 
 fn check_finish(generation: u64) {
-    let (current, finished, running) = with(|e| (e.generation, e.timer.poll(), e.timer.is_running()));
-    if current != generation {
+    // Check the generation *before* polling: a stale callback must not move the
+    // current run to Finished (that would swallow the real finish event).
+    let Some((finished, running)) = with(|e| (e.generation == generation).then(|| (e.timer.poll(), e.timer.is_running()))) else {
         return;
-    }
+    };
     if finished {
         with(|e| e.generation += 1);
         sync_views(true);
