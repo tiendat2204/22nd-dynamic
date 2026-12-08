@@ -560,9 +560,27 @@ impl TextSurface {
         &self.0.sprite
     }
 
+    /// The text currently set.
+    pub fn text(&self) -> String {
+        self.0.state.borrow().text.clone()
+    }
+
     pub fn set_text(&self, text: &str) -> Result<()> {
         if self.0.state.borrow().text != text {
             self.0.state.borrow_mut().text = text.to_string();
+        }
+        self.0.sync()
+    }
+
+    /// Text, style and frame at once (one draw at most).
+    pub fn set_content(&self, text: &str, style: TextStyle, frame: Rect) -> Result<()> {
+        {
+            let mut s = self.0.state.borrow_mut();
+            if s.text != text {
+                s.text = text.to_string();
+            }
+            s.style = style;
+            s.frame = frame;
         }
         self.0.sync()
     }

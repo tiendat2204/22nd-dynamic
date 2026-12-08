@@ -42,6 +42,8 @@ mod settings;
 #[cfg(windows)]
 mod tint;
 #[cfg(windows)]
+mod transition;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod window;

@@ -19,7 +19,8 @@
 //! Content is drawn by [`crate::render`] only when it changes. Everything that
 //! moves runs on the compositor: content cross-fades (outgoing 0.10 s,
 //! incoming 0.28 s after 0.10 s, as on macOS), the equalizer (looping
-//! keyframes, only while playing and visible), the progress fill (one linear
+//! keyframes, only while playing and visible), the title / lyric text
+//! transitions (Fade / Slide / Wipe, see [`crate::transition`]), the progress fill (one linear
 //! `Scale.X` keyframe animation over the remaining time, only while expanded)
 //! and the glint sweep on expand.
 
@@ -27,7 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use dyn_settings::Config;
+use dyn_settings::{Config, Transition};
 use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
 use windows::Win32::Foundation::RECT;
@@ -45,6 +46,7 @@ use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput,
 pub use crate::layout::{Mode, Page};
 use crate::motion::{self, Spring};
 use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
+use crate::transition::{self, Leg};
 use crate::window::Panel;
 
 /// A transient live activity.
@@ -257,6 +259,122 @@ impl Artwork {
     }
 }
 
+// ---------------------------------------------------------------- text transitions
+
+/// A label whose text changes with a transition (the compact title / lyric,
+/// the expanded lyric row; macOS `push_transition`): two text surfaces in a
+/// box clipped to the text rect. On a change the incoming label gets the new
+/// text and both run their [`transition::legs`] on the compositor — no CPU
+/// per frame.
+struct CrossText {
+    /// Positioned at the text rect, clipped to it (Slide / Wipe move inside).
+    root: ContainerVisual,
+    slots: [ContainerVisual; 2],
+    labels: [TextSurface; 2],
+    /// The label showing the current text.
+    front: Cell<usize>,
+    style: Cell<TextStyle>,
+    size: Cell<(f32, f32)>,
+}
+
+impl CrossText {
+    fn new(r: &Renderer, parent: &ContainerVisual, style: TextStyle) -> Result<CrossText> {
+        let c = r.compositor();
+        let root = container(c, parent)?;
+        root.SetClip(&c.CreateInsetClip()?)?;
+        let slot = || -> Result<(ContainerVisual, TextSurface)> {
+            let s = container(c, &root)?;
+            let label = TextSurface::new(r, style)?;
+            add(&s, label.visual())?;
+            Ok((s, label))
+        };
+        let (s0, l0) = slot()?;
+        let (s1, l1) = slot()?;
+        s1.SetOpacity(0.0)?;
+        Ok(CrossText {
+            root,
+            slots: [s0, s1],
+            labels: [l0, l1],
+            front: Cell::new(0),
+            style: Cell::new(style),
+            size: Cell::new((0.0, 0.0)),
+        })
+    }
+
+    fn local(&self) -> Rect {
+        let (w, h) = self.size.get();
+        Rect::new(0.0, 0.0, w, h)
+    }
+
+    /// Text rect (DIPs in the parent). Only the current label is re-laid
+    /// out; an outgoing one finishes inside the new clip.
+    fn set_frame(&self, r: Rect, scale: f32) -> Result<()> {
+        frame(&self.root, r, scale)?;
+        self.size.set((r.w, r.h));
+        self.labels[self.front.get()].set_frame(self.local())
+    }
+
+    fn set_style(&self, style: TextStyle) -> Result<()> {
+        self.style.set(style);
+        self.labels[self.front.get()].set_style(style)
+    }
+
+    fn set_color(&self, color: Rgba) -> Result<()> {
+        let mut s = self.style.get();
+        s.color = color;
+        self.set_style(s)
+    }
+
+    /// New text; `transition` = (kind, seconds), or `None` to swap at once
+    /// (also used while the label isn't on screen).
+    fn set_text(&self, c: &Compositor, text: &str, transition: Option<(Transition, f64)>) -> Result<()> {
+        let front = self.front.get();
+        if self.labels[front].text() == text {
+            return Ok(());
+        }
+        let (w, h) = self.size.get();
+        let plan = transition.and_then(|(kind, secs)| transition::legs(kind, w, h).map(|l| (l, secs)));
+        let Some(((out, inn), secs)) = plan else {
+            for s in &self.slots {
+                for p in ["Opacity", "Offset.X", "Offset.Y"] {
+                    motion::stop(s, p)?;
+                }
+                s.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
+            }
+            self.slots[front].SetOpacity(1.0)?;
+            self.slots[1 - front].SetOpacity(0.0)?;
+            return self.labels[front].set_content(text, self.style.get(), self.local());
+        };
+        let back = 1 - front;
+        self.labels[back].set_content(text, self.style.get(), self.local())?;
+        self.front.set(back);
+        run_leg(c, &self.slots[front], out, secs, true)?;
+        run_leg(c, &self.slots[back], inn, secs, false)
+    }
+}
+
+/// Animate a slot's opacity and offset along `leg` (ease-in-out). The
+/// outgoing slot starts from wherever it is (it may be mid-transition).
+fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool) -> Result<()> {
+    let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
+    for (prop, from, to) in [
+        ("Opacity", leg.opacity.0, leg.opacity.1),
+        ("Offset.X", leg.from.0, leg.to.0),
+        ("Offset.Y", leg.from.1, leg.to.1),
+    ] {
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        if from_current {
+            a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+        } else {
+            a.InsertKeyFrame(0.0, from)?;
+        }
+        a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
+        a.SetDuration(secs(duration))?;
+        v.StartAnimation(&HSTRING::from(prop), &a)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- equalizer
 
 struct Equalizer {
@@ -418,7 +536,8 @@ struct CompactView {
     root: ContainerVisual,
     art: Artwork,
     eq: Equalizer,
-    text: TextSurface,
+    /// Title or lyric line(s), with the lyric transition.
+    text: CrossText,
     wing: TextSurface,
 }
 
@@ -439,7 +558,7 @@ struct ExpandedView {
     prev: TextSurface,
     toggle: TextSurface,
     next: TextSurface,
-    lyric: TextSurface,
+    lyric: CrossText,
     /// Placeholders until Task 9 builds the Shelf and Timer pages.
     shelf: ContainerVisual,
     _shelf_glyph: TextSurface,
@@ -505,7 +624,7 @@ impl Views {
             let root = container(c, content)?;
             let art = Artwork::new(r, &root, 12.0, 0.8, WHITE(0.08))?;
             let eq = Equalizer::new(c, &root)?;
-            let text_s = text(COMPACT_TEXT, &root)?;
+            let text_s = CrossText::new(r, &root, COMPACT_TEXT)?;
             let wing = text(COMPACT_WING, &root)?;
             CompactView { root, art, eq, text: text_s, wing }
         };
@@ -536,7 +655,7 @@ impl Views {
             let prev = icon("backward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
             let toggle = icon("play.fill", BUTTON_BIG, WHITE(0.95), &media_root)?;
             let next = icon("forward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
-            let lyric = text(LYRIC, &media_root)?;
+            let lyric = CrossText::new(r, &media_root, LYRIC)?;
 
             let page = |symbol: &str| -> Result<(ContainerVisual, TextSurface)> {
                 let p = container(c, &root)?;
@@ -724,6 +843,16 @@ impl Island {
             self.apply(mode, true)?;
         }
         Ok(())
+    }
+
+    /// The configured text transition for a label, or `None` (swap) while
+    /// it isn't on screen.
+    fn text_transition(&self, on_screen: bool) -> Option<(Transition, f64)> {
+        if !on_screen {
+            return None;
+        }
+        let cfg = self.cfg.borrow();
+        Some((cfg.lyrics.transition, transition::duration(cfg.lyrics.transition_speed)))
     }
 
     /// The bubble's artwork, framed for the current DPI scale.
@@ -1025,7 +1154,7 @@ impl Island {
                 let mut style = COMPACT_TEXT.align(align);
                 style.lines = r.lines;
                 c.text.set_style(style)?;
-                c.text.set_frame(r.text)?;
+                c.text.set_frame(r.text, k)?;
             }
             Mode::Expanded => {
                 let page = self.page.get();
@@ -1042,8 +1171,8 @@ impl Island {
                 e.prev.set_frame(media::PREV)?;
                 e.toggle.set_frame(media::TOGGLE)?;
                 e.next.set_frame(media::NEXT)?;
-                e.lyric.set_frame(media::LYRIC)?;
-                e.lyric.visual().SetIsVisible(lyric_row)?;
+                e.lyric.set_frame(media::LYRIC, k)?;
+                e.lyric.root.SetIsVisible(lyric_row)?;
                 // Page visibility is faded by `set_page`.
                 for (n, t) in e.tabs.iter().enumerate() {
                     t.set_color(WHITE(if n == page as usize { 0.95 } else { 0.38 }))?;
@@ -1116,8 +1245,10 @@ impl Island {
     /// Push the display into the labels (each redraws only if it changed).
     fn render_content(&self) -> Result<()> {
         let v = &self.views;
+        let comp = self.compositor();
         v.idle.clock.set_text(&self.idle_text())?;
-        v.compact.text.set_text(&self.compact_text())?;
+        let compact_on = self.mode() == Mode::Compact;
+        v.compact.text.set_text(comp, &self.compact_text(), self.text_transition(compact_on))?;
 
         let d = self.display.borrow().clone();
         // Timer-only compact: timer icon on the left, countdown on the right wing.
@@ -1143,7 +1274,8 @@ impl Island {
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             e.toggle.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
         }
-        e.lyric.set_text(d.lyric.as_deref().unwrap_or(""))?;
+        let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
+        e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
         e.progress.fill_brush.SetColor(color(rgb_a((r, g, b), 0.95)))?;
         let mix = |x: f64| (x * 0.35 + 0.65) as f32;
