@@ -7,11 +7,14 @@
 //! (`dyn-win-system`):
 //!
 //! - Core Audio: an `IAudioEndpointVolumeCallback` on the default render endpoint reports
-//!   volume / mute changes made by anyone; an `IMMNotificationClient` reports device
-//!   add / remove / state / default changes (and drives Bluetooth connect / disconnect).
+//!   volume / mute changes made by anyone (`Audio` + `Hud`; this app's own `set_volume` /
+//!   `set_muted` produce `Audio` only, the app shows its own HUD for those); an
+//!   `IMMNotificationClient` reports device add / remove / state / default changes (and
+//!   drives Bluetooth connect / disconnect).
 //! - Power: a hidden message-only window receives `WM_POWERBROADCAST` (AC/DC source,
 //!   battery percentage, suspend/resume).
-//! - Privacy: `RegNotifyChangeKeyValue` on the CapabilityAccessManager ConsentStore keys.
+//! - Privacy: `RegNotifyChangeKeyValue` on the CapabilityAccessManager ConsentStore keys (one
+//!   event per key; keys that fail to open are retried).
 //! - Load: CPU/RAM every 2 s, only while [`SystemMonitor::set_load_sampling`] is on; the
 //!   thread otherwise blocks in the kernel, so idle CPU is ~0.
 //!
@@ -46,7 +49,12 @@ pub struct SystemMonitor {
 impl SystemMonitor {
     /// Starts all observers. Emits initial `Power`, `Audio` and `Privacy` events right away
     /// (from the worker thread); `Bluetooth` only on later connect / disconnect; `Load` only
-    /// while enabled. Volume / mute changes made by anyone but this app also emit `Hud`.
+    /// while enabled.
+    ///
+    /// Volume / mute changes made by anyone else (volume keys, the Windows flyout, another
+    /// app) emit `Audio` then `Hud`. Changes made through this crate's [`set_volume`] /
+    /// [`set_muted`] emit `Audio` only: the caller shows its own HUD for those, as the macOS
+    /// controller does for scroll-volume.
     ///
     /// # Panics
     /// If the OS refuses to create the wake event or the thread.

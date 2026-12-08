@@ -241,14 +241,18 @@ pub fn read_audio_state() -> AudioState {
     let Some(en) = create_enumerator() else {
         return AudioState { default_output: None, outputs: Vec::new(), volume: 0.0, muted: false };
     };
-    audio_state_from(&en, &scan(&en))
+    let sc = scan(&en);
+    audio_state_from(&en, &sc)
 }
 
 /// `(volume 0..=1, muted)` of the default output without enumerating devices: much cheaper
 /// than [`read_audio_state`], for callers that only need the level (e.g. volume nudging).
 pub fn read_volume() -> Option<(f32, bool)> {
     let _com = ComGuard::new();
-    default_volume(&create_enumerator()?)
+    // Bound to a local (declared after the guard) so the enumerator is released before COM is
+    // uninitialized; a temporary in the tail expression would outlive the guard.
+    let en = create_enumerator()?;
+    default_volume(&en)
 }
 
 fn with_default_endpoint<R>(
@@ -276,6 +280,12 @@ fn with_default_output<R>(
 }
 
 /// Sets the default output's volume (0..=1). Unmutes only when raising the volume, like macOS.
+///
+/// The change is tagged with this app's event context: the monitor reports it as
+/// [`Event::Audio`](dyn_core::Event::Audio) (state sync) but **not** as
+/// [`Event::Hud`](dyn_core::Event::Hud). The caller shows its own HUD for volume changes it
+/// makes itself (as the macOS controller does for scroll-volume); changes by anyone else do
+/// produce a `Hud` event.
 pub fn set_volume(v: f32) -> Result<(), String> {
     let v = v.clamp(0.0, 1.0);
     with_default_output(|ep| {
@@ -294,7 +304,8 @@ pub fn set_volume(v: f32) -> Result<(), String> {
     })
 }
 
-/// Mutes / unmutes the default output.
+/// Mutes / unmutes the default output. Like [`set_volume`], the monitor reports it as
+/// `Event::Audio` only, never as `Event::Hud` (the caller shows its own HUD).
 pub fn set_muted(m: bool) -> Result<(), String> {
     with_default_output(|ep| {
         // SAFETY: plain COM call on a live endpoint-volume interface.

@@ -30,6 +30,8 @@ pub(crate) const LOAD_INTERVAL: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(150);
 /// The battery driver updates the charging flag a moment after the AC/DC notification.
 const POWER_RECHECK: Duration = Duration::from_millis(1200);
+/// How often to retry ConsentStore keys that could not be opened (only while some are missing).
+const PRIVACY_KEY_RETRY: Duration = Duration::from_secs(60);
 
 pub(crate) enum Msg {
     /// Volume / mute changed on the attached endpoint.
@@ -183,6 +185,11 @@ impl Worker {
         }
     }
 
+    /// Retries opening ConsentStore keys that could not be watched. Returns whether any opened.
+    fn retry_privacy_keys(&mut self) -> bool {
+        self.reg_watcher.as_mut().is_some_and(|r| r.retry_missing())
+    }
+
     fn refresh_privacy(&mut self) {
         let s = privacy::read_privacy();
         if self.last_privacy != Some(s) {
@@ -203,6 +210,16 @@ impl Worker {
             let scan = audio::scan(en);
             self.bt_connected = scan.bluetooth_names(); // baseline: no events at start
             let state = audio::audio_state_from(en, &scan);
+            self.last_audio = Some(state.clone());
+            self.emit(Event::Audio(state));
+        } else {
+            // Core Audio unavailable: the initial Audio event is still emitted (empty state).
+            let state = AudioState {
+                default_output: None,
+                outputs: Vec::new(),
+                volume: 0.0,
+                muted: false,
+            };
             self.last_audio = Some(state.clone());
             self.emit(Event::Audio(state));
         }
@@ -257,16 +274,26 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
     let mut settle_at: Option<Instant> = None;
     let mut power_recheck_at: Option<Instant> = None;
     let mut next_load: Option<Instant> = None;
+    let mut privacy_retry_at: Option<Instant> = None;
 
     'outer: loop {
         let now = Instant::now();
-        let deadline = [settle_at, power_recheck_at, next_load].into_iter().flatten().min();
+        // Only while some ConsentStore key is not being watched: at most one retry a minute.
+        if w.reg_watcher.as_ref().is_some_and(|r| r.has_missing()) {
+            privacy_retry_at.get_or_insert(now + PRIVACY_KEY_RETRY);
+        } else {
+            privacy_retry_at = None;
+        }
+        let deadline = [settle_at, power_recheck_at, next_load, privacy_retry_at]
+            .into_iter()
+            .flatten()
+            .min();
         let mut handles = vec![waker.handle()];
         if let Some(r) = &w.reg_watcher {
-            handles.push(r.event());
+            r.push_events(&mut handles);
         }
         // SAFETY: `handles` are valid for the call; QS_ALLINPUT wakes for the power window.
-        let r = unsafe {
+        let _ = unsafe {
             MsgWaitForMultipleObjectsEx(
                 Some(&handles),
                 wait_ms(deadline, now),
@@ -274,12 +301,16 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
                 MWMO_INPUTAVAILABLE,
             )
         };
-        // WAIT_OBJECT_0 + 1 is the registry event when the watcher exists.
-        if w.reg_watcher.is_some() && r.0 == 1 {
-            if let Some(rw) = &w.reg_watcher {
-                rw.rearm();
-            }
+        // Whatever woke us, consume every signaled registry event (each re-arms only its own
+        // key); several keys can fire together and the wait returns just one index.
+        if w.reg_watcher.as_mut().is_some_and(|r| r.take_signaled()) {
             dirty.privacy = true;
+        }
+        if privacy_retry_at.is_some_and(|t| Instant::now() >= t) {
+            privacy_retry_at = None;
+            if w.retry_privacy_keys() {
+                dirty.privacy = true; // state may have changed while the key was unwatched
+            }
         }
 
         pump_messages();
@@ -322,6 +353,8 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
                 w.refresh_devices();
             }
             if d.privacy {
+                // Any privacy event is a good moment to retry keys that failed to open.
+                w.retry_privacy_keys();
                 w.refresh_privacy();
             }
             if d.power {
