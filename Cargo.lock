@@ -150,6 +150,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-win-system"
+version = "0.1.0"
+dependencies = [
+ "dyn-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
