@@ -1,0 +1,240 @@
+//! UI strings in English, Vietnamese and Simplified Chinese.
+//!
+//! `t("key")` looks a key up in the current language. Strings with a `{n}`
+//! placeholder are filled by the caller (`.replace("{n}", …)`).
+
+use super::config::Language;
+
+/// (key, English, Tiếng Việt, 中文)
+const STRINGS: &[(&str, &str, &str, &str)] = &[
+    // ---- app / menu
+    ("app.name", "22nd Dynamic", "22nd Dynamic", "22nd Dynamic"),
+    ("studio.title", "Studio", "Studio", "工作室"),
+    ("menu.settings", "Settings…", "Cài đặt…", "设置…"),
+    ("menu.quit", "Quit 22nd Dynamic", "Thoát 22nd Dynamic", "退出 22nd Dynamic"),
+    // ---- sections
+    ("section.glass", "Glass", "Kính", "玻璃"),
+    ("section.island", "Island", "Đảo", "灵动岛"),
+    ("section.lyrics", "Lyrics", "Lời bài hát", "歌词"),
+    ("section.media", "Media", "Đa phương tiện", "媒体"),
+    ("section.system", "System", "Hệ thống", "系统"),
+    ("section.about", "About", "Giới thiệu", "关于"),
+    // ---- glass
+    ("glass.subtitle", "Material, light and color of the island.", "Chất liệu, ánh sáng và màu sắc của đảo.", "灵动岛的材质、光效与颜色。"),
+    ("glass.preview", "Preview", "Xem trước", "预览"),
+    ("glass.group.material", "Material", "Chất liệu", "材质"),
+    ("glass.group.light", "Light", "Ánh sáng", "光效"),
+    ("glass.group.color", "Color", "Màu sắc", "颜色"),
+    ("glass.preset", "Style", "Kiểu kính", "样式"),
+    ("glass.preset.desc", "Each style sets a matching dim level.", "Mỗi kiểu sẽ đặt sẵn độ tối phù hợp.", "每种样式会设置相应的暗度。"),
+    ("glass.liquid", "Liquid", "Lỏng", "液态"),
+    ("glass.crystal", "Crystal", "Pha lê", "水晶"),
+    ("glass.frosted", "Frosted", "Mờ sương", "磨砂"),
+    ("glass.smoked", "Smoked", "Khói", "烟熏"),
+    ("glass.dim", "Dim", "Độ tối", "暗度"),
+    ("glass.dim.desc", "Darkening over the glass.", "Lớp tối phủ lên kính.", "玻璃上的暗色叠加。"),
+    ("glass.rim", "Rim light", "Viền sáng", "边缘光"),
+    ("glass.rim.desc", "A thin light along the edge of the island.", "Đường sáng mảnh dọc mép đảo.", "沿灵动岛边缘的细光。"),
+    ("glass.rim_intensity", "Rim intensity", "Cường độ viền", "边缘光强度"),
+    ("glass.glint", "Glint", "Tia lấp lánh", "闪光"),
+    ("glass.glint.desc", "A highlight sweeps the rim when the island opens.", "Một vệt sáng lướt qua viền khi đảo mở ra.", "灵动岛展开时，高光沿边缘扫过。"),
+    ("glass.shadow", "Shadow", "Đổ bóng", "阴影"),
+    ("glass.accent", "Accent color", "Màu nhấn", "强调色"),
+    // ---- accents
+    ("accent.blue", "Blue", "Xanh dương", "蓝色"),
+    ("accent.purple", "Purple", "Tím", "紫色"),
+    ("accent.pink", "Pink", "Hồng", "粉色"),
+    ("accent.red", "Red", "Đỏ", "红色"),
+    ("accent.orange", "Orange", "Cam", "橙色"),
+    ("accent.yellow", "Yellow", "Vàng", "黄色"),
+    ("accent.green", "Green", "Xanh lá", "绿色"),
+    ("accent.graphite", "Graphite", "Than chì", "石墨色"),
+    ("accent.album", "Album art", "Theo ảnh bìa", "专辑封面"),
+    // ---- island
+    ("island.subtitle", "How the island opens and what it shows.", "Cách đảo mở ra và những gì nó hiển thị.", "灵动岛的展开方式与显示内容。"),
+    ("island.group.behavior", "Behavior", "Hành vi", "行为"),
+    ("island.group.show", "Show in the island", "Hiển thị trên đảo", "在灵动岛中显示"),
+    ("island.group.visibility", "Visibility", "Hiển thị", "可见性"),
+    ("island.group.developer", "Developer", "Nhà phát triển", "开发者"),
+    ("island.hover_open", "Open on hover", "Mở khi di chuột", "悬停时展开"),
+    ("island.hover_delay", "Hover delay", "Độ trễ khi di chuột", "悬停延迟"),
+    ("island.scale", "Size", "Kích thước", "大小"),
+    ("island.show_clock", "Clock", "Đồng hồ", "时钟"),
+    ("island.show_battery", "Battery", "Pin", "电池"),
+    ("island.show_cpu_ram", "CPU & RAM", "CPU & RAM", "CPU 与内存"),
+    ("island.privacy_dots", "Camera & mic indicators", "Đèn báo camera & micro", "摄像头与麦克风指示"),
+    ("island.fullscreen_autohide", "Hide in full screen", "Ẩn khi toàn màn hình", "全屏时隐藏"),
+    ("island.ghost_mode", "Ghost mode", "Chế độ ẩn hình", "幽灵模式"),
+    ("island.ghost_mode.desc", "Hide the island from screenshots and screen sharing.", "Ẩn đảo khỏi ảnh chụp và chia sẻ màn hình.", "在截图和屏幕共享中隐藏灵动岛。"),
+    ("island.auto_hide_top_edge", "Auto-hide at top edge", "Tự ẩn ở mép trên", "在顶部边缘自动隐藏"),
+    ("island.auto_hide_top_edge.desc", "Displays without a notch only.", "Chỉ cho màn hình không có tai thỏ.", "仅适用于无刘海的显示器。"),
+    ("island.fake_notch", "Simulate notch", "Giả lập tai thỏ", "模拟刘海"),
+    ("island.fake_notch.desc", "Draw a notch on displays that have none.", "Vẽ tai thỏ trên màn hình không có.", "在无刘海的显示器上绘制刘海。"),
+    // ---- lyrics
+    ("lyrics.subtitle", "Synced lyrics from LRCLIB and NetEase.", "Lời bài hát đồng bộ từ LRCLIB và NetEase.", "来自 LRCLIB 与网易云的同步歌词。"),
+    ("lyrics.group.pill", "Lyrics pill", "Thanh lời bài hát", "歌词胶囊"),
+    ("lyrics.group.motion", "Motion", "Chuyển động", "动效"),
+    ("lyrics.group.timing", "Timing", "Thời gian", "时间轴"),
+    ("lyrics.enabled", "Show synced lyrics", "Hiện lời bài hát đồng bộ", "显示同步歌词"),
+    ("lyrics.pill_lines", "Lines", "Số dòng", "行数"),
+    ("lyrics.pill_width", "Width", "Độ rộng", "宽度"),
+    ("lyrics.width.auto", "Auto", "Tự động", "自动"),
+    ("lyrics.width.fixed", "Fixed", "Cố định", "固定"),
+    ("lyrics.fixed_width", "Fixed width", "Độ rộng cố định", "固定宽度"),
+    ("lyrics.align", "Alignment", "Căn lề", "对齐"),
+    ("lyrics.align.left", "Left", "Trái", "左"),
+    ("lyrics.align.center", "Center", "Giữa", "居中"),
+    ("lyrics.align.right", "Right", "Phải", "右"),
+    ("lyrics.show_icon", "Show lyrics icon", "Hiện biểu tượng lời bài hát", "显示歌词图标"),
+    ("lyrics.transition", "Transition", "Hiệu ứng chuyển", "过渡效果"),
+    ("lyrics.transition.fade", "Fade", "Mờ dần", "淡入淡出"),
+    ("lyrics.transition.slide", "Slide", "Trượt", "滑动"),
+    ("lyrics.transition.wipe", "Wipe", "Quét", "擦除"),
+    ("lyrics.transition.instant", "Instant", "Tức thì", "即时"),
+    ("lyrics.transition_speed", "Transition speed", "Tốc độ chuyển", "过渡速度"),
+    ("lyrics.global_offset", "Global offset", "Độ lệch chung", "全局偏移"),
+    ("lyrics.global_offset.desc", "Positive values show lines earlier.", "Giá trị dương hiện lời sớm hơn.", "正值会让歌词提前显示。"),
+    ("lyrics.per_track", "Per-track offsets", "Độ lệch theo bài", "单曲偏移"),
+    ("lyrics.per_track.count", "{n} tracks adjusted", "Đã chỉnh {n} bài", "已调整 {n} 首"),
+    ("lyrics.per_track.none", "None yet — adjust from the island.", "Chưa có — chỉnh ngay trên đảo.", "暂无，可在灵动岛中调整。"),
+    ("lyrics.per_track.clear", "Clear", "Xoá", "清除"),
+    // ---- media
+    ("media.subtitle", "What counts as now playing.", "Những gì được xem là đang phát.", "哪些内容算作正在播放。"),
+    ("media.group.sources", "Sources", "Nguồn phát", "来源"),
+    ("media.web_browsing_mode", "Web Browsing Mode", "Chế độ duyệt web", "网页浏览模式"),
+    ("media.web_browsing_mode.desc", "Ignore short clips and previews playing in web pages.", "Bỏ qua các đoạn video ngắn và bản xem trước trên trang web.", "忽略网页中播放的短视频和预览。"),
+    // ---- system
+    ("system.subtitle", "Activities, startup and language.", "Hoạt động, khởi động và ngôn ngữ.", "活动、启动与语言。"),
+    ("system.group.activities", "Activities", "Hoạt động", "活动"),
+    ("system.group.general", "General", "Chung", "通用"),
+    ("system.replace_hud", "Replace system HUD", "Thay HUD hệ thống", "替换系统 HUD"),
+    ("system.replace_hud.desc", "Volume, brightness and keyboard light. Needs Accessibility.", "Âm lượng, độ sáng và đèn bàn phím. Cần quyền Trợ năng.", "音量、亮度与键盘背光。需要辅助功能权限。"),
+    ("system.charging", "Charging", "Sạc pin", "充电"),
+    ("system.charging.desc", "Show an activity when power is connected.", "Hiện hoạt động khi cắm sạc.", "接入电源时显示活动。"),
+    ("system.bluetooth", "Bluetooth devices", "Thiết bị Bluetooth", "蓝牙设备"),
+    ("system.bluetooth.desc", "Show AirPods and other devices as they connect.", "Hiện AirPods và thiết bị khác khi kết nối.", "AirPods 等设备连接时显示。"),
+    ("system.launch_at_login", "Launch at login", "Mở khi đăng nhập", "登录时启动"),
+    ("system.language", "Language", "Ngôn ngữ", "语言"),
+    ("login.enabled", "On — opens when you log in.", "Đang bật — tự mở khi đăng nhập.", "已开启，登录时自动打开。"),
+    ("login.off", "Off.", "Đang tắt.", "已关闭。"),
+    ("login.approval", "Allow it in System Settings › Login Items.", "Hãy cho phép trong Cài đặt hệ thống › Mục đăng nhập.", "请在系统设置 › 登录项中允许。"),
+    ("login.unavailable", "Only available from the installed 22nd Dynamic.app.", "Chỉ dùng được khi chạy bản 22nd Dynamic.app đã cài.", "仅在已安装的 22nd Dynamic.app 中可用。"),
+    ("login.error", "Could not change: {n}", "Không thể thay đổi: {n}", "无法更改：{n}"),
+    // ---- about
+    ("about.tagline", "A native Dynamic Island for macOS.", "Dynamic Island thuần macOS.", "原生 macOS 灵动岛。"),
+    ("about.version", "Version {n}", "Phiên bản {n}", "版本 {n}"),
+    ("about.github", "View on GitHub", "Xem trên GitHub", "在 GitHub 上查看"),
+    ("about.group.credits", "Acknowledgements", "Ghi nhận", "致谢"),
+    ("about.mediaremote", "Now Playing via mediaremote-adapter", "Đang phát qua mediaremote-adapter", "“正在播放”由 mediaremote-adapter 提供"),
+    ("about.mediaremote.desc", "BSD-3-Clause · © Jonas van den Berg", "BSD-3-Clause · © Jonas van den Berg", "BSD-3-Clause · © Jonas van den Berg"),
+    ("about.lyrics_credit", "Lyrics from LRCLIB and NetEase", "Lời bài hát từ LRCLIB và NetEase", "歌词来自 LRCLIB 与网易云"),
+    ("about.license", "License", "Giấy phép", "许可证"),
+    ("about.license.desc", "Free software under GPL-3.0.", "Phần mềm tự do theo GPL-3.0.", "基于 GPL-3.0 的自由软件。"),
+    // ---- units
+    ("unit.ms", "ms", "ms", "毫秒"),
+    ("unit.s", "s", "giây", "秒"),
+    ("unit.px", "pt", "pt", "pt"),
+    // ---- island runtime strings
+    ("island.not_playing", "Not Playing", "Không phát", "未在播放"),
+    ("island.charging", "Charging", "Đang sạc", "正在充电"),
+    ("island.charged", "Fully Charged", "Đã sạc đầy", "已充满"),
+    ("island.on_battery", "On Battery", "Đang dùng pin", "使用电池"),
+    ("island.low_battery", "Low Battery", "Pin yếu", "电量不足"),
+    ("island.connected", "Connected", "Đã kết nối", "已连接"),
+    ("island.disconnected", "Disconnected", "Đã ngắt kết nối", "已断开"),
+    ("island.focus", "Focus", "Tập trung", "专注"),
+    ("island.focus.done", "Focus complete", "Đã xong phiên tập trung", "专注完成"),
+    ("island.timer", "Timer", "Hẹn giờ", "计时器"),
+    ("island.shelf", "Shelf", "Kệ tệp", "文件架"),
+    ("island.drop_files", "Drop files here", "Thả tệp vào đây", "将文件拖到这里"),
+    ("island.shelf.empty", "Shelf is empty", "Kệ đang trống", "文件架为空"),
+    ("island.airdrop", "AirDrop", "AirDrop", "隔空投送"),
+    ("island.volume", "Volume", "Âm lượng", "音量"),
+    ("island.brightness", "Brightness", "Độ sáng", "亮度"),
+    ("island.keyboard", "Keyboard", "Bàn phím", "键盘"),
+    ("island.muted", "Muted", "Đã tắt tiếng", "已静音"),
+    ("island.output", "Output", "Đầu ra", "输出"),
+    ("island.lyrics.loading", "Finding lyrics…", "Đang tìm lời bài hát…", "正在查找歌词…"),
+    ("island.lyrics.none", "No lyrics", "Không có lời", "暂无歌词"),
+    ("island.camera", "Camera in use", "Camera đang bật", "摄像头使用中"),
+    ("island.microphone", "Microphone in use", "Micro đang bật", "麦克风使用中"),
+];
+
+/// Look `key` up in `lang`. Unknown keys return the key itself (and assert in debug).
+pub fn tr(lang: Language, key: &'static str) -> &'static str {
+    match STRINGS.iter().find(|row| row.0 == key) {
+        Some(&(_, en, vi, zh)) => match lang {
+            Language::En => en,
+            Language::Vi => vi,
+            Language::Zh => zh,
+        },
+        None => {
+            debug_assert!(false, "missing i18n key {key}");
+            key
+        }
+    }
+}
+
+/// Look `key` up in the current settings language.
+pub fn t(key: &'static str) -> &'static str {
+    tr(super::language(), key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_key_has_all_languages() {
+        let mut seen = HashSet::new();
+        for &(key, en, vi, zh) in STRINGS {
+            assert!(seen.insert(key), "duplicate key {key}");
+            assert!(!en.trim().is_empty(), "{key}: empty en");
+            assert!(!vi.trim().is_empty(), "{key}: empty vi");
+            assert!(!zh.trim().is_empty(), "{key}: empty zh");
+            // Placeholders must match across languages.
+            let ph = |s: &str| s.matches("{n}").count();
+            assert_eq!(ph(en), ph(vi), "{key}: placeholder mismatch vi");
+            assert_eq!(ph(en), ph(zh), "{key}: placeholder mismatch zh");
+        }
+    }
+
+    /// Every `t("…")` / `tr(_, "…")` / `.key()` string used in the code exists.
+    #[test]
+    fn every_used_key_exists() {
+        let sources = [
+            include_str!("studio.rs"),
+            include_str!("mod.rs"),
+            include_str!("config.rs"),
+            include_str!("../main.rs"),
+        ];
+        let known: HashSet<&str> = STRINGS.iter().map(|r| r.0).collect();
+        let mut checked = 0;
+        for src in sources {
+            for (i, _) in src.match_indices('"') {
+                // A key literal looks like "section.name" — lowercase, dotted, no spaces.
+                let rest = &src[i + 1..];
+                let Some(end) = rest.find('"') else { continue };
+                let lit = &rest[..end];
+                let looks_like_key = lit.contains('.')
+                    && !lit.contains(' ')
+                    && !lit.contains('/')
+                    && lit.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_' || c.is_ascii_digit())
+                    && STRINGS.iter().any(|r| r.0.split('.').next() == lit.split('.').next());
+                if looks_like_key {
+                    assert!(known.contains(lit), "i18n key {lit:?} used but not defined");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 50, "scanner found too few keys ({checked})");
+    }
+
+    #[test]
+    fn vietnamese_has_diacritics() {
+        assert_eq!(tr(Language::Vi, "section.system"), "Hệ thống");
+        assert_eq!(tr(Language::Zh, "section.lyrics"), "歌词");
+        assert_eq!(tr(Language::En, "island.not_playing"), "Not Playing");
+    }
+}

@@ -4,11 +4,12 @@ mod controller;
 mod island;
 mod motion;
 mod screen;
+mod settings;
 
 use std::cell::OnceCell;
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSImage, NSMenu,
@@ -36,12 +37,16 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             let mtm = self.mtm();
             let args: Vec<String> = std::env::args().collect();
-            let fake_notch = args.iter().any(|a| a == "--fake-notch");
+            let cfg = settings::load();
+            let fake_notch = args.iter().any(|a| a == "--fake-notch") || cfg.island.fake_notch;
             let demo = args.iter().any(|a| a == "--demo");
 
             let geo = screen::detect(mtm, fake_notch);
             let island = Island::install(mtm, geo);
-            *island.host().ivars().on_action.borrow_mut() = Some(Box::new(controller::action));
+            *island.host().ivars().on_action.borrow_mut() = Some(Box::new(move |name: &str| match name {
+                "settings" => settings::open_studio(mtm),
+                other => controller::action(other),
+            }));
             self.install_status_item(mtm);
 
             tick_clock();
@@ -61,10 +66,29 @@ define_class!(
                     clock: clock_string(),
                 });
             }
+            // `--studio [section]` opens the settings window on launch.
+            if let Some(i) = args.iter().position(|a| a == "--studio") {
+                match args.get(i + 1).filter(|a| !a.starts_with("--")) {
+                    Some(section) => settings::open_studio_section(mtm, section),
+                    None => settings::open_studio(mtm),
+                }
+            }
             if args.iter().any(|a| a == "--expanded") {
                 let i = island.clone();
                 island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));
             }
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _n: &NSNotification) {
+            settings::flush();
+        }
+    }
+
+    impl AppDelegate {
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            settings::open_studio(self.mtm());
         }
     }
 );
@@ -85,10 +109,21 @@ impl AppDelegate {
             button.setImage(img.as_deref());
         }
         let menu = NSMenu::new(mtm);
+        let studio = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(settings::t("menu.settings")),
+                Some(sel!(openSettings:)),
+                &NSString::from_str(","),
+            )
+        };
+        unsafe { studio.setTarget(Some(self)) };
+        menu.addItem(&studio);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str("Quit 22nd Dynamic"),
+                &NSString::from_str(settings::t("menu.quit")),
                 Some(sel!(terminate:)),
                 &NSString::from_str("q"),
             )

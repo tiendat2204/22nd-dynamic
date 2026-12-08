@@ -1,0 +1,689 @@
+//! The persisted settings model.
+//!
+//! Stored as pretty JSON at `~/Library/Application Support/22nd Dynamic/config.json`.
+//! Loading is forgiving: unknown fields are ignored, missing fields take their
+//! defaults, and a field holding a value this build does not understand (a newer
+//! enum variant, a wrong type) falls back to its default without discarding the
+//! rest of the file. Every numeric field is clamped to its documented range.
+
+// Some accessors exist for the island / lyrics integration and are not called yet.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Bumped only for migrations that cannot be expressed with `#[serde(default)]`.
+pub const CONFIG_VERSION: u32 = 1;
+
+// ------------------------------------------------------------------ glass
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassPreset {
+    #[default]
+    Liquid,
+    Crystal,
+    Frosted,
+    Smoked,
+}
+
+impl GlassPreset {
+    pub const ALL: [GlassPreset; 4] = [Self::Liquid, Self::Crystal, Self::Frosted, Self::Smoked];
+
+    /// Darkening the preset starts from (the user can still change it).
+    pub fn default_dim(self) -> f64 {
+        match self {
+            Self::Liquid => 0.55,
+            Self::Crystal => 0.20,
+            Self::Frosted => 0.35,
+            Self::Smoked => 0.82,
+        }
+    }
+
+    /// sRGBA tint to give the glass material (`NSGlassEffectView.tintColor`).
+    pub fn tint(self) -> (f64, f64, f64, f64) {
+        match self {
+            Self::Liquid => (0.0, 0.0, 0.0, 0.82),
+            Self::Crystal => (0.08, 0.10, 0.14, 0.35),
+            Self::Frosted => (0.92, 0.94, 0.98, 0.22),
+            Self::Smoked => (0.04, 0.04, 0.05, 0.95),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glass {
+    pub preset: GlassPreset,
+    /// Darkening over the glass: 0 = clear glass, 1 = solid black.
+    pub dim: f64,
+    pub rim_light: bool,
+    /// Animated glint sweeping along the rim on expand / new activity.
+    pub glint: bool,
+    pub rim_intensity: f64,
+    pub shadow: bool,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Glass {
+            preset: GlassPreset::Liquid,
+            dim: GlassPreset::Liquid.default_dim(),
+            rim_light: true,
+            glint: true,
+            rim_intensity: 0.7,
+            shadow: true,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ accent
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    #[default]
+    Blue,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Graphite,
+    /// Tint taken from the current artwork's dominant saturated hue.
+    AlbumArt,
+}
+
+impl Accent {
+    /// The eight fixed colours, in picker order (album art is shown after them).
+    pub const NAMED: [Accent; 8] = [
+        Self::Blue,
+        Self::Purple,
+        Self::Pink,
+        Self::Red,
+        Self::Orange,
+        Self::Yellow,
+        Self::Green,
+        Self::Graphite,
+    ];
+
+    /// sRGB of a named accent; `None` for [`Accent::AlbumArt`] (derive it from artwork).
+    pub fn rgb(self) -> Option<(f64, f64, f64)> {
+        Some(match self {
+            Self::Blue => (0.04, 0.52, 1.00),
+            Self::Purple => (0.69, 0.32, 0.87),
+            Self::Pink => (1.00, 0.18, 0.47),
+            Self::Red => (1.00, 0.27, 0.23),
+            Self::Orange => (1.00, 0.62, 0.04),
+            Self::Yellow => (1.00, 0.84, 0.04),
+            Self::Green => (0.19, 0.82, 0.35),
+            Self::Graphite => (0.60, 0.60, 0.62),
+            Self::AlbumArt => return None,
+        })
+    }
+
+    /// i18n key of the colour's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Blue => "accent.blue",
+            Self::Purple => "accent.purple",
+            Self::Pink => "accent.pink",
+            Self::Red => "accent.red",
+            Self::Orange => "accent.orange",
+            Self::Yellow => "accent.yellow",
+            Self::Green => "accent.green",
+            Self::Graphite => "accent.graphite",
+            Self::AlbumArt => "accent.album",
+        }
+    }
+}
+
+// ------------------------------------------------------------------ island
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Island {
+    pub hover_open: bool,
+    pub hover_delay_ms: u32,
+    /// Overall size multiplier of the island.
+    pub scale: f64,
+    pub show_clock: bool,
+    pub show_battery: bool,
+    pub show_cpu_ram: bool,
+    /// Camera / microphone in-use dots.
+    pub privacy_dots: bool,
+    pub fullscreen_autohide: bool,
+    /// Hide the island from screenshots / screen sharing (`sharingType = none`).
+    pub ghost_mode: bool,
+    /// Slide the floating pill off the top edge until the pointer touches it (no-notch displays).
+    pub auto_hide_top_edge: bool,
+    /// Draw a simulated notch on displays without one (development aid).
+    pub fake_notch: bool,
+}
+
+impl Default for Island {
+    fn default() -> Self {
+        Island {
+            hover_open: true,
+            hover_delay_ms: 120,
+            scale: 1.0,
+            show_clock: true,
+            show_battery: true,
+            show_cpu_ram: false,
+            privacy_dots: true,
+            fullscreen_autohide: true,
+            ghost_mode: false,
+            auto_hide_top_edge: false,
+            fake_notch: false,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ lyrics
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PillWidth {
+    /// Grow with the current line.
+    #[default]
+    Auto,
+    /// Fixed width in points.
+    Fixed(f64),
+}
+
+impl PillWidth {
+    pub const MIN: f64 = 160.0;
+    pub const MAX: f64 = 520.0;
+    pub const DEFAULT_FIXED: f64 = 300.0;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transition {
+    #[default]
+    Fade,
+    Slide,
+    Wipe,
+    Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lyrics {
+    pub enabled: bool,
+    pub pill_lines: u8,
+    pub pill_width: PillWidth,
+    pub align: Align,
+    pub show_icon: bool,
+    pub transition: Transition,
+    /// Animation speed multiplier (1 = normal, higher = faster).
+    pub transition_speed: f64,
+    /// Seconds added to the playback position when picking the current line.
+    /// Positive = lyrics appear earlier.
+    pub global_offset_s: f64,
+    /// Extra offset per track, keyed by [`track_key`].
+    pub per_track_offsets: BTreeMap<String, f64>,
+}
+
+impl Default for Lyrics {
+    fn default() -> Self {
+        Lyrics {
+            enabled: true,
+            pill_lines: 1,
+            pill_width: PillWidth::Auto,
+            align: Align::Center,
+            show_icon: true,
+            transition: Transition::Fade,
+            transition_speed: 1.0,
+            global_offset_s: 0.0,
+            per_track_offsets: BTreeMap::new(),
+        }
+    }
+}
+
+impl Lyrics {
+    pub const OFFSET_RANGE: (f64, f64) = (-5.0, 5.0);
+
+    /// Total offset (global + per-track) for a track.
+    pub fn offset_for(&self, track_key: &str) -> f64 {
+        self.global_offset_s + self.per_track_offsets.get(track_key).copied().unwrap_or(0.0)
+    }
+}
+
+/// Stable key for per-track settings: lowercased, whitespace-collapsed `artist — title`.
+pub fn track_key(artist: &str, title: &str) -> String {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    format!("{} — {}", norm(artist), norm(title))
+}
+
+// ------------------------------------------------------------------ media / system
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Media {
+    /// Ignore short web clips / social video when picking what is "now playing".
+    pub web_browsing_mode: bool,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Media { web_browsing_mode: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    En,
+    Vi,
+    Zh,
+}
+
+impl Language {
+    pub const ALL: [Language; 3] = [Self::En, Self::Vi, Self::Zh];
+
+    /// The language's name written in itself (never translated).
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Vi => "Tiếng Việt",
+            Self::Zh => "中文",
+        }
+    }
+
+    /// Best match for a BCP-47 tag like `vi-VN` or `zh-Hans-CN`.
+    pub fn from_tag(tag: &str) -> Language {
+        let t = tag.to_ascii_lowercase();
+        if t.starts_with("vi") {
+            Self::Vi
+        } else if t.starts_with("zh") {
+            Self::Zh
+        } else {
+            Self::En
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct System {
+    /// Replace the volume / brightness / keyboard backlight HUD (needs Accessibility).
+    pub replace_system_hud: bool,
+    pub charging_activity: bool,
+    pub bluetooth_activity: bool,
+    pub launch_at_login: bool,
+    pub language: Language,
+}
+
+impl Default for System {
+    fn default() -> Self {
+        System {
+            replace_system_hud: false,
+            charging_activity: true,
+            bluetooth_activity: true,
+            launch_at_login: false,
+            language: Language::En,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ root
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub version: u32,
+    pub glass: Glass,
+    pub accent: Accent,
+    pub island: Island,
+    pub lyrics: Lyrics,
+    pub media: Media,
+    pub system: System,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            version: CONFIG_VERSION,
+            glass: Glass::default(),
+            accent: Accent::default(),
+            island: Island::default(),
+            lyrics: Lyrics::default(),
+            media: Media::default(),
+            system: System::default(),
+        }
+    }
+}
+
+/// Clamp `v` into `[lo, hi]`; a non-finite value becomes `fallback`.
+fn clampf(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+impl Config {
+    pub const HOVER_DELAY_MAX_MS: u32 = 600;
+    pub const SCALE_RANGE: (f64, f64) = (0.85, 1.25);
+    pub const SPEED_RANGE: (f64, f64) = (0.3, 2.5);
+
+    /// Force every value into its valid range.
+    pub fn clamp(&mut self) {
+        let d = Config::default();
+        self.version = CONFIG_VERSION;
+
+        let g = &mut self.glass;
+        g.dim = clampf(g.dim, 0.0, 1.0, g.preset.default_dim());
+        g.rim_intensity = clampf(g.rim_intensity, 0.0, 1.0, d.glass.rim_intensity);
+
+        let i = &mut self.island;
+        i.hover_delay_ms = i.hover_delay_ms.min(Self::HOVER_DELAY_MAX_MS);
+        i.scale = clampf(i.scale, Self::SCALE_RANGE.0, Self::SCALE_RANGE.1, 1.0);
+
+        let l = &mut self.lyrics;
+        l.pill_lines = l.pill_lines.clamp(1, 3);
+        if let PillWidth::Fixed(px) = &mut l.pill_width {
+            *px = clampf(*px, PillWidth::MIN, PillWidth::MAX, PillWidth::DEFAULT_FIXED);
+        }
+        l.transition_speed = clampf(l.transition_speed, Self::SPEED_RANGE.0, Self::SPEED_RANGE.1, 1.0);
+        let (lo, hi) = Lyrics::OFFSET_RANGE;
+        l.global_offset_s = clampf(l.global_offset_s, lo, hi, 0.0);
+        l.per_track_offsets.retain(|k, v| !k.is_empty() && v.is_finite());
+        for v in l.per_track_offsets.values_mut() {
+            *v = v.clamp(lo, hi);
+        }
+        // A zero per-track offset carries no information.
+        l.per_track_offsets.retain(|_, v| *v != 0.0);
+    }
+
+    /// Parse leniently (see module docs) and clamp.
+    pub fn from_json(text: &str) -> Config {
+        let value: Value = match serde_json::from_str(text) {
+            Ok(v) => v,
+            Err(_) => return Config::default(),
+        };
+        let mut c: Config = lenient(&Config::default(), &value);
+        c.clamp();
+        c
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("config serialises")
+    }
+
+    pub fn load_from(path: &Path) -> std::io::Result<Config> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(Config::from_json(&text))
+    }
+
+    /// Atomic save: write a sibling temp file, fsync, rename over the target.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        let result = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(self.to_json().as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
+/// `~/Library/Application Support/22nd Dynamic/config.json`.
+pub fn default_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support/22nd Dynamic")
+            .join("config.json"),
+    )
+}
+
+/// Overlay `input` onto `default` one leaf at a time, keeping only the leaves
+/// that still produce a valid `T`. A bad field therefore costs only that field.
+fn lenient<T: Serialize + DeserializeOwned + Clone>(default: &T, input: &Value) -> T {
+    let Ok(mut base) = serde_json::to_value(default) else {
+        return default.clone();
+    };
+    let valid = |v: &Value| serde_json::from_value::<T>(v.clone()).is_ok();
+    // Fast path: the whole document is valid.
+    let mut whole = base.clone();
+    merge_all(&mut whole, input);
+    if valid(&whole) {
+        return serde_json::from_value(whole).unwrap_or_else(|_| default.clone());
+    }
+    merge_checked(&mut base, input, &mut Vec::new(), &valid);
+    serde_json::from_value(base).unwrap_or_else(|_| default.clone())
+}
+
+fn merge_all(base: &mut Value, input: &Value) {
+    match (base, input) {
+        (Value::Object(b), Value::Object(i)) => {
+            for (k, v) in i {
+                match b.get_mut(k) {
+                    Some(slot) if slot.is_object() && v.is_object() => merge_all(slot, v),
+                    _ => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, i) => *b = i.clone(),
+    }
+}
+
+fn merge_checked(root: &mut Value, input: &Value, path: &mut Vec<String>, valid: &dyn Fn(&Value) -> bool) {
+    let Value::Object(map) = input else { return };
+    for (k, v) in map {
+        path.push(k.clone());
+        let existing_is_object = pointer(root, path).is_some_and(Value::is_object);
+        if existing_is_object && v.is_object() {
+            merge_checked(root, v, path, valid);
+        } else {
+            let previous = pointer(root, path).cloned();
+            set_at(root, path, Some(v.clone()));
+            if !valid(root) {
+                set_at(root, path, previous);
+            }
+        }
+        path.pop();
+    }
+}
+
+fn pointer<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(root, |v, k| v.get(k))
+}
+
+fn set_at(root: &mut Value, path: &[String], value: Option<Value>) {
+    let Some((last, parents)) = path.split_last() else { return };
+    let mut cur = root;
+    for k in parents {
+        match cur.get_mut(k) {
+            Some(next) => cur = next,
+            None => return,
+        }
+    }
+    if let Value::Object(m) = cur {
+        match value {
+            Some(v) => {
+                m.insert(last.clone(), v);
+            }
+            None => {
+                m.remove(last);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sane() {
+        let c = Config::default();
+        assert_eq!(c.version, CONFIG_VERSION);
+        assert_eq!(c.glass.preset, GlassPreset::Liquid);
+        assert_eq!(c.glass.dim, GlassPreset::Liquid.default_dim());
+        assert!(c.glass.rim_light && c.glass.glint && c.glass.shadow);
+        assert_eq!(c.accent, Accent::Blue);
+        assert!(c.island.hover_open);
+        assert!(c.island.hover_delay_ms <= Config::HOVER_DELAY_MAX_MS);
+        assert_eq!(c.island.scale, 1.0);
+        assert!(!c.island.fake_notch && !c.island.ghost_mode);
+        assert!(c.lyrics.enabled);
+        assert_eq!(c.lyrics.pill_lines, 1);
+        assert_eq!(c.lyrics.pill_width, PillWidth::Auto);
+        assert_eq!(c.lyrics.transition, Transition::Fade);
+        assert!(c.media.web_browsing_mode);
+        assert_eq!(c.system.language, Language::En);
+        assert!(!c.system.launch_at_login);
+        // Defaults are already within range.
+        let mut d = c.clone();
+        d.clamp();
+        assert_eq!(c, d);
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut c = Config::default();
+        c.glass.preset = GlassPreset::Smoked;
+        c.glass.dim = 0.9;
+        c.accent = Accent::AlbumArt;
+        c.island.scale = 1.1;
+        c.lyrics.pill_width = PillWidth::Fixed(320.0);
+        c.lyrics.align = Align::Right;
+        c.lyrics.transition = Transition::Wipe;
+        c.lyrics.per_track_offsets.insert(track_key("M83", "Midnight City"), -0.4);
+        c.system.language = Language::Vi;
+        let back = Config::from_json(&c.to_json());
+        assert_eq!(c, back);
+    }
+
+    #[test]
+    fn file_round_trip_is_atomic() {
+        let dir = std::env::temp_dir().join(format!("22nd-dynamic-test-{}", std::process::id()));
+        let path = dir.join("nested/config.json");
+        let c = Config { accent: Accent::Green, ..Default::default() };
+        c.save_to(&path).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap(), c);
+        // No temp files left behind.
+        let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tolerates_unknown_and_missing_fields() {
+        let json = r#"{
+            "from_the_future": {"x": 1},
+            "glass": {"preset": "crystal", "sparkle": true},
+            "island": {"hover_open": false}
+        }"#;
+        let c = Config::from_json(json);
+        assert_eq!(c.glass.preset, GlassPreset::Crystal);
+        // Missing field in a present section → default.
+        assert_eq!(c.glass.rim_intensity, Glass::default().rim_intensity);
+        assert!(!c.island.hover_open);
+        assert_eq!(c.island.scale, 1.0);
+        assert_eq!(c.lyrics, Lyrics::default());
+    }
+
+    #[test]
+    fn bad_field_only_loses_that_field() {
+        let json = r#"{
+            "accent": "ultraviolet",
+            "glass": {"preset": "holographic", "dim": 0.3, "shadow": "yes"},
+            "lyrics": {"pill_lines": 2, "align": 7, "pill_width": {"fixed": 250}},
+            "system": {"language": "vi"}
+        }"#;
+        let c = Config::from_json(json);
+        assert_eq!(c.accent, Accent::Blue);
+        assert_eq!(c.glass.preset, GlassPreset::Liquid);
+        assert_eq!(c.glass.dim, 0.3);
+        assert!(c.glass.shadow);
+        assert_eq!(c.lyrics.pill_lines, 2);
+        assert_eq!(c.lyrics.align, Align::Center);
+        assert_eq!(c.lyrics.pill_width, PillWidth::Fixed(250.0));
+        assert_eq!(c.system.language, Language::Vi);
+    }
+
+    #[test]
+    fn garbage_gives_defaults() {
+        assert_eq!(Config::from_json("not json"), Config::default());
+        assert_eq!(Config::from_json("[1,2]"), Config::default());
+        assert_eq!(Config::from_json(""), Config::default());
+    }
+
+    #[test]
+    fn clamping() {
+        let json = r#"{
+            "glass": {"dim": 3.0, "rim_intensity": -1},
+            "island": {"hover_delay_ms": 5000, "scale": 9.0},
+            "lyrics": {"pill_lines": 7, "pill_width": {"fixed": 10}, "transition_speed": 0.01,
+                       "global_offset_s": -99, "per_track_offsets": {"a — b": 42, "c — d": 0}}
+        }"#;
+        let c = Config::from_json(json);
+        assert_eq!(c.glass.dim, 1.0);
+        assert_eq!(c.glass.rim_intensity, 0.0);
+        assert_eq!(c.island.hover_delay_ms, 600);
+        assert_eq!(c.island.scale, 1.25);
+        assert_eq!(c.lyrics.pill_lines, 3);
+        assert_eq!(c.lyrics.pill_width, PillWidth::Fixed(PillWidth::MIN));
+        assert_eq!(c.lyrics.transition_speed, 0.3);
+        assert_eq!(c.lyrics.global_offset_s, -5.0);
+        assert_eq!(c.lyrics.per_track_offsets.get("a — b"), Some(&5.0));
+        assert!(!c.lyrics.per_track_offsets.contains_key("c — d"));
+
+        let mut c = Config::default();
+        c.lyrics.pill_lines = 0;
+        c.glass.dim = f64::NAN;
+        c.island.scale = f64::INFINITY;
+        c.clamp();
+        assert_eq!(c.lyrics.pill_lines, 1);
+        assert_eq!(c.glass.dim, GlassPreset::Liquid.default_dim());
+        assert_eq!(c.island.scale, 1.0);
+    }
+
+    #[test]
+    fn track_keys_and_offsets() {
+        assert_eq!(track_key("  M83 ", "Midnight   City"), "m83 — midnight city");
+        let mut l = Lyrics { global_offset_s: 0.5, ..Default::default() };
+        l.per_track_offsets.insert(track_key("M83", "Midnight City"), -0.2);
+        assert!((l.offset_for(&track_key("m83", "MIDNIGHT CITY")) - 0.3).abs() < 1e-9);
+        assert_eq!(l.offset_for("other"), 0.5);
+    }
+
+    #[test]
+    fn language_from_tag() {
+        assert_eq!(Language::from_tag("vi-VN"), Language::Vi);
+        assert_eq!(Language::from_tag("zh-Hans-CN"), Language::Zh);
+        assert_eq!(Language::from_tag("en-US"), Language::En);
+        assert_eq!(Language::from_tag("fr"), Language::En);
+    }
+}
