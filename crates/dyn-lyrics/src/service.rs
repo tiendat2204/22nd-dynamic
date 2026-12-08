@@ -1,0 +1,423 @@
+//! Background lyrics worker.
+
+use crate::cache::{Clock, DiskCache};
+use crate::http::{Http, UreqHttp};
+use crate::lrc::rescale;
+use crate::matching::Query;
+use crate::providers::{Found, Lrclib, Net, Netease, Provider, Sleep};
+use dyn_core::{Event, EventSink, LyricLine, LyricsUpdate, NowPlaying};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// Minimum duration difference (seconds) before a speed edit is rescaled.
+const SPEED_EDIT_MIN_DIFF: f64 = 1.5;
+
+/// Resolves synced lyrics for the playing track on a background thread.
+///
+/// Each [`request`](Self::request) supersedes any pending one: if the track
+/// changes while a lookup is in flight, that result is cached but not emitted.
+/// Results arrive as [`Event::Lyrics`] through the [`EventSink`]. `source` is
+/// `"lrclib"`, `"netease"`, `"cache"`, or `"none"` (nothing found; `lines` empty).
+///
+/// Dropping the service stops the worker after its current lookup.
+pub struct LyricsService {
+    tx: Sender<Job>,
+    generation: Arc<AtomicU64>,
+}
+
+struct Job {
+    generation: u64,
+    key: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration: f64,
+}
+
+impl LyricsService {
+    /// Start the worker. `cache_dir` is created on first write.
+    pub fn new(cache_dir: PathBuf, sink: EventSink) -> Self {
+        Self::with_parts(
+            cache_dir,
+            sink,
+            Arc::new(UreqHttp::new()),
+            Arc::new(std::thread::sleep),
+            Arc::new(SystemTime::now),
+        )
+    }
+
+    pub(crate) fn with_parts(
+        cache_dir: PathBuf,
+        sink: EventSink,
+        http: Arc<dyn Http>,
+        sleep: Sleep,
+        clock: Clock,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let net = Net { http, sleep };
+        let worker = Worker {
+            cache: DiskCache::new(cache_dir, clock),
+            providers: vec![Box::new(Lrclib::new(net.clone())), Box::new(Netease::new(net))],
+            sink,
+            generation: generation.clone(),
+            memo: None,
+        };
+        std::thread::Builder::new()
+            .name("dyn-lyrics".into())
+            .spawn(move || worker.run(rx))
+            .expect("spawn lyrics worker");
+        LyricsService { tx, generation }
+    }
+
+    /// Ask for lyrics of `np`. Cheap; safe to call on every now-playing update
+    /// (repeat requests for the same track are answered from memory).
+    pub fn request(&self, np: &NowPlaying) {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.tx.send(Job {
+            generation,
+            key: np.track_key(),
+            title: np.title.clone(),
+            artist: np.artist.clone(),
+            album: np.album.clone(),
+            duration: np.duration,
+        });
+    }
+}
+
+struct Worker {
+    cache: DiskCache,
+    providers: Vec<Box<dyn Provider>>,
+    sink: EventSink,
+    generation: Arc<AtomicU64>,
+    /// Last definitive result, re-emitted for repeat requests of the same track.
+    memo: Option<(String, Arc<Vec<LyricLine>>, &'static str)>,
+}
+
+struct Resolved {
+    lines: Vec<LyricLine>,
+    source: &'static str,
+    /// False when the answer is a fallback after a network failure.
+    definitive: bool,
+}
+
+impl Worker {
+    fn run(mut self, rx: Receiver<Job>) {
+        while let Ok(mut job) = rx.recv() {
+            // Only the newest pending request matters.
+            while let Ok(newer) = rx.try_recv() {
+                job = newer;
+            }
+            if job.generation != self.generation.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Some((key, lines, source)) = &self.memo {
+                if *key == job.key {
+                    self.emit(&job.key, lines.clone(), source);
+                    continue;
+                }
+            }
+            let r = self.resolve(&job);
+            if job.generation != self.generation.load(Ordering::SeqCst) {
+                continue; // track changed while fetching: stale
+            }
+            let lines = Arc::new(r.lines);
+            if r.definitive {
+                self.memo = Some((job.key.clone(), lines.clone(), r.source));
+            }
+            self.emit(&job.key, lines, r.source);
+        }
+    }
+
+    fn emit(&self, key: &str, lines: Arc<Vec<LyricLine>>, source: &'static str) {
+        (self.sink)(Event::Lyrics(LyricsUpdate { track_key: key.to_string(), lines, source }));
+    }
+
+    fn resolve(&self, job: &Job) -> Resolved {
+        if job.title.trim().is_empty() {
+            return Resolved { lines: Vec::new(), source: "none", definitive: true };
+        }
+        let cached = self.cache.get(&job.key);
+        if let Some(hit) = &cached {
+            if hit.fresh {
+                return Resolved { lines: hit.lines.clone(), source: "cache", definitive: true };
+            }
+        }
+
+        let q = Query::new(&job.title, &job.artist, &job.album, job.duration);
+        let mut failed = false;
+        for p in &self.providers {
+            match p.fetch(&q) {
+                Ok(Some(found)) => {
+                    let lines = adjust_for_speed_edit(&q, found);
+                    let _ = self.cache.put(&job.key, p.name(), &lines);
+                    return Resolved { lines, source: p.name(), definitive: true };
+                }
+                Ok(None) => {}
+                Err(_) => failed = true,
+            }
+        }
+        if failed {
+            // Network trouble: prefer stale cache; never write a negative entry.
+            return match cached {
+                Some(hit) => Resolved { lines: hit.lines, source: "cache", definitive: false },
+                None => Resolved { lines: Vec::new(), source: "none", definitive: false },
+            };
+        }
+        let _ = self.cache.put(&job.key, "none", &[]);
+        Resolved { lines: Vec::new(), source: "none", definitive: true }
+    }
+}
+
+/// For slowed / sped-up edits, stretch timestamps from the original recording's
+/// duration to the playing track's duration.
+fn adjust_for_speed_edit(q: &Query, found: Found) -> Vec<LyricLine> {
+    let mut lines = found.lines;
+    if let (true, Some(played), Some(original)) = (q.speed_edit, q.duration, found.duration) {
+        let ratio = played / original;
+        if original > 0.0 && (played - original).abs() > SPEED_EDIT_MIN_DIFF && (0.5..=2.0).contains(&ratio) {
+            rescale(&mut lines, ratio);
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::fake::{ok, status, FakeHttp};
+    use crate::http::Response;
+    use crate::http::TransportError;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const T: Duration = Duration::from_secs(5);
+
+    fn np(title: &str, artist: &str, duration: f64) -> NowPlaying {
+        NowPlaying {
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            duration,
+            elapsed: 0.0,
+            timestamp: SystemTime::now(),
+            playback_rate: 1.0,
+            is_playing: true,
+            bundle_id: "test".into(),
+            artwork: None,
+            artwork_id: None,
+        }
+    }
+
+    fn service(
+        dir: &std::path::Path,
+        http: Arc<FakeHttp>,
+        clock: Clock,
+    ) -> (LyricsService, Receiver<LyricsUpdate>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sink: EventSink = Arc::new(move |e| {
+            if let Event::Lyrics(u) = e {
+                let _ = tx.lock().unwrap().send(u);
+            }
+        });
+        let svc = LyricsService::with_parts(dir.to_path_buf(), sink, http, Arc::new(|_| {}), clock);
+        (svc, rx)
+    }
+
+    fn now_clock() -> Clock {
+        Arc::new(SystemTime::now)
+    }
+
+    fn lrclib_song(title: &str, duration: f64, lrc: &str) -> String {
+        format!(
+            r#"{{"trackName":"{title}","artistName":"A","duration":{duration},"instrumental":false,"syncedLyrics":{}}}"#,
+            serde_json::to_string(lrc).unwrap()
+        )
+    }
+
+    fn lrclib_only(lrc: &'static str) -> FakeHttp {
+        FakeHttp::new(move |url, _| {
+            if url.ends_with("/get") {
+                ok(&lrclib_song("Song", 200.0, lrc))
+            } else {
+                status(404)
+            }
+        })
+    }
+
+    #[test]
+    fn found_then_memo_then_disk_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(lrclib_only("[00:01.00]a\n[00:02.00]b"));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        let p = np("Song", "A", 200.0);
+        svc.request(&p);
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.track_key, p.track_key());
+        assert_eq!(u.source, "lrclib");
+        assert_eq!(u.lines.len(), 2);
+
+        let calls = http.calls.lock().unwrap().len();
+        svc.request(&p);
+        let u2 = rx.recv_timeout(T).unwrap();
+        assert!(Arc::ptr_eq(&u.lines, &u2.lines), "served from memory");
+        assert_eq!(http.calls.lock().unwrap().len(), calls);
+        drop(svc);
+
+        let (svc, rx) = service(dir.path(), Arc::new(FakeHttp::new(|_, _| panic!("no network"))), now_clock());
+        svc.request(&p);
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.source, "cache");
+        assert_eq!(u.lines.len(), 2);
+    }
+
+    #[test]
+    fn netease_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::new(|url, _| {
+            if url.contains("lrclib") {
+                if url.ends_with("/get") { status(404) } else { ok("[]") }
+            } else if url.contains("search") {
+                ok(r#"{"result":{"songs":[{"id":7,"name":"Song","artists":[{"name":"A"}],"duration":200000}]}}"#)
+            } else {
+                ok(r#"{"lrc":{"lyric":"[00:03.00]x"},"tlyric":{"lyric":"[00:03.00]y"}}"#)
+            }
+        }));
+        let (svc, rx) = service(dir.path(), http, now_clock());
+        svc.request(&np("Song", "A", 200.0));
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.source, "netease");
+        assert_eq!(u.lines[0].translation.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn not_found_is_empty_and_negative_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::new(|url, _| {
+            if url.ends_with("/get") {
+                status(404)
+            } else if url.contains("lrclib") {
+                ok("[]")
+            } else {
+                ok(r#"{"result":{"songs":[]}}"#)
+            }
+        }));
+        let (svc, rx) = service(dir.path(), http, now_clock());
+        let p = np("Song", "A", 200.0);
+        svc.request(&p);
+        let u = rx.recv_timeout(T).unwrap();
+        assert!(u.lines.is_empty());
+        assert_eq!(u.source, "none");
+        drop(svc);
+
+        let (svc, rx) = service(dir.path(), Arc::new(FakeHttp::new(|_, _| panic!("no network"))), now_clock());
+        svc.request(&p);
+        let u = rx.recv_timeout(T).unwrap();
+        assert!(u.lines.is_empty());
+        assert_eq!(u.source, "cache");
+    }
+
+    #[test]
+    fn stale_cache_served_when_network_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = np("Song", "A", 200.0);
+        let past: Clock = Arc::new(|| SystemTime::now() - Duration::from_secs(30 * 24 * 3600));
+        DiskCache::new(dir.path().to_path_buf(), past)
+            .put(&p.track_key(), "lrclib", &[LyricLine { start: 1.0, text: "old".into(), translation: None }])
+            .unwrap();
+
+        let http = Arc::new(FakeHttp::new(|_, _| Err(TransportError("offline".into()))));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        svc.request(&p);
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.source, "cache");
+        assert_eq!(u.lines[0].text, "old");
+        assert!(!http.calls.lock().unwrap().is_empty(), "stale entry triggered a refetch");
+    }
+
+    #[test]
+    fn network_failure_without_cache_is_not_memoized() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::new(|_, _| Err(TransportError("offline".into()))));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        let p = np("Song", "A", 200.0);
+        svc.request(&p);
+        assert!(rx.recv_timeout(T).unwrap().lines.is_empty());
+        let n = http.calls.lock().unwrap().len();
+        svc.request(&p);
+        rx.recv_timeout(T).unwrap();
+        assert!(http.calls.lock().unwrap().len() > n, "retried");
+        assert!(std::fs::read_dir(dir.path()).map(|d| d.count()).unwrap_or(0) == 0, "no negative entry");
+    }
+
+    #[test]
+    fn newer_request_supersedes_in_flight_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started_tx = Mutex::new(started_tx);
+        let release_rx = Mutex::new(release_rx);
+        let http = Arc::new(FakeHttp::new(move |url, q| {
+            let title = q.iter().find(|(k, _)| *k == "track_name").map(|(_, v)| *v).unwrap_or("");
+            if title == "First" {
+                let _ = started_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(T);
+            }
+            if url.ends_with("/get") {
+                ok(&lrclib_song(title, 200.0, "[00:01.00]x"))
+            } else {
+                Ok(Response { status: 404, body: String::new(), retry_after: None })
+            }
+        }));
+        let (svc, rx) = service(dir.path(), http, now_clock());
+        let a = np("First", "A", 200.0);
+        let b = np("Second", "A", 200.0);
+        svc.request(&a);
+        started_rx.recv_timeout(T).unwrap();
+        svc.request(&b);
+        release_tx.send(()).unwrap();
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.track_key, b.track_key());
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "stale result dropped");
+        // The superseded result was still cached.
+        let c = DiskCache::new(dir.path().to_path_buf(), now_clock());
+        assert!(c.get(&a.track_key()).is_some());
+    }
+
+    #[test]
+    fn speed_edit_rescaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::new(|url, _| {
+            assert!(url.ends_with("/search"));
+            ok(&format!("[{}]", lrclib_song("Song", 200.0, "[00:10.00]a\n[00:20.00]b")))
+        }));
+        let (svc, rx) = service(dir.path(), http, now_clock());
+        svc.request(&np("Song (Slowed + Reverb)", "A", 250.0));
+        let u = rx.recv_timeout(T).unwrap();
+        let starts: Vec<f64> = u.lines.iter().map(|l| l.start).collect();
+        assert_eq!(starts, [12.5, 25.0]);
+    }
+
+    #[test]
+    fn empty_title_is_empty_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, rx) = service(dir.path(), Arc::new(FakeHttp::new(|_, _| panic!("no network"))), now_clock());
+        svc.request(&np("", "", 0.0));
+        let u = rx.recv_timeout(T).unwrap();
+        assert!(u.lines.is_empty());
+    }
+
+    #[test]
+    fn speed_edit_ratio_guard() {
+        let q = Query::new("Song sped up", "A", "", 100.0);
+        let lines = vec![LyricLine { start: 10.0, text: "a".into(), translation: None }];
+        let f = |d| Found { lines: lines.clone(), duration: Some(d) };
+        assert_eq!(adjust_for_speed_edit(&q, f(500.0))[0].start, 10.0, "ratio out of range");
+        assert_eq!(adjust_for_speed_edit(&q, f(101.0))[0].start, 10.0, "diff too small");
+        assert_eq!(adjust_for_speed_edit(&q, f(125.0))[0].start, 8.0);
+    }
+}

@@ -109,6 +109,8 @@ name = "dyn-system"
 version = "0.1.0"
 dependencies = [
  "dyn-core",
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

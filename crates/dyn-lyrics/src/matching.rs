@@ -1,0 +1,518 @@
+//! Title / artist cleanup and candidate matching.
+
+use std::collections::HashSet;
+
+/// Minimum title word overlap for a candidate to be accepted.
+pub const MIN_TITLE_OVERLAP: f64 = 0.6;
+/// Maximum |duration difference| (seconds) when both durations are known.
+pub const MAX_DURATION_DIFF: f64 = 25.0;
+
+/// Search query derived from what is playing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Query {
+    /// Cleaned title.
+    pub title: String,
+    /// Cleaned artist string (may list several artists).
+    pub artist: String,
+    /// First artist only (better for fuzzy search).
+    pub primary_artist: String,
+    pub album: String,
+    /// Duration of the playing track, if known.
+    pub duration: Option<f64>,
+    /// Slowed / sped-up / nightcore edit: original duration will differ.
+    pub speed_edit: bool,
+}
+
+/// A search result from a provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub title: String,
+    pub artist: String,
+    pub duration: Option<f64>,
+    pub instrumental: bool,
+}
+
+impl Query {
+    pub fn new(title: &str, artist: &str, album: &str, duration: f64) -> Self {
+        let speed_edit = is_speed_edit(title);
+        let (title, artist) = clean_title_artist(title, artist);
+        let primary_artist = primary_artist(&artist);
+        Query {
+            title,
+            artist,
+            primary_artist,
+            album: clean_album(album),
+            duration: (duration.is_finite() && duration > 0.0).then_some(duration),
+            speed_edit,
+        }
+    }
+
+    /// Score a candidate; `None` = rejected. Higher is better.
+    pub fn score(&self, c: &Candidate) -> Option<f64> {
+        if c.instrumental {
+            return None;
+        }
+        let (ct, _) = clean_title_artist(&c.title, &c.artist);
+        let title_overlap = word_overlap(&self.title, &ct);
+        if title_overlap < MIN_TITLE_OVERLAP {
+            return None;
+        }
+        let diff = match (self.duration, c.duration) {
+            (Some(a), Some(b)) if b > 0.0 => Some((a - b).abs()),
+            _ => None,
+        };
+        if !self.speed_edit && diff.is_some_and(|d| d > MAX_DURATION_DIFF) {
+            return None;
+        }
+        let artist_overlap = if self.artist.is_empty() || c.artist.is_empty() {
+            0.5
+        } else {
+            let ca = clean_artist(&c.artist);
+            word_overlap(&self.primary_artist, &ca)
+                .max(word_overlap(&self.artist, &ca))
+                .max(contains_words(&ca, &self.primary_artist))
+        };
+        // A wrong artist is only tolerated for an exact title with a tight duration.
+        if artist_overlap == 0.0
+            && !(title_overlap >= 1.0 && diff.is_some_and(|d| d <= 3.0) && !self.speed_edit)
+        {
+            return None;
+        }
+        let duration_score = match diff {
+            Some(d) if !self.speed_edit => 1.0 - d / MAX_DURATION_DIFF,
+            _ => 0.5,
+        };
+        Some(title_overlap * 2.0 + artist_overlap + duration_score)
+    }
+}
+
+/// Words that mark a bracket group / dash segment / pipe segment as noise.
+const NOISE_WORDS: &[&str] = &[
+    "official", "video", "audio", "lyric", "lyrics", "mv", "visualizer", "visualiser",
+    "remaster", "remastered", "hd", "hq", "4k", "explicit", "feat", "ft", "featuring", "prod",
+    "slowed", "sped", "nightcore", "daycore", "reverb", "vietsub", "engsub", "performance",
+    "karaoke",
+];
+
+/// Phrases removed anywhere in a title (case-insensitive, word-bounded).
+const SPEED_PHRASES: &[&str] = &[
+    "slowed and reverb", "slowed + reverb", "slowed & reverb", "slowed down", "slowed",
+    "sped up", "speed up", "nightcore", "daycore", "+ reverb", "reverb",
+];
+
+/// Trailing phrases removed from a title (case-insensitive).
+const TRAILING_NOISE: &[&str] = &[
+    "official music video", "official lyric video", "official video", "official audio",
+    "lyric video", "lyrics video", "music video", "lyrics", "lyric", "audio", "mv", "m/v", "hd",
+];
+
+/// True if the title looks like a slowed / sped-up / nightcore edit.
+pub fn is_speed_edit(title: &str) -> bool {
+    let t = title.to_lowercase();
+    ["slowed", "sped up", "speed up", "nightcore", "daycore"].iter().any(|k| t.contains(k))
+}
+
+/// Clean a (title, artist) pair for searching and matching.
+pub fn clean_title_artist(title: &str, artist: &str) -> (String, String) {
+    let mut artist = clean_artist(artist);
+    let original = title.trim();
+    let mut title = original.to_string();
+
+    // "Artist | Title | Official Performance"
+    if title.contains('|') || title.contains('｜') {
+        let segs: Vec<&str> = title
+            .split(['|', '｜'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !has_noise_word(s))
+            .collect();
+        let not_artist: Vec<&str> = segs
+            .iter()
+            .copied()
+            .filter(|s| artist.is_empty() || normalize(s) != normalize(&artist))
+            .collect();
+        title = match (artist.is_empty(), not_artist.as_slice()) {
+            (true, [a, t, ..]) => {
+                artist = clean_artist(a);
+                t.to_string()
+            }
+            (_, [t, ..]) => t.to_string(),
+            _ => segs.first().map(|s| s.to_string()).unwrap_or(title),
+        };
+    }
+
+    title = remove_noise_brackets(&title);
+
+    // Leading "Artist - Title".
+    if let Some((left, right)) = split_dash(&title) {
+        let l = normalize(left);
+        let matches_artist = if artist.is_empty() {
+            !has_noise_word(left)
+        } else {
+            l == normalize(&artist) || contains_words(left, &artist) >= 1.0
+        };
+        if matches_artist && !l.is_empty() && !right.is_empty() && !has_noise_word(right) {
+            if artist.is_empty() {
+                artist = clean_artist(left);
+            }
+            title = right.to_string();
+        } else if has_noise_word(left) && !right.is_empty() && !has_noise_word(right) {
+            // "Nightcore - Song"
+            title = right.to_string();
+        }
+    }
+
+    title = cut_feat(&title);
+    for p in SPEED_PHRASES {
+        title = remove_phrase_ci(&title, p);
+    }
+
+    // Noise dash segments: "Song - Remastered 2011", "Song - Official Video".
+    let segs: Vec<&str> = split_all_dashes(&title);
+    if segs.len() > 1 {
+        let kept: Vec<&str> = segs.iter().copied().filter(|s| !has_noise_word(s)).collect();
+        if !kept.is_empty() {
+            title = kept.join(" - ");
+        }
+    }
+
+    title = strip_trailing_noise(&title);
+    title = tidy(&title);
+    if title.is_empty() {
+        // Over-cleaned (e.g. a track literally named "Lyrics"): use the raw title.
+        title = tidy(original);
+    }
+    (title, artist)
+}
+
+/// Clean an artist string: drop " - Topic", "VEVO", "feat. X".
+pub fn clean_artist(artist: &str) -> String {
+    let mut a = artist.trim().to_string();
+    for suffix in [" - Topic", "VEVO", " Official", " official"] {
+        if let Some(s) = a.strip_suffix(suffix) {
+            a = s.to_string();
+        }
+    }
+    tidy(&cut_feat(&remove_noise_brackets(&a)))
+}
+
+fn clean_album(album: &str) -> String {
+    tidy(&remove_noise_brackets(album))
+}
+
+/// First artist of a multi-artist string.
+pub fn primary_artist(artist: &str) -> String {
+    let mut a = artist;
+    for sep in [", ", " & ", " x ", " X ", " and ", " / ", "、", ";", " vs. ", " with "] {
+        if let Some((first, _)) = a.split_once(sep) {
+            a = first;
+        }
+    }
+    a.trim().to_string()
+}
+
+/// Lowercase, keep alphanumerics (any script), everything else becomes a space.
+pub fn normalize(s: &str) -> String {
+    let mapped: String = s
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    mapped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn words(s: &str) -> HashSet<String> {
+    normalize(s).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect()
+}
+
+/// Shared words / max(word count). 1.0 = same word set.
+pub fn word_overlap(a: &str, b: &str) -> f64 {
+    let (wa, wb) = (words(a), words(b));
+    let denom = wa.len().max(wb.len());
+    if denom == 0 {
+        return 0.0;
+    }
+    wa.intersection(&wb).count() as f64 / denom as f64
+}
+
+/// Fraction of `needle`'s words present in `hay`.
+fn contains_words(hay: &str, needle: &str) -> f64 {
+    let (wh, wn) = (words(hay), words(needle));
+    if wn.is_empty() {
+        return 0.0;
+    }
+    wn.iter().filter(|w| wh.contains(*w)).count() as f64 / wn.len() as f64
+}
+
+fn has_noise_word(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    lower.contains("m/v") || normalize(s).split(' ').any(|w| NOISE_WORDS.contains(&w))
+}
+
+const DASHES: [&str; 3] = [" - ", " – ", " — "];
+
+fn split_dash(s: &str) -> Option<(&str, &str)> {
+    DASHES
+        .iter()
+        .filter_map(|d| s.find(d).map(|i| (i, d.len())))
+        .min_by_key(|(i, _)| *i)
+        .map(|(i, n)| (s[..i].trim(), s[i + n..].trim()))
+}
+
+fn split_all_dashes(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some((l, r)) = split_dash(rest) {
+        out.push(l);
+        rest = r;
+    }
+    out.push(rest.trim());
+    out.retain(|x| !x.is_empty());
+    out
+}
+
+/// Remove `(...)`, `[...]`, `【...】`, `（...）` groups that contain noise words.
+fn remove_noise_brackets(s: &str) -> String {
+    const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('【', '】'), ('（', '）')];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    'outer: while !rest.is_empty() {
+        for (open, close) in PAIRS {
+            if let Some(body) = rest.strip_prefix(open) {
+                if let Some(end) = body.find(close) {
+                    let inner = &body[..end];
+                    let lower = inner.trim().to_lowercase();
+                    if has_noise_word(inner) || lower.starts_with("with ") {
+                        rest = &body[end + close.len_utf8()..];
+                        out.push(' ');
+                    } else {
+                        out.push(open);
+                        out.push_str(inner);
+                        out.push(close);
+                        rest = &body[end + close.len_utf8()..];
+                    }
+                    continue 'outer;
+                }
+            }
+        }
+        let c = rest.chars().next().expect("non-empty");
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// Truncate at an unbracketed "feat." / "ft." / "featuring".
+fn cut_feat(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut cut = s.len();
+    for m in [" feat. ", " feat ", " ft. ", " ft ", " featuring "] {
+        if let Some(i) = lower.find(m) {
+            cut = cut.min(i);
+        }
+    }
+    s[..cut].to_string()
+}
+
+/// Remove `phrase` (ASCII case-insensitive) where it appears as whole words.
+fn remove_phrase_ci(s: &str, phrase: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(phrase) {
+        let i = from + rel;
+        let j = i + phrase.len();
+        let before_ok = i == 0 || !lower[..i].chars().next_back().is_some_and(char::is_alphanumeric);
+        let after_ok = !lower[j..].chars().next().is_some_and(char::is_alphanumeric);
+        if before_ok && after_ok {
+            out.push_str(&s[last..i]);
+            out.push(' ');
+            last = j;
+        }
+        from = j;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+fn strip_trailing_noise(s: &str) -> String {
+    let mut t = s.trim().to_string();
+    loop {
+        let trimmed = t.trim_end_matches([' ', '-', '–', '—', '|', ',', '+', '&']).to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        let hit = TRAILING_NOISE.iter().find(|p| {
+            lower.ends_with(*p) && {
+                let k = lower.len() - p.len();
+                k > 0 && !lower[..k].chars().next_back().is_some_and(char::is_alphanumeric)
+            }
+        });
+        match hit {
+            Some(p) => t = trimmed[..trimmed.len() - p.len()].to_string(),
+            None => return trimmed,
+        }
+    }
+}
+
+/// Collapse whitespace, drop empty brackets and dangling separators.
+fn tidy(s: &str) -> String {
+    let mut t = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for empty in ["()", "[]", "( )", "[ ]", "【】", "（）"] {
+        t = t.replace(empty, "");
+    }
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    t.trim_matches([' ', '-', '–', '—', '|', ',', '+', '&', ':', '~'])
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ct(title: &str, artist: &str) -> (String, String) {
+        clean_title_artist(title, artist)
+    }
+
+    #[test]
+    fn strips_bracketed_noise() {
+        assert_eq!(ct("Bad Guy (Official Video)", "Billie Eilish").0, "Bad Guy");
+        assert_eq!(ct("Ditto [MV]", "NewJeans").0, "Ditto");
+        assert_eq!(ct("Ditto 【M/V】", "NewJeans").0, "Ditto");
+        assert_eq!(ct("Song (Lyrics)", "A").0, "Song");
+        assert_eq!(ct("Song [Official Lyric Video] [4K]", "A").0, "Song");
+        assert_eq!(ct("Song (feat. Someone)", "A").0, "Song");
+        assert_eq!(ct("Song (with Someone)", "A").0, "Song");
+    }
+
+    #[test]
+    fn keeps_meaningful_brackets() {
+        assert_eq!(ct("Love Story (Taylor's Version)", "Taylor Swift").0, "Love Story (Taylor's Version)");
+        assert_eq!(ct("Song (Acoustic)", "A").0, "Song (Acoustic)");
+    }
+
+    #[test]
+    fn strips_remaster_dash_suffix() {
+        assert_eq!(ct("Here Comes the Sun - Remastered 2009", "The Beatles").0, "Here Comes the Sun");
+        assert_eq!(ct("Heroes - 2017 Remaster", "David Bowie").0, "Heroes");
+        assert_eq!(ct("Song - Official Video", "A").0, "Song");
+    }
+
+    #[test]
+    fn strips_unbracketed_feat_and_trailing_lyrics() {
+        assert_eq!(ct("Song feat. Other Person", "A").0, "Song");
+        assert_eq!(ct("Song ft. X", "A").0, "Song");
+        assert_eq!(ct("Song Lyrics", "A").0, "Song");
+        assert_eq!(ct("Song - Lyrics", "A").0, "Song");
+        assert_eq!(ct("Song Official Music Video", "A").0, "Song");
+        // "Lyrics" inside a word is untouched.
+        assert_eq!(ct("Mylyrics", "A").0, "Mylyrics");
+    }
+
+    #[test]
+    fn strips_leading_artist() {
+        assert_eq!(ct("Adele - Hello", "Adele"), ("Hello".into(), "Adele".into()));
+        assert_eq!(ct("ADELE - Hello (Official Music Video)", "Adele").0, "Hello");
+        // Different artist on the left: keep the title as is.
+        assert_eq!(ct("Hello - Goodbye", "Adele").0, "Hello - Goodbye");
+        // YouTube Topic / VEVO channels.
+        assert_eq!(ct("Hello", "Adele - Topic"), ("Hello".into(), "Adele".into()));
+        assert_eq!(ct("Hello", "AdeleVEVO").1, "Adele");
+    }
+
+    #[test]
+    fn artist_from_title_when_unknown() {
+        assert_eq!(ct("Adele - Hello (Official Video)", ""), ("Hello".into(), "Adele".into()));
+    }
+
+    #[test]
+    fn pipe_separated_titles() {
+        assert_eq!(ct("Artist | Title | Official Performance", "Artist").0, "Title");
+        assert_eq!(ct("Title | Artist", "Artist").0, "Title");
+        assert_eq!(ct("Den Vau | Mot Bai Hat | Official MV", ""), ("Mot Bai Hat".into(), "Den Vau".into()));
+        assert_eq!(ct("Song | Lyrics", "A").0, "Song");
+    }
+
+    #[test]
+    fn speed_edit_detection_and_stripping() {
+        assert!(is_speed_edit("Song (Slowed + Reverb)"));
+        assert!(is_speed_edit("song sped up"));
+        assert!(is_speed_edit("Song - Nightcore"));
+        assert!(is_speed_edit("Song [daycore]"));
+        assert!(!is_speed_edit("Song (Acoustic)"));
+        assert_eq!(ct("Song (Slowed + Reverb)", "A").0, "Song");
+        assert_eq!(ct("Song - slowed + reverb", "A").0, "Song");
+        assert_eq!(ct("Song sped up", "A").0, "Song");
+        assert_eq!(ct("Nightcore - Song", "").0, "Song");
+    }
+
+    #[test]
+    fn unicode_titles() {
+        assert_eq!(ct("夜に駆ける (Official Video)", "YOASOBI").0, "夜に駆ける");
+        assert_eq!(ct("Chúng Ta Của Hiện Tại | Official MV", "Sơn Tùng M-TP").0, "Chúng Ta Của Hiện Tại");
+        assert_eq!(normalize("Ánh Nắng, Của Anh!"), "ánh nắng của anh");
+    }
+
+    #[test]
+    fn primary_artist_split() {
+        assert_eq!(primary_artist("A, B & C"), "A");
+        assert_eq!(primary_artist("A x B"), "A");
+        assert_eq!(primary_artist("Simon & Garfunkel"), "Simon");
+        assert_eq!(primary_artist("Solo"), "Solo");
+    }
+
+    #[test]
+    fn overlap() {
+        assert_eq!(word_overlap("Shape of You", "shape of you"), 1.0);
+        assert_eq!(word_overlap("Shape of You", "Shape of You Acoustic"), 0.75);
+        assert!(word_overlap("Hello", "Hello From The Other Side") < MIN_TITLE_OVERLAP);
+        assert_eq!(word_overlap("", ""), 0.0);
+    }
+
+    fn cand(title: &str, artist: &str, duration: Option<f64>) -> Candidate {
+        Candidate { title: title.into(), artist: artist.into(), duration, instrumental: false }
+    }
+
+    #[test]
+    fn accepts_good_match() {
+        let q = Query::new("Bad Guy (Official Video)", "Billie Eilish", "", 194.0);
+        assert!(q.score(&cand("bad guy", "Billie Eilish", Some(194.0))).is_some());
+        assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(215.0))).is_some());
+        assert!(q.score(&cand("Bad Guy", "Billie Eilish", None)).is_some());
+    }
+
+    #[test]
+    fn rejects_by_title_duration_instrumental_artist() {
+        let q = Query::new("Bad Guy", "Billie Eilish", "", 194.0);
+        assert!(q.score(&cand("Ocean Eyes", "Billie Eilish", Some(194.0))).is_none());
+        assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(230.0))).is_none());
+        let mut c = cand("Bad Guy", "Billie Eilish", Some(194.0));
+        c.instrumental = true;
+        assert!(q.score(&c).is_none());
+        assert!(q.score(&cand("Bad Guy", "Someone Else", Some(170.0))).is_none());
+        // Exact title + tight duration tolerates an artist mismatch (e.g. romanized names).
+        assert!(q.score(&cand("Bad Guy", "比莉", Some(195.0))).is_some());
+    }
+
+    #[test]
+    fn prefers_closer_duration() {
+        let q = Query::new("Song", "A", "", 200.0);
+        let near = q.score(&cand("Song", "A", Some(201.0))).unwrap();
+        let far = q.score(&cand("Song", "A", Some(220.0))).unwrap();
+        assert!(near > far);
+    }
+
+    #[test]
+    fn speed_edit_ignores_duration_limit() {
+        let q = Query::new("Song (Slowed + Reverb)", "A", "", 260.0);
+        assert!(q.speed_edit);
+        assert_eq!(q.title, "Song");
+        assert!(q.score(&cand("Song", "A", Some(200.0))).is_some());
+    }
+
+    #[test]
+    fn unknown_duration() {
+        let q = Query::new("Song", "A", "", 0.0);
+        assert_eq!(q.duration, None);
+        assert!(q.score(&cand("Song", "A", Some(999.0))).is_some());
+    }
+}

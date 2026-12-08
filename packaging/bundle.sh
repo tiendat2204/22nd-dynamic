@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Build "22nd Dynamic.app" (universal by default).
+#   packaging/bundle.sh            → release, universal arm64 + x86_64
+#   ARCH=native packaging/bundle.sh → release, host arch only (faster)
+#   CODESIGN_IDENTITY="Developer ID Application: …" packaging/bundle.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+NAME="22nd Dynamic"
+BIN="22nd-dynamic"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+OUT="target/bundle/$NAME.app"
+IDENTITY="${CODESIGN_IDENTITY:--}"
+
+if [[ "${ARCH:-universal}" == "native" ]]; then
+  cargo build --release -p twentysecond-dynamic
+  EXE="target/release/$BIN"
+else
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
+  cargo build --release -p twentysecond-dynamic --target aarch64-apple-darwin
+  cargo build --release -p twentysecond-dynamic --target x86_64-apple-darwin
+  mkdir -p target/universal
+  lipo -create -output "target/universal/$BIN" \
+    "target/aarch64-apple-darwin/release/$BIN" "target/x86_64-apple-darwin/release/$BIN"
+  EXE="target/universal/$BIN"
+fi
+
+# Media helper built by dyn-media's build.rs (newest one wins).
+HELPER="$(find target -path '*release/build/dyn-media*' -type d -name media-helper -print0 2>/dev/null | xargs -0 ls -dt 2>/dev/null | head -1 || true)"
+[[ -d "$HELPER" ]] || { echo "media helper not found — build dyn-media first" >&2; exit 1; }
+
+rm -rf "$OUT"
+mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
+cp "$EXE" "$OUT/Contents/MacOS/$BIN"
+ditto "$HELPER" "$OUT/Contents/Resources/media-helper"
+[[ -f packaging/AppIcon.icns ]] && cp packaging/AppIcon.icns "$OUT/Contents/Resources/"
+
+cat > "$OUT/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$NAME</string>
+  <key>CFBundleDisplayName</key><string>$NAME</string>
+  <key>CFBundleIdentifier</key><string>io.github.tiendat2204.22nd-dynamic</string>
+  <key>CFBundleExecutable</key><string>$BIN</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Show your AirPods and Bluetooth headphones when they connect.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Control music apps and jump to the browser tab that is playing.</string>
+</dict>
+</plist>
+PLIST
+
+codesign --force --deep --options runtime --sign "$IDENTITY" "$OUT"
+echo "built: $OUT"
