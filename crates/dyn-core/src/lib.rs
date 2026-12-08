@@ -8,6 +8,7 @@
 
 pub mod clock;
 pub mod input;
+pub mod status;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

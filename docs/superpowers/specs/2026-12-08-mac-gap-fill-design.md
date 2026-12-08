@@ -99,3 +99,18 @@ Exact file split inside each crate, test names, i18n keys for new strings.
 
 Unit tests pass on Windows, macOS-target check + clippy (`-D warnings`) clean, and
 `docs/HANDOFF.md` has a per-item manual test checklist for the Mac session.
+
+## Addendum 2026-12-08 — remaining Studio settings (owner: "follow DynamicRust, do it all")
+
+- **Ghost mode** → panel `sharingType = none` (hidden from screenshots / sharing).
+- **Shadow** → soft drop shadow behind the glass island (not in notch-black modes).
+- **Battery / CPU & RAM** → shown in the idle pill next to the clock (CPU/RAM sampled
+  every 2 s only while the setting is on). Notch displays: the idle island is hidden
+  inside the notch, so nothing extra shows there.
+- **Camera & mic dots** → green (camera) / orange (mic) dot just right of the island.
+- **Size (scale)** → floating pill only; the notch island must match the hardware notch.
+- **Auto-hide at top edge** → floating idle pill tucks above the screen edge, a thin
+  sliver stays; hovering the edge opens the island.
+- **Lyric pill** (floating compact): *icon* shows/hides artwork beside the lyric; *width*
+  Auto = spring-stretch to the line (160–520 pt), Fixed = set width; *lines* 1–3 = current
+  line plus the next ones, pill grows in height.
