@@ -1,0 +1,208 @@
+//! Shared types for 22nd Dynamic.
+//!
+//! This crate is the contract between the feature crates (`dyn-media`,
+//! `dyn-lyrics`, `dyn-system`) and the AppKit front end in `app`.
+//! Feature crates never touch AppKit; they produce [`Event`]s on a background
+//! thread and push them through an [`EventSink`]. The app forwards each event
+//! to the main thread.
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+/// Callback used by background workers to publish events.
+/// Must be cheap and thread-safe; the app implementation hops to the main queue.
+pub type EventSink = Arc<dyn Fn(Event) + Send + Sync + 'static>;
+
+/// Everything a background worker can report.
+#[derive(Debug, Clone)]
+pub enum Event {
+    /// Now-playing state changed (track, playback state, or artwork).
+    /// `None` = nothing is playing / session ended.
+    NowPlaying(Option<NowPlaying>),
+    /// Lyrics resolved for a track. `None` lines = no lyrics found.
+    Lyrics(LyricsUpdate),
+    /// Battery / power source changed.
+    Power(PowerState),
+    /// Periodic CPU / RAM sample.
+    Load(LoadSample),
+    /// Camera or microphone started/stopped being used by any process.
+    Privacy(PrivacyState),
+    /// Default output device or its volume / mute changed.
+    Audio(AudioState),
+    /// A Bluetooth audio device (e.g. AirPods) connected or disconnected.
+    Bluetooth(BluetoothEvent),
+    /// Frontmost app entered / left fullscreen on the island's screen.
+    Fullscreen(bool),
+}
+
+// ---------------------------------------------------------------- media
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// Track duration in seconds (0 if unknown, e.g. live streams).
+    pub duration: f64,
+    /// Elapsed seconds at `timestamp`.
+    pub elapsed: f64,
+    /// Wall-clock moment `elapsed` was sampled.
+    #[serde(skip, default = "SystemTime::now")]
+    pub timestamp: SystemTime,
+    /// 1.0 normal, 0.0 paused.
+    pub playback_rate: f64,
+    pub is_playing: bool,
+    /// Bundle id of the source app (e.g. `com.spotify.client`, `com.google.Chrome`).
+    pub bundle_id: String,
+    /// Raw artwork bytes (JPEG/PNG). Shared to avoid copies.
+    #[serde(skip)]
+    pub artwork: Option<Arc<Vec<u8>>>,
+    /// Stable id for artwork content, so the UI can skip re-decoding.
+    pub artwork_id: Option<String>,
+}
+
+impl NowPlaying {
+    /// Current position extrapolated from the last sample.
+    pub fn position_now(&self) -> f64 {
+        let dt = SystemTime::now()
+            .duration_since(self.timestamp)
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64();
+        let p = self.elapsed + dt * self.playback_rate;
+        if self.duration > 0.0 {
+            p.clamp(0.0, self.duration)
+        } else {
+            p.max(0.0)
+        }
+    }
+
+    /// Identity of the track (ignores position / artwork).
+    pub fn track_key(&self) -> String {
+        format!("{}\u{1f}{}\u{1f}{}", self.artist, self.title, self.album)
+    }
+}
+
+/// Commands the UI sends to the media controller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MediaCommand {
+    TogglePlayPause,
+    Play,
+    Pause,
+    Next,
+    Previous,
+    /// Seek to absolute position in seconds.
+    Seek(f64),
+}
+
+// ---------------------------------------------------------------- lyrics
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LyricLine {
+    /// Start time in seconds from track start.
+    pub start: f64,
+    pub text: String,
+    /// Optional translation / romanization line (bilingual sources).
+    pub translation: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LyricsUpdate {
+    /// `NowPlaying::track_key()` this result belongs to.
+    pub track_key: String,
+    /// Sorted by `start`. Empty = instrumental / not found.
+    pub lines: Arc<Vec<LyricLine>>,
+    /// Which provider answered (`"lrclib"`, `"netease"`, `"cache"`).
+    pub source: &'static str,
+}
+
+/// Index of the active line for a playback position, honoring an offset (seconds,
+/// positive = lyrics appear later).
+pub fn active_line(lines: &[LyricLine], position: f64, offset: f64) -> Option<usize> {
+    let t = position - offset;
+    match lines.partition_point(|l| l.start <= t) {
+        0 => None,
+        n => Some(n - 1),
+    }
+}
+
+// ---------------------------------------------------------------- system
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerState {
+    pub has_battery: bool,
+    /// 0..=100
+    pub percent: u8,
+    pub charging: bool,
+    pub on_ac: bool,
+    /// Minutes until empty / full, if the system reports it.
+    pub minutes_remaining: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadSample {
+    /// 0.0..=1.0 across all cores.
+    pub cpu: f32,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PrivacyState {
+    pub camera_in_use: bool,
+    pub mic_in_use: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioDevice {
+    pub id: u32,
+    pub name: String,
+    pub kind: AudioDeviceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDeviceKind {
+    BuiltInSpeaker,
+    Headphones,
+    Bluetooth,
+    Display,
+    Usb,
+    AirPlay,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioState {
+    pub default_output: Option<u32>,
+    pub outputs: Vec<AudioDevice>,
+    /// 0.0..=1.0
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BluetoothEvent {
+    pub name: String,
+    pub connected: bool,
+    /// Battery percent if exposed (AirPods often expose left/right/case; we take the minimum).
+    pub battery: Option<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l(start: f64) -> LyricLine {
+        LyricLine { start, text: String::new(), translation: None }
+    }
+
+    #[test]
+    fn active_line_picks_last_started() {
+        let lines = vec![l(1.0), l(5.0), l(9.0)];
+        assert_eq!(active_line(&lines, 0.5, 0.0), None);
+        assert_eq!(active_line(&lines, 1.0, 0.0), Some(0));
+        assert_eq!(active_line(&lines, 6.0, 0.0), Some(1));
+        assert_eq!(active_line(&lines, 100.0, 0.0), Some(2));
+        assert_eq!(active_line(&lines, 6.0, 2.0), Some(0));
+    }
+}

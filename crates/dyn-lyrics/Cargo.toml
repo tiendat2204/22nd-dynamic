@@ -1,0 +1,8 @@
+[package]
+name = "dyn-lyrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dyn-core.workspace = true

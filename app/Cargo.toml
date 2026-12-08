@@ -1,0 +1,12 @@
+[package]
+name = "twentysecond-dynamic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "22nd-dynamic"
+path = "src/main.rs"
+
+[dependencies]
+dyn-core.workspace = true
