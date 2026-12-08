@@ -154,6 +154,10 @@ pub struct Island {
     scroll: RefCell<dyn_core::input::ScrollAccumulator>,
     /// Cancels a pending hover-open when the pointer leaves first.
     hover_gen: Cell<u64>,
+    /// Pointer is over the island's hot zone (auto-hide reveals while true).
+    hover_inside: Cell<bool>,
+    /// Cancels a pending fullscreen hide.
+    suppress_gen: Cell<u64>,
 }
 
 thread_local! {
@@ -196,6 +200,9 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, e: &NSEvent) {
+            if !with(|i| i.event_in_island(e)).unwrap_or(false) {
+                return;
+            }
             // Trackpad: one volume step per 26 pt of travel, glide ignored. Wheel: one per notch.
             if e.phase().contains(NSEventPhase::Began) {
                 with(|i| i.scroll.borrow_mut().reset());
@@ -211,6 +218,10 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, e: &NSEvent) {
+            // Clicks on the shadow halo or empty panel never act on the island.
+            if !with(|i| i.event_in_island(e)).unwrap_or(false) {
+                return;
+            }
             if with(|i| i.seek_from_event(e)).unwrap_or(false) {
                 return;
             }
@@ -225,7 +236,7 @@ define_class!(
         /// Middle click anywhere on the island = play / pause.
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, e: &NSEvent) {
-            if e.buttonNumber() == 2 {
+            if e.buttonNumber() == 2 && with(|i| i.event_in_island(e)).unwrap_or(false) {
                 self.fire("toggle");
             }
         }
@@ -820,6 +831,8 @@ impl Island {
             glass_effect,
             scroll: RefCell::new(dyn_core::input::ScrollAccumulator::default()),
             hover_gen: Cell::new(0),
+            hover_inside: Cell::new(false),
+            suppress_gen: Cell::new(0),
         }
     }
 
@@ -830,7 +843,7 @@ impl Island {
         let size = self.size_for(mode);
         let space = self.space();
         let notch = self.geo.get().has_notch();
-        let tucked = !notch && mode == Mode::Idle && crate::settings::read(|c| c.island.auto_hide_top_edge);
+        let tucked = self.tucked(mode);
         let top = if notch {
             space.height
         } else if tucked {
@@ -840,6 +853,42 @@ impl Island {
             space.height - FLOAT_GAP
         };
         NSRect::new(NSPoint::new((space.width - size.width) / 2.0, top - size.height), size)
+    }
+
+    /// Auto-hide at top edge (as DynamicRust): the floating pill tucks up while
+    /// resting (idle or now playing) and not hovered; activities and the expanded
+    /// island always show.
+    fn tucked(&self, mode: Mode) -> bool {
+        !self.geo.get().has_notch()
+            && matches!(mode, Mode::Idle | Mode::Compact)
+            && !self.hover_inside.get()
+            && crate::settings::read(|c| c.island.auto_hide_top_edge)
+    }
+
+    /// The event lies on the island (small slack), not on the shadow halo or the
+    /// transparent rest of the panel.
+    fn event_in_island(&self, e: &NSEvent) -> bool {
+        let mode = self.mode();
+        let p = self.host.convertPoint_fromView(e.locationInWindow(), None);
+        let r = self.rect_for(mode);
+        let slack = 4.0;
+        p.x >= r.origin.x - slack
+            && p.x <= r.origin.x + r.size.width + slack
+            && p.y >= r.origin.y - slack
+            && p.y <= r.origin.y + r.size.height + slack
+    }
+
+    /// Soft drop shadow that follows the shape (path animated with the same spring).
+    fn layout_shadow(&self, frame: NSRect, radius: CGFloat, spring: Spring, on: bool) {
+        let l = layer(&self.lift);
+        // Re-set every time: AppKit manages a backing layer's shadow properties.
+        l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+        l.setShadowRadius(8.0);
+        l.setShadowOffset(CGSize::new(0.0, -2.0));
+        l.setShadowOpacity(if on { 0.3 } else { 0.0 });
+        let r = radius.min(frame.size.width / 2.0).min(frame.size.height / 2.0);
+        let path = unsafe { objc2_core_graphics::CGPath::with_rounded_rect(frame, r, r, std::ptr::null()) };
+        motion::spring_shadow_path(&l, spring, &path);
     }
 
     /// Size setting: floating pill only (the notch island must match the hardware notch).
@@ -863,7 +912,9 @@ impl Island {
         self.host.setBoundsSize(space);
         let full = NSRect::new(NSPoint::ZERO, space);
         self.lift.setFrame(full);
-        self.catcher.setFrame(full);
+        // File drops are caught near the island only (the old 260 pt band).
+        let band = 260.0_f64.min(space.height);
+        self.catcher.setFrame(NSRect::new(NSPoint::new(0.0, space.height - band), NSSize::new(space.width, band)));
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
@@ -941,6 +992,12 @@ impl Island {
         }
         let gen = self.hover_gen.get() + 1;
         self.hover_gen.set(gen);
+        let was_tucked = self.tucked(self.mode());
+        self.hover_inside.set(inside);
+        if was_tucked != self.tucked(self.mode()) {
+            // Auto-hide: reveal on hover (even with "Open on hover" off), tuck on leave.
+            self.apply(self.mode(), true);
+        }
         match (inside, self.mode()) {
             (true, Mode::Idle | Mode::Compact | Mode::Activity) => {
                 let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
@@ -986,8 +1043,11 @@ impl Island {
         let activity_changed = old_activity != d.activity;
         let lyrics_changed = old_lyrics != d.has_lyrics;
         let old_compact = self.size_for(Mode::Compact);
+        let old_idle_w = self.idle_width();
         *self.display.borrow_mut() = d;
         self.render_content();
+        // Text changed but the pill keeps its width: the label update is enough.
+        let idle_changed = idle_changed && self.idle_width() != old_idle_w;
         if privacy_changed {
             let mode = self.mode();
             self.layout_dots(mode, self.rect_for(mode), Spring::SMOOTH);
@@ -1069,7 +1129,7 @@ impl Island {
         motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, 0.22, if black { 0.12 } else { 0.0 });
         let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
         // Shadow only under glass (the notch-black island merges with the bezel).
-        layer(&self.lift).setShadowOpacity(if shadow_on && !black { 0.35 } else { 0.0 });
+        self.layout_shadow(frame, radius, spring, shadow_on && !black && !self.tucked(mode));
         self.rim.set_visible(!black && rim_on);
         if expanding && rim_on && glint_on {
             self.rim.sweep(bounds);
@@ -1135,7 +1195,14 @@ impl Island {
             PillWidth::Fixed(px) => px,
             PillWidth::Auto => self.compact.text.fittingSize().width + 2.0 * (16.0 + art) + 18.0,
         };
-        NSSize::new(w.clamp(PillWidth::MIN, PillWidth::MAX), h)
+        // Keep room for the shadow and privacy dots inside the (scaled) panel.
+        let max = PillWidth::MAX.min(self.space().width - 80.0);
+        NSSize::new(w.clamp(PillWidth::MIN, max), h)
+    }
+
+    /// The floating idle pill (which shows battery / CPU & RAM) is what rests on screen.
+    pub fn shows_idle_status(&self) -> bool {
+        !self.geo.get().has_notch() && self.resting_mode() == Mode::Idle
     }
 
     /// Floating idle pill width: fits clock + battery + CPU/RAM text.
@@ -1152,7 +1219,7 @@ impl Island {
     fn layout_dots(&self, mode: Mode, island: NSRect, spring: Spring) {
         let (cam, mic) = self.display.borrow().privacy;
         let enabled = crate::settings::read(|c| c.island.privacy_dots);
-        let show = enabled && (cam || mic) && mode != Mode::Expanded;
+        let show = enabled && (cam || mic) && mode != Mode::Expanded && !self.tucked(mode);
         let bubble = mode == Mode::Activity && self.display.borrow().has_media;
         let x = island.origin.x + island.size.width + 6.0 + if bubble { BUBBLE + 10.0 } else { 0.0 };
         let band = island.size.height.min(32.0);
@@ -1292,7 +1359,12 @@ impl Island {
             self.host.removeTrackingArea(&old);
         }
         let mut r = self.rect_for(mode);
-        if mode != Mode::Expanded {
+        if self.tucked(mode) {
+            // A wide, 16 pt band along the top edge reveals the tucked pill.
+            let w = r.size.width.max(160.0) + 16.0;
+            let h = 16.0;
+            r = NSRect::new(NSPoint::new(r.origin.x + r.size.width / 2.0 - w / 2.0, self.space().height - h), NSSize::new(w, h));
+        } else if mode != Mode::Expanded {
             // Generous hot zone around the resting island, reaching the screen top.
             r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, self.space().height - r.origin.y + 6.0));
         } else {
@@ -1521,9 +1593,23 @@ impl Island {
 
     /// Hide the island while a fullscreen app is frontmost (fades out/in).
     pub fn set_suppressed(&self, hide: bool) {
-        // Fade the host (body *and* the minimal bubble), not just the body.
+        // Never set `ignoresMouseEvents = false` explicitly: that makes the whole
+        // panel (transparent areas too) swallow clicks. Fade, then take the panel
+        // off screen; bring it back with orderFront.
+        let gen = self.suppress_gen.get() + 1;
+        self.suppress_gen.set(gen);
         motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, 0.2, 0.0);
-        self.panel.setIgnoresMouseEvents(hide);
+        if hide {
+            dispatch_after(0.22, move || {
+                with(|i| {
+                    if i.suppress_gen.get() == gen {
+                        i.panel.orderOut(None);
+                    }
+                });
+            });
+        } else {
+            self.panel.orderFrontRegardless();
+        }
     }
 
     pub fn set_artwork(&self, image: Option<&NSImage>) {

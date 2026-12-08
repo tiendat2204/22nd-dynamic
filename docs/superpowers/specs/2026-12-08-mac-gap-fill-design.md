@@ -109,8 +109,8 @@ Unit tests pass on Windows, macOS-target check + clippy (`-D warnings`) clean, a
   inside the notch, so nothing extra shows there.
 - **Camera & mic dots** → green (camera) / orange (mic) dot just right of the island.
 - **Size (scale)** → floating pill only; the notch island must match the hardware notch.
-- **Auto-hide at top edge** → floating idle pill tucks above the screen edge, a thin
-  sliver stays; hovering the edge opens the island.
+- **Auto-hide at top edge** → floating pill (idle and now playing) tucks above the screen
+  edge, a thin sliver stays; hovering a ≥160 pt edge band reveals it (as DynamicRust).
 - **Lyric pill** (floating compact): *icon* shows/hides artwork beside the lyric; *width*
   Auto = spring-stretch to the line (160–520 pt), Fixed = set width; *lines* 1–3 = current
   line plus the next ones, pill grows in height.

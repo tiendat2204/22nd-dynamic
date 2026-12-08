@@ -25,6 +25,12 @@ Plan: `docs/superpowers/plans/2026-12-08-mac-gap-fill.md`. Verified on Windows o
 
 Checklist (do in order; each line = action → expected):
 
+0. **First: clicks pass through.** Launch, switch apps once (Cmd-Tab), then click a browser
+   tab / title bar ~100 pt below the top centre and right next to the floating pill → the
+   click reaches that app (the island never eats clicks outside its own shape). Enter and
+   leave a fullscreen app → island hides / comes back. First launch asks for Accessibility
+   (Replace system HUD is on by default) — expected, not a bug.
+
 1. **Scroll → volume.** Two-finger scroll ~26 pt over the island → volume HUD moves one
    1/16 step per 26 pt; lift fingers mid-flick → the glide adds nothing. Mouse wheel →
    one step per notch.
@@ -72,7 +78,8 @@ Studio wiring — change each and watch the island live:
   used to slide).
 
 Also wired (2026-12-08, following DynamicRust):
-- Glass → Shadow: soft shadow under the glass island (not under the notch-black one).
+- Glass → Shadow: soft shadow under the glass island (not under the notch-black one, not
+  when tucked); it follows the springs. Clicking the shadow halo does nothing.
 - Island → Ghost mode: take a screenshot / share the screen → island absent.
 - Island → Battery / CPU & RAM: idle floating pill shows "12:30  ⚡85%  CPU 12% · RAM 50%"
   and widens to fit (CPU/RAM sampled every 2 s only while on). Notch idle island stays
@@ -81,8 +88,9 @@ Also wired (2026-12-08, following DynamicRust):
   island; a call app using the mic → orange dot.
 - Island → Size 0.85–1.25: floating pill and its expanded view scale (hover/click areas
   too). Notch displays ignore it (must match the hardware notch).
-- Island → Auto-hide at top edge (floating, idle only): pill tucks up leaving a 4 pt sliver;
-  hover the sliver → opens.
+- Island → Auto-hide at top edge (floating; as DynamicRust): idle *and* now-playing pill
+  tuck up leaving a 4 pt sliver; hover a ≥160 pt band at the top edge → pill slides down
+  (even with Open on hover off); activities and the expanded island always show.
 - Lyrics (floating compact pill while a line is showing): Width Auto → pill springs to each
   line's width (160–520 pt), Fixed → set width; Lines 2–3 → current + next lines, taller
   pill; Show icon off → no artwork, text uses the room; Align applies.

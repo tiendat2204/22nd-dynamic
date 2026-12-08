@@ -162,15 +162,8 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             s.lyrics_key.clear();
         }
         let restart = s.sink.is_some() && cfg.system.replace_system_hud != s.hud_replace;
-        // CPU/RAM is sampled (every 2 s) only while it is shown.
-        if s.load_on != cfg.island.show_cpu_ram {
-            if let Some(m) = s.system.as_ref() {
-                m.set_load_sampling(cfg.island.show_cpu_ram);
-                s.load_on = cfg.island.show_cpu_ram;
-            }
-            if !cfg.island.show_cpu_ram {
-                s.load = None;
-            }
+        if !cfg.island.show_cpu_ram {
+            s.load = None;
         }
         (relyric, restart.then(|| s.sink.clone()).flatten(), refilter && s.sink.is_some())
     });
@@ -605,6 +598,22 @@ pub fn refresh() {
             }
         }
         i.set_display(d);
+    });
+    update_load_sampling();
+}
+
+/// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it.
+fn update_load_sampling() {
+    let want = crate::settings::read(|c| c.island.show_cpu_ram)
+        && island::with(|i| i.shows_idle_status()).unwrap_or(false);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.load_on != want {
+            if let Some(m) = s.system.as_ref() {
+                m.set_load_sampling(want);
+                s.load_on = want;
+            }
+        }
     });
 }
 

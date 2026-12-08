@@ -105,6 +105,27 @@ pub fn spring_change(layer: &CALayer, spring: Spring, apply: impl FnOnce()) {
     }
 }
 
+/// Set a layer's `shadowPath` and spring it from the on-screen path, so the
+/// shadow follows the shape's springs (a path-less shadow would re-render the
+/// whole subtree offscreen on every change).
+pub fn spring_shadow_path(layer: &CALayer, spring: Spring, path: &objc2_core_graphics::CGPath) {
+    let from = presentation(layer).shadowPath();
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    layer.setShadowPath(Some(path));
+    CATransaction::commit();
+    let Some(from) = from else { return };
+    let anim = spring.make("shadowPath");
+    // SAFETY: CGPath is a CF type, toll-free bridged to an Objective-C object.
+    unsafe {
+        let f = &*(&*from as *const objc2_core_graphics::CGPath as *const AnyObject);
+        let t = &*(path as *const objc2_core_graphics::CGPath as *const AnyObject);
+        anim.setFromValue(Some(f));
+        anim.setToValue(Some(t));
+    }
+    layer.addAnimation_forKey(&anim, Some(&NSString::from_str("shadowPath")));
+}
+
 /// Ease-in-out fade with a delay — used to bring content in after the shape
 /// has started to open (Apple staggers content behind the morph).
 pub fn fade(layer: &CALayer, to: f32, duration: f64, delay: f64) {

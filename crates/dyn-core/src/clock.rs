@@ -48,6 +48,11 @@ impl LyricClock {
     /// Feed a now-playing sample (`sample_pos` = position at `now`).
     pub fn observe(&mut self, track_key: &str, sample_pos: f64, rate: f64, playing: bool, duration: f64, now: Instant) {
         if track_key == self.key && self.hold_until.is_some_and(|t| now < t) {
+            // Just after a seek: ignore the (likely stale) position, keep play state.
+            self.anchor_pos = self.position(now);
+            self.anchor_at = now;
+            self.rate = if rate.is_finite() { rate } else { 1.0 };
+            self.playing = playing;
             return;
         }
         self.hold_until = None;
@@ -185,6 +190,17 @@ mod tests {
         // After the hold, samples count again.
         c.observe("k", 30.0, 1.0, true, 200.0, t0 + s(2.5));
         assert!(close(c.position(t0 + s(2.5)), 30.0));
+    }
+
+    #[test]
+    fn pause_during_seek_hold_is_kept() {
+        let t0 = Instant::now();
+        let mut c = LyricClock::new();
+        c.observe("k", 10.0, 1.0, true, 200.0, t0);
+        c.seek(60.0, t0 + s(1.0));
+        // Paused 0.1 s after the seek (stale position ignored, pause applied).
+        c.observe("k", 10.5, 0.0, false, 200.0, t0 + s(1.1));
+        assert!(close(c.position(t0 + s(3.0)), 60.1));
     }
 
     #[test]
