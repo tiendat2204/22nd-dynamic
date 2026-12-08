@@ -243,6 +243,11 @@ impl Panel {
         self.hwnd
     }
 
+    /// The hit window (the island's rect; takes its mouse input).
+    pub fn hit_hwnd(&self) -> HWND { // hook: pages
+        self.hit
+    }
+
     /// DIP → pixel factor (1.0 at 96 DPI).
     pub fn scale(&self) -> f32 {
         self.scale.get()

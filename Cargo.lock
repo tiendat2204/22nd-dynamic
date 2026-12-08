@@ -14,8 +14,10 @@ version = "0.1.0"
 dependencies = [
  "dyn-core",
  "dyn-settings",
+ "dyn-widgets",
  "dyn-win-studio",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 

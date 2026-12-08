@@ -28,6 +28,8 @@ mod layout;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
+mod pages; // hook: pages
+#[cfg(windows)]
 mod render;
 #[cfg(windows)]
 mod tray; // hook: tray
@@ -198,6 +200,7 @@ fn run() -> windows::core::Result<()> {
     island.panel().on_event(handler);
     // hook: tray (the controller swaps the in-memory settings for its settings store)
     let _tray = tray::Tray::new(island.panel().hwnd(), Rc::new(tray::MemorySettings::new(dyn_settings::Config::default())))?;
+    pages::wire(&island)?; // hook: pages (input, file drops and timer events; the controller takes this over)
 
     let (clock, next_ms) = clock_now();
     if demo {

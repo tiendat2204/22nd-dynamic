@@ -237,7 +237,6 @@ pub enum Place {
     /// The menu's bottom edge at the point (the tray icon sits in the taskbar).
     Above,
     /// The menu's top edge at the point (a button inside the island).
-    #[allow(dead_code)] // the island's own menus
     Below,
 }
 
