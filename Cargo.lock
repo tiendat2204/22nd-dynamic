@@ -16,11 +16,14 @@ dependencies = [
  "dyn-lyrics",
  "dyn-media",
  "dyn-settings",
+ "dyn-widgets",
  "dyn-win-media",
+ "dyn-win-studio",
  "dyn-win-system",
  "embed-resource",
  "serde_json",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 

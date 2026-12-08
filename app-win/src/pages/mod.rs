@@ -1,0 +1,870 @@
+//! The Shelf and Focus timer pages of the expanded island.
+//!
+//! ```text
+//! Pages (one per island)
+//! ├── ShelfPage / ShelfStore   file tiles, dashed drop zone, "Clear"   (shelf.rs)
+//! ├── TimerPage / TimerEngine  ring, start / pause, chips, countdown   (timer.rs)
+//! ├── OLE drop target + drag source on the island's hit window          (dnd.rs)
+//! └── a window subclass on the hit window: mouse, wheel, cursor and one-shot timers
+//! ```
+//!
+//! # Integration
+//!
+//! The island owns two page containers (`Views.expanded.shelf` / `.timer`, one
+//! tab each). [`Pages::new`] builds both pages' visuals inside them.
+//!
+//! ```ignore
+//! // Views::build: after the two page containers exist
+//! let pages = Pages::new(r, &shelf_container, &timer_container)?;
+//! // Island::apply (every mode or page change): which page is on screen
+//! self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
+//! // once the island window exists (main): input, drops, timers
+//! pages.attach(panel.hit_hwnd())?;
+//! pages.on_event(|e| match e { … });          // see [`PagesEvent`]
+//! ```
+//!
+//! [`wire`] is the ready-made glue for the demo build (and the model for the
+//! controller): it expands the island to the Shelf while a file drag hovers,
+//! feeds the compact island's countdown from [`Pages::timer_compact_text`], and
+//! shows the "Focus complete" activity.
+//!
+//! Input needs no calls from the controller: [`Pages::attach`] subclasses the
+//! hit window, so clicks, hover, the wheel and the cursor on the two pages are
+//! handled here (the tab row and the media page stay with the island). Only
+//! while a page is shown (`show`) are mouse messages looked at.
+//!
+//! # Threads and re-entrancy
+//!
+//! Everything runs on the UI thread. Events are emitted with no internal state
+//! borrowed, so a handler may call back into `Pages` and the island.
+
+mod dnd;
+mod files;
+mod layout;
+mod png;
+mod shelf;
+mod strings;
+mod timer;
+mod vis;
+mod wire;
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use dyn_settings::Language;
+use dyn_widgets::timer::{CUSTOM_CHOICES, PRESETS};
+use windows::core::{w, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetWindowRect, KillTimer, LoadCursorW, SetCursor, SetCursorPos, SetTimer, WindowFromPoint, HTCLIENT,
+    IDC_HAND, MB_OK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
+};
+
+use self::dnd::DropSink;
+use self::layout::{shelf as shelf_lay, timer as timer_lay};
+use self::shelf::{ShelfPage, ShelfStore};
+use self::timer::{TimerEngine, TimerPage};
+pub use self::wire::wire;
+use crate::island::Activity;
+use crate::layout::Page;
+use crate::render::Renderer;
+use crate::tray::{popup_menu, Item, Place};
+use windows::UI::Composition::ContainerVisual;
+
+/// Glyphs of Segoe Fluent Icons (Segoe MDL2 Assets has the same code points)
+/// the pages need beyond `crate::icons`.
+mod glyph {
+    use super::timer::ToggleGlyph;
+
+    pub const CLOSE: &str = "\u{E711}"; // Cancel
+    pub const RESET: &str = "\u{E7A7}"; // Undo: the counter-clockwise arrow
+    pub const DROP: &str = "\u{E896}"; // Download
+    pub const FILE: &str = "\u{E8A5}"; // Page (a file with no icon)
+    const PLAY: &str = "\u{F5B0}";
+    const PAUSE: &str = "\u{F8AE}";
+    const RESTART: &str = "\u{E72C}"; // Refresh
+
+    pub fn toggle(g: ToggleGlyph) -> &'static str {
+        match g {
+            ToggleGlyph::Play => PLAY,
+            ToggleGlyph::Pause => PAUSE,
+            ToggleGlyph::Restart => RESTART,
+        }
+    }
+}
+
+/// The event handler (shared so it can be called without holding a borrow).
+type Handler = Rc<dyn Fn(PagesEvent)>;
+
+/// Something the island or controller has to act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagesEvent {
+    /// A file drag entered (`true`) or left without dropping (`false`) the
+    /// island: expand to the Shelf page while it hovers (macOS `drag_hover`).
+    DragHover(bool),
+    /// Files were dropped and stored.
+    Dropped,
+    /// The timer changed state or the displayed second changed: refresh
+    /// `Display.timer` from [`Pages::timer_compact_text`].
+    TimerChanged,
+    /// A run reached zero. The sound has already played; show the
+    /// "Focus complete" activity ([`focus_done_activity`]).
+    TimerFinished,
+    /// 3 s after `TimerFinished`: the activity can go (the controller may
+    /// ignore this and use its own activity timing).
+    FinishedExpired,
+}
+
+/// The "Focus complete" activity (macOS: check circle, orange, 3 s). `id` is
+/// the controller's to assign.
+pub fn focus_done_activity(lang: Language, id: u64) -> Activity {
+    Activity {
+        icon: "checkmark.circle.fill".into(),
+        text: strings::focus_done(lang).into(),
+        level: None,
+        tint: (1.0, 0.7, 0.25),
+        id,
+    }
+}
+
+// ------------------------------------------------------------------ pages
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// One-shot timers on the hit window (`SetTimer` ids).
+const TIMER_TICK: usize = 0x2201;
+const TIMER_DONE: usize = 0x2202;
+/// Dev (`--selftest-drop`): run a real OLE file drag onto the island.
+const TIMER_SELFTEST: usize = 0x2203;
+const SUBCLASS_ID: usize = 0x2201;
+/// How long the "Focus complete" activity stays.
+const DONE_MS: u32 = 3000;
+/// Pointer travel (device pixels) before a pressed tile becomes a drag.
+const DRAG_START_PX: f32 = 4.0;
+/// Scroll per wheel notch, DIPs.
+const WHEEL_DIPS: f32 = 60.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Shelf(shelf_lay::Hit),
+    Timer(timer_lay::Hit),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    target: Target,
+    at: (i32, i32),
+}
+
+#[derive(Default)]
+struct Input {
+    hover: Option<Target>,
+    press: Option<Press>,
+    /// A `WM_MOUSELEAVE` is pending.
+    tracking: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Attached {
+    hwnd: HWND,
+    /// Leaked `Weak<Inner>` passed to the subclass; freed on detach.
+    data: *mut Weak<Inner>,
+}
+
+struct Inner {
+    r: Renderer,
+    shelf: ShelfPage,
+    timer: TimerPage,
+    store: RefCell<ShelfStore>,
+    engine: RefCell<TimerEngine>,
+    lang: Cell<Language>,
+    /// The page on screen: `None` unless the island is expanded on Shelf / Timer.
+    visible: Cell<Option<Page>>,
+    handler: RefCell<Option<Handler>>,
+    input: RefCell<Input>,
+    /// A tile is being dragged out (our own drop target ignores it).
+    drag_out: Cell<bool>,
+    /// The file `--selftest-drop` drags onto the island.
+    selftest: RefCell<Option<PathBuf>>,
+    attached: Cell<Option<Attached>>,
+    /// When the pending one-shot wake was armed, and for how many ms: a wake
+    /// that comes much later than that means the PC slept or the thread stalled.
+    armed: Cell<Option<(Instant, u32)>>,
+}
+
+/// The Shelf and Timer pages. Drop it before the renderer and the windows.
+pub struct Pages {
+    inner: Rc<Inner>,
+}
+
+impl Pages {
+    /// Build both pages' visuals inside the island's page containers and open
+    /// the shelf (`%APPDATA%\22nd Dynamic\shelf.json`).
+    pub fn new(r: &Renderer, shelf: &ContainerVisual, timer: &ContainerVisual) -> Result<Pages> {
+        // The island's placeholder glyphs (Task 3) give way to the real pages.
+        shelf.Children()?.RemoveAll()?;
+        timer.Children()?.RemoveAll()?;
+        let inner = Rc::new(Inner {
+            r: r.clone(),
+            shelf: ShelfPage::new(r, shelf)?,
+            timer: TimerPage::new(r, timer)?,
+            store: RefCell::new(ShelfStore::open_default()),
+            engine: RefCell::new(TimerEngine::default()),
+            lang: Cell::new(Language::default()),
+            visible: Cell::new(None),
+            handler: RefCell::new(None),
+            input: RefCell::new(Input::default()),
+            drag_out: Cell::new(false),
+            selftest: RefCell::new(None),
+            attached: Cell::new(None),
+            armed: Cell::new(None),
+        });
+        Ok(Pages { inner })
+    }
+
+    /// Take over input on the island's hit window: mouse, wheel, cursor, the
+    /// one-shot timers and the OLE drop target. Call once the window exists.
+    pub fn attach(&self, hit: HWND) -> Result<()> {
+        let weak = Rc::downgrade(&self.inner);
+        let data = Box::into_raw(Box::new(weak.clone()));
+        unsafe {
+            if !SetWindowSubclass(hit, Some(subclass_proc), SUBCLASS_ID, data as usize).as_bool() {
+                drop(Box::from_raw(data));
+                return Err(windows::core::Error::from_thread());
+            }
+        }
+        self.inner.attached.set(Some(Attached { hwnd: hit, data }));
+        let sink: Weak<dyn DropSink> = weak;
+        if let Err(e) = dnd::register(hit, sink) {
+            // Without a drop target the shelf still works (menu, clicks); say so.
+            eprintln!("22nd Dynamic: file drops unavailable: {e}");
+        }
+        self.inner.rearm();
+        Ok(())
+    }
+
+    /// Route events to `f` (one handler).
+    pub fn on_event(&self, f: impl Fn(PagesEvent) + 'static) {
+        *self.inner.handler.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Which page is on screen: call whenever the island's mode or page
+    /// changes. Pages are only live while the island is `expanded` on them.
+    pub fn show(&self, page: Page, expanded: bool) -> Result<()> {
+        self.inner.show(page, expanded)
+    }
+
+    /// The Studio's language changed: re-label whatever is on screen.
+    #[allow(dead_code)] // for the controller's settings listener
+    pub fn set_language(&self, lang: Language) -> Result<()> {
+        if self.inner.lang.replace(lang) == lang {
+            return Ok(());
+        }
+        self.inner.refresh_visible()
+    }
+
+    /// Countdown for the compact island (`Display.timer`): "24:59" while the
+    /// timer runs or is paused, `None` otherwise.
+    pub fn timer_compact_text(&self) -> Option<String> {
+        self.inner.engine.borrow().compact_text(Instant::now())
+    }
+
+    /// The timer is running or paused.
+    #[allow(dead_code)] // for the controller
+    pub fn timer_active(&self) -> bool {
+        self.inner.engine.borrow().timer().is_active()
+    }
+
+    /// Activate the control under `p` (island-local DIPs) as a click would:
+    /// for a controller that does its own hit-testing. Returns whether a
+    /// control was there.
+    #[allow(dead_code)] // for a controller that does its own hit-testing
+    pub fn on_click(&self, p: (f32, f32)) -> bool {
+        self.inner.click_dips(p)
+    }
+
+    /// Use `path` as the shelf file (`None`: keep the shelf in memory only).
+    /// Dev flags and tests; the app uses the default location.
+    pub fn set_store_path(&self, path: Option<PathBuf>) -> Result<()> {
+        *self.inner.store.borrow_mut() = ShelfStore::open(path);
+        self.inner.refresh_visible()
+    }
+
+    /// Dev: show the "a file drag is over the island" highlight.
+    pub fn set_drag_hot(&self, hot: bool) -> Result<()> {
+        self.inner.shelf.set_hot(hot)
+    }
+
+    /// Dev: put files on the shelf (as if dropped).
+    pub fn add_files(&self, paths: Vec<PathBuf>) -> Result<()> {
+        self.inner.dropped(paths);
+        Ok(())
+    }
+
+    /// Dev: `ms` from now, drag `path` onto the island through real OLE (see
+    /// [`Inner::selftest`]). `wire` runs it for `--selftest-drop=<file>`.
+    pub fn selftest_drop(&self, path: PathBuf, ms: u32) {
+        let Some(h) = self.inner.hwnd() else { return };
+        *self.inner.selftest.borrow_mut() = Some(path);
+        unsafe {
+            SetTimer(Some(h), TIMER_SELFTEST, ms, None);
+        }
+    }
+
+    /// Dev: start a `minutes` run and move it `skip` forward (a part-used ring).
+    pub fn demo_timer(&self, minutes: u32, skip: Duration) -> Result<()> {
+        let now = Instant::now();
+        {
+            let mut e = self.inner.engine.borrow_mut();
+            e.set_minutes(minutes, now);
+            e.toggle(now);
+            e.skip(skip, now);
+        }
+        self.inner.timer_changed(false)
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        if let Some(a) = self.inner.attached.take() {
+            dnd::revoke(a.hwnd);
+            unsafe {
+                let _ = KillTimer(Some(a.hwnd), TIMER_TICK);
+                let _ = KillTimer(Some(a.hwnd), TIMER_DONE);
+                let _ = RemoveWindowSubclass(a.hwnd, Some(subclass_proc), SUBCLASS_ID);
+                drop(Box::from_raw(a.data));
+            }
+        }
+    }
+}
+
+fn log(what: &str, r: Result<()>) {
+    if let Err(e) = r {
+        eprintln!("22nd Dynamic: pages: {what}: {e}");
+    }
+}
+
+impl Inner {
+    fn emit(&self, e: PagesEvent) {
+        // Clone the handler out so it may call back into us.
+        let h = self.handler.borrow().clone();
+        if let Some(h) = h {
+            h(e);
+        }
+    }
+
+    fn hwnd(&self) -> Option<HWND> {
+        self.attached.get().map(|a| a.hwnd)
+    }
+
+    // ---------------------------------------------------------------- visibility
+
+    fn show(&self, page: Page, expanded: bool) -> Result<()> {
+        let target = (expanded && page != Page::Media).then_some(page);
+        let prev = self.visible.replace(target);
+        if prev == target {
+            return Ok(());
+        }
+        {
+            let mut input = self.input.borrow_mut();
+            input.hover = None;
+            input.press = None;
+        }
+        match prev {
+            Some(Page::Shelf) => self.shelf.leave()?,
+            Some(Page::Timer) => {
+                self.timer.suspend()?;
+                self.timer.set_hover(None)?;
+            }
+            _ => {}
+        }
+        match target {
+            Some(Page::Shelf) => {
+                // Like macOS `viewDidUnhide`: drop vanished files, redraw.
+                self.store.borrow_mut().reload();
+                self.sync_shelf()
+            }
+            Some(Page::Timer) => self.sync_timer_full(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Redraw whatever page is on screen (language or store change).
+    fn refresh_visible(&self) -> Result<()> {
+        match self.visible.get() {
+            Some(Page::Shelf) => self.sync_shelf(),
+            Some(Page::Timer) => self.sync_timer_full(),
+            _ => Ok(()),
+        }
+    }
+
+    fn sync_shelf(&self) -> Result<()> {
+        let items = self.store.borrow().items().to_vec();
+        self.shelf.sync(&items, self.lang.get())
+    }
+
+    fn sync_timer_full(&self) -> Result<()> {
+        let vm = timer::view_model(self.engine.borrow().timer(), Instant::now());
+        self.timer.apply(&vm, self.lang.get())
+    }
+
+    // ---------------------------------------------------------------- timer
+
+    /// After any change to the timer: finish handling, visuals, the next
+    /// one-shot wake, and a note for the compact island.
+    fn timer_changed(&self, finished: bool) -> Result<()> {
+        if finished {
+            self.finish();
+        }
+        if self.visible.get() == Some(Page::Timer) {
+            self.sync_timer_full()?;
+        }
+        self.rearm();
+        self.emit(PagesEvent::TimerChanged);
+        Ok(())
+    }
+
+    /// A run reached zero: sound, then the activity.
+    fn finish(&self) {
+        play_finish_sound();
+        if let Some(h) = self.hwnd() {
+            unsafe {
+                SetTimer(Some(h), TIMER_DONE, DONE_MS, None);
+            }
+        }
+        self.emit(PagesEvent::TimerFinished);
+    }
+
+    /// Arm the single one-shot wake for the next displayed second (nothing
+    /// while the timer does not run).
+    fn rearm(&self) {
+        let Some(h) = self.hwnd() else { return };
+        let now = Instant::now();
+        let ms = self.engine.borrow().next_wake_ms(now);
+        self.armed.set(ms.map(|ms| (now, ms)));
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_TICK);
+            if let Some(ms) = ms {
+                SetTimer(Some(h), TIMER_TICK, ms, None);
+            }
+        }
+    }
+
+    /// The one-shot wake fired.
+    fn on_tick(&self) {
+        if let Some(h) = self.hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(h), TIMER_TICK);
+            }
+        }
+        let now = Instant::now();
+        let finished = self.engine.borrow_mut().sync(now);
+        // A wake that is much later than it was armed for: the PC slept or the
+        // thread stalled, and the compositor's ring animation may be behind.
+        let late = self
+            .armed
+            .take()
+            .is_some_and(|(at, ms)| now.saturating_duration_since(at) > Duration::from_millis(u64::from(ms) + 1500));
+        if finished {
+            self.finish();
+        }
+        if self.visible.get() == Some(Page::Timer) {
+            let vm = timer::view_model(self.engine.borrow().timer(), now);
+            if finished || late {
+                log("timer", self.sync_timer_full());
+            } else {
+                log("timer", self.timer.tick(&vm.digits));
+            }
+        }
+        self.rearm();
+        self.emit(PagesEvent::TimerChanged);
+    }
+
+    fn on_done_expired(&self) {
+        if let Some(h) = self.hwnd() {
+            unsafe {
+                let _ = KillTimer(Some(h), TIMER_DONE);
+            }
+        }
+        self.emit(PagesEvent::FinishedExpired);
+    }
+
+    // ---------------------------------------------------------------- input
+
+    fn scale(&self) -> f32 {
+        self.r.scale()
+    }
+
+    /// Client pixels of the hit window → page DIPs (`None` outside the page).
+    fn page_point(&self, px: (i32, i32)) -> Option<(f32, f32)> {
+        let p = layout::to_page(layout::px_to_dips(px, self.scale()));
+        layout::inside_page(p).then_some(p)
+    }
+
+    fn target_at(&self, p: (f32, f32)) -> Option<Target> {
+        match self.visible.get()? {
+            Page::Shelf => {
+                let st = self.store.borrow();
+                shelf_lay::hit(p, st.len(), self.shelf.scroll()).map(Target::Shelf)
+            }
+            Page::Timer => timer_lay::hit(p, PRESETS.len()).map(Target::Timer),
+            Page::Media => None,
+        }
+    }
+
+    fn set_hover(&self, target: Option<Target>) {
+        let changed = {
+            let mut input = self.input.borrow_mut();
+            let changed = input.hover != target;
+            input.hover = target;
+            changed
+        };
+        if !changed {
+            return;
+        }
+        match self.visible.get() {
+            Some(Page::Shelf) => {
+                log("hover", self.shelf.set_hover(target.and_then(|t| if let Target::Shelf(h) = t { Some(h) } else { None })))
+            }
+            Some(Page::Timer) => {
+                log("hover", self.timer.set_hover(target.and_then(|t| if let Target::Timer(h) = t { Some(h) } else { None })))
+            }
+            _ => {}
+        }
+    }
+
+    fn track_leave(&self, hwnd: HWND) {
+        if std::mem::replace(&mut self.input.borrow_mut().tracking, true) {
+            return;
+        }
+        let mut e = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut e);
+        }
+    }
+
+    fn on_move(&self, hwnd: HWND, px: (i32, i32), left_down: bool) {
+        if self.visible.get().is_none() {
+            return;
+        }
+        self.track_leave(hwnd);
+        let target = self.page_point(px).and_then(|p| self.target_at(p));
+        self.set_hover(target);
+
+        // A pressed tile that the pointer drags away becomes a file drag.
+        let press = self.input.borrow().press;
+        if let Some(press) = press {
+            if !left_down {
+                self.input.borrow_mut().press = None;
+            } else if let Target::Shelf(shelf_lay::Hit::Tile(i)) = press.target {
+                let far = (px.0 - press.at.0) as f32;
+                let far = far.hypot((px.1 - press.at.1) as f32);
+                if far >= DRAG_START_PX {
+                    self.input.borrow_mut().press = None;
+                    self.start_drag(i);
+                }
+            }
+        }
+    }
+
+    fn on_leave(&self) {
+        {
+            let mut input = self.input.borrow_mut();
+            input.tracking = false;
+        }
+        self.set_hover(None);
+    }
+
+    /// Left button down on a control: remember it (the click happens on release).
+    fn on_down(&self, px: (i32, i32)) -> bool {
+        let Some(target) = self.page_point(px).and_then(|p| self.target_at(p)) else { return false };
+        self.input.borrow_mut().press = Some(Press { target, at: px });
+        true
+    }
+
+    /// Left button up: a click if still over the control that was pressed.
+    fn on_up(&self, hwnd: HWND, px: (i32, i32)) -> bool {
+        let Some(press) = self.input.borrow_mut().press.take() else { return false };
+        let now = self.page_point(px).and_then(|p| self.target_at(p));
+        if now == Some(press.target) {
+            self.activate(hwnd, press.target);
+        }
+        true
+    }
+
+    /// Wheel over the shelf scrolls the row sideways (macOS maps the plain wheel too).
+    fn on_wheel(&self, delta: i16) -> bool {
+        if self.visible.get() != Some(Page::Shelf) {
+            return false;
+        }
+        let notches = -f32::from(delta) / 120.0;
+        log("scroll", self.shelf.scroll_by(notches * WHEEL_DIPS).map(drop));
+        // On the shelf the wheel belongs to the row, even when it cannot move
+        // (it must not change the volume underneath).
+        true
+    }
+
+    fn wants_hand(&self) -> bool {
+        self.input.borrow().hover.is_some()
+    }
+
+    #[allow(dead_code)] // behind `Pages::on_click`
+    fn click_dips(&self, p: (f32, f32)) -> bool {
+        let Some(hwnd) = self.hwnd() else { return false };
+        let Some(target) = self.target_at(layout::to_page(p)) else { return false };
+        self.activate(hwnd, target);
+        true
+    }
+
+    fn activate(&self, hwnd: HWND, target: Target) {
+        match target {
+            Target::Shelf(hit) => self.activate_shelf(hit),
+            Target::Timer(hit) => self.activate_timer(hwnd, hit),
+        }
+    }
+
+    fn activate_shelf(&self, hit: shelf_lay::Hit) {
+        match hit {
+            shelf_lay::Hit::Tile(i) => {
+                let path = self.store.borrow().items().get(i).cloned();
+                if let Some(path) = path {
+                    files::open(&path);
+                }
+            }
+            shelf_lay::Hit::Remove(i) => {
+                let removed = self.store.borrow_mut().remove_at(i).is_some();
+                if removed {
+                    self.shelf_changed(None);
+                }
+            }
+            shelf_lay::Hit::Clear => {
+                let cleared = self.store.borrow_mut().clear();
+                if cleared {
+                    self.shelf_changed(None);
+                }
+            }
+        }
+    }
+
+    /// The list changed: redraw; `reveal` scrolls a tile into view.
+    fn shelf_changed(&self, reveal: Option<usize>) {
+        if self.visible.get() != Some(Page::Shelf) {
+            return;
+        }
+        log("shelf", self.sync_shelf());
+        // The pointer may now be over a different tile.
+        self.set_hover(None);
+        if let Some(i) = reveal {
+            log("shelf", self.shelf.reveal(i));
+        }
+    }
+
+    fn activate_timer(&self, hwnd: HWND, hit: timer_lay::Hit) {
+        let finished = match hit {
+            timer_lay::Hit::Toggle => self.engine.borrow_mut().toggle(Instant::now()),
+            timer_lay::Hit::Reset => self.engine.borrow_mut().reset(Instant::now()),
+            timer_lay::Hit::Preset(i) => match PRESETS.get(i) {
+                Some(&m) => self.engine.borrow_mut().set_minutes(m, Instant::now()),
+                None => return,
+            },
+            timer_lay::Hit::Custom => {
+                let Some(m) = self.choose_minutes(hwnd) else { return };
+                self.engine.borrow_mut().set_minutes(m, Instant::now())
+            }
+        };
+        log("timer", self.timer_changed(finished));
+    }
+
+    /// The "custom length" menu under the chip.
+    fn choose_minutes(&self, hwnd: HWND) -> Option<u32> {
+        let current = self.engine.borrow().timer().minutes();
+        let lang = self.lang.get();
+        let items: Vec<Item> =
+            CUSTOM_CHOICES.iter().map(|&m| Item::new(m, strings::minutes_item(lang, m), m == current)).collect();
+        let chip = timer_lay::custom_chip(PRESETS.len());
+        // Just below the chip, in screen pixels.
+        let (ox, oy) = layout::ORIGIN;
+        let k = self.scale();
+        let mut at = POINT { x: ((ox + chip.x) * k) as i32, y: ((oy + chip.bottom() + 4.0) * k) as i32 };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut at);
+        }
+        // No borrow is held across the menu's own message loop.
+        popup_menu(hwnd, &items, at, Place::Below)
+    }
+
+    /// Drag the tile out of the island (copy only).
+    fn start_drag(&self, i: usize) {
+        let path = self.store.borrow().items().get(i).cloned();
+        let Some(path) = path else { return };
+        self.set_hover(None);
+        self.drag_out.set(true);
+        let result = dnd::drag_out(&path);
+        self.drag_out.set(false);
+        if let Err(e) = result {
+            eprintln!("22nd Dynamic: pages: drag out failed: {e}");
+        }
+    }
+
+    // ---------------------------------------------------------------- drops
+
+    /// Dev self-test of the whole drop path with no mouse button and no other
+    /// app involved: park the pointer over the island, check it is really
+    /// *our* window under it (a drop on anything else would hand that app the
+    /// file), run a complete OLE drag (the released button ends it at once),
+    /// put the pointer back.
+    fn selftest(&self, hit: HWND) {
+        let Some(path) = self.selftest.borrow_mut().take() else { return };
+        let mut rect = RECT::default();
+        let mut before = POINT::default();
+        unsafe {
+            if GetWindowRect(hit, &mut rect).is_err() || GetCursorPos(&mut before).is_err() {
+                return;
+            }
+            let over = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+            let _ = SetCursorPos(over.x, over.y);
+            let result = if WindowFromPoint(over) == hit {
+                dnd::drag_out(&path)
+            } else {
+                eprintln!("22nd Dynamic: selftest-drop: the island is not under the pointer; nothing was dragged");
+                Ok(false)
+            };
+            let _ = SetCursorPos(before.x, before.y);
+            eprintln!("22nd Dynamic: selftest-drop: {result:?}");
+        }
+    }
+
+    /// Files arrived (a drop): store, show newest first.
+    fn dropped(&self, paths: Vec<PathBuf>) {
+        let changed = self.store.borrow_mut().add_dropped(paths);
+        log("drop", self.shelf.set_hot(false));
+        if changed {
+            self.shelf_changed(Some(0));
+        }
+        self.emit(PagesEvent::Dropped);
+    }
+}
+
+impl DropSink for Inner {
+    fn enter(&self) -> bool {
+        // The shelf's own tiles dragged back over the island are not new files.
+        if self.drag_out.get() {
+            return false;
+        }
+        log("drop", self.shelf.set_hot(true));
+        self.emit(PagesEvent::DragHover(true));
+        true
+    }
+
+    fn leave(&self) {
+        log("drop", self.shelf.set_hot(false));
+        self.emit(PagesEvent::DragHover(false));
+    }
+
+    fn dropped(&self, paths: Vec<PathBuf>) {
+        Inner::dropped(self, paths);
+    }
+}
+
+/// The finish sound: the Windows notification sound, falling back to the
+/// asterisk and finally a plain beep (macOS plays "Glass").
+fn play_finish_sound() {
+    unsafe {
+        let flags = SND_ALIAS | SND_ASYNC | SND_NODEFAULT;
+        if !PlaySoundW(w!("Notification.Default"), None, flags).as_bool()
+            && !PlaySoundW(w!("SystemAsterisk"), None, flags).as_bool()
+        {
+            let _ = MessageBeep(MB_OK);
+        }
+    }
+}
+
+fn point_of(lparam: LPARAM) -> (i32, i32) {
+    (i32::from(lparam.0 as i16), i32::from((lparam.0 >> 16) as i16))
+}
+
+/// The window procedure layered over the hit window's own.
+unsafe extern "system" fn subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    let weak = &*(data as *const Weak<Inner>);
+    let Some(inner) = weak.upgrade() else { return DefSubclassProc(hwnd, msg, wparam, lparam) };
+    match msg {
+        WM_MOUSEMOVE => {
+            const MK_LBUTTON: usize = 1;
+            inner.on_move(hwnd, point_of(lparam), wparam.0 & MK_LBUTTON != 0);
+        }
+        WM_MOUSELEAVE => inner.on_leave(),
+        WM_LBUTTONDOWN => {
+            if inner.on_down(point_of(lparam)) {
+                return LRESULT(0);
+            }
+        }
+        WM_LBUTTONUP => {
+            if inner.on_up(hwnd, point_of(lparam)) {
+                return LRESULT(0);
+            }
+        }
+        WM_MOUSEWHEEL => {
+            // The position is in screen coordinates; the wheel acts anywhere on the page.
+            let mut p = POINT { x: i32::from(lparam.0 as i16), y: i32::from((lparam.0 >> 16) as i16) };
+            let _ = ScreenToClient(hwnd, &mut p);
+            if inner.page_point((p.x, p.y)).is_some() && inner.on_wheel((wparam.0 >> 16) as i16) {
+                return LRESULT(0);
+            }
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 as u32 & 0xFFFF) == HTCLIENT && inner.wants_hand() {
+                if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(hand));
+                    return LRESULT(1);
+                }
+            }
+        }
+        WM_TIMER => match wparam.0 {
+            TIMER_TICK => {
+                inner.on_tick();
+                return LRESULT(0);
+            }
+            TIMER_DONE => {
+                inner.on_done_expired();
+                return LRESULT(0);
+            }
+            TIMER_SELFTEST => {
+                let _ = KillTimer(Some(hwnd), TIMER_SELFTEST);
+                inner.selftest(hwnd);
+                return LRESULT(0);
+            }
+            _ => {}
+        },
+        WM_NCDESTROY => {
+            // The window is going away before `Pages`: let go of it.
+            if let Some(a) = inner.attached.take() {
+                dnd::revoke(a.hwnd);
+                let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
+                drop(inner);
+                drop(Box::from_raw(a.data));
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}

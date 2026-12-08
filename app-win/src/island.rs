@@ -610,6 +610,7 @@ struct Views {
     activity: ActivityView,
     bubble: BubbleView,
     dots: DotsView,
+    pages: crate::pages::Pages, // hook: pages (Shelf and Timer visuals, inside expanded.shelf / .timer)
 }
 
 impl Views {
@@ -704,6 +705,8 @@ impl Views {
             }
         };
 
+        let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer)?; // hook: pages
+
         let activity = {
             let root = container(c, content)?;
             let icon_s = icon("speaker.wave.2.fill", ACTIVITY_GLYPH, WHITE(0.95), &root)?;
@@ -755,7 +758,7 @@ impl Views {
             DotsView { root, cam, mic }
         };
 
-        Ok(Views { idle, compact, expanded, activity, bubble, dots })
+        Ok(Views { idle, compact, expanded, activity, bubble, dots, pages }) // hook: pages
     }
 
     fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
@@ -880,6 +883,11 @@ impl Island {
 
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
+    }
+
+    /// The Shelf and Timer pages.
+    pub fn pages(&self) -> &crate::pages::Pages { // hook: pages
+        &self.views.pages
     }
 
     pub fn mode(&self) -> Mode {
@@ -1082,6 +1090,7 @@ impl Island {
             fade(c, v, if on { 1.0 } else { 0.0 }, if on { 0.28 } else { 0.10 }, if on && animate { 0.10 } else { 0.0 }, animate)?;
         }
         self.update_eq()?;
+        self.views.pages.show(self.page.get(), mode == Mode::Expanded)?; // hook: pages
         let progress = &self.views.expanded.progress;
         if mode == Mode::Expanded && self.page.get() == Page::Media {
             progress.arm(c)?;

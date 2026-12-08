@@ -38,7 +38,9 @@ mod layout;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
-mod placement; // hook: input
+mod pages;
+#[cfg(windows)]
+mod placement;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
@@ -49,6 +51,8 @@ mod system;
 mod tint;
 #[cfg(windows)]
 mod transition;
+#[cfg(windows)]
+mod tray;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
@@ -225,6 +229,9 @@ fn run() -> windows::core::Result<()> {
         }
     };
     island.panel().on_event(handler);
+    // hook: tray (the controller swaps the in-memory settings for its settings store)
+    let _tray = tray::Tray::new(island.panel().hwnd(), Rc::new(tray::MemorySettings::new(dyn_settings::Config::default())))?;
+    pages::wire(&island)?; // hook: pages (input, file drops and timer events; the controller takes this over)
 
     let (clock, next_ms) = clock_now();
     if demo {
