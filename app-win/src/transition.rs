@@ -6,11 +6,12 @@
 //! |---|---|---|
 //! | Fade | `kCATransitionFade` | cross-fade |
 //! | Slide | `kCATransitionPush`, next text in from below | old moves up and out, new comes up from below (clipped to the text box) |
-//! | Wipe | `kCATransitionMoveIn` from the right | new text moves in from the right; the old one fades out under it (text has no opaque background to cover it) |
+//! | Wipe | `kCATransitionMoveIn` from the right | new text moves in from the right *over* the old one, which stays fully visible underneath and is hidden when the move ends |
 //! | Instant | no animation | swap |
 //!
 //! Duration `0.32 s / transition_speed` (speed floored at 0.1), ease-in-out,
-//! as on macOS. Pure: no Windows types.
+//! as on macOS. The incoming text is always drawn above the outgoing one.
+//! Pure: no Windows types.
 
 use dyn_settings::Transition;
 
@@ -23,10 +24,20 @@ pub fn duration(speed: f64) -> f64 {
     BASE_SECS / speed.max(0.1)
 }
 
+/// How a leg's opacity goes from its first to its last value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpacityCurve {
+    /// Eased over the whole transition.
+    Eased,
+    /// Held at the first value, switched to the last one when the transition ends.
+    AtEnd,
+}
+
 /// One text's animation: opacity and offset (DIPs, relative to its box) from → to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Leg {
     pub opacity: (f32, f32),
+    pub curve: OpacityCurve,
     pub from: (f32, f32),
     pub to: (f32, f32),
 }
@@ -35,19 +46,14 @@ pub struct Leg {
 /// without animating.
 pub fn legs(kind: Transition, w: f32, h: f32) -> Option<(Leg, Leg)> {
     let still = (0.0, 0.0);
+    let eased = |opacity, from, to| Leg { opacity, curve: OpacityCurve::Eased, from, to };
     match kind {
         Transition::Instant => None,
-        Transition::Fade => Some((
-            Leg { opacity: (1.0, 0.0), from: still, to: still },
-            Leg { opacity: (0.0, 1.0), from: still, to: still },
-        )),
-        Transition::Slide => Some((
-            Leg { opacity: (1.0, 1.0), from: still, to: (0.0, -h) },
-            Leg { opacity: (1.0, 1.0), from: (0.0, h), to: still },
-        )),
+        Transition::Fade => Some((eased((1.0, 0.0), still, still), eased((0.0, 1.0), still, still))),
+        Transition::Slide => Some((eased((1.0, 1.0), still, (0.0, -h)), eased((1.0, 1.0), (0.0, h), still))),
         Transition::Wipe => Some((
-            Leg { opacity: (1.0, 0.0), from: still, to: still },
-            Leg { opacity: (1.0, 1.0), from: (w, 0.0), to: still },
+            Leg { opacity: (1.0, 0.0), curve: OpacityCurve::AtEnd, from: still, to: still },
+            eased((1.0, 1.0), (w, 0.0), still),
         )),
     }
 }
@@ -77,6 +83,7 @@ mod tests {
         let (out, inn) = legs(Transition::Fade, 200.0, 16.0).unwrap();
         assert_eq!(out.opacity, (1.0, 0.0));
         assert_eq!(inn.opacity, (0.0, 1.0));
+        assert_eq!((out.curve, inn.curve), (OpacityCurve::Eased, OpacityCurve::Eased));
         assert_eq!((out.from, out.to, inn.from, inn.to), ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)));
     }
 
@@ -90,11 +97,15 @@ mod tests {
     }
 
     #[test]
-    fn wipe_moves_in_from_the_right() {
+    fn wipe_moves_in_over_the_old_text() {
         let (out, inn) = legs(Transition::Wipe, 240.0, 16.0).unwrap();
+        // New text moves in from the right, fully opaque.
         assert_eq!(inn.from, (240.0, 0.0));
         assert_eq!(inn.to, (0.0, 0.0));
+        assert_eq!(inn.opacity, (1.0, 1.0));
+        // Old text stays put and fully visible, hidden only at the end.
+        assert_eq!((out.from, out.to), ((0.0, 0.0), (0.0, 0.0)));
         assert_eq!(out.opacity, (1.0, 0.0));
-        assert_eq!(out.to, (0.0, 0.0));
+        assert_eq!(out.curve, OpacityCurve::AtEnd);
     }
 }

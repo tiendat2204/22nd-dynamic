@@ -101,7 +101,7 @@ fn log_err(what: &str, r: windows::core::Result<()>) {
 
 /// Drive `island` (actions, settings). [`start`] adds the backends.
 pub fn attach(island: Rc<Island>) {
-    island.on_mode_change(|| ui::post(sync_progress_tick));
+    island.on_mode_change(|| ui::post(mode_changed));
     ISLAND.with(|i| *i.borrow_mut() = Some(island));
     settings::subscribe(Box::new(apply_settings));
 }
@@ -497,6 +497,18 @@ fn progress_tick_delay(media_page_visible: bool, playing: bool, rate: f64, posit
     Some(((1.0 - frac) / rate).max(0.05) + 0.02)
 }
 
+/// The island changed mode or page. Entering the media page: push the
+/// current position now (the labels were last drawn whenever they were last
+/// visible), which also arms the tick; otherwise just re-sync the tick.
+fn mode_changed() {
+    let media_page = with_island(|i| i.mode() == Mode::Expanded && i.page() == Page::Media).unwrap_or(false);
+    if media_page && STATE.with(|s| s.borrow().started) {
+        refresh();
+    } else {
+        sync_progress_tick();
+    }
+}
+
 /// (Re)arm the label tick for the current mode and playback, or stop it.
 fn sync_progress_tick() {
     let Some(visible) = with_island(|i| i.mode() == Mode::Expanded && i.page() == Page::Media) else { return };
@@ -514,32 +526,19 @@ fn sync_progress_tick() {
 // ---------------------------------------------------------------- actions
 
 /// Island buttons and the `--action=` hook: `prev`, `next`, `toggle`,
-/// `seek:<secs>`, `activate-source`, `quit`; development aids `mode:<idle|
-/// compact|expanded|activity>`, `page:<media|shelf|timer>` and
-/// `settings:<json>` (merged into the settings, like a Studio change).
+/// `seek:<secs>`, `activate-source`, `quit`. Debug builds add development
+/// aids (see [`dev_action`]).
 pub fn action(name: &str) {
     if name == "quit" {
         unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
         return;
     }
-    if let Some(patch) = name.strip_prefix("settings:") {
-        match settings::patched(&settings::current(), patch) {
-            Ok(next) => settings::update(|c| *c = next),
-            Err(e) => eprintln!("22nd Dynamic: settings patch: {e}"),
-        }
+    #[cfg(debug_assertions)]
+    if dev_action(name) {
         return;
     }
-    if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
-        log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
-        return;
-    }
-    if let Some(p) = name.strip_prefix("page:") {
-        let page = match p {
-            "shelf" => Page::Shelf,
-            "timer" => Page::Timer,
-            _ => Page::Media,
-        };
-        log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(())));
+    // Media actions need the backends (not in the demo modes).
+    if !STATE.with(|s| s.borrow().started) {
         return;
     }
     if let Some(secs) = name.strip_prefix("seek:").and_then(|v| v.parse::<f64>().ok()) {
@@ -587,6 +586,34 @@ pub fn action(name: &str) {
             _ => {}
         }
     });
+}
+
+/// Debug-build aids for screenshots and live checks: `mode:<idle|compact|
+/// expanded|activity>`, `page:<media|shelf|timer>`, `settings:<json>` (merged
+/// into the settings like a Studio change). True if `name` was one.
+#[cfg(debug_assertions)]
+fn dev_action(name: &str) -> bool {
+    if let Some(patch) = name.strip_prefix("settings:") {
+        match settings::patched(&settings::current(), patch) {
+            Ok(next) => settings::update(|c| *c = next),
+            Err(e) => eprintln!("22nd Dynamic: settings patch: {e}"),
+        }
+        return true;
+    }
+    if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
+        log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
+        return true;
+    }
+    if let Some(p) = name.strip_prefix("page:") {
+        let page = match p {
+            "shelf" => Page::Shelf,
+            "timer" => Page::Timer,
+            _ => Page::Media,
+        };
+        log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(())));
+        return true;
+    }
+    false
 }
 
 /// App id of the shown track when it differs from the raw now-playing app

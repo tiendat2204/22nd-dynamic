@@ -104,7 +104,8 @@ pub fn t(key: &'static str) -> &'static str {
 
 /// Change settings. The result is clamped; if anything changed, listeners are
 /// notified immediately and the file is saved after a short debounce.
-#[allow(dead_code)] // the Studio (Task 8) is the writer
+// Release builds have no writer until the Studio (Task 8) lands.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub fn update(f: impl FnOnce(&mut Config)) {
     let changed = STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -136,6 +137,7 @@ pub fn update(f: impl FnOnce(&mut Config)) {
 
 /// `config` with a JSON patch merged in (objects merge key by key, anything
 /// else replaces), read back leniently like `config.json`.
+#[cfg(any(debug_assertions, test))]
 pub fn patched(config: &Config, patch: &str) -> Result<Config, String> {
     fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
         match (base, patch) {

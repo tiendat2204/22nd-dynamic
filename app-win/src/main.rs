@@ -137,7 +137,7 @@ fn run() -> windows::core::Result<()> {
     let demo = cycle || demo_activity || hold.is_some();
     if let Some(action) = args.iter().find_map(|a| a.strip_prefix("--action=")) {
         if !ui::send_action(action) {
-            eprintln!("22nd Dynamic is not running");
+            eprintln!("22nd Dynamic is not running (or not answering)");
         }
         return Ok(());
     }

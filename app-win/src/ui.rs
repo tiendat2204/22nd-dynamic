@@ -28,8 +28,8 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, KillTimer, PostMessageW, RegisterClassW,
-    SendMessageW, SetCoalescableTimer, HWND_MESSAGE, TIMERV_NO_COALESCING, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_COPYDATA, WM_TIMER, WNDCLASSW,
+    SendMessageTimeoutW, SetCoalescableTimer, HWND_MESSAGE, SMTO_ABORTIFHUNG, TIMERV_NO_COALESCING, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_COPYDATA, WM_TIMER, WNDCLASSW,
 };
 
 const CLASS: PCWSTR = w!("22ndDynamic.Main");
@@ -203,10 +203,12 @@ pub fn sink() -> EventSink {
         drop(q);
         if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
             let target = TARGET.load(Ordering::SeqCst);
-            if target != 0 {
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(target as *mut _)), WM_EVENTS, WPARAM(0), LPARAM(0));
-                }
+            let posted = target != 0
+                && unsafe { PostMessageW(Some(HWND(target as *mut _)), WM_EVENTS, WPARAM(0), LPARAM(0)) }.is_ok();
+            if !posted {
+                // No wake-up on its way (window gone, queue full): let the
+                // next event try again instead of the queue never draining.
+                WAKE_PENDING.store(false, Ordering::SeqCst);
             }
         }
     })
@@ -222,14 +224,26 @@ pub fn trim_working_set() {
     }
 }
 
-/// Hand `action` to the running instance. False if none runs.
+/// How long [`send_action`] waits for the running instance.
+const SEND_TIMEOUT_MS: u32 = 2000;
+
+/// Hand `action` to the running instance. False if none runs (or it doesn't
+/// answer within [`SEND_TIMEOUT_MS`] / is hung).
 pub fn send_action(action: &str) -> bool {
     unsafe {
         let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, None) else { return false };
         let bytes = action.as_bytes();
         let data = COPYDATASTRUCT { dwData: ACTION_TAG, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut _ };
-        SendMessageW(hwnd, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(&data as *const COPYDATASTRUCT as isize)));
-        true
+        let answered = SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&data as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG,
+            SEND_TIMEOUT_MS,
+            None,
+        );
+        answered.0 != 0
     }
 }
 

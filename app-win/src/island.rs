@@ -46,7 +46,7 @@ use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput,
 pub use crate::layout::{Mode, Page};
 use crate::motion::{self, Spring};
 use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
-use crate::transition::{self, Leg};
+use crate::transition::{self, Leg, OpacityCurve};
 use crate::window::Panel;
 
 /// A transient live activity.
@@ -348,13 +348,19 @@ impl CrossText {
         let back = 1 - front;
         self.labels[back].set_content(text, self.style.get(), self.local())?;
         self.front.set(back);
+        // The incoming text is drawn above the outgoing one (Wipe moves over it).
+        let kids = self.root.Children()?;
+        kids.Remove(&self.slots[back])?;
+        kids.InsertAtTop(&self.slots[back])?;
         run_leg(c, &self.slots[front], out, secs, true)?;
         run_leg(c, &self.slots[back], inn, secs, false)
     }
 }
 
 /// Animate a slot's opacity and offset along `leg` (ease-in-out). The
-/// outgoing slot starts from wherever it is (it may be mid-transition).
+/// outgoing slot starts from wherever it is (it may be mid-transition),
+/// except an opacity held until the end ([`OpacityCurve::AtEnd`], Wipe),
+/// which shows the old text fully until the new one has moved in.
 fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool) -> Result<()> {
     let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
     for (prop, from, to) in [
@@ -363,12 +369,19 @@ fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_cu
         ("Offset.Y", leg.from.1, leg.to.1),
     ] {
         let a = c.CreateScalarKeyFrameAnimation()?;
-        if from_current {
-            a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
-        } else {
+        let held = prop == "Opacity" && leg.curve == OpacityCurve::AtEnd;
+        if held {
             a.InsertKeyFrame(0.0, from)?;
+            a.InsertKeyFrame(0.99, from)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &c.CreateLinearEasingFunction()?)?;
+        } else {
+            if from_current {
+                a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+            } else {
+                a.InsertKeyFrame(0.0, from)?;
+            }
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
         }
-        a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
         a.SetDuration(secs(duration))?;
         v.StartAnimation(&HSTRING::from(prop), &a)?;
     }
