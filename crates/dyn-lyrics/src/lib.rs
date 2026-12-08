@@ -22,6 +22,7 @@
 //! ```
 
 mod cache;
+mod clean;
 mod http;
 mod lrc;
 mod matching;

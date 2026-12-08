@@ -239,17 +239,6 @@ impl NeSong {
     }
 }
 
-/// NetEase prepends credit lines ("作词 : X") as timed lyrics; drop them.
-fn is_credit_line(text: &str) -> bool {
-    const KEYS: &[&str] = &[
-        "作词", "作曲", "编曲", "制作人", "混音", "母带", "和声", "录音", "监制", "出品", "词", "曲",
-        "lyricist", "composer", "arranger", "producer", "lyrics by", "composed by",
-    ];
-    let Some(idx) = text.find([':', '：']) else { return false };
-    let key = text[..idx].trim().to_lowercase();
-    KEYS.contains(&key.as_str())
-}
-
 impl Netease {
     fn lyrics(&self, song: &NeSong) -> Result<Option<Found>, ProviderError> {
         let id = song.id.to_string();
@@ -264,14 +253,13 @@ impl Netease {
         if raw.contains("纯音乐") {
             return Ok(None); // "pure music" marker = instrumental
         }
-        let mut lines: Vec<LyricLine> =
-            parse_lrc(&raw).into_iter().filter(|l| !is_credit_line(&l.text)).collect();
+        // Credit lines ("作词 : X") are dropped by `parse_lrc` for every provider.
+        let mut lines: Vec<LyricLine> = parse_lrc(&raw);
         if lines.iter().all(|l| l.text.is_empty()) {
             return Ok(None);
         }
         if let Some(t) = resp.tlyric.and_then(|t| t.lyric).filter(|t| !t.trim().is_empty()) {
-            let trans: Vec<LyricLine> =
-                parse_lrc(&t).into_iter().filter(|l| !is_credit_line(&l.text)).collect();
+            let trans: Vec<LyricLine> = parse_lrc(&t);
             merge_translation(&mut lines, &trans);
         }
         Ok(Some(Found { lines, duration: song.candidate().duration }))
@@ -406,14 +394,5 @@ mod tests {
         });
         let q = Query::new("Song", "A", "", 200.0);
         assert_eq!(Netease::new(net(http)).fetch(&q).unwrap(), None);
-    }
-
-    #[test]
-    fn credit_line_detection() {
-        assert!(is_credit_line("作词 : X"));
-        assert!(is_credit_line("作曲：Y"));
-        assert!(is_credit_line("Composer: Z"));
-        assert!(!is_credit_line("Hello: world is mine"));
-        assert!(!is_credit_line("plain"));
     }
 }

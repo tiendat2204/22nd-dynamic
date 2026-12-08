@@ -13,13 +13,19 @@
 
 use dyn_core::LyricLine;
 
+use crate::clean::is_credit_or_notice_line;
+
 /// Minimum gap (seconds) after an empty line for it to be kept as a break.
 pub const BREAK_MIN_GAP: f64 = 5.0;
+
+/// Tail added after the last word timestamp to estimate when a sung line ends.
+pub const WORD_TAIL_SECS: f64 = 0.6;
 
 /// Parse LRC text into sorted lyric lines. Lines without a timestamp are ignored.
 pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     let mut offset_ms: f64 = 0.0;
-    let mut raw: Vec<(f64, String)> = Vec::new();
+    // (start, sung-line end from word timings, text)
+    let mut raw: Vec<(f64, Option<f64>, String)> = Vec::new();
 
     for line in text.lines() {
         let mut rest = line.trim_start_matches('\u{feff}').trim();
@@ -46,24 +52,37 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
         if stamps.is_empty() {
             continue;
         }
-        let text = strip_word_tags(rest);
+        let (text, last_word) = strip_word_tags(rest);
+        if !text.is_empty() && is_credit_or_notice_line(&text) {
+            continue;
+        }
+        // "♪", "...", "---": placeholders, treated as instrumental breaks.
+        let text = if text.chars().any(char::is_alphanumeric) { text } else { String::new() };
+        let end = match (stamps.len(), last_word) {
+            (1, Some(w)) if !text.is_empty() => Some((w + WORD_TAIL_SECS).max(stamps[0])),
+            _ => None,
+        };
         for t in stamps {
-            raw.push((t, text.clone()));
+            raw.push((t, end, text.clone()));
         }
     }
 
     let shift = offset_ms / 1000.0;
-    for (t, _) in &mut raw {
+    for (t, end, _) in &mut raw {
         *t = (*t - shift).max(0.0);
+        if let Some(e) = end {
+            *e = (*e - shift).max(0.0);
+        }
     }
     // Stable sort keeps file order for identical stamps.
     raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let raw = insert_word_timing_breaks(raw);
 
     let mut out: Vec<LyricLine> = Vec::with_capacity(raw.len());
     for i in 0..raw.len() {
-        let (start, ref text) = raw[i];
+        let (start, _, ref text) = raw[i];
         if text.is_empty() {
-            let next = raw[i + 1..].iter().find(|(_, t)| !t.is_empty()).map(|(s, _)| *s);
+            let next = raw[i + 1..].iter().find(|(_, _, t)| !t.is_empty()).map(|(s, _, _)| *s);
             let keep = match next {
                 Some(n) => n - start > BREAK_MIN_GAP,
                 None => true, // trailing break: end of the lyrics
@@ -75,6 +94,29 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
             }
         }
         out.push(LyricLine { start, text: text.clone(), translation: None });
+    }
+    if out.iter().all(|l| l.text.is_empty()) {
+        return Vec::new();
+    }
+    out
+}
+
+/// After a sung line whose word timings end well before the next line, insert
+/// an empty break at the line's end so the island clears during the gap.
+///
+/// Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/lyrics.rs
+/// `insert_instrumental_breaks`, modified 2026-12-08.
+fn insert_word_timing_breaks(raw: Vec<(f64, Option<f64>, String)>) -> Vec<(f64, Option<f64>, String)> {
+    let mut out = Vec::with_capacity(raw.len() + 4);
+    for i in 0..raw.len() {
+        let (start, end, ref text) = raw[i];
+        out.push((start, end, text.clone()));
+        let (Some(e), false) = (end, text.is_empty()) else { continue };
+        if let Some((next_start, _, next_text)) = raw.get(i + 1) {
+            if !next_text.is_empty() && e > start && next_start - e > BREAK_MIN_GAP {
+                out.push((e, None, String::new()));
+            }
+        }
     }
     out
 }
@@ -136,14 +178,17 @@ fn parse_timestamp(tag: &str) -> Option<f64> {
     Some(total)
 }
 
-/// Remove `<mm:ss.xx>` word-timing tags and collapse whitespace.
-fn strip_word_tags(s: &str) -> String {
+/// Remove `<mm:ss.xx>` word-timing tags and collapse whitespace. Also returns
+/// the latest word timestamp, if any.
+fn strip_word_tags(s: &str) -> (String, Option<f64>) {
     let mut out = String::with_capacity(s.len());
+    let mut last: Option<f64> = None;
     let mut rest = s;
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
-        match after.find('>') {
-            Some(close) if parse_timestamp(&after[..close]).is_some() => {
+        match after.find('>').and_then(|close| parse_timestamp(&after[..close]).map(|t| (close, t))) {
+            Some((close, t)) => {
+                last = Some(last.map_or(t, |l: f64| l.max(t)));
                 out.push_str(&rest[..open]);
                 out.push(' ');
                 rest = &after[close + 1..];
@@ -155,7 +200,7 @@ fn strip_word_tags(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    (out.split_whitespace().collect::<Vec<_>>().join(" "), last)
 }
 
 #[cfg(test)]
@@ -232,6 +277,30 @@ mod tests {
         // Non-timestamp angle brackets are preserved.
         let l = parse_lrc("[00:01.00]a <3 b <tag>");
         assert_eq!(texts(&l), ["a <3 b <tag>"]);
+    }
+
+    #[test]
+    fn credits_dropped_for_any_provider() {
+        let l = parse_lrc("[00:01.00]作词 : X\n[00:05.00]Hello");
+        assert_eq!(texts(&l), ["Hello"]);
+    }
+
+    #[test]
+    fn music_note_becomes_break() {
+        let l = parse_lrc("[00:01.00]A\n[00:10.00]♪\n[00:20.00]B");
+        assert_eq!(texts(&l), ["A", "", "B"]);
+    }
+
+    #[test]
+    fn word_timing_gap_inserts_break() {
+        let l = parse_lrc("[00:01.00]<00:01.00>Hello <00:02.00>world\n[00:20.00]Next");
+        assert_eq!(texts(&l), ["Hello world", "", "Next"]);
+        assert_eq!(starts(&l), [1.0, 2.6, 20.0]);
+    }
+
+    #[test]
+    fn only_credits_and_notes_is_empty() {
+        assert!(parse_lrc("[00:01.00]作词 : X\n[00:02.00]♪\n").is_empty());
     }
 
     #[test]

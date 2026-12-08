@@ -15,6 +15,13 @@ use std::time::SystemTime;
 /// Minimum duration difference (seconds) before a speed edit is rescaled.
 const SPEED_EDIT_MIN_DIFF: f64 = 1.5;
 
+/// Disk-cache key: the track identity plus its rounded duration, so a radio
+/// edit and an extended mix with the same tags don't share lyrics.
+pub(crate) fn cache_key(track_key: &str, duration: f64) -> String {
+    let secs = if duration.is_finite() { duration.round() as i64 } else { 0 };
+    format!("{track_key}\u{1f}{secs}")
+}
+
 /// Resolves synced lyrics for the playing track on a background thread.
 ///
 /// Each [`request`](Self::request) supersedes any pending one: if the track
@@ -140,7 +147,8 @@ impl Worker {
         if job.title.trim().is_empty() {
             return Resolved { lines: Vec::new(), source: "none", definitive: true };
         }
-        let cached = self.cache.get(&job.key);
+        let disk_key = cache_key(&job.key, job.duration);
+        let cached = self.cache.get(&disk_key);
         if let Some(hit) = &cached {
             if hit.fresh {
                 return Resolved { lines: hit.lines.clone(), source: "cache", definitive: true };
@@ -153,7 +161,7 @@ impl Worker {
             match p.fetch(&q) {
                 Ok(Some(found)) => {
                     let lines = adjust_for_speed_edit(&q, found);
-                    let _ = self.cache.put(&job.key, p.name(), &lines);
+                    let _ = self.cache.put(&disk_key, p.name(), &lines);
                     return Resolved { lines, source: p.name(), definitive: true };
                 }
                 Ok(None) => {}
@@ -167,7 +175,7 @@ impl Worker {
                 None => Resolved { lines: Vec::new(), source: "none", definitive: false },
             };
         }
-        let _ = self.cache.put(&job.key, "none", &[]);
+        let _ = self.cache.put(&disk_key, "none", &[]);
         Resolved { lines: Vec::new(), source: "none", definitive: true }
     }
 }
@@ -195,6 +203,12 @@ mod tests {
     use std::time::Duration;
 
     const T: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn cache_key_includes_rounded_duration() {
+        assert_eq!(cache_key("k", 215.4), cache_key("k", 215.0));
+        assert_ne!(cache_key("k", 215.0), cache_key("k", 230.0));
+    }
 
     fn np(title: &str, artist: &str, duration: f64) -> NowPlaying {
         NowPlaying {
@@ -327,7 +341,7 @@ mod tests {
         let p = np("Song", "A", 200.0);
         let past: Clock = Arc::new(|| SystemTime::now() - Duration::from_secs(30 * 24 * 3600));
         DiskCache::new(dir.path().to_path_buf(), past)
-            .put(&p.track_key(), "lrclib", &[LyricLine { start: 1.0, text: "old".into(), translation: None }])
+            .put(&cache_key(&p.track_key(), p.duration), "lrclib", &[LyricLine { start: 1.0, text: "old".into(), translation: None }])
             .unwrap();
 
         let http = Arc::new(FakeHttp::new(|_, _| Err(TransportError("offline".into()))));
@@ -385,7 +399,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "stale result dropped");
         // The superseded result was still cached.
         let c = DiskCache::new(dir.path().to_path_buf(), now_clock());
-        assert!(c.get(&a.track_key()).is_some());
+        assert!(c.get(&cache_key(&a.track_key(), a.duration)).is_some());
     }
 
     #[test]
