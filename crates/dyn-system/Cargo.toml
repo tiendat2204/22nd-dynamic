@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 dyn-core.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true

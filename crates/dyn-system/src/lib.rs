@@ -1,1 +1,103 @@
-//! dyn-system — see crate docs.
+//! System observers for 22nd Dynamic: power, CPU/RAM load, camera/mic in-use,
+//! audio outputs + volume, Bluetooth audio connect/disconnect, fullscreen detection.
+//!
+//! Everything is event-driven and runs off the main thread:
+//!
+//! - **`dyn-system-runloop`** thread: owns a CFRunLoop hosting the IOKit power-source
+//!   notification and IOBluetooth connect/disconnect notifications.
+//! - **`dyn-system-worker`** thread: receives CoreAudio / CoreMediaIO property-listener
+//!   pings, coalesces them, re-reads state and emits only on change. It also samples
+//!   CPU/RAM every 2 s, but only while [`SystemMonitor::set_load_sampling`] is on;
+//!   otherwise it blocks, so idle CPU is ~0.
+//!
+//! Each observer emits its current state once at start, then on change.
+
+mod audio;
+mod bluetooth;
+mod camera;
+mod cf;
+mod ffi;
+mod fullscreen;
+mod load;
+mod power;
+mod runloop;
+mod worker;
+
+pub use audio::mic_in_use;
+pub use audio::{read_audio_state, set_default_output, set_muted, set_volume, AudioError};
+pub use bluetooth::BluetoothStatus;
+pub use camera::camera_in_use;
+pub use fullscreen::{is_fullscreen_app_active, is_fullscreen_for_pid};
+pub use power::read_power_state;
+
+use dyn_core::EventSink;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use worker::Msg;
+
+/// Owns the observer threads. Dropping it unregisters all listeners and joins threads.
+pub struct SystemMonitor {
+    tx: Sender<Msg>,
+    worker: Option<JoinHandle<()>>,
+    runloop: Option<runloop::RunLoopThread>,
+    bt_status: Arc<Mutex<BluetoothStatus>>,
+}
+
+impl SystemMonitor {
+    /// Starts all observers. Emits initial `Power`, `Audio` and `Privacy` events right
+    /// away; `Bluetooth` only on later connect/disconnect; `Load` only while enabled.
+    pub fn start(sink: EventSink) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = worker::ListenerCtx::leak(tx.clone());
+        let wsink = sink.clone();
+        let worker = std::thread::Builder::new()
+            .name("dyn-system-worker".into())
+            .spawn(move || worker::run(rx, wsink, ctx))
+            .expect("spawn dyn-system-worker");
+        let bt_status = Arc::new(Mutex::new(BluetoothStatus::Starting));
+        let runloop = runloop::RunLoopThread::spawn(sink, bt_status.clone());
+        Self {
+            tx,
+            worker: Some(worker),
+            runloop: Some(runloop),
+            bt_status,
+        }
+    }
+
+    /// Turns periodic CPU/RAM sampling (every 2 s, `Event::Load`) on or off.
+    /// First sample arrives one interval after enabling.
+    pub fn set_load_sampling(&self, on: bool) {
+        let _ = self.tx.send(Msg::SetLoad(on));
+    }
+
+    /// Whether Bluetooth notifications are running, and why not if they aren't.
+    pub fn bluetooth_status(&self) -> BluetoothStatus {
+        *self.bt_status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// See [`set_default_output`].
+    pub fn set_default_output(&self, id: u32) -> Result<(), AudioError> {
+        audio::set_default_output(id)
+    }
+
+    /// See [`set_volume`].
+    pub fn set_volume(&self, v: f32) -> Result<(), AudioError> {
+        audio::set_volume(v)
+    }
+
+    /// See [`set_muted`].
+    pub fn set_muted(&self, m: bool) -> Result<(), AudioError> {
+        audio::set_muted(m)
+    }
+}
+
+impl Drop for SystemMonitor {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Stop);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        drop(self.runloop.take());
+    }
+}

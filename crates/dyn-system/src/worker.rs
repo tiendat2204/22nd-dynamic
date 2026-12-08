@@ -1,0 +1,300 @@
+//! Worker thread for CoreAudio / CoreMediaIO listeners and load sampling.
+//!
+//! HAL and CMIO callbacks fire on their own notification threads; they only post a
+//! message here. The worker coalesces bursts, re-reads state, and emits events only
+//! when something actually changed. When load sampling is off it blocks in `recv()`,
+//! so idle CPU is zero.
+
+use crate::audio;
+use crate::camera;
+use crate::ffi::*;
+use crate::load::LoadSampler;
+use dyn_core::{AudioState, Event, EventSink, PrivacyState};
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+pub(crate) const LOAD_INTERVAL: Duration = Duration::from_secs(2);
+const DEBOUNCE: Duration = Duration::from_millis(40);
+
+pub(crate) enum Msg {
+    /// Output device list / default / volume / mute / data source changed.
+    Audio,
+    /// HAL device list changed: re-register per-device listeners.
+    AudioDevices,
+    Mic,
+    Camera,
+    CameraDevices,
+    SetLoad(bool),
+    Stop,
+}
+
+/// Client data for the C listener procs. Intentionally leaked (see `ListenerCtx::leak`):
+/// the HAL may still be delivering a callback while we unregister, so the pointer must
+/// stay valid forever. Sending on it after the worker exits is a harmless error.
+pub(crate) struct ListenerCtx {
+    tx: Sender<Msg>,
+}
+
+impl ListenerCtx {
+    pub fn leak(tx: Sender<Msg>) -> &'static ListenerCtx {
+        Box::leak(Box::new(ListenerCtx { tx }))
+    }
+    fn ptr(&'static self) -> *mut c_void {
+        self as *const Self as *mut c_void
+    }
+}
+
+extern "C" fn audio_listener(
+    _id: u32,
+    n: u32,
+    addrs: *const PropertyAddress,
+    client: *mut c_void,
+) -> OSStatus {
+    // SAFETY: client is a leaked &'static ListenerCtx; addrs has n entries.
+    let ctx = unsafe { &*(client as *const ListenerCtx) };
+    let addrs = unsafe { std::slice::from_raw_parts(addrs, n as usize) };
+    for a in addrs {
+        let msg = if a.selector == kAudioHardwarePropertyDevices {
+            Msg::AudioDevices
+        } else if a.selector == kAudioDevicePropertyDeviceIsRunningSomewhere {
+            Msg::Mic
+        } else {
+            Msg::Audio
+        };
+        let _ = ctx.tx.send(msg);
+    }
+    0
+}
+
+extern "C" fn cmio_listener(
+    _id: u32,
+    n: u32,
+    addrs: *const PropertyAddress,
+    client: *mut c_void,
+) -> OSStatus {
+    // SAFETY: as above.
+    let ctx = unsafe { &*(client as *const ListenerCtx) };
+    let addrs = unsafe { std::slice::from_raw_parts(addrs, n as usize) };
+    for a in addrs {
+        let msg = if a.selector == kCMIOHardwarePropertyDevices {
+            Msg::CameraDevices
+        } else {
+            Msg::Camera
+        };
+        let _ = ctx.tx.send(msg);
+    }
+    0
+}
+
+#[derive(Default)]
+struct Dirty {
+    audio: bool,
+    audio_devices: bool,
+    privacy: bool,
+    camera_devices: bool,
+}
+
+struct Worker {
+    sink: EventSink,
+    ctx: &'static ListenerCtx,
+    audio_listeners: HashSet<(u32, PropertyAddress)>,
+    cmio_listeners: HashSet<(u32, PropertyAddress)>,
+    last_audio: Option<AudioState>,
+    last_privacy: Option<PrivacyState>,
+    sampler: LoadSampler,
+}
+
+impl Worker {
+    fn sync_audio_listeners(&mut self) {
+        let mut want = HashSet::new();
+        want.insert((
+            kAudioObjectSystemObject,
+            PropertyAddress::new(kAudioHardwarePropertyDevices, SCOPE_GLOBAL),
+        ));
+        want.insert((
+            kAudioObjectSystemObject,
+            PropertyAddress::new(kAudioHardwarePropertyDefaultOutputDevice, SCOPE_GLOBAL),
+        ));
+        for d in audio::output_device_ids() {
+            for a in audio::output_watch_addresses() {
+                if audio::has(d, a) {
+                    want.insert((d, a));
+                }
+            }
+        }
+        let running =
+            PropertyAddress::new(kAudioDevicePropertyDeviceIsRunningSomewhere, SCOPE_GLOBAL);
+        for d in audio::input_device_ids() {
+            want.insert((d, running));
+        }
+        let ptr = self.ctx.ptr();
+        for &(id, a) in self.audio_listeners.difference(&want) {
+            // SAFETY: same proc/client pair as registration. Fails harmlessly for dead devices.
+            unsafe { AudioObjectRemovePropertyListener(id, &a, audio_listener, ptr) };
+        }
+        let mut now = HashSet::new();
+        for &(id, a) in &want {
+            // SAFETY: valid address; ctx outlives the registration (leaked).
+            if self.audio_listeners.contains(&(id, a))
+                || unsafe { AudioObjectAddPropertyListener(id, &a, audio_listener, ptr) } == 0
+            {
+                now.insert((id, a));
+            }
+        }
+        self.audio_listeners = now;
+    }
+
+    fn sync_cmio_listeners(&mut self) {
+        let mut want = HashSet::new();
+        want.insert((kCMIOObjectSystemObject, camera::DEVICES));
+        for d in camera::devices() {
+            want.insert((d, camera::RUNNING));
+        }
+        let ptr = self.ctx.ptr();
+        for &(id, a) in self.cmio_listeners.difference(&want) {
+            // SAFETY: see sync_audio_listeners.
+            unsafe { CMIOObjectRemovePropertyListener(id, &a, cmio_listener, ptr) };
+        }
+        let mut now = HashSet::new();
+        for &(id, a) in &want {
+            // SAFETY: see sync_audio_listeners.
+            if self.cmio_listeners.contains(&(id, a))
+                || unsafe { CMIOObjectAddPropertyListener(id, &a, cmio_listener, ptr) } == 0
+            {
+                now.insert((id, a));
+            }
+        }
+        self.cmio_listeners = now;
+    }
+
+    fn remove_all(&mut self) {
+        let ptr = self.ctx.ptr();
+        for (id, a) in self.audio_listeners.drain() {
+            // SAFETY: see sync_audio_listeners.
+            unsafe { AudioObjectRemovePropertyListener(id, &a, audio_listener, ptr) };
+        }
+        for (id, a) in self.cmio_listeners.drain() {
+            // SAFETY: see sync_audio_listeners.
+            unsafe { CMIOObjectRemovePropertyListener(id, &a, cmio_listener, ptr) };
+        }
+    }
+
+    fn emit_audio(&mut self) {
+        let s = audio::read_audio_state();
+        if self.last_audio.as_ref() != Some(&s) {
+            self.last_audio = Some(s.clone());
+            (self.sink)(Event::Audio(s));
+        }
+    }
+
+    fn emit_privacy(&mut self) {
+        let s = PrivacyState {
+            camera_in_use: camera::camera_in_use(),
+            mic_in_use: audio::mic_in_use(),
+        };
+        if self.last_privacy != Some(s) {
+            self.last_privacy = Some(s);
+            (self.sink)(Event::Privacy(s));
+        }
+    }
+
+    fn handle(&mut self, d: Dirty) {
+        if d.audio_devices {
+            self.sync_audio_listeners();
+        }
+        if d.camera_devices {
+            self.sync_cmio_listeners();
+        }
+        if d.audio || d.audio_devices {
+            self.emit_audio();
+        }
+        if d.privacy || d.audio_devices || d.camera_devices {
+            self.emit_privacy();
+        }
+    }
+}
+
+/// Folds one message into `dirty`; returns `Err(())` on Stop.
+fn apply(
+    m: Msg,
+    dirty: &mut Dirty,
+    load: &mut Option<Instant>,
+    sampler: &mut LoadSampler,
+) -> Result<(), ()> {
+    match m {
+        Msg::Audio => dirty.audio = true,
+        Msg::AudioDevices => dirty.audio_devices = true,
+        Msg::Mic | Msg::Camera => dirty.privacy = true,
+        Msg::CameraDevices => dirty.camera_devices = true,
+        Msg::SetLoad(true) => {
+            if load.is_none() {
+                sampler.reset();
+                *load = Some(Instant::now() + LOAD_INTERVAL);
+            }
+        }
+        Msg::SetLoad(false) => *load = None,
+        Msg::Stop => return Err(()),
+    }
+    Ok(())
+}
+
+pub(crate) fn run(rx: Receiver<Msg>, sink: EventSink, ctx: &'static ListenerCtx) {
+    let mut w = Worker {
+        sink,
+        ctx,
+        audio_listeners: HashSet::new(),
+        cmio_listeners: HashSet::new(),
+        last_audio: None,
+        last_privacy: None,
+        sampler: LoadSampler::new(),
+    };
+    w.sync_audio_listeners();
+    w.sync_cmio_listeners();
+    w.emit_audio();
+    w.emit_privacy();
+
+    let mut next_load: Option<Instant> = None;
+    'outer: loop {
+        let first = match next_load {
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            },
+            Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        if let Some(m) = first {
+            let mut dirty = Dirty::default();
+            if apply(m, &mut dirty, &mut next_load, &mut w.sampler).is_err() {
+                break;
+            }
+            // Coalesce bursts (device hot-plug fires many properties at once).
+            let until = Instant::now() + DEBOUNCE;
+            loop {
+                match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(m) => {
+                        if apply(m, &mut dirty, &mut next_load, &mut w.sampler).is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => break 'outer,
+                }
+            }
+            w.handle(dirty);
+        }
+        if let Some(t) = next_load {
+            if Instant::now() >= t {
+                let s = w.sampler.sample();
+                (w.sink)(Event::Load(s));
+                next_load = Some(t + LOAD_INTERVAL).map(|n| n.max(Instant::now()));
+            }
+        }
+    }
+    w.remove_all();
+}
