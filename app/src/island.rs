@@ -1,0 +1,811 @@
+//! The island: window, layer tree, presentation modes and hover behaviour.
+//!
+//! View tree (all layer-backed):
+//! ```text
+//! NSPanel (borderless, transparent, above menu bar)
+//! └─ HostView (full panel, tracks the mouse over the island's hot rect)
+//!    └─ body (the island shape: clips to continuous rounded rect, springs)
+//!       ├─ glass   NSGlassEffectView (macOS 26+) / NSVisualEffectView
+//!       ├─ black   solid black — compact notch mode merges with the hardware notch
+//!       ├─ idle / compact / expanded content views (cross-faded)
+//!       └─ rim     sublayers on body.layer: Rex-style gradient edge + glint sweep
+//! ```
+
+use std::cell::{Cell, RefCell};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
+    NSFontWeightMedium, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel, NSScreenSaverWindowLevel,
+    NSStatusWindowLevel, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
+};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::{
+    kCACornerCurveContinuous, kCAMediaTimingFunctionEaseInEaseOut, CABasicAnimation,
+    CACornerMask, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction,
+};
+
+use crate::motion::{self, Spring};
+use crate::screen::Geometry;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Nothing to show. Notch: hidden inside the notch. Other displays: small clock pill.
+    Idle,
+    /// A live activity shown beside the notch (leading + trailing).
+    Compact,
+    /// Hovered / opened: the full activity view.
+    Expanded,
+}
+
+/// Panel big enough for the expanded island; the transparent rest lets clicks through.
+const PANEL: NSSize = NSSize { width: 640.0, height: 260.0 };
+/// Gap between the screen top and a floating (non-notch) island.
+const FLOAT_GAP: CGFloat = 6.0;
+
+/// What the island currently shows. Filled by `app` from feature events.
+#[derive(Clone, Debug, Default)]
+pub struct Display {
+    pub title: String,
+    pub artist: String,
+    pub source: String,
+    pub playing: bool,
+    pub has_media: bool,
+    pub position: f64,
+    pub duration: f64,
+    pub lyric: Option<String>,
+    pub clock: String,
+}
+
+pub struct Island {
+    geo: Geometry,
+    panel: Retained<NSPanel>,
+    host: Retained<HostView>,
+    body: Retained<NSView>,
+    glass: Retained<NSView>,
+    black: Retained<NSView>,
+    rim: Rim,
+    idle: Retained<NSView>,
+    compact: CompactView,
+    expanded: ExpandedView,
+    mode: Cell<Mode>,
+    display: RefCell<Display>,
+    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+    /// Darkening over the glass (0 = clear glass, 1 = solid). "Glass Opacity" setting.
+    glass_dim: Cell<f32>,
+}
+
+thread_local! {
+    static ISLAND: RefCell<Option<std::rc::Rc<Island>>> = const { RefCell::new(None) };
+}
+
+/// Access the island from AppKit callbacks.
+pub fn with<R>(f: impl FnOnce(&Island) -> R) -> Option<R> {
+    ISLAND.with(|i| i.borrow().as_ref().map(|i| f(i)))
+}
+
+// ---------------------------------------------------------------- host view
+
+pub struct HostIvars {
+    /// Called for button actions: "prev", "toggle", "next", "settings".
+    pub on_action: RefCell<Option<Box<dyn Fn(&str)>>>,
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HostIvars]
+    pub struct HostView;
+
+    unsafe impl NSObjectProtocol for HostView {}
+
+    impl HostView {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _e: &NSEvent) {
+            with(|i| i.hover(true));
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _e: &NSEvent) {
+            with(|i| i.hover(false));
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, e: &NSEvent) {
+            let dy = e.scrollingDeltaY();
+            self.fire(if dy > 0.0 { "volume-up" } else if dy < 0.0 { "volume-down" } else { return });
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) {
+            if e.clickCount() == 2 {
+                self.fire("activate-source");
+            }
+        }
+
+        #[unsafe(method(actionPrev:))]
+        fn action_prev(&self, _s: Option<&AnyObject>) { self.fire("prev"); }
+        #[unsafe(method(actionToggle:))]
+        fn action_toggle(&self, _s: Option<&AnyObject>) { self.fire("toggle"); }
+        #[unsafe(method(actionNext:))]
+        fn action_next(&self, _s: Option<&AnyObject>) { self.fire("next"); }
+        #[unsafe(method(actionSettings:))]
+        fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool { true }
+    }
+);
+
+impl HostView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(HostIvars { on_action: RefCell::new(None) });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn fire(&self, action: &str) {
+        if let Some(cb) = self.ivars().on_action.borrow().as_ref() {
+            cb(action);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn color(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
+}
+
+fn layer_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
+    let v = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    v.setWantsLayer(true);
+    v
+}
+
+fn layer(v: &NSView) -> Retained<CALayer> {
+    v.layer().expect("layer-backed view")
+}
+
+fn label(mtm: MainThreadMarker, size: CGFloat, weight: CGFloat, alpha: f64) -> Retained<NSTextField> {
+    let t = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    t.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+    t.setTextColor(Some(&color(1.0, 1.0, 1.0, alpha)));
+    t.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    t
+}
+
+fn mono_label(mtm: MainThreadMarker, size: CGFloat, alpha: f64) -> Retained<NSTextField> {
+    let t = label(mtm, size, unsafe { NSFontWeightMedium }, alpha);
+    t.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(size, unsafe { NSFontWeightMedium })));
+    t
+}
+
+fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, unsafe { NSFontWeightSemibold });
+    img.imageWithSymbolConfiguration(&cfg)
+}
+
+fn symbol_button(mtm: MainThreadMarker, name: &str, points: CGFloat, target: &HostView, action: Sel) -> Retained<NSButton> {
+    let img = symbol(name, points).expect("SF Symbol");
+    let b = unsafe { NSButton::buttonWithImage_target_action(&img, Some(target), Some(action), mtm) };
+    b.setBordered(false);
+    b.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.95)));
+    b
+}
+
+// ---------------------------------------------------------------- rim (Rex-style)
+
+/// Gradient edge light + a glint that sweeps along the rim.
+struct Rim {
+    container: Retained<CALayer>,
+    mask: Retained<CALayer>,
+    glint: Retained<CAGradientLayer>,
+}
+
+impl Rim {
+    fn new() -> Self {
+        let container = CALayer::new();
+        container.setZPosition(100.0);
+
+        // Edge light: bright top edge, fading down the sides, faint bottom lip.
+        let edge = CAGradientLayer::new();
+        edge.setAutoresizingMask(objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable);
+        let stops = [
+            color(1.0, 1.0, 1.0, 0.10),
+            color(1.0, 1.0, 1.0, 0.05),
+            color(1.0, 1.0, 1.0, 0.18),
+            color(1.0, 1.0, 1.0, 0.55),
+        ];
+        set_gradient_colors(&edge, &stops);
+        edge.setLocations(Some(&NSArray::from_retained_slice(&[
+            NSNumber::new_f64(0.0),
+            NSNumber::new_f64(0.45),
+            NSNumber::new_f64(0.80),
+            NSNumber::new_f64(1.0),
+        ])));
+        // AppKit layers are not flipped: y=0 is bottom, so start at bottom, end at top.
+        edge.setStartPoint(CGPoint::new(0.5, 0.0));
+        edge.setEndPoint(CGPoint::new(0.5, 1.0));
+        container.addSublayer(&edge);
+
+        // Glint: a narrow diagonal highlight that travels across.
+        let glint = CAGradientLayer::new();
+        set_gradient_colors(&glint, &[
+            color(1.0, 1.0, 1.0, 0.0),
+            color(1.0, 1.0, 1.0, 0.95),
+            color(1.0, 1.0, 1.0, 0.0),
+        ]);
+        glint.setStartPoint(CGPoint::new(0.0, 0.5));
+        glint.setEndPoint(CGPoint::new(1.0, 0.5));
+        glint.setOpacity(0.0);
+        container.addSublayer(&glint);
+
+        // Mask = hairline border of the island shape → only the rim is visible.
+        let mask = CALayer::new();
+        mask.setBorderWidth(1.0);
+        mask.setBorderColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+        mask.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        unsafe { container.setMask(Some(&mask)) };
+
+        Rim { container, mask, glint }
+    }
+
+    fn layout(&self, spring: Spring, bounds: CGRect, radius: CGFloat, corners: CACornerMask) {
+        motion::spring_change(&self.container, spring, || self.container.setFrame(bounds));
+        if let Some(edge) = unsafe { self.container.sublayers() }.and_then(|s| s.firstObject()) {
+            motion::spring_change(&edge, spring, || edge.setFrame(CGRect::new(CGPoint::ZERO, bounds.size)));
+        }
+        motion::spring_change(&self.mask, spring, || {
+            self.mask.setFrame(CGRect::new(CGPoint::ZERO, bounds.size));
+            self.mask.setCornerRadius(radius);
+            self.mask.setMaskedCorners(corners);
+        });
+    }
+
+    fn set_visible(&self, on: bool) {
+        motion::fade(&self.container, if on { 1.0 } else { 0.0 }, 0.25, if on { 0.05 } else { 0.0 });
+    }
+
+    /// Sweep the glint across the island once.
+    fn sweep(&self, bounds: CGRect) {
+        let w = (bounds.size.width * 0.35).max(60.0);
+        self.glint.setFrame(CGRect::new(CGPoint::new(-w, 0.0), CGSize::new(w, bounds.size.height)));
+        let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position.x")));
+        unsafe {
+            anim.setFromValue(Some(&NSNumber::new_f64(-w / 2.0)));
+            anim.setToValue(Some(&NSNumber::new_f64(bounds.size.width + w / 2.0)));
+            anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+        }
+        anim.setDuration(0.9);
+        anim.setBeginTime(unsafe { objc2_quartz_core::CACurrentMediaTime() } + 0.12);
+        unsafe { anim.setFillMode(objc2_quartz_core::kCAFillModeBoth) };
+        self.glint.addAnimation_forKey(&anim, Some(&NSString::from_str("sweep")));
+
+        let fade = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+        unsafe {
+            fade.setFromValue(Some(&NSNumber::new_f64(0.0)));
+            fade.setToValue(Some(&NSNumber::new_f64(0.0)));
+        }
+        let kf = objc2_quartz_core::CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+        unsafe {
+            kf.setValues(Some(&NSArray::from_retained_slice(&[
+                Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(0.0)))),
+                Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(1.0)))),
+                Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(0.0)))),
+            ])));
+        }
+        kf.setDuration(0.9);
+        kf.setBeginTime(unsafe { objc2_quartz_core::CACurrentMediaTime() } + 0.12);
+        self.glint.addAnimation_forKey(&kf, Some(&NSString::from_str("sweepFade")));
+    }
+}
+
+fn set_gradient_colors(layer: &CAGradientLayer, colors: &[Retained<NSColor>]) {
+    let cg: Vec<Retained<AnyObject>> = colors
+        .iter()
+        .map(|c| unsafe { Retained::cast_unchecked::<AnyObject>(c.CGColor()) })
+        .collect();
+    let arr = NSArray::from_retained_slice(&cg);
+    unsafe { layer.setColors(Some(&arr)) };
+}
+
+// ---------------------------------------------------------------- content
+
+struct CompactView {
+    root: Retained<NSView>,
+    art: Retained<NSImageView>,
+    eq: Retained<NSView>,
+    text: Retained<NSTextField>,
+}
+
+struct ExpandedView {
+    root: Retained<NSView>,
+    art: Retained<NSImageView>,
+    title: Retained<NSTextField>,
+    artist: Retained<NSTextField>,
+    source: Retained<NSTextField>,
+    elapsed: Retained<NSTextField>,
+    remaining: Retained<NSTextField>,
+    track: Retained<NSView>,
+    fill: Retained<NSView>,
+    toggle: Retained<NSButton>,
+    lyric: Retained<NSTextField>,
+}
+
+// ---------------------------------------------------------------- island
+
+impl Island {
+    pub fn install(mtm: MainThreadMarker, geo: Geometry) -> std::rc::Rc<Island> {
+        let island = std::rc::Rc::new(Self::build(mtm, geo));
+        ISLAND.with(|i| *i.borrow_mut() = Some(island.clone()));
+        island.apply(Mode::Idle, false);
+        island.panel.orderFrontRegardless();
+        island
+    }
+
+    pub fn host(&self) -> &HostView {
+        &self.host
+    }
+
+    fn build(mtm: MainThreadMarker, geo: Geometry) -> Island {
+        let sf = geo.frame;
+        let panel_frame = NSRect::new(
+            NSPoint::new(sf.origin.x + (sf.size.width - PANEL.width) / 2.0, sf.origin.y + sf.size.height - PANEL.height),
+            PANEL,
+        );
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
+            panel_frame,
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        unsafe { panel.setReleasedWhenClosed(false) };
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setHasShadow(false);
+        // Above the menu bar (and the notch area), below screensavers.
+        panel.setLevel(unsafe { NSStatusWindowLevel } + 2);
+        let _ = unsafe { NSScreenSaverWindowLevel };
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        panel.setFloatingPanel(true);
+        panel.setHidesOnDeactivate(false);
+        panel.setMovable(false);
+
+        let host = HostView::new(mtm, NSRect::new(NSPoint::ZERO, PANEL));
+        host.setWantsLayer(true);
+        panel.setContentView(Some(&host));
+
+        // Body ------------------------------------------------------------
+        let body = layer_view(mtm, NSRect::ZERO);
+        let bl = layer(&body);
+        bl.setMasksToBounds(true);
+        bl.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        host.addSubview(&body);
+
+        let full = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+
+        // Glass: Liquid Glass on macOS 26+, vibrancy otherwise.
+        let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some() {
+            let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, PANEL));
+            g.setTintColor(Some(&color(0.0, 0.0, 0.0, 0.82)));
+            g.setCornerRadius(0.0);
+            Retained::into_super(g)
+        } else {
+            let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, PANEL));
+            v.setMaterial(NSVisualEffectMaterial::HUDWindow);
+            v.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            v.setState(NSVisualEffectState::Active);
+            Retained::into_super(v)
+        };
+        glass.setWantsLayer(true);
+        glass.setAutoresizingMask(full);
+        body.addSubview(&glass);
+
+        let black = layer_view(mtm, NSRect::new(NSPoint::ZERO, PANEL));
+        layer(&black).setBackgroundColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+        black.setAutoresizingMask(full);
+        body.addSubview(&black);
+
+        // Content ---------------------------------------------------------
+        let idle = layer_view(mtm, NSRect::ZERO);
+        let idle_clock = mono_label(mtm, 12.0, 0.9);
+        idle_clock.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+        idle_clock.setTag(1);
+        idle.addSubview(&idle_clock);
+        body.addSubview(&idle);
+
+        let compact = {
+            let root = layer_view(mtm, NSRect::ZERO);
+            let art = NSImageView::imageViewWithImage(&symbol("music.note", 12.0).unwrap(), mtm);
+            art.setWantsLayer(true);
+            art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.8)));
+            let al = layer(&art);
+            al.setCornerRadius(6.0);
+            al.setMasksToBounds(true);
+            al.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.08).CGColor()));
+            root.addSubview(&art);
+            let eq = build_eq(mtm);
+            root.addSubview(&eq);
+            let text = label(mtm, 12.0, unsafe { NSFontWeightMedium }, 0.9);
+            root.addSubview(&text);
+            body.addSubview(&root);
+            CompactView { root, art, eq, text }
+        };
+
+        let expanded = {
+            let root = layer_view(mtm, NSRect::ZERO);
+            let art = NSImageView::imageViewWithImage(&symbol("music.note", 26.0).unwrap(), mtm);
+            art.setWantsLayer(true);
+            art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.7)));
+            let al = layer(&art);
+            al.setCornerRadius(14.0);
+            al.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            al.setMasksToBounds(true);
+            al.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.08).CGColor()));
+            root.addSubview(&art);
+
+            let title = label(mtm, 15.0, unsafe { NSFontWeightSemibold }, 0.96);
+            let artist = label(mtm, 13.0, unsafe { NSFontWeightMedium }, 0.6);
+            let source = label(mtm, 11.0, unsafe { NSFontWeightMedium }, 0.45);
+            source.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            let elapsed = mono_label(mtm, 11.0, 0.55);
+            let remaining = mono_label(mtm, 11.0, 0.55);
+            remaining.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            let track = layer_view(mtm, NSRect::ZERO);
+            layer(&track).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.16).CGColor()));
+            layer(&track).setCornerRadius(2.0);
+            let fill = layer_view(mtm, NSRect::ZERO);
+            layer(&fill).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.92).CGColor()));
+            layer(&fill).setCornerRadius(2.0);
+            track.addSubview(&fill);
+            let lyric = label(mtm, 13.0, unsafe { NSFontWeightSemibold }, 0.85);
+            lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+
+            let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
+            let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
+            let next = symbol_button(mtm, "forward.fill", 18.0, &host, sel!(actionNext:));
+            let gear = symbol_button(mtm, "gearshape.fill", 13.0, &host, sel!(actionSettings:));
+            gear.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.45)));
+
+            for v in [&*title as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &prev, &toggle, &next, &gear] {
+                root.addSubview(v);
+            }
+
+            // Fixed layout inside the expanded island (420 × 178, origin bottom-left).
+            let r = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+            art.setFrame(r(22.0, 92.0, 64.0, 64.0));
+            title.setFrame(r(100.0, 130.0, 250.0, 20.0));
+            artist.setFrame(r(100.0, 110.0, 250.0, 18.0));
+            source.setFrame(r(300.0, 152.0, 98.0, 14.0));
+            gear.setFrame(r(380.0, 128.0, 22.0, 22.0));
+            elapsed.setFrame(r(22.0, 62.0, 50.0, 14.0));
+            track.setFrame(r(70.0, 67.0, 280.0, 4.0));
+            remaining.setFrame(r(352.0, 62.0, 46.0, 14.0));
+            prev.setFrame(r(150.0, 22.0, 36.0, 32.0));
+            toggle.setFrame(r(192.0, 18.0, 36.0, 40.0));
+            next.setFrame(r(234.0, 22.0, 36.0, 32.0));
+            lyric.setFrame(r(22.0, 88.0, 376.0, 0.0));
+
+            body.addSubview(&root);
+            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, toggle, lyric }
+        };
+
+        let rim = Rim::new();
+        bl.addSublayer(&rim.container);
+
+        Island {
+            geo,
+            panel,
+            host,
+            body,
+            glass,
+            black,
+            rim,
+            idle,
+            compact,
+            expanded,
+            mode: Cell::new(Mode::Idle),
+            display: RefCell::new(Display::default()),
+            tracking: RefCell::new(None),
+            glass_dim: Cell::new(0.55),
+        }
+    }
+
+    // ------------------------------------------------------------ geometry
+
+    /// Island rect in panel coordinates for a mode.
+    fn rect_for(&self, mode: Mode) -> NSRect {
+        let size = self.size_for(mode);
+        let top = if self.geo.has_notch() { PANEL.height } else { PANEL.height - FLOAT_GAP };
+        NSRect::new(NSPoint::new((PANEL.width - size.width) / 2.0, top - size.height), size)
+    }
+
+    fn size_for(&self, mode: Mode) -> NSSize {
+        match (self.geo.notch, mode) {
+            (Some(n), Mode::Idle) => n,
+            (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
+            (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0),
+            (None, Mode::Idle) => NSSize::new(110.0, 30.0),
+            (None, Mode::Compact) => NSSize::new(250.0, 34.0),
+            (None, Mode::Expanded) => NSSize::new(420.0, 178.0),
+        }
+    }
+
+    fn radius_for(&self, mode: Mode, size: NSSize) -> CGFloat {
+        match (self.geo.has_notch(), mode) {
+            (true, Mode::Expanded) => 32.0,
+            (true, _) => 10.0,
+            (false, Mode::Expanded) => 36.0,
+            (false, _) => size.height / 2.0,
+        }
+    }
+
+    /// Notch mode attaches to the screen top: only the bottom corners are round.
+    fn corners_for(&self) -> CACornerMask {
+        if self.geo.has_notch() {
+            CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner
+        } else {
+            CACornerMask::LayerMinXMinYCorner
+                | CACornerMask::LayerMaxXMinYCorner
+                | CACornerMask::LayerMinXMaxYCorner
+                | CACornerMask::LayerMaxXMaxYCorner
+        }
+    }
+
+    // ------------------------------------------------------------ state
+
+    pub fn mode(&self) -> Mode {
+        self.mode.get()
+    }
+
+    /// The mode the island rests in when not hovered.
+    fn resting_mode(&self) -> Mode {
+        if self.display.borrow().has_media { Mode::Compact } else { Mode::Idle }
+    }
+
+    fn hover(&self, inside: bool) {
+        match (inside, self.mode()) {
+            (true, Mode::Idle | Mode::Compact) => self.apply(Mode::Expanded, true),
+            (false, Mode::Expanded) => self.apply(self.resting_mode(), true),
+            _ => {}
+        }
+    }
+
+    pub fn display_snapshot(&self) -> Display {
+        self.display.borrow().clone()
+    }
+
+    pub fn set_display(&self, d: Display) {
+        let had_media = self.display.borrow().has_media;
+        let has_media = d.has_media;
+        *self.display.borrow_mut() = d;
+        self.render_content();
+        if self.mode() != Mode::Expanded && had_media != has_media {
+            self.apply(self.resting_mode(), true);
+        }
+    }
+
+    /// Move to `mode`, springing the shape and cross-fading content.
+    pub fn apply(&self, mode: Mode, animate: bool) {
+        let prev = self.mode.replace(mode);
+        let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
+        let spring = if !animate {
+            Spring { duration: 0.001, bounce: 0.0 }
+        } else if mode == Mode::Expanded {
+            Spring::SNAPPY
+        } else {
+            Spring::SMOOTH
+        };
+
+        let frame = self.rect_for(mode);
+        let radius = self.radius_for(mode, frame.size);
+        let corners = self.corners_for();
+        let bl = layer(&self.body);
+        bl.setMaskedCorners(corners);
+        motion::spring_change(&bl, spring, || {
+            self.body.setFrame(frame);
+            bl.setCornerRadius(radius);
+        });
+        let bounds = NSRect::new(NSPoint::ZERO, frame.size);
+        self.rim.layout(spring, bounds, radius, corners);
+
+        // Material: notch compact/idle = pure black (merges with the hardware notch);
+        // everything else = glass.
+        let black = self.geo.has_notch() && mode != Mode::Expanded;
+        motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, 0.22, if black { 0.12 } else { 0.0 });
+        self.rim.set_visible(!black);
+        if expanding {
+            self.rim.sweep(bounds);
+        }
+
+        // Content cross-fade. Incoming content waits for the shape to open.
+        let layout_size = frame.size;
+        self.layout_content(mode, layout_size);
+        let views: [(&NSView, Mode); 3] = [(&self.idle, Mode::Idle), (&self.compact.root, Mode::Compact), (&self.expanded.root, Mode::Expanded)];
+        for (v, m) in views {
+            let on = m == mode;
+            v.setHidden(false);
+            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { 0.28 } else { 0.10 }, if on && animate { 0.10 } else { 0.0 });
+        }
+        // Hide inactive views after the fade so they never catch clicks.
+        let token = mode;
+        let hide = move || {
+            with(|i| {
+                if i.mode() == token {
+                    for (v, m) in [(&*i.idle, Mode::Idle), (&*i.compact.root, Mode::Compact), (&*i.expanded.root, Mode::Expanded)] {
+                        v.setHidden(m != token);
+                    }
+                }
+            });
+        };
+        dispatch_after(0.15, hide);
+
+        self.update_tracking(mode);
+    }
+
+    fn layout_content(&self, mode: Mode, size: NSSize) {
+        let full = NSRect::new(NSPoint::ZERO, size);
+        match mode {
+            Mode::Idle => {
+                self.idle.setFrame(full);
+                if let Some(c) = self.idle.viewWithTag(1) {
+                    c.setFrame(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0)));
+                }
+            }
+            Mode::Compact => {
+                self.compact.root.setFrame(full);
+                let h = size.height;
+                let art = (h - 12.0).min(22.0);
+                self.compact.art.setFrame(NSRect::new(NSPoint::new(10.0, (h - art) / 2.0), NSSize::new(art, art)));
+                self.compact.eq.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 20.0, (h - 14.0) / 2.0), NSSize::new(20.0, 14.0)));
+                // Text only fits on floating pills (the notch hides the centre).
+                let show_text = !self.geo.has_notch();
+                self.compact.text.setHidden(!show_text);
+                self.compact.text.setFrame(NSRect::new(NSPoint::new(16.0 + art, (h - 16.0) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + art) - 18.0, 16.0)));
+            }
+            Mode::Expanded => {
+                // Center the fixed 420×178 layout inside the island.
+                let w = 420.0;
+                let h = 178.0;
+                self.expanded.root.setFrame(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - if self.geo.has_notch() { 8.0 } else { 0.0 }), NSSize::new(w, h)));
+            }
+        }
+    }
+
+    fn update_tracking(&self, mode: Mode) {
+        if let Some(old) = self.tracking.borrow_mut().take() {
+            self.host.removeTrackingArea(&old);
+        }
+        let mut r = self.rect_for(mode);
+        if mode != Mode::Expanded {
+            // Generous hot zone around the resting island, reaching the screen top.
+            r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, PANEL.height - r.origin.y + 6.0));
+        } else {
+            r.size.height = PANEL.height - r.origin.y;
+        }
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                r,
+                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+                Some(&self.host),
+                None,
+            )
+        };
+        self.host.addTrackingArea(&area);
+        *self.tracking.borrow_mut() = Some(area);
+    }
+
+    // ------------------------------------------------------------ content
+
+    pub fn render_content(&self) {
+        let d = self.display.borrow();
+        if let Some(c) = self.idle.viewWithTag(1) {
+            if let Ok(t) = c.downcast::<NSTextField>() {
+                t.setStringValue(&NSString::from_str(&d.clock));
+            }
+        }
+        let ns = |s: &str| NSString::from_str(s);
+        self.compact.text.setStringValue(&ns(d.lyric.as_deref().unwrap_or(&d.title)));
+        set_eq_running(&self.compact.eq, d.playing);
+
+        let e = &self.expanded;
+        e.title.setStringValue(&ns(if d.has_media { &d.title } else { "Not Playing" }));
+        e.artist.setStringValue(&ns(&d.artist));
+        e.source.setStringValue(&ns(&d.source));
+        e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
+        e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
+        let frac = if d.duration > 0.0 { (d.position / d.duration).clamp(0.0, 1.0) } else { 0.0 };
+        let tf = e.track.frame();
+        e.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tf.size.width * frac, tf.size.height)));
+        if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
+            e.toggle.setImage(Some(&img));
+        }
+        e.lyric.setStringValue(&ns(d.lyric.as_deref().unwrap_or("")));
+    }
+
+    pub fn set_artwork(&self, image: Option<&NSImage>) {
+        let fallback_small = symbol("music.note", 12.0);
+        let fallback_big = symbol("music.note", 26.0);
+        self.compact.art.setImage(image.or(fallback_small.as_deref()));
+        self.expanded.art.setImage(image.or(fallback_big.as_deref()));
+    }
+}
+
+fn fmt_time(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+// ---------------------------------------------------------------- equalizer
+
+fn build_eq(mtm: MainThreadMarker) -> Retained<NSView> {
+    let v = layer_view(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(20.0, 14.0)));
+    let root = layer(&v);
+    for i in 0..4 {
+        let bar = CALayer::new();
+        bar.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.9).CGColor()));
+        bar.setCornerRadius(1.25);
+        bar.setAnchorPoint(CGPoint::new(0.5, 0.0));
+        bar.setFrame(CGRect::new(CGPoint::new(i as f64 * 5.5, 0.0), CGSize::new(2.5, 14.0)));
+        bar.setTransform(objc2_quartz_core::CATransform3D::new_scale(1.0, 0.3, 1.0));
+        root.addSublayer(&bar);
+    }
+    v
+}
+
+fn set_eq_running(v: &NSView, on: bool) {
+    let Some(bars) = (unsafe { layer(v).sublayers() }) else { return };
+    let durations = [0.42, 0.55, 0.37, 0.61];
+    for (i, bar) in bars.iter().enumerate() {
+        let key = NSString::from_str("eq");
+        if on {
+            if unsafe { bar.animationForKey(&key) }.is_some() {
+                continue;
+            }
+            let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform.scale.y")));
+            unsafe {
+                a.setFromValue(Some(&NSNumber::new_f64(0.25)));
+                a.setToValue(Some(&NSNumber::new_f64(1.0)));
+                a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+            }
+            a.setDuration(durations[i % 4]);
+            a.setAutoreverses(true);
+            a.setRepeatCount(f32::INFINITY);
+            bar.addAnimation_forKey(&a, Some(&key));
+        } else {
+            bar.removeAnimationForKey(&key);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dispatch
+
+/// Run `f` on the main queue after `secs`.
+pub fn dispatch_after(secs: f64, f: impl FnOnce() + 'static) {
+    // The main queue only runs closures on the main thread, so a non-Send
+    // closure is sound here; wrap it to satisfy the `Send` bound.
+    struct MainOnly<F>(F);
+    unsafe impl<F> Send for MainOnly<F> {}
+    let f = MainOnly(f);
+    let when = dispatch2::DispatchTime::NOW.time((secs * 1e9) as i64);
+    let _ = dispatch2::DispatchQueue::main().after(when, move || {
+        let f = f;
+        (f.0)()
+    });
+}

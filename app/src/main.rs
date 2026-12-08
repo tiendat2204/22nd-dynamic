@@ -1,1 +1,161 @@
-fn main() {}
+//! 22nd Dynamic — a native macOS Dynamic Island.
+
+mod controller;
+mod island;
+mod motion;
+mod screen;
+
+use std::cell::OnceCell;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSImage, NSMenu,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+};
+use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSString};
+
+use island::{Display, Island};
+
+#[derive(Debug, Default)]
+struct Ivars {
+    status: OnceCell<Retained<NSStatusItem>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _n: &NSNotification) {
+            let mtm = self.mtm();
+            let args: Vec<String> = std::env::args().collect();
+            let fake_notch = args.iter().any(|a| a == "--fake-notch");
+            let demo = args.iter().any(|a| a == "--demo");
+
+            let geo = screen::detect(mtm, fake_notch);
+            let island = Island::install(mtm, geo);
+            *island.host().ivars().on_action.borrow_mut() = Some(Box::new(controller::action));
+            self.install_status_item(mtm);
+
+            tick_clock();
+            if !demo {
+                controller::start();
+            }
+            if demo {
+                island.set_display(Display {
+                    title: "Midnight City".into(),
+                    artist: "M83".into(),
+                    source: "Spotify".into(),
+                    playing: true,
+                    has_media: true,
+                    position: 84.0,
+                    duration: 243.0,
+                    lyric: None,
+                    clock: clock_string(),
+                });
+            }
+            if args.iter().any(|a| a == "--expanded") {
+                let i = island.clone();
+                island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));
+            }
+        }
+    }
+);
+
+impl AppDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn install_status_item(&self, mtm: MainThreadMarker) {
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("capsule.fill"),
+                Some(&NSString::from_str("22nd Dynamic")),
+            );
+            button.setImage(img.as_deref());
+        }
+        let menu = NSMenu::new(mtm);
+        let quit = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str("Quit 22nd Dynamic"),
+                Some(sel!(terminate:)),
+                &NSString::from_str("q"),
+            )
+        };
+        menu.addItem(&quit);
+        item.setMenu(Some(&menu));
+        let _ = self.ivars().status.set(item);
+    }
+}
+
+fn clock_string() -> String {
+    // Local time via libc to avoid a date crate.
+    let mut t: libc_time::time_t = 0;
+    let mut tm = std::mem::MaybeUninit::<libc_time::tm>::zeroed();
+    unsafe {
+        libc_time::time(&mut t);
+        libc_time::localtime_r(&t, tm.as_mut_ptr());
+        let tm = tm.assume_init();
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+/// Minimal libc bindings for local time.
+mod libc_time {
+    #[allow(non_camel_case_types)]
+    pub type time_t = i64;
+    #[repr(C)]
+    #[allow(non_camel_case_types)]
+    pub struct tm {
+        pub tm_sec: i32,
+        pub tm_min: i32,
+        pub tm_hour: i32,
+        pub tm_mday: i32,
+        pub tm_mon: i32,
+        pub tm_year: i32,
+        pub tm_wday: i32,
+        pub tm_yday: i32,
+        pub tm_isdst: i32,
+        pub tm_gmtoff: i64,
+        pub tm_zone: *const i8,
+    }
+    extern "C" {
+        pub fn time(t: *mut time_t) -> time_t;
+        pub fn localtime_r(t: *const time_t, out: *mut tm) -> *mut tm;
+    }
+}
+
+/// Update the clock now and again at the start of every minute.
+fn tick_clock() {
+    island::with(|i| {
+        let mut d = i.display_snapshot();
+        d.clock = clock_string();
+        i.set_display(d);
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let wait = 60.0 - (now % 60.0) + 0.05;
+    island::dispatch_after(wait, tick_clock);
+}
+
+fn main() {
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let delegate = AppDelegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}

@@ -1,1 +1,406 @@
-//! dyn-media — see crate docs.
+//! Now-playing for all apps on macOS, including 15.4+ where MediaRemote is
+//! restricted to entitled processes.
+//!
+//! Primary path: the vendored [mediaremote-adapter] (BSD-3-Clause) — a small
+//! framework loaded into the entitled `/usr/bin/perl`, streaming JSON lines.
+//! The crate runs `/usr/bin/perl mediaremote-adapter.pl <framework> stream`
+//! as a supervised child process (restart with backoff, killed on drop).
+//! Fallback: AppleScript polling of Spotify / Music.
+//!
+//! # Helper files
+//!
+//! [`helper_dir`] must contain (all produced by `helper/build-helper.sh`,
+//! which `build.rs` runs into `$OUT_DIR/media-helper`):
+//!
+//! ```text
+//! media-helper/
+//!   mediaremote-adapter.pl
+//!   MediaRemoteAdapter.framework/        (keep symlinks: cp -R / ditto)
+//!   MediaRemoteAdapterTestClient
+//!   LICENSE-mediaremote-adapter
+//! ```
+//!
+//! In a release `.app` they go in `22nd Dynamic.app/Contents/Resources/media-helper/`.
+//! The framework is *not* linked against; it is only passed to perl.
+//!
+//! [mediaremote-adapter]: https://github.com/ungive/mediaremote-adapter
+
+mod activate;
+mod adapter;
+mod applescript;
+mod dedup;
+mod noise;
+
+pub use adapter::{artwork_id, AdapterState};
+pub use dedup::Deduper;
+pub use noise::{is_browser, is_noise};
+
+use dyn_core::{Event, EventSink, MediaCommand, NowPlaying};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SCRIPT: &str = "mediaremote-adapter.pl";
+const FRAMEWORK: &str = "MediaRemoteAdapter.framework";
+const TEST_CLIENT: &str = "MediaRemoteAdapterTestClient";
+const PERL: &str = "/usr/bin/perl";
+
+/// Directory holding the adapter helper files. Checked in order:
+/// 1. `<exe>/../Resources/media-helper` (inside an `.app` bundle),
+/// 2. `$DYN_MEDIA_HELPER_DIR`,
+/// 3. the build output dir baked in at compile time (dev builds).
+pub fn helper_dir() -> PathBuf {
+    if let Some(p) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("../Resources/media-helper")))
+        .filter(|p| p.is_dir())
+    {
+        return p.canonicalize().unwrap_or(p);
+    }
+    if let Some(d) = std::env::var_os("DYN_MEDIA_HELPER_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    PathBuf::from(env!("DYN_MEDIA_BUILD_HELPER_DIR"))
+}
+
+/// Resolved helper file paths.
+#[derive(Debug, Clone)]
+struct Helper {
+    script: PathBuf,
+    framework: PathBuf,
+    test_client: PathBuf,
+}
+
+impl Helper {
+    fn locate(dir: &Path) -> Option<Self> {
+        let h = Helper {
+            script: dir.join(SCRIPT),
+            framework: dir.join(FRAMEWORK),
+            test_client: dir.join(TEST_CLIENT),
+        };
+        (h.script.is_file() && h.framework.join("MediaRemoteAdapter").exists()).then_some(h)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(PERL);
+        c.arg(&self.script).arg(&self.framework);
+        if args.first() == Some(&"test") {
+            c.arg(&self.test_client);
+        }
+        c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+        c
+    }
+}
+
+/// MediaRemote command ids understood by the adapter's `send`.
+fn mr_command_id(cmd: MediaCommand) -> Option<u32> {
+    Some(match cmd {
+        MediaCommand::Play => 0,
+        MediaCommand::Pause => 1,
+        MediaCommand::TogglePlayPause => 2,
+        MediaCommand::Next => 4,
+        MediaCommand::Previous => 5,
+        MediaCommand::Seek(_) => return None,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Starting,
+    Adapter,
+    AppleScript,
+}
+
+struct Shared {
+    sink: EventSink,
+    stop: Mutex<bool>,
+    stop_cv: Condvar,
+    child: Mutex<Option<Child>>,
+    mode: Mutex<Mode>,
+    /// Last full snapshot (with artwork), for commands / activation.
+    current: Mutex<Option<NowPlaying>>,
+    helper: Option<Helper>,
+}
+
+impl Shared {
+    fn stopped(&self) -> bool {
+        *self.stop.lock().unwrap()
+    }
+
+    /// Sleeps up to `d`; returns true if shutdown was requested.
+    fn wait(&self, d: Duration) -> bool {
+        let g = self.stop.lock().unwrap();
+        let (g, _) = self.stop_cv.wait_timeout_while(g, d, |s| !*s).unwrap();
+        *g
+    }
+
+    fn publish(&self, dedup: &mut Deduper, np: Option<NowPlaying>) {
+        *self.current.lock().unwrap() = np.clone();
+        if let Some(ev) = dedup.filter(np) {
+            if !self.stopped() {
+                (self.sink)(Event::NowPlaying(ev));
+            }
+        }
+    }
+
+    fn kill_child(&self) {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Supervises the now-playing source and executes media commands.
+pub struct MediaController {
+    shared: Arc<Shared>,
+}
+
+impl MediaController {
+    /// Starts the background worker. Events go to `sink` from a background thread.
+    pub fn start(sink: EventSink) -> Self {
+        Self::start_with_helper_dir(sink, &helper_dir())
+    }
+
+    /// Like [`start`](Self::start) with an explicit helper directory.
+    pub fn start_with_helper_dir(sink: EventSink, dir: &Path) -> Self {
+        let shared = Arc::new(Shared {
+            sink,
+            stop: Mutex::new(false),
+            stop_cv: Condvar::new(),
+            child: Mutex::new(None),
+            mode: Mutex::new(Mode::Starting),
+            current: Mutex::new(None),
+            helper: Helper::locate(dir),
+        });
+        let s = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("dyn-media".into())
+            .spawn(move || worker(s))
+            .expect("spawn dyn-media worker");
+        MediaController { shared }
+    }
+
+    /// Sends a playback command to the current source (non-blocking).
+    pub fn send(&self, cmd: MediaCommand) {
+        let mode = *self.shared.mode.lock().unwrap();
+        let current = self.shared.current.lock().unwrap().clone();
+        let helper = self.shared.helper.clone();
+        thread::spawn(move || match (mode, helper) {
+            (Mode::Adapter, Some(h)) => {
+                let args: Vec<String> = match (cmd, mr_command_id(cmd)) {
+                    (MediaCommand::Seek(s), _) => {
+                        vec!["seek".into(), ((s.max(0.0) * 1_000_000.0) as u64).to_string()]
+                    }
+                    (_, Some(id)) => vec!["send".into(), id.to_string()],
+                    _ => return,
+                };
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _ = h.command(&args).stdout(Stdio::null()).status();
+            }
+            _ => {
+                let app = match current.as_ref().map(|n| n.bundle_id.as_str()) {
+                    Some(applescript::SPOTIFY) => "Spotify",
+                    Some(applescript::MUSIC) => "Music",
+                    _ => return,
+                };
+                let _ = applescript::osascript(&applescript::command_script(app, cmd), &[]);
+            }
+        });
+    }
+
+    /// Brings the source app to the front; for browsers, best-effort selects the
+    /// tab whose title contains the track title (Safari, Chrome, Arc, Brave, Edge).
+    /// Non-blocking. May trigger a one-time Automation permission prompt.
+    pub fn activate_source_app(&self) {
+        let Some(np) = self.shared.current.lock().unwrap().clone() else {
+            return;
+        };
+        thread::spawn(move || activate::activate(&np.bundle_id, &np.title));
+    }
+
+    /// True while the MediaRemote adapter (rather than AppleScript) is in use.
+    pub fn using_adapter(&self) -> bool {
+        *self.shared.mode.lock().unwrap() == Mode::Adapter
+    }
+}
+
+impl Drop for MediaController {
+    fn drop(&mut self) {
+        *self.shared.stop.lock().unwrap() = true;
+        self.shared.stop_cv.notify_all();
+        self.shared.kill_child();
+    }
+}
+
+// ---------------------------------------------------------------- worker
+
+const MAX_QUICK_FAILURES: u32 = 5;
+const HEALTHY_RUNTIME: Duration = Duration::from_secs(20);
+const TEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn worker(s: Arc<Shared>) {
+    let ok = match &s.helper {
+        Some(h) => adapter_test(&s, h),
+        None => false,
+    };
+    if ok && !s.stopped() {
+        *s.mode.lock().unwrap() = Mode::Adapter;
+        if run_adapter(&s) {
+            return; // shut down
+        }
+    }
+    *s.mode.lock().unwrap() = Mode::AppleScript;
+    run_applescript(&s);
+}
+
+/// Runs the adapter's `test` command (exit 0 = MediaRemote usable).
+fn adapter_test(s: &Shared, h: &Helper) -> bool {
+    let Ok(mut child) = h.command(&["test"]).stdout(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if Instant::now() < deadline && !s.stopped() => {
+                thread::sleep(Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Returns true on shutdown, false when the adapter keeps failing.
+fn run_adapter(s: &Arc<Shared>) -> bool {
+    let h = s.helper.clone().expect("helper");
+    let mut quick_failures = 0u32;
+    loop {
+        if s.stopped() {
+            return true;
+        }
+        let started = Instant::now();
+        let spawned = h
+            .command(&["stream", "--micros", "--debounce=100"])
+            .stdout(Stdio::piped())
+            .spawn();
+        if let Ok(mut child) = spawned {
+            let stdout = child.stdout.take();
+            *s.child.lock().unwrap() = Some(child);
+            if s.stopped() {
+                s.kill_child();
+                return true;
+            }
+            if let Some(out) = stdout {
+                let mut state = AdapterState::new();
+                let mut dedup = Deduper::new();
+                // Keep the dedup baseline across restarts to avoid flicker.
+                if let Some(cur) = s.current.lock().unwrap().clone() {
+                    dedup.filter(Some(cur));
+                }
+                for line in BufReader::new(out).lines() {
+                    let Ok(line) = line else { break };
+                    if let Ok(np) = state.apply_line(&line) {
+                        s.publish(&mut dedup, np);
+                    }
+                }
+            }
+            s.kill_child();
+        }
+        if s.stopped() {
+            return true;
+        }
+        if started.elapsed() >= HEALTHY_RUNTIME {
+            quick_failures = 0;
+        } else {
+            quick_failures += 1;
+            if quick_failures >= MAX_QUICK_FAILURES {
+                return false;
+            }
+        }
+        let backoff = Duration::from_secs((1u64 << quick_failures.min(5)).min(30));
+        if s.wait(backoff) {
+            return true;
+        }
+    }
+}
+
+fn run_applescript(s: &Arc<Shared>) {
+    let mut dedup = Deduper::new();
+    let mut art_cache: HashMap<String, (Arc<Vec<u8>>, String)> = HashMap::new();
+    loop {
+        let running: Vec<_> = applescript::PLAYERS
+            .iter()
+            .filter(|(proc_name, _, _)| applescript::is_running(proc_name))
+            .collect();
+        let interval = if running.is_empty() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(1)
+        };
+        let replies: Vec<_> = running
+            .iter()
+            .filter_map(|(_, bid, app)| applescript::query(app, bid))
+            .collect();
+        let best = replies
+            .iter()
+            .position(|r| r.np.is_playing)
+            .or(if replies.is_empty() { None } else { Some(0) })
+            .map(|i| &replies[i]);
+        let np = best.map(|r| {
+            let mut np = r.np.clone();
+            if let Some(url) = &r.artwork_url {
+                if !art_cache.contains_key(url) {
+                    if let Some(bytes) = applescript::fetch_url(url) {
+                        art_cache.clear();
+                        let id = artwork_id(&bytes);
+                        art_cache.insert(url.clone(), (Arc::new(bytes), id));
+                    }
+                }
+                if let Some((b, id)) = art_cache.get(url) {
+                    np.artwork = Some(Arc::clone(b));
+                    np.artwork_id = Some(id.clone());
+                }
+            }
+            np
+        });
+        s.publish(&mut dedup, np);
+        if s.wait(interval) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_ids() {
+        assert_eq!(mr_command_id(MediaCommand::Play), Some(0));
+        assert_eq!(mr_command_id(MediaCommand::TogglePlayPause), Some(2));
+        assert_eq!(mr_command_id(MediaCommand::Next), Some(4));
+        assert_eq!(mr_command_id(MediaCommand::Previous), Some(5));
+        assert_eq!(mr_command_id(MediaCommand::Seek(1.0)), None);
+    }
+
+    #[test]
+    fn helper_locate_requires_files() {
+        assert!(Helper::locate(Path::new("/nonexistent")).is_none());
+    }
+
+    #[test]
+    fn env_override_used_outside_bundle() {
+        // Test binaries are not inside an .app, so (b)/(c) apply.
+        let d = helper_dir();
+        assert!(!d.as_os_str().is_empty());
+    }
+}

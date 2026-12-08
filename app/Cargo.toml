@@ -3,6 +3,7 @@ name = "twentysecond-dynamic"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "22nd Dynamic — a native macOS Dynamic Island"
 
 [[bin]]
 name = "22nd-dynamic"
@@ -10,3 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 dyn-core.workspace = true
+dyn-media.workspace = true
+objc2.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
+objc2-foundation.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-quartz-core.workspace = true
+objc2-app-kit.workspace = true
