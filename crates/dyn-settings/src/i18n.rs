@@ -4,7 +4,7 @@
 //! with the current settings language. Strings with a `{n}` placeholder are
 //! filled by the caller (`.replace("{n}", …)`).
 
-use crate::config::Language;
+pub use crate::config::Language;
 
 /// (key, English, Tiếng Việt, 中文)
 const STRINGS: &[(&str, &str, &str, &str)] = &[

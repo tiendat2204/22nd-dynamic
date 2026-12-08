@@ -605,6 +605,12 @@ mod tests {
         // `None` only when HOME / APPDATA is unset; otherwise the layout is fixed.
         if let Some(p) = default_path() {
             assert!(p.ends_with("22nd Dynamic/config.json"), "{}", p.display());
+            #[cfg(windows)]
+            assert!(
+                p.starts_with(std::env::var_os("APPDATA").unwrap()),
+                "{}",
+                p.display()
+            );
         }
     }
 
