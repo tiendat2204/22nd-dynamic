@@ -80,6 +80,8 @@ const LYRIC_ROW: CGFloat = 28.0;
 const BUBBLE: CGFloat = 30.0;
 /// Gap between the screen top and a floating (non-notch) island.
 const FLOAT_GAP: CGFloat = 6.0;
+/// Extra height of the compact notch island when it shows the lyric line.
+const COMPACT_LYRIC_ROW: CGFloat = 22.0;
 
 /// What the island currently shows. Filled by `app` from feature events.
 #[derive(Clone, Debug, Default)]
@@ -431,6 +433,8 @@ struct CompactView {
     text: Retained<NSTextField>,
     /// Right-wing text (timer countdown).
     wing: Retained<NSTextField>,
+    /// Current lyric line under the notch (notch displays only).
+    lyric: Retained<NSTextField>,
 }
 
 struct ExpandedView {
@@ -554,8 +558,11 @@ impl Island {
             wing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             wing.setHidden(true);
             root.addSubview(&wing);
+            let lyric = label(mtm, 12.0, unsafe { NSFontWeightMedium }, 0.9);
+            lyric.setHidden(true);
+            root.addSubview(&lyric);
             body.addSubview(&root);
-            CompactView { root, art, eq, text, wing }
+            CompactView { root, art, eq, text, wing, lyric }
         };
 
         let expanded = {
@@ -742,6 +749,9 @@ impl Island {
         let lyric_row = if self.display.borrow().has_lyrics && self.page.get() == Page::Media { LYRIC_ROW } else { 0.0 };
         match (self.geo.notch, mode) {
             (Some(n), Mode::Idle) => n,
+            (Some(n), Mode::Compact) if self.compact_lyric_visible() => {
+                NSSize::new(n.width + 2.0 * 46.0, n.height + COMPACT_LYRIC_ROW)
+            }
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
             (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + TAB_ROW + lyric_row),
@@ -755,6 +765,7 @@ impl Island {
     fn radius_for(&self, mode: Mode, size: NSSize) -> CGFloat {
         match (self.geo.has_notch(), mode) {
             (true, Mode::Expanded) => 32.0,
+            (true, Mode::Compact) if self.compact_lyric_visible() => 14.0,
             (true, _) => 10.0,
             (false, Mode::Expanded) => 36.0,
             (false, _) => size.height / 2.0,
@@ -771,6 +782,16 @@ impl Island {
                 | CACornerMask::LayerMinXMaxYCorner
                 | CACornerMask::LayerMaxXMaxYCorner
         }
+    }
+
+    /// Notch displays can't show text in the compact pill (the notch hides the
+    /// centre), so the lyric goes in a row below the notch.
+    fn compact_lyric_visible(&self) -> bool {
+        if !self.geo.has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
+            return false;
+        }
+        let d = self.display.borrow();
+        d.has_media && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
     }
 
     // ------------------------------------------------------------ state
@@ -839,7 +860,17 @@ impl Island {
         };
         let activity_changed = old_activity != d.activity;
         let lyrics_changed = old_lyrics != d.has_lyrics;
+        let old_compact_lyric = self.compact_lyric_visible();
         *self.display.borrow_mut() = d;
+        if self.mode() == Mode::Compact
+            && self.resting_mode() == Mode::Compact
+            && self.compact_lyric_visible() != old_compact_lyric
+        {
+            // The notch island grows / shrinks for the lyric row.
+            self.render_content();
+            self.apply(Mode::Compact, true);
+            return;
+        }
         self.render_content();
         let mode = self.mode();
         let new_activity = activity_changed && self.display.borrow().activity.is_some();
@@ -964,11 +995,23 @@ impl Island {
             }
             Mode::Compact => {
                 self.compact.root.setFrame(full);
-                let h = size.height;
+                // With the lyric row, the wings keep the notch-height top row.
+                let lyric_row = self.compact_lyric_visible();
+                let (y0, h) = match self.geo.notch {
+                    Some(n) if lyric_row => (size.height - n.height, n.height),
+                    _ => (0.0, size.height),
+                };
                 let art = (h - 12.0).min(22.0);
-                self.compact.art.setFrame(NSRect::new(NSPoint::new(10.0, (h - art) / 2.0), NSSize::new(art, art)));
-                self.compact.eq.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 20.0, (h - 14.0) / 2.0), NSSize::new(20.0, 14.0)));
-                self.compact.wing.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 42.0, (h - 14.0) / 2.0), NSSize::new(42.0, 14.0)));
+                self.compact.art.setFrame(NSRect::new(NSPoint::new(10.0, y0 + (h - art) / 2.0), NSSize::new(art, art)));
+                self.compact.eq.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 20.0, y0 + (h - 14.0) / 2.0), NSSize::new(20.0, 14.0)));
+                self.compact.wing.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 42.0, y0 + (h - 14.0) / 2.0), NSSize::new(42.0, 14.0)));
+                self.compact.lyric.setHidden(!lyric_row);
+                self.compact.lyric.setFrame(NSRect::new(NSPoint::new(12.0, 3.0), NSSize::new(size.width - 24.0, 16.0)));
+                self.compact.lyric.setAlignment(crate::settings::read(|c| match c.lyrics.align {
+                    crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
+                    crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
+                    crate::settings::Align::Right => objc2_app_kit::NSTextAlignment::Right,
+                }));
                 // Text only fits on floating pills (the notch hides the centre).
                 let show_text = !self.geo.has_notch();
                 self.compact.text.setHidden(!show_text);
@@ -1062,6 +1105,11 @@ impl Island {
         if self.compact.text.stringValue().to_string() != compact_text {
             push_transition(&self.compact.text);
             self.compact.text.setStringValue(&ns(compact_text));
+        }
+        let notch_lyric = d.lyric.as_deref().unwrap_or("");
+        if self.compact.lyric.stringValue().to_string() != notch_lyric {
+            push_transition(&self.compact.lyric);
+            self.compact.lyric.setStringValue(&ns(notch_lyric));
         }
         set_eq_running(&self.compact.eq, d.playing);
         // Timer-only compact: timer icon on the left, countdown on the right wing.
