@@ -66,6 +66,8 @@ pub struct Activity {
     pub level: Option<f32>,
     /// Tint for icon + level bar (sRGB).
     pub tint: (f64, f64, f64),
+    /// Unique per event (assigned by the controller) so repeats are re-shown.
+    pub id: u64,
 }
 
 /// Panel big enough for the expanded island; the transparent rest lets clicks through.
@@ -118,6 +120,8 @@ pub struct Island {
     shelf: Retained<crate::widgets::shelf::ShelfView>,
     timer: Retained<crate::widgets::timer::TimerView>,
     page: Cell<Page>,
+    /// Progress-bar drag in flight: position to seek to on mouse-up.
+    pending_seek: Cell<Option<f64>>,
     bubble: Retained<NSView>,
     bubble_art: Retained<NSImageView>,
     shown_lyric: RefCell<String>,
@@ -186,6 +190,11 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, e: &NSEvent) {
             with(|i| i.seek_from_event(e));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _e: &NSEvent) {
+            with(|i| i.commit_seek());
         }
 
         #[unsafe(method(actionPrev:))]
@@ -682,6 +691,7 @@ impl Island {
             shelf,
             timer,
             page: Cell::new(Page::Media),
+            pending_seek: Cell::new(None),
             bubble,
             bubble_art,
             shown_lyric: RefCell::new(String::new()),
@@ -1149,8 +1159,16 @@ impl Island {
             d.position = secs;
         }
         self.render_content();
-        self.host.fire(&format!("seek:{secs:.3}"));
+        // Only the final position is sent (on mouse-up): one Seek per gesture,
+        // so out-of-order delivery can't land the player on a stale spot.
+        self.pending_seek.set(Some(secs));
         true
+    }
+
+    fn commit_seek(&self) {
+        if let Some(secs) = self.pending_seek.take() {
+            self.host.fire(&format!("seek:{secs:.3}"));
+        }
     }
 
     fn collapse_when_mouse_leaves(&self) {

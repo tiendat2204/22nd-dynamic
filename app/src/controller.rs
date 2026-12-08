@@ -56,6 +56,7 @@ thread_local! {
     /// Generation counters cancel stale scheduled callbacks.
     static LYRIC_GEN: Cell<u64> = const { Cell::new(0) };
     static ACTIVITY_GEN: Cell<u64> = const { Cell::new(0) };
+    static ACTIVITY_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Sink that hops every event onto the main queue.
@@ -82,7 +83,7 @@ pub fn start() {
     crate::widgets::timer::set_on_finish(|| {
         crate::widgets::timer::play_finish_sound();
         show_activity(
-            Activity { icon: "checkmark.circle.fill".into(), text: "Focus done".into(), level: None, tint: (1.0, 0.7, 0.25) },
+            Activity { icon: "checkmark.circle.fill".into(), text: "Focus done".into(), level: None, tint: (1.0, 0.7, 0.25), id: 0 },
             3.0,
         );
     });
@@ -235,7 +236,13 @@ fn schedule_lyrics() {
 
 // ---------------------------------------------------------------- activities
 
-fn show_activity(a: Activity, secs: f64) {
+fn show_activity(mut a: Activity, secs: f64) {
+    // Every event gets a fresh id so an identical HUD (e.g. volume already at
+    // 100%) still counts as a new activity and is shown.
+    a.id = ACTIVITY_SEQ.with(|q| {
+        q.set(q.get() + 1);
+        q.get()
+    });
     STATE.with(|s| s.borrow_mut().activity = Some(a));
     let gen = ACTIVITY_GEN.with(|g| {
         g.set(g.get() + 1);
@@ -260,6 +267,7 @@ fn on_power(p: PowerState) {
                 text: format!("{}%", p.percent),
                 level: Some(p.percent as f32 / 100.0),
                 tint: (0.2, 0.85, 0.4),
+                id: 0,
             },
             ACTIVITY_SECS,
         );
@@ -278,6 +286,7 @@ fn on_bluetooth(b: BluetoothEvent) {
             text,
             level: None,
             tint: if b.connected { (0.35, 0.65, 1.0) } else { (0.7, 0.7, 0.75) },
+            id: 0,
         },
         ACTIVITY_SECS,
     );
@@ -298,6 +307,7 @@ fn on_hud(h: HudState) {
             text: String::new(),
             level: Some(if h.muted { 0.0 } else { h.level }),
             tint: (1.0, 1.0, 1.0),
+            id: 0,
         },
         HUD_SECS,
     );
@@ -313,11 +323,10 @@ fn short(s: &str, max: usize) -> String {
 
 /// Scroll over the island = volume, in 1/16 steps, shown as a HUD activity.
 fn nudge_volume(up: bool) {
-    let cur = STATE.with(|s| s.borrow().audio.as_ref().map(|a| (a.volume, a.muted)));
-    let (vol, muted) = cur.unwrap_or_else(|| {
-        let a = dyn_system::read_audio_state();
-        (a.volume, a.muted)
-    });
+    // Read the *current* default device directly: the cached state can lag a
+    // device switch, and `set_volume` compares against the live device.
+    let live = dyn_system::read_audio_state();
+    let (vol, muted) = (live.volume, live.muted);
     let step = 1.0 / 16.0;
     let target = ((vol / step).round() * step + if up { step } else { -step }).clamp(0.0, 1.0);
     if dyn_system::set_volume(target).is_ok() {

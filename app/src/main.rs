@@ -86,6 +86,7 @@ define_class!(
                                 text: "Volume".into(),
                                 level: Some(0.62),
                                 tint: (1.0, 1.0, 1.0),
+                                id: 1,
                             });
                             i.set_display(d);
                         });
