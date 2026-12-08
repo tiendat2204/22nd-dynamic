@@ -1,10 +1,18 @@
 //! Prints HUD events for ~5 seconds without swallowing them.
 //! Press volume / brightness keys while it runs.
+#[cfg(target_os = "macos")]
 use dyn_core::{Event, HudKind};
+#[cfg(target_os = "macos")]
 use dyn_hud::{accessibility_trusted, input_monitoring_granted, read_level, HudInterceptor};
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
 fn main() {
     println!(
         "accessibility trusted: {}, input monitoring: {}",

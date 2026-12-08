@@ -1,0 +1,294 @@
+//! 22nd Dynamic for Windows 11: the island on Windows.UI.Composition.
+//!
+//! The shape is a Composition visual tree driven by compositor springs (see
+//! `motion`), so the app does no per-frame work: it only reacts to events.
+//!
+//! Without flags the island shows what is playing (media sessions, synced
+//! lyrics) — see `controller`.
+//!
+//! Flags: `--demo` cycles Idle → Compact → Expanded → Activity every 1.5 s
+//! with the macOS demo content; `--demo-activity` shows the demo content and a
+//! volume activity (0.62) after 0.8 s; `--demo-mode=<idle|compact|expanded|activity>`
+//! holds one mode (screenshots); `--page=<media|shelf|timer>` picks the
+//! expanded page; `--simulate-device-lost` replaces the
+//! rendering device after 3 s (device-lost recovery check).
+//! `--action=<name>` hands an action to the running instance and exits
+//! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`, `volume-up`,
+//! `volume-down`, `quit`; debug builds add `mode:<name>`, `page:<name>`,
+//! `settings:<json>`, `studio[:<section>]`; see `controller::action`).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+// Shared event types; the controller (media, system activities) builds on them.
+use dyn_core as _;
+
+#[cfg(windows)]
+mod compose;
+#[cfg(windows)]
+mod controller;
+#[cfg(windows)]
+mod defaults;
+#[cfg(windows)]
+mod icons;
+#[cfg(windows)]
+mod island;
+#[cfg(windows)]
+mod input;
+#[cfg(all(windows, test))]
+mod key_lint;
+#[cfg(windows)]
+mod layout;
+#[cfg(windows)]
+mod menu;
+#[cfg(windows)]
+mod motion;
+#[cfg(windows)]
+mod pages;
+#[cfg(windows)]
+mod placement;
+#[cfg(windows)]
+mod render;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod system;
+#[cfg(windows)]
+mod tint;
+#[cfg(windows)]
+mod transition;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+mod ui;
+#[cfg(windows)]
+mod window;
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("app-win is the Windows build of 22nd Dynamic; use the `app` crate on macOS.");
+}
+
+#[cfg(windows)]
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("22nd Dynamic: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// One-shot timers (`Panel::start_timer` ids).
+#[cfg(windows)]
+mod timers {
+    /// `--demo`: next mode, every 1.5 s.
+    pub const DEMO: usize = 1;
+    pub const DEMO_STEP_MS: u32 = 1500;
+    /// The clock, at each minute boundary.
+    pub const CLOCK: usize = 2;
+    /// `--demo-activity`: show the volume activity.
+    pub const ACTIVITY: usize = 3;
+    /// `--simulate-device-lost`.
+    pub const DEVICE: usize = 4;
+    /// `--demo-mode=…`: enter the held mode.
+    pub const HOLD: usize = 5;
+}
+
+/// Local time as `HH:MM`, and milliseconds until the next minute starts.
+#[cfg(windows)]
+fn clock_now() -> (String, u32) {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let left = (60 - u32::from(t.wSecond)) * 1000 - u32::from(t.wMilliseconds);
+    (format!("{:02}:{:02}", t.wHour, t.wMinute), left.max(1) + 50)
+}
+
+/// The macOS `--demo` content.
+#[cfg(windows)]
+fn demo_display(position: f64) -> island::Display {
+    island::Display {
+        title: "Midnight City".into(),
+        artist: "M83".into(),
+        source: "Spotify".into(),
+        playing: true,
+        has_media: true,
+        position,
+        duration: 243.0,
+        rate: 1.0,
+        lyric: Some("We're in the city, it's the dark city".into()),
+        has_lyrics: true,
+        clock: clock_now().0,
+        accent: Some((0.98, 0.45, 0.62)),
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+fn volume_activity() -> island::Activity {
+    island::Activity {
+        icon: "speaker.wave.2.fill".into(),
+        text: "Volume".into(),
+        level: Some(0.62),
+        tint: (1.0, 1.0, 1.0),
+        id: 1,
+    }
+}
+
+/// Demo artwork (not in the macOS demo, which has none): exercises the WIC path.
+#[cfg(windows)]
+const DEMO_ART: &[u8] = include_bytes!("../assets/demo-art.png");
+
+#[cfg(windows)]
+fn run() -> windows::core::Result<()> {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    use island::{Island, Mode};
+    use window::{Panel, PanelEvent};
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let hold = args.iter().find_map(|a| a.strip_prefix("--demo-mode=")).and_then(layout::Mode::from_name);
+    let demo_activity = has("--demo-activity");
+    let cycle = has("--demo") && hold.is_none() && !demo_activity;
+    let demo = cycle || demo_activity || hold.is_some();
+    if let Some(action) = args.iter().find_map(|a| a.strip_prefix("--action=")) {
+        if !ui::send_action(action) {
+            eprintln!("22nd Dynamic is not running (or not answering)");
+        }
+        return Ok(());
+    }
+    let Some(_instance) = window::single_instance() else {
+        return Ok(()); // already running
+    };
+    window::set_dpi_awareness();
+    let queue = window::dispatcher_queue()?;
+    ui::init()?;
+    let cfg = settings::load();
+
+    let panel = Panel::create()?;
+    let glass = compose::Glass::new(panel.hwnd(), &defaults::GlassLook::from_settings(&cfg.glass))?;
+    let island = Rc::new(Island::new(panel, glass)?);
+    island.apply_settings(&cfg)?;
+    let started = Instant::now();
+    // Demo song position: 84 s at launch, advancing in real time.
+    let demo_pos = move || 84.0 + started.elapsed().as_secs_f64() % 150.0;
+    let step = Rc::new(Cell::new(Mode::Idle));
+
+    let handler = {
+        let island = island.clone();
+        let step = step.clone();
+        move |event: PanelEvent| {
+            let result = match event {
+                PanelEvent::Timer(timers::DEMO) => {
+                    island.panel().start_timer(timers::DEMO, timers::DEMO_STEP_MS);
+                    let next = step.get().next_demo();
+                    step.set(next);
+                    let mut d = demo_display(demo_pos());
+                    match next {
+                        Mode::Idle => d = island::Display { clock: d.clock, ..Default::default() },
+                        Mode::Activity => d.activity = Some(volume_activity()),
+                        _ => {}
+                    }
+                    island.set_display(d).and_then(|()| {
+                        if island.mode() != next {
+                            island.apply(next, true)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+                PanelEvent::Timer(timers::CLOCK) => {
+                    let (clock, next_ms) = clock_now();
+                    island.panel().start_timer(timers::CLOCK, next_ms);
+                    let mut d = island.display_snapshot();
+                    d.clock = clock;
+                    island.set_display(d)
+                }
+                PanelEvent::Timer(timers::ACTIVITY) => {
+                    let mut d = island.display_snapshot();
+                    d.activity = Some(volume_activity());
+                    island.set_display(d)
+                }
+                PanelEvent::Timer(timers::HOLD) => match hold {
+                    Some(Mode::Activity) => {
+                        let mut d = island.display_snapshot();
+                        d.activity = Some(volume_activity());
+                        island.set_display(d)
+                    }
+                    Some(m) => island.apply(m, true),
+                    None => Ok(()),
+                },
+                PanelEvent::Timer(timers::DEVICE) => island.renderer().recover(),
+                PanelEvent::Timer(_) => Ok(()),
+                PanelEvent::Relayout => island.relayout(),
+                PanelEvent::Material => island.refresh_material(),
+                PanelEvent::DeviceReplaced => {
+                    if std::env::var_os("DYN_DEBUG").is_some() {
+                        eprintln!("rendering device replaced: redrawing all surfaces");
+                    }
+                    island.redraw()
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("22nd Dynamic: {event:?}: {e}");
+            }
+        }
+    };
+    island.panel().on_event(handler);
+
+    let (clock, next_ms) = clock_now();
+    if demo {
+        island.set_artwork(Some(Rc::from(DEMO_ART)))?;
+        let d = if hold == Some(Mode::Idle) || cycle {
+            island::Display { clock, ..Default::default() }
+        } else {
+            demo_display(demo_pos())
+        };
+        island.set_display(d)?;
+    } else {
+        island.set_display(island::Display { clock, ..Default::default() })?;
+    }
+    if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--page=")) {
+        island.set_page(match p {
+            "shelf" => island::Page::Shelf,
+            "timer" => island::Page::Timer,
+            _ => island::Page::Media,
+        })?;
+    }
+    island.panel().show();
+    island.panel().start_timer(timers::CLOCK, next_ms);
+    if cycle {
+        island.panel().start_timer(timers::DEMO, timers::DEMO_STEP_MS);
+    }
+    if demo_activity {
+        island.panel().start_timer(timers::ACTIVITY, 800);
+    }
+    if hold.is_some() {
+        island.panel().start_timer(timers::HOLD, 600);
+    }
+    if has("--simulate-device-lost") {
+        island.panel().start_timer(timers::DEVICE, 3000);
+    }
+    // Actions work in the demo too (quit, mode, page, settings); media ones
+    // need the controller's backends.
+    ui::set_action_handler(|a| controller::action(&a));
+    controller::attach(island.clone());
+    if !demo {
+        controller::start();
+    }
+
+    window::run_loop();
+
+    // Orderly teardown: the backends and every closure holding the island
+    // first (controller, settings listeners, UI timers, the panel handler),
+    // then the island (surfaces, visual tree, then both windows), then the
+    // DispatcherQueue.
+    controller::shutdown();
+    settings::flush();
+    settings::clear_listeners();
+    ui::shutdown();
+    window::clear_handler();
+    debug_assert_eq!(Rc::strong_count(&island), 1);
+    drop(island);
+    window::shutdown_queue(queue);
+    Ok(())
+}

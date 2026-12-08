@@ -1,9 +1,10 @@
 //! UI strings in English, Vietnamese and Simplified Chinese.
 //!
-//! `t("key")` looks a key up in the current language. Strings with a `{n}`
-//! placeholder are filled by the caller (`.replace("{n}", …)`).
+//! [`t_in`] looks a key up in a given language; each app's `t("key")` calls it
+//! with the current settings language. Strings with a `{n}` placeholder are
+//! filled by the caller (`.replace("{n}", …)`).
 
-use super::config::Language;
+pub use crate::config::Language;
 
 /// (key, English, Tiếng Việt, 中文)
 const STRINGS: &[(&str, &str, &str, &str)] = &[
@@ -125,6 +126,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("login.error", "Could not change: {n}", "Không thể thay đổi: {n}", "无法更改：{n}"),
     // ---- about
     ("about.tagline", "A native Dynamic Island for macOS.", "Dynamic Island thuần macOS.", "原生 macOS 灵动岛。"),
+    ("about.tagline.win", "A native Dynamic Island for Windows.", "Dynamic Island thuần Windows.", "原生 Windows 灵动岛。"),
     ("about.version", "Version {n}", "Phiên bản {n}", "版本 {n}"),
     ("about.github", "View on GitHub", "Xem trên GitHub", "在 GitHub 上查看"),
     ("about.group.credits", "Acknowledgements", "Ghi nhận", "致谢"),
@@ -151,6 +153,13 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.shelf", "Shelf", "Kệ tệp", "文件架"),
     ("island.drop_files", "Drop files here", "Thả tệp vào đây", "将文件拖到这里"),
     ("island.shelf.empty", "Shelf is empty", "Kệ đang trống", "文件架为空"),
+    ("shelf.clear", "Clear", "Xóa", "清空"),
+    ("shelf.item", "1 item", "1 mục", "1 项"),
+    ("shelf.items", "{n} items", "{n} mục", "{n} 项"),
+    ("timer.focusing", "Focusing", "Đang tập trung", "专注中"),
+    ("timer.paused", "Paused", "Tạm dừng", "已暂停"),
+    ("timer.done", "Done", "Xong", "完成"),
+    ("timer.min", "min", "phút", "分钟"),
     ("island.airdrop", "AirDrop", "AirDrop", "隔空投送"),
     ("island.volume", "Volume", "Âm lượng", "音量"),
     ("island.brightness", "Brightness", "Độ sáng", "亮度"),
@@ -163,9 +172,20 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.microphone", "Microphone in use", "Micro đang bật", "麦克风使用中"),
 ];
 
+/// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the
+/// `"about.tagline.win"` row when there is one (strings that say "macOS" in the shared
+/// wording). Callers always use the base key.
+const PLATFORM_SUFFIX: Option<&str> = if cfg!(windows) { Some(".win") } else { None };
+
+/// The row for `key`: its platform variant first, then the key itself.
+fn row(key: &str) -> Option<&'static (&'static str, &'static str, &'static str, &'static str)> {
+    let variant = PLATFORM_SUFFIX.and_then(|sfx| STRINGS.iter().find(|r| r.0.strip_suffix(sfx) == Some(key)));
+    variant.or_else(|| STRINGS.iter().find(|r| r.0 == key))
+}
+
 /// Look `key` up in `lang`. Unknown keys return the key itself (and assert in debug).
-pub fn tr(lang: Language, key: &'static str) -> &'static str {
-    match STRINGS.iter().find(|row| row.0 == key) {
+pub fn t_in(lang: Language, key: &'static str) -> &'static str {
+    match row(key) {
         Some(&(_, en, vi, zh)) => match lang {
             Language::En => en,
             Language::Vi => vi,
@@ -178,9 +198,32 @@ pub fn tr(lang: Language, key: &'static str) -> &'static str {
     }
 }
 
-/// Look `key` up in the current settings language.
-pub fn t(key: &'static str) -> &'static str {
-    tr(super::language(), key)
+/// Whether `key` is in the string table.
+pub fn has_key(key: &str) -> bool {
+    STRINGS.iter().any(|row| row.0 == key)
+}
+
+/// The string literals in `src` that look like i18n keys (`"section.name"`:
+/// lowercase, dotted, no spaces, first segment shared with a real key).
+/// Lets each app lint its own sources: every returned literal should satisfy [`has_key`].
+pub fn key_literals(src: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (i, _) in src.match_indices('"') {
+        let rest = &src[i + 1..];
+        let Some(end) = rest.find('"') else { continue };
+        let lit = &rest[..end];
+        let looks_like_key = lit.contains('.')
+            && !lit.contains(' ')
+            && !lit.contains('/')
+            && lit
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_' || c.is_ascii_digit())
+            && STRINGS.iter().any(|r| r.0.split('.').next() == lit.split('.').next());
+        if looks_like_key {
+            found.push(lit);
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -203,41 +246,49 @@ mod tests {
         }
     }
 
-    /// Every `t("…")` / `tr(_, "…")` / `.key()` string used in the code exists.
+    /// Every key literal used in this crate's own sources exists. (Each app lints
+    /// its own sources the same way; see `settings::key_lint` in the app crate.)
     #[test]
     fn every_used_key_exists() {
-        let sources = [
-            include_str!("studio.rs"),
-            include_str!("mod.rs"),
-            include_str!("config.rs"),
-            include_str!("../main.rs"),
-        ];
-        let known: HashSet<&str> = STRINGS.iter().map(|r| r.0).collect();
-        let mut checked = 0;
-        for src in sources {
-            for (i, _) in src.match_indices('"') {
-                // A key literal looks like "section.name" — lowercase, dotted, no spaces.
-                let rest = &src[i + 1..];
-                let Some(end) = rest.find('"') else { continue };
-                let lit = &rest[..end];
-                let looks_like_key = lit.contains('.')
-                    && !lit.contains(' ')
-                    && !lit.contains('/')
-                    && lit.chars().all(|c| c.is_ascii_lowercase() || c == '.' || c == '_' || c.is_ascii_digit())
-                    && STRINGS.iter().any(|r| r.0.split('.').next() == lit.split('.').next());
-                if looks_like_key {
-                    assert!(known.contains(lit), "i18n key {lit:?} used but not defined");
-                    checked += 1;
-                }
+        for lit in key_literals(include_str!("config.rs")) {
+            assert!(has_key(lit), "i18n key {lit:?} used but not defined");
+        }
+    }
+
+    #[test]
+    fn key_scanner_finds_keys() {
+        let src = r#"t("section.glass"); "not a key"; "section.nope"; "a/b.c"; "x.y""#;
+        assert_eq!(key_literals(src), ["section.glass", "section.nope"]);
+        assert!(has_key("section.glass"));
+        assert!(!has_key("section.nope"));
+    }
+
+    /// Every platform variant overrides a real key (callers use the base key).
+    #[test]
+    fn platform_variants_have_a_base_key() {
+        for &(key, ..) in STRINGS {
+            if let Some(base) = key.strip_suffix(".win") {
+                assert!(has_key(base), "{key}: no base key {base}");
             }
         }
-        assert!(checked > 50, "scanner found too few keys ({checked})");
+    }
+
+    #[test]
+    fn platform_variant_is_picked_on_its_platform() {
+        let tagline = t_in(Language::En, "about.tagline");
+        if cfg!(windows) {
+            assert_eq!(tagline, "A native Dynamic Island for Windows.");
+        } else {
+            assert_eq!(tagline, "A native Dynamic Island for macOS.");
+        }
+        // Keys without a variant are unaffected.
+        assert_eq!(t_in(Language::Vi, "shelf.clear"), "Xóa");
     }
 
     #[test]
     fn vietnamese_has_diacritics() {
-        assert_eq!(tr(Language::Vi, "section.system"), "Hệ thống");
-        assert_eq!(tr(Language::Zh, "section.lyrics"), "歌词");
-        assert_eq!(tr(Language::En, "island.not_playing"), "Not Playing");
+        assert_eq!(t_in(Language::Vi, "section.system"), "Hệ thống");
+        assert_eq!(t_in(Language::Zh, "section.lyrics"), "歌词");
+        assert_eq!(t_in(Language::En, "island.not_playing"), "Not Playing");
     }
 }

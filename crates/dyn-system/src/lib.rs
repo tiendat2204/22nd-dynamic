@@ -12,6 +12,10 @@
 //!
 //! Each observer emits its current state once at start, then on change.
 
+// AppKit / CoreAudio / IOKit: macOS only. Empty on other targets so the
+// workspace (which also holds the Windows app) checks everywhere.
+#![cfg(target_os = "macos")]
+
 mod audio;
 mod bluetooth;
 mod camera;

@@ -1,0 +1,80 @@
+[package]
+name = "app-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "22nd Dynamic — a Dynamic Island for Windows 11"
+build = "build.rs"
+
+[[bin]]
+name = "22nd-dynamic-win"
+path = "src/main.rs"
+
+[dependencies]
+dyn-core = { path = "../crates/dyn-core" }
+
+# Compiles res/app.rc (icon + VERSIONINFO) with rc.exe at build time.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+# Windows-only: on macOS the crate builds to an empty binary so
+# `cargo check --workspace` keeps working there.
+[target.'cfg(windows)'.dependencies]
+dyn-settings = { path = "../crates/dyn-settings" }
+dyn-lyrics = { path = "../crates/dyn-lyrics" }
+dyn-media = { path = "../crates/dyn-media" }
+dyn-widgets = { path = "../crates/dyn-widgets" }
+dyn-win-media = { path = "../crates/dyn-win-media" }
+dyn-win-studio = { path = "../crates/dyn-win-studio" }
+dyn-win-system = { path = "../crates/dyn-win-system" }
+serde_json.workspace = true
+windows-numerics = "0.3"
+# `#[implement]` (the OLE drop target and drag source) expands to `::windows_core::...` paths.
+windows-core = "0.62"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Foundation",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]

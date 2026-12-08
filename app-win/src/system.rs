@@ -1,0 +1,943 @@
+//! System activities, idle-pill status and the fullscreen hook: the system
+//! half of `app/src/controller.rs`, as a module the Windows controller embeds.
+//!
+//! Two parts:
+//!
+//! - **Pure** ([`SystemState`]): folds `dyn_core::Event::{Power, Audio,
+//!   Bluetooth, Hud, Privacy, Load, Fullscreen}` and the Studio settings into
+//!   (a) the transient [`Activity`] to show (charging, Bluetooth, volume HUD)
+//!   with its one-shot expiry, (b) the idle pill `status` text and the privacy
+//!   dots for [`Display`], (c) whether CPU/RAM sampling is wanted, and (d) the
+//!   fullscreen auto-hide decision. No threads, no timers, no Win32: the
+//!   controller owns the one-shot timer facility and calls
+//!   [`SystemState::expire_activity`] when it fires.
+//! - **Windows** ([`SystemHooks`], [`nudge_volume`]): starts the
+//!   `dyn_win_system::SystemMonitor` and the event-driven foreground hook that
+//!   reports `Event::Fullscreen`; scroll-volume.
+//!
+//! Integration (the lines the controller adds) is described in the Task 6 report.
+
+mod foreground;
+
+use dyn_core::status::{battery_label, load_label};
+use dyn_core::{
+    AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState, PrivacyState,
+};
+use dyn_settings::Config;
+
+use crate::island::{Activity, Display};
+
+/// How long transient activities stay before the island settles back.
+pub const ACTIVITY_SECS: f64 = 2.2;
+pub const HUD_SECS: f64 = 1.4;
+
+/// Volume steps of scroll-volume (1/16 of the range, like macOS).
+const VOLUME_STEP: f32 = 1.0 / 16.0;
+
+/// The Studio settings this module reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// `system.charging_activity`: show an activity when the charger is plugged in.
+    pub charging_activity: bool,
+    /// `system.bluetooth_activity`: show an activity when a headset connects / disconnects.
+    pub bluetooth_activity: bool,
+    /// `island.show_battery`: battery in the idle pill.
+    pub show_battery: bool,
+    /// `island.show_cpu_ram`: CPU / RAM in the idle pill.
+    pub show_cpu_ram: bool,
+    /// `island.privacy_dots`: camera / microphone dots.
+    pub privacy_dots: bool,
+    /// `island.fullscreen_autohide`: hide the island while a fullscreen app is frontmost.
+    pub fullscreen_autohide: bool,
+}
+
+impl Settings {
+    pub fn from_config(c: &Config) -> Settings {
+        Settings {
+            charging_activity: c.system.charging_activity,
+            bluetooth_activity: c.system.bluetooth_activity,
+            show_battery: c.island.show_battery,
+            show_cpu_ram: c.island.show_cpu_ram,
+            privacy_dots: c.island.privacy_dots,
+            fullscreen_autohide: c.island.fullscreen_autohide,
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings::from_config(&Config::default())
+    }
+}
+
+/// A one-shot timer the controller must schedule: after `secs`, call
+/// [`SystemState::expire_activity`]`(gen)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Expiry {
+    pub gen: u64,
+    pub secs: f64,
+}
+
+/// What the controller has to do after feeding the state an event or a setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reaction {
+    /// What the island shows changed: push a fresh `Display` (`SystemState::apply_to`).
+    pub refresh: bool,
+    /// A new activity is showing: schedule its one-shot clear.
+    pub expire: Option<Expiry>,
+    /// Hide (`true`) or show (`false`) the island for a fullscreen app (`Island::set_suppressed`).
+    pub suppress: Option<bool>,
+    /// The default output switched to / from a Bluetooth device (the lyric offset changes:
+    /// reschedule lyrics).
+    pub audio_route_changed: bool,
+}
+
+/// Everything the island derives from system events.
+#[derive(Debug, Default)]
+pub struct SystemState {
+    settings: Settings,
+    power: Option<PowerState>,
+    load: Option<LoadSample>,
+    privacy: PrivacyState,
+    audio: Option<AudioState>,
+    /// A fullscreen app is frontmost on the island's monitor.
+    fullscreen: bool,
+    activity: Option<Activity>,
+    /// Last assigned activity id (ids are unique per shown activity).
+    seq: u64,
+    /// Generation of the current activity; a scheduled clear only applies to its own.
+    gen: u64,
+}
+
+impl SystemState {
+    pub fn new(settings: Settings) -> SystemState {
+        SystemState { settings, ..Default::default() }
+    }
+
+    #[cfg(test)]
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    /// The activity on screen, if any.
+    pub fn activity(&self) -> Option<&Activity> {
+        self.activity.as_ref()
+    }
+
+    /// Latest audio state (default output, volume), for the lyric offset.
+    pub fn audio(&self) -> Option<&AudioState> {
+        self.audio.as_ref()
+    }
+
+    /// The island must stay hidden: a fullscreen app is frontmost and auto-hide is on.
+    pub fn suppressed(&self) -> bool {
+        self.fullscreen && self.settings.fullscreen_autohide
+    }
+
+    // ------------------------------------------------------------ settings
+
+    /// Apply changed Studio settings (call at launch and on every change).
+    pub fn apply_settings(&mut self, s: Settings) -> Reaction {
+        let was_suppressed = self.suppressed();
+        let old = self.settings;
+        self.settings = s;
+        if !s.show_cpu_ram {
+            self.load = None;
+        }
+        let suppressed = self.suppressed();
+        Reaction {
+            refresh: (old.show_battery, old.show_cpu_ram, old.privacy_dots)
+                != (s.show_battery, s.show_cpu_ram, s.privacy_dots),
+            suppress: (suppressed != was_suppressed).then_some(suppressed),
+            ..Default::default()
+        }
+    }
+
+    // ------------------------------------------------------------ events
+
+    /// Fold one event. Events this module does not care about (`NowPlaying`, `Lyrics`) are
+    /// ignored (an empty [`Reaction`]).
+    pub fn handle(&mut self, ev: &Event) -> Reaction {
+        match ev {
+            Event::Power(p) => self.on_power(*p),
+            Event::Audio(a) => {
+                let was = self.audio.as_ref().is_some_and(AudioState::default_is_bluetooth);
+                self.audio = Some(a.clone());
+                Reaction { audio_route_changed: was != a.default_is_bluetooth(), ..Default::default() }
+            }
+            Event::Bluetooth(b) => self.on_bluetooth(b),
+            Event::Hud(h) => self.show_activity(hud_activity(*h), HUD_SECS),
+            Event::Fullscreen(on) => {
+                self.fullscreen = *on;
+                Reaction { suppress: Some(self.suppressed()), ..Default::default() }
+            }
+            Event::Privacy(p) => {
+                let changed = self.privacy != *p;
+                self.privacy = *p;
+                Reaction { refresh: changed, ..Default::default() }
+            }
+            Event::Load(l) => {
+                if !self.settings.show_cpu_ram {
+                    return Reaction::default();
+                }
+                self.load = Some(*l);
+                Reaction { refresh: true, ..Default::default() }
+            }
+            Event::NowPlaying(_) | Event::Lyrics(_) => Reaction::default(),
+        }
+    }
+
+    fn on_power(&mut self, p: PowerState) -> Reaction {
+        let prev = self.power.replace(p);
+        // The idle pill battery label.
+        let refresh = prev.map(|o| (o.has_battery, o.percent, o.charging))
+            != Some((p.has_battery, p.percent, p.charging));
+        let plugged_in = p.has_battery
+            && p.on_ac
+            && prev.is_some_and(|o| !o.on_ac)
+            && self.settings.charging_activity;
+        if plugged_in {
+            let mut r = self.show_activity(power_activity(&p), ACTIVITY_SECS);
+            r.refresh |= refresh;
+            r
+        } else {
+            Reaction { refresh, ..Default::default() }
+        }
+    }
+
+    fn on_bluetooth(&mut self, b: &BluetoothEvent) -> Reaction {
+        if !self.settings.bluetooth_activity {
+            return Reaction::default();
+        }
+        self.show_activity(bluetooth_activity(b), ACTIVITY_SECS)
+    }
+
+    // ------------------------------------------------------------ activity slot
+
+    /// Show `a` for `secs` (the controller's own activities, e.g. "focus timer done", go through
+    /// here too). Every call gets a fresh id so an identical activity (volume already at 100%)
+    /// still counts as new, and a fresh generation so an older scheduled clear cannot cut it
+    /// short.
+    pub fn show_activity(&mut self, mut a: Activity, secs: f64) -> Reaction {
+        self.seq += 1;
+        a.id = self.seq;
+        self.gen += 1;
+        self.activity = Some(a);
+        Reaction { refresh: true, expire: Some(Expiry { gen: self.gen, secs }), ..Default::default() }
+    }
+
+    /// The one-shot clear scheduled by a [`Reaction::expire`] fired. Returns whether the
+    /// activity was cleared (refresh then); a stale generation (a newer activity replaced it)
+    /// is ignored.
+    pub fn expire_activity(&mut self, gen: u64) -> bool {
+        if gen == self.gen && self.activity.is_some() {
+            self.activity = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    // ------------------------------------------------------------ display
+
+    /// Idle pill status: battery and / or "CPU x% · RAM y%", per the settings (empty = none).
+    pub fn status_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.settings.show_battery {
+            parts.extend(self.power.as_ref().and_then(battery_label));
+        }
+        if self.settings.show_cpu_ram {
+            parts.extend(self.load.as_ref().map(load_label));
+        }
+        parts.join("  ")
+    }
+
+    /// (camera, microphone) in use, shown as dots when the setting is on.
+    pub fn privacy_dots(&self) -> (bool, bool) {
+        if self.settings.privacy_dots {
+            (self.privacy.camera_in_use, self.privacy.mic_in_use)
+        } else {
+            (false, false)
+        }
+    }
+
+    /// Write this module's share of the island content into `d`.
+    pub fn apply_to(&self, d: &mut Display) {
+        d.activity = self.activity.clone();
+        d.status = self.status_text();
+        d.privacy = self.privacy_dots();
+    }
+
+    // ------------------------------------------------------------ load sampling
+
+    /// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it (and the
+    /// island is not hidden for a fullscreen app). Hand the answer to
+    /// [`SystemHooks::set_load_sampling`] after every refresh; it forwards changes only.
+    pub fn wants_load_sampling(&self, floating_idle_visible: bool) -> bool {
+        self.settings.show_cpu_ram && floating_idle_visible && !self.suppressed()
+    }
+}
+
+// ---------------------------------------------------------------- activity builders
+
+/// Truncate to `max` characters, ending in an ellipsis.
+pub fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
+}
+
+/// SF Symbol name of the volume glyph for a level (see `icons.rs`).
+pub fn volume_icon(level: f32, muted: bool) -> &'static str {
+    if muted || level <= 0.0 {
+        "speaker.slash.fill"
+    } else if level < 0.34 {
+        "speaker.wave.1.fill"
+    } else if level < 0.67 {
+        "speaker.wave.2.fill"
+    } else {
+        "speaker.wave.3.fill"
+    }
+}
+
+/// The HUD activity: icon + level bar, no text (id assigned by [`SystemState::show_activity`]).
+pub fn hud_activity(h: HudState) -> Activity {
+    let icon = match h.kind {
+        HudKind::Volume => volume_icon(h.level, h.muted),
+        HudKind::Brightness => "sun.max.fill",
+        HudKind::KeyboardBacklight => "light.max",
+    };
+    Activity {
+        icon: icon.into(),
+        text: String::new(),
+        level: Some(if h.muted { 0.0 } else { h.level }),
+        tint: (1.0, 1.0, 1.0),
+        id: 0,
+    }
+}
+
+/// "85%" with the charging bolt, level bar at the charge.
+pub fn power_activity(p: &PowerState) -> Activity {
+    Activity {
+        icon: if p.percent >= 100 { "battery.100.bolt".into() } else { "battery.75.bolt".into() },
+        text: format!("{}%", p.percent),
+        level: Some(f32::from(p.percent) / 100.0),
+        tint: (0.2, 0.85, 0.4),
+        id: 0,
+    }
+}
+
+/// "AirPods · 80%" / "AirPods" / "AirPods ✕", earbuds glyph for AirPods else headphones.
+pub fn bluetooth_activity(b: &BluetoothEvent) -> Activity {
+    let text = match (b.connected, b.battery) {
+        (true, Some(pct)) => format!("{} · {pct}%", short(&b.name, 14)),
+        (true, None) => short(&b.name, 18),
+        (false, _) => format!("{} ✕", short(&b.name, 16)),
+    };
+    Activity {
+        icon: if b.name.to_lowercase().contains("airpods") { "airpods".into() } else { "headphones".into() },
+        text,
+        level: None,
+        tint: if b.connected { (0.35, 0.65, 1.0) } else { (0.7, 0.7, 0.75) },
+        id: 0,
+    }
+}
+
+/// Scroll-volume: from the live `volume` / `muted`, one step up or down on the 1/16 grid.
+/// Returns the new level and whether the device is still muted afterwards (the volume
+/// setter unmutes only when it raises the volume above zero, like macOS).
+pub fn nudge_target(volume: f32, muted: bool, up: bool) -> (f32, bool) {
+    let target = ((volume / VOLUME_STEP).round() * VOLUME_STEP + if up { VOLUME_STEP } else { -VOLUME_STEP })
+        .clamp(0.0, 1.0);
+    let unmutes = target > 0.0 && target > volume + 1e-4;
+    (target, muted && !unmutes)
+}
+
+// ---------------------------------------------------------------- Windows part
+
+/// The system observers: `SystemMonitor` (power, audio, Bluetooth, privacy, load) and the
+/// event-driven fullscreen hook. Everything reports through the same `sink` (which hops to the
+/// controller's thread); dropping stops both.
+pub struct SystemHooks {
+    // Field order is drop order: the hook thread first.
+    _fullscreen: foreground::FullscreenWatcher,
+    monitor: dyn_win_system::SystemMonitor,
+    /// Sampling as last told to the monitor (`None` = never told; it starts off).
+    load_on: std::cell::Cell<Option<bool>>,
+}
+
+impl SystemHooks {
+    /// Start the monitor (initial `Power` / `Audio` / `Privacy` events arrive right away) and
+    /// the foreground hook. `panel_hwnd` is the island window (`Panel::hwnd().0 as isize`):
+    /// fullscreen means a fullscreen app on *its* monitor. The hook emits `Event::Fullscreen`
+    /// on changes only (and once at start when a fullscreen app is already frontmost).
+    pub fn start(sink: EventSink, panel_hwnd: isize) -> SystemHooks {
+        let monitor = dyn_win_system::SystemMonitor::start(sink.clone());
+        let fullscreen = foreground::FullscreenWatcher::start(sink, panel_hwnd);
+        SystemHooks { _fullscreen: fullscreen, monitor, load_on: std::cell::Cell::new(None) }
+    }
+
+    /// Turn CPU/RAM sampling (every 2 s, `Event::Load`) on or off; see
+    /// [`SystemState::wants_load_sampling`]. Only a change reaches the monitor.
+    pub fn set_load_sampling(&self, on: bool) {
+        if load_change(&self.load_on, on) {
+            self.monitor.set_load_sampling(on);
+        }
+    }
+}
+
+/// Record `on` as the sampling state; true if it differs from the last one (the monitor
+/// starts with sampling off, so a first `false` is no change).
+fn load_change(last: &std::cell::Cell<Option<bool>>, on: bool) -> bool {
+    let was = last.replace(Some(on)).unwrap_or(false);
+    was != on
+}
+
+/// Scroll over the island = volume, in 1/16 steps. Reads the *live* default device, sets the
+/// new level and returns the HUD to show (route it through
+/// `SystemState::handle(&Event::Hud(h))`: this app's own volume changes produce no `Hud`
+/// event, only `Audio`). `None` when there is no output device or the change failed.
+pub fn nudge_volume(up: bool) -> Option<HudState> {
+    let (volume, muted) = dyn_win_system::read_volume()?;
+    let (target, still_muted) = nudge_target(volume, muted, up);
+    dyn_win_system::set_volume(target).ok()?;
+    Some(HudState { kind: HudKind::Volume, level: target, muted: still_muted })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dyn_core::{AudioDevice, AudioDeviceKind};
+
+    fn power(percent: u8, charging: bool, on_ac: bool, has_battery: bool) -> PowerState {
+        PowerState { has_battery, percent, charging, on_ac, minutes_remaining: None }
+    }
+
+    fn on_battery(percent: u8) -> Event {
+        Event::Power(power(percent, false, false, true))
+    }
+
+    fn plugged(percent: u8) -> Event {
+        Event::Power(power(percent, true, true, true))
+    }
+
+    fn bt(name: &str, connected: bool, battery: Option<u8>) -> BluetoothEvent {
+        BluetoothEvent { name: name.into(), connected, battery }
+    }
+
+    fn state() -> SystemState {
+        SystemState::new(Settings::default())
+    }
+
+    fn with(f: impl FnOnce(&mut Settings)) -> SystemState {
+        let mut s = Settings::default();
+        f(&mut s);
+        SystemState::new(s)
+    }
+
+    fn audio(default: Option<u32>, kind: AudioDeviceKind, volume: f32) -> AudioState {
+        AudioState {
+            default_output: default,
+            outputs: vec![AudioDevice { id: 1, name: "Out".into(), kind }],
+            volume,
+            muted: false,
+        }
+    }
+
+    fn load(cpu: f32) -> Event {
+        Event::Load(LoadSample { cpu, mem_used_bytes: 8 << 30, mem_total_bytes: 16 << 30 })
+    }
+
+    // ---- settings
+
+    #[test]
+    fn settings_follow_the_config_defaults() {
+        let s = Settings::default();
+        assert!(s.charging_activity && s.bluetooth_activity && s.show_battery);
+        assert!(!s.show_cpu_ram);
+        assert!(s.privacy_dots && s.fullscreen_autohide);
+        let mut c = Config::default();
+        c.system.charging_activity = false;
+        c.island.show_cpu_ram = true;
+        let s = Settings::from_config(&c);
+        assert!(!s.charging_activity && s.show_cpu_ram);
+    }
+
+    // ---- volume HUD
+
+    #[test]
+    fn volume_icon_thresholds() {
+        assert_eq!(volume_icon(0.0, false), "speaker.slash.fill");
+        assert_eq!(volume_icon(0.5, true), "speaker.slash.fill");
+        assert_eq!(volume_icon(0.01, false), "speaker.wave.1.fill");
+        assert_eq!(volume_icon(0.339, false), "speaker.wave.1.fill");
+        assert_eq!(volume_icon(0.34, false), "speaker.wave.2.fill");
+        assert_eq!(volume_icon(0.669, false), "speaker.wave.2.fill");
+        assert_eq!(volume_icon(0.67, false), "speaker.wave.3.fill");
+        assert_eq!(volume_icon(1.0, false), "speaker.wave.3.fill");
+    }
+
+    #[test]
+    fn hud_activity_shapes() {
+        let a = hud_activity(HudState { kind: HudKind::Volume, level: 0.62, muted: false });
+        assert_eq!(a.icon, "speaker.wave.2.fill");
+        assert_eq!(a.level, Some(0.62));
+        assert_eq!(a.text, "");
+        assert_eq!(a.tint, (1.0, 1.0, 1.0));
+        // Muted: slash icon and an empty bar, whatever the stored level.
+        let m = hud_activity(HudState { kind: HudKind::Volume, level: 0.62, muted: true });
+        assert_eq!((m.icon.as_str(), m.level), ("speaker.slash.fill", Some(0.0)));
+        let b = hud_activity(HudState { kind: HudKind::Brightness, level: 0.3, muted: false });
+        assert_eq!(b.icon, "sun.max.fill");
+        let k = hud_activity(HudState { kind: HudKind::KeyboardBacklight, level: 0.3, muted: false });
+        assert_eq!(k.icon, "light.max");
+    }
+
+    #[test]
+    fn hud_event_shows_for_hud_secs_with_fresh_id() {
+        let mut s = state();
+        let h = Event::Hud(HudState { kind: HudKind::Volume, level: 1.0, muted: false });
+        let r1 = s.handle(&h);
+        let id1 = s.activity().unwrap().id;
+        assert!(r1.refresh);
+        assert_eq!(r1.expire.unwrap().secs, HUD_SECS);
+        // The same HUD again (volume already at 100%) is a new activity.
+        let r2 = s.handle(&h);
+        let id2 = s.activity().unwrap().id;
+        assert_ne!(id1, id2);
+        assert_ne!(r1.expire.unwrap().gen, r2.expire.unwrap().gen);
+    }
+
+    // ---- activity slot
+
+    #[test]
+    fn expiry_clears_only_its_own_generation() {
+        let mut s = state();
+        let first = s.handle(&Event::Hud(HudState { kind: HudKind::Volume, level: 0.2, muted: false }));
+        let second = s.handle(&Event::Hud(HudState { kind: HudKind::Volume, level: 0.4, muted: false }));
+        // The older timer fires first: the newer activity stays.
+        assert!(!s.expire_activity(first.expire.unwrap().gen));
+        assert!(s.activity().is_some());
+        assert!(s.expire_activity(second.expire.unwrap().gen));
+        assert!(s.activity().is_none());
+        // Firing twice does nothing.
+        assert!(!s.expire_activity(second.expire.unwrap().gen));
+    }
+
+    #[test]
+    fn controller_activities_share_the_slot() {
+        let mut s = state();
+        let done = Activity {
+            icon: "checkmark.circle.fill".into(),
+            text: "Done".into(),
+            level: None,
+            tint: (1.0, 0.7, 0.25),
+            id: 0,
+        };
+        let r = s.show_activity(done, 3.0);
+        assert_eq!(r.expire.unwrap().secs, 3.0);
+        assert_eq!(s.activity().unwrap().text, "Done");
+        assert_ne!(s.activity().unwrap().id, 0, "the id is assigned here");
+    }
+
+    // ---- power
+
+    #[test]
+    fn first_power_sample_refreshes_but_never_shows_an_activity() {
+        let mut s = state();
+        let r = s.handle(&plugged(50));
+        assert!(r.refresh);
+        assert_eq!(r.expire, None);
+        assert!(s.activity().is_none());
+    }
+
+    #[test]
+    fn plugging_in_shows_the_charging_activity() {
+        let mut s = state();
+        s.handle(&on_battery(85));
+        let r = s.handle(&plugged(85));
+        let a = s.activity().unwrap();
+        assert_eq!(a.icon, "battery.75.bolt");
+        assert_eq!(a.text, "85%");
+        assert_eq!(a.level, Some(0.85));
+        assert_eq!(a.tint, (0.2, 0.85, 0.4));
+        assert_eq!(r.expire.unwrap().secs, ACTIVITY_SECS);
+        assert!(r.refresh);
+    }
+
+    #[test]
+    fn full_battery_uses_the_full_glyph() {
+        let mut s = state();
+        s.handle(&on_battery(100));
+        s.handle(&Event::Power(power(100, false, true, true)));
+        assert_eq!(s.activity().unwrap().icon, "battery.100.bolt");
+        assert_eq!(s.activity().unwrap().level, Some(1.0));
+    }
+
+    #[test]
+    fn charging_activity_needs_the_setting_and_a_plug_in_edge() {
+        // Setting off.
+        let mut s = with(|c| c.charging_activity = false);
+        s.handle(&on_battery(50));
+        let r = s.handle(&plugged(50));
+        assert!(s.activity().is_none() && r.expire.is_none());
+        // Already on AC: a percent change is not a plug-in.
+        let mut s = state();
+        s.handle(&plugged(50));
+        s.handle(&plugged(51));
+        assert!(s.activity().is_none());
+        // Unplugging does not show anything.
+        s.handle(&on_battery(51));
+        assert!(s.activity().is_none());
+        // No battery (desktop): AC edge is meaningless.
+        let mut s = state();
+        s.handle(&Event::Power(power(100, false, false, false)));
+        s.handle(&Event::Power(power(100, false, true, false)));
+        assert!(s.activity().is_none());
+    }
+
+    #[test]
+    fn power_refreshes_only_when_the_label_changes() {
+        let mut s = state();
+        assert!(s.handle(&on_battery(80)).refresh);
+        assert!(!s.handle(&on_battery(80)).refresh);
+        assert!(s.handle(&on_battery(79)).refresh);
+        // Charging flips the bolt in the label.
+        assert!(s.handle(&Event::Power(power(79, true, true, true))).refresh);
+    }
+
+    // ---- bluetooth
+
+    #[test]
+    fn bluetooth_texts() {
+        let a = bluetooth_activity(&bt("Sony WH-1000XM5", true, Some(80)));
+        assert_eq!(a.text, "Sony WH-1000X… · 80%");
+        let a = bluetooth_activity(&bt("Sony WH-1000XM5", true, None));
+        assert_eq!(a.text, "Sony WH-1000XM5");
+        let a = bluetooth_activity(&bt("Sony WH-1000XM5 Wireless Headset", true, None));
+        assert_eq!(a.text, "Sony WH-1000XM5 W…");
+        let a = bluetooth_activity(&bt("Beats", false, Some(10)));
+        assert_eq!(a.text, "Beats ✕");
+        let a = bluetooth_activity(&bt("A very long device name", false, None));
+        assert_eq!(a.text, "A very long dev… ✕");
+    }
+
+    #[test]
+    fn bluetooth_icons_and_tints() {
+        let on = bluetooth_activity(&bt("Dat's AirPods Pro", true, None));
+        assert_eq!(on.icon, "airpods");
+        assert_eq!(on.tint, (0.35, 0.65, 1.0));
+        assert_eq!(on.level, None);
+        let off = bluetooth_activity(&bt("Bose QC", false, None));
+        assert_eq!(off.icon, "headphones");
+        assert_eq!(off.tint, (0.7, 0.7, 0.75));
+        assert_eq!(bluetooth_activity(&bt("AIRPODS", true, None)).icon, "airpods");
+    }
+
+    #[test]
+    fn bluetooth_event_respects_the_setting() {
+        let mut s = state();
+        let r = s.handle(&Event::Bluetooth(bt("AirPods", true, Some(90))));
+        assert_eq!(r.expire.unwrap().secs, ACTIVITY_SECS);
+        assert_eq!(s.activity().unwrap().text, "AirPods · 90%");
+        let mut s = with(|c| c.bluetooth_activity = false);
+        let r = s.handle(&Event::Bluetooth(bt("AirPods", true, None)));
+        assert_eq!(r, Reaction::default());
+        assert!(s.activity().is_none());
+    }
+
+    #[test]
+    fn short_truncates_by_characters() {
+        assert_eq!(short("abc", 3), "abc");
+        assert_eq!(short("abcd", 3), "ab…");
+        assert_eq!(short("Tai nghe Bluetooth của tôi", 8), "Tai ngh…");
+        assert_eq!(short("x", 0), "…");
+    }
+
+    // ---- audio
+
+    #[test]
+    fn audio_events_track_the_bluetooth_route() {
+        // First sample: only Bluetooth counts as a change (its lyric offset differs).
+        assert!(state().handle(&Event::Audio(audio(Some(1), AudioDeviceKind::Bluetooth, 0.4))).audio_route_changed);
+        let mut s = state();
+        let r = s.handle(&Event::Audio(audio(Some(1), AudioDeviceKind::BuiltInSpeaker, 0.4)));
+        assert!(!r.audio_route_changed && !r.refresh);
+        let r = s.handle(&Event::Audio(audio(Some(1), AudioDeviceKind::Bluetooth, 0.4)));
+        assert!(r.audio_route_changed);
+        assert!(s.audio().unwrap().default_is_bluetooth());
+        // Volume change on the same route.
+        let r = s.handle(&Event::Audio(audio(Some(1), AudioDeviceKind::Bluetooth, 0.6)));
+        assert!(!r.audio_route_changed);
+        let r = s.handle(&Event::Audio(audio(Some(1), AudioDeviceKind::Usb, 0.6)));
+        assert!(r.audio_route_changed);
+    }
+
+    // ---- status
+
+    #[test]
+    fn status_battery_then_load() {
+        let mut s = with(|c| c.show_cpu_ram = true);
+        assert_eq!(s.status_text(), "");
+        s.handle(&on_battery(85));
+        assert_eq!(s.status_text(), "85%");
+        s.handle(&load(0.123));
+        assert_eq!(s.status_text(), "85%  CPU 12% · RAM 50%");
+        s.handle(&plugged(85));
+        assert_eq!(s.status_text(), "⚡85%  CPU 12% · RAM 50%");
+    }
+
+    #[test]
+    fn status_honours_show_battery_and_show_cpu_ram() {
+        let mut s = with(|c| c.show_battery = false);
+        s.handle(&on_battery(85));
+        assert_eq!(s.status_text(), "");
+        // Load is ignored (not stored) while CPU/RAM is off.
+        let r = s.handle(&load(0.5));
+        assert_eq!(r, Reaction::default());
+        assert_eq!(s.status_text(), "");
+        // No battery: nothing to show.
+        let mut s = state();
+        s.handle(&Event::Power(power(100, false, true, false)));
+        assert_eq!(s.status_text(), "");
+    }
+
+    #[test]
+    fn turning_cpu_ram_off_drops_the_sample() {
+        let mut s = with(|c| c.show_cpu_ram = true);
+        assert!(s.handle(&load(0.3)).refresh);
+        assert!(s.status_text().contains("CPU 30%"));
+        let r = s.apply_settings(Settings { show_cpu_ram: false, ..s.settings() });
+        assert!(r.refresh);
+        assert_eq!(s.status_text(), "");
+        // Back on: no stale sample.
+        s.apply_settings(Settings { show_cpu_ram: true, ..s.settings() });
+        assert_eq!(s.status_text(), "");
+    }
+
+    #[test]
+    fn settings_change_refreshes_only_for_visible_toggles() {
+        let mut s = state();
+        let base = s.settings();
+        assert!(!s.apply_settings(base).refresh);
+        assert!(!s.apply_settings(Settings { charging_activity: false, ..base }).refresh);
+        assert!(s.apply_settings(Settings { show_battery: false, ..base }).refresh);
+        assert!(s.apply_settings(Settings { privacy_dots: false, ..base }).refresh);
+    }
+
+    // ---- privacy
+
+    #[test]
+    fn privacy_dots_follow_the_state_and_setting() {
+        let mut s = state();
+        assert_eq!(s.privacy_dots(), (false, false));
+        let r = s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: false }));
+        assert!(r.refresh);
+        assert_eq!(s.privacy_dots(), (true, false));
+        // Same state again: nothing to redraw.
+        let r = s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: false }));
+        assert!(!r.refresh);
+        s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: true }));
+        assert_eq!(s.privacy_dots(), (true, true));
+        s.apply_settings(Settings { privacy_dots: false, ..s.settings() });
+        assert_eq!(s.privacy_dots(), (false, false));
+    }
+
+    // ---- fullscreen
+
+    #[test]
+    fn fullscreen_hides_only_with_autohide() {
+        let mut s = state();
+        assert_eq!(s.handle(&Event::Fullscreen(true)).suppress, Some(true));
+        assert!(s.suppressed());
+        assert_eq!(s.handle(&Event::Fullscreen(false)).suppress, Some(false));
+        assert!(!s.suppressed());
+        let mut s = with(|c| c.fullscreen_autohide = false);
+        assert_eq!(s.handle(&Event::Fullscreen(true)).suppress, Some(false));
+        assert!(!s.suppressed());
+    }
+
+    #[test]
+    fn toggling_autohide_while_fullscreen_flips_the_island() {
+        let mut s = state();
+        s.handle(&Event::Fullscreen(true));
+        let base = s.settings();
+        // Setting turned off while a fullscreen app is up: show the island again.
+        assert_eq!(s.apply_settings(Settings { fullscreen_autohide: false, ..base }).suppress, Some(false));
+        // Same setting again: no change to report.
+        assert_eq!(s.apply_settings(Settings { fullscreen_autohide: false, ..base }).suppress, None);
+        // Turned back on: hide again.
+        assert_eq!(s.apply_settings(base).suppress, Some(true));
+        // Not fullscreen: the setting does not matter.
+        s.handle(&Event::Fullscreen(false));
+        assert_eq!(s.apply_settings(Settings { fullscreen_autohide: false, ..base }).suppress, None);
+    }
+
+    // ---- load sampling
+
+    #[test]
+    fn load_sampling_only_while_the_idle_pill_shows_it() {
+        let s = with(|c| c.show_cpu_ram = true);
+        assert!(s.wants_load_sampling(true));
+        assert!(!s.wants_load_sampling(false));
+        // Setting off: never wanted, even on the idle pill.
+        assert!(!state().wants_load_sampling(true));
+    }
+
+    #[test]
+    fn disabling_the_setting_or_fullscreen_stops_sampling() {
+        let mut s = with(|c| c.show_cpu_ram = true);
+        assert!(s.wants_load_sampling(true));
+        s.handle(&Event::Fullscreen(true));
+        assert!(!s.wants_load_sampling(true), "hidden for a fullscreen app");
+        s.handle(&Event::Fullscreen(false));
+        assert!(s.wants_load_sampling(true));
+        s.apply_settings(Settings { show_cpu_ram: false, ..s.settings() });
+        assert!(!s.wants_load_sampling(true));
+    }
+
+    #[test]
+    fn only_sampling_changes_reach_the_monitor() {
+        let last = std::cell::Cell::new(None);
+        assert!(!load_change(&last, false), "the monitor starts off");
+        assert!(load_change(&last, true));
+        assert!(!load_change(&last, true));
+        assert!(load_change(&last, false));
+        assert!(!load_change(&last, false));
+    }
+
+    // ---- display
+
+    #[test]
+    fn apply_to_fills_the_display() {
+        let mut s = with(|c| c.show_cpu_ram = true);
+        s.handle(&on_battery(42));
+        s.handle(&load(0.1));
+        s.handle(&Event::Privacy(PrivacyState { camera_in_use: false, mic_in_use: true }));
+        s.handle(&Event::Hud(HudState { kind: HudKind::Volume, level: 0.5, muted: false }));
+        let mut d = Display { title: "keep".into(), ..Default::default() };
+        s.apply_to(&mut d);
+        assert_eq!(d.title, "keep");
+        assert_eq!(d.status, "42%  CPU 10% · RAM 50%");
+        assert_eq!(d.privacy, (false, true));
+        assert_eq!(d.activity.as_ref().map(|a| a.icon.as_str()), Some("speaker.wave.2.fill"));
+        let gen = s.gen;
+        assert!(s.expire_activity(gen));
+        s.apply_to(&mut d);
+        assert!(d.activity.is_none());
+    }
+
+    #[test]
+    fn media_events_are_not_ours() {
+        let mut s = state();
+        assert_eq!(s.handle(&Event::NowPlaying(None)), Reaction::default());
+    }
+
+    // ---- scroll volume
+
+    #[test]
+    fn nudge_steps_a_sixteenth() {
+        let (t, m) = nudge_target(0.5, false, true);
+        assert!((t - 0.5625).abs() < 1e-6 && !m);
+        let (t, _) = nudge_target(0.5, false, false);
+        assert!((t - 0.4375).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nudge_snaps_to_the_grid_first() {
+        // Another app left the volume at 53%: snap to 8/16 then step.
+        let (t, _) = nudge_target(0.53, false, true);
+        assert!((t - 0.5625).abs() < 1e-6, "{t}");
+        let (t, _) = nudge_target(0.53, false, false);
+        assert!((t - 0.4375).abs() < 1e-6, "{t}");
+    }
+
+    #[test]
+    fn nudge_clamps() {
+        assert_eq!(nudge_target(1.0, false, true).0, 1.0);
+        assert_eq!(nudge_target(0.0, false, false).0, 0.0);
+        assert_eq!(nudge_target(0.99, false, true).0, 1.0);
+    }
+
+    #[test]
+    fn nudge_unmutes_only_when_raising() {
+        // Raising a muted device unmutes it.
+        let (t, still) = nudge_target(0.5, true, true);
+        assert!(t > 0.5 && !still);
+        let (t, still) = nudge_target(0.0, true, true);
+        assert!((t - 0.0625).abs() < 1e-6 && !still);
+        // Lowering keeps a muted device muted.
+        let (_, still) = nudge_target(0.5, true, false);
+        assert!(still);
+        // Already at the top: nothing is raised, the mute stays.
+        let (t, still) = nudge_target(1.0, true, true);
+        assert_eq!(t, 1.0);
+        assert!(still);
+        // Unmuted stays unmuted.
+        assert!(!nudge_target(0.5, false, false).1);
+    }
+
+    /// Live harness (touches the real default output volume, then restores it):
+    /// `cargo test -p app-win system::tests::live -- --ignored --nocapture`
+    #[test]
+    #[ignore = "changes the system volume briefly"]
+    fn live() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let sink: EventSink = {
+            let events = events.clone();
+            Arc::new(move |e| {
+                println!("[{:5.2}s] event {e:?}", t0.elapsed().as_secs_f32());
+                events.lock().unwrap().push(e);
+            })
+        };
+        let hooks = SystemHooks::start(sink, 0);
+        hooks.set_load_sampling(true);
+        let mut s = with(|c| c.show_cpu_ram = true);
+        let feed = |s: &mut SystemState, label: &str| {
+            let evs: Vec<Event> = std::mem::take(&mut *events.lock().unwrap());
+            for e in &evs {
+                let r = s.handle(e);
+                println!("   -> {label}: {r:?}");
+            }
+            let mut d = Display::default();
+            s.apply_to(&mut d);
+            println!(
+                "   display: status={:?} privacy={:?} activity={:?}",
+                d.status, d.privacy, d.activity.as_ref().map(|a| (&a.icon, &a.text, a.level, a.id))
+            );
+        };
+        std::thread::sleep(Duration::from_millis(800));
+        feed(&mut s, "start");
+
+        let (v0, m0) = dyn_win_system::read_volume().expect("default output");
+        println!("volume now {v0:.3} muted {m0}");
+        // One step toward the middle so it is never jarring; own change: Audio only, then the
+        // HUD through the nudge path.
+        let up = v0 < 0.5;
+        let h = nudge_volume(up).expect("nudge");
+        println!("nudge_volume(up={up}) -> {h:?}");
+        let r = s.handle(&Event::Hud(h));
+        println!("   -> hud: {r:?}");
+        std::thread::sleep(Duration::from_millis(600));
+        feed(&mut s, "after nudge");
+        assert!(s.activity().is_some());
+        if let Some(e) = r.expire {
+            assert!(s.expire_activity(e.gen));
+        }
+        // Restore.
+        let _ = dyn_win_system::set_volume(v0);
+        let _ = dyn_win_system::set_muted(m0);
+        std::thread::sleep(Duration::from_millis(600));
+        feed(&mut s, "restored");
+        let (v1, m1) = dyn_win_system::read_volume().unwrap();
+        println!("volume restored {v1:.3} muted {m1}");
+        assert!((v1 - v0).abs() < 0.01 && m1 == m0);
+        drop(hooks);
+    }
+}

@@ -9,10 +9,12 @@ description = "22nd Dynamic — a native macOS Dynamic Island"
 name = "22nd-dynamic"
 path = "src/main.rs"
 
-[dependencies]
+# macOS only: on other targets the crate is empty (see the crate root).
+[target.'cfg(target_os = "macos")'.dependencies]
 dyn-core.workspace = true
 dyn-media.workspace = true
 dyn-lyrics.workspace = true
+dyn-settings.workspace = true
 dyn-system.workspace = true
 dyn-hud.workspace = true
 serde_json.workspace = true

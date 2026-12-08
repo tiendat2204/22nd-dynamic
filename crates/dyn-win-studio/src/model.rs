@@ -1,0 +1,781 @@
+//! The Studio's pages as plain data: every row, its control, its range and its
+//! `enable_when` rule. Mirrors the macOS Studio (`app/src/settings/studio.rs`)
+//! section by section, row by row, with the same i18n keys.
+//!
+//! No Win32 here: the window builds controls from this description, and the
+//! tests below exercise every getter / setter against a [`Config`].
+
+use dyn_settings::config::{Align, Config, GlassPreset, Language, Lyrics, PillWidth, Transition};
+use dyn_settings::i18n::t_in;
+
+use crate::spec::{NumSpec, Section, Unit};
+
+pub const GITHUB_URL: &str = "https://github.com/tiendat2204/22nd-dynamic";
+
+pub type GetB = fn(&Config) -> bool;
+pub type SetB = fn(&mut Config, bool);
+pub type GetF = fn(&Config) -> f64;
+pub type SetF = fn(&mut Config, f64);
+pub type GetI = fn(&Config) -> usize;
+pub type SetI = fn(&mut Config, usize);
+pub type TextFn = fn(&Config, Language) -> String;
+
+/// What sits at the right-hand side of a row.
+pub enum Control {
+    /// Informational row (credits).
+    None,
+    /// Check box.
+    Toggle { get: GetB, set: SetB },
+    /// Trackbar with a value + unit label.
+    Number { spec: NumSpec, get: GetF, set: SetF },
+    /// Drop-down list.
+    Choice { items: Vec<&'static str>, get: GetI, set: SetI },
+    /// Accent colour swatches.
+    Accent,
+    /// "Clear" button for the per-track lyric offsets.
+    ClearOffsets { label: &'static str },
+}
+
+/// The grey line under a row's title.
+pub enum Desc {
+    None,
+    Text(&'static str),
+    /// Recomputed from the settings every time they change.
+    Live(TextFn),
+}
+
+pub struct Row {
+    pub title: &'static str,
+    pub desc: Desc,
+    pub control: Control,
+    /// `enable_when`: the control is greyed out while this returns false.
+    pub enabled: Option<GetB>,
+}
+
+pub struct Group {
+    pub heading: Option<&'static str>,
+    pub rows: Vec<Row>,
+}
+
+/// The About page's centred block above the credits.
+pub struct Hero {
+    pub name: &'static str,
+    pub version: String,
+    pub tagline: &'static str,
+    pub github_label: &'static str,
+}
+
+pub struct Page {
+    pub section: Section,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub hero: Option<Hero>,
+    pub groups: Vec<Group>,
+}
+
+// ------------------------------------------------------------------ strings
+
+/// Look `key` up (`dyn_settings` picks the Windows wording of the few keys that have one).
+fn tr(lang: Language, key: &'static str) -> &'static str {
+    t_in(lang, key)
+}
+
+// ------------------------------------------------------------------ builders
+
+impl Row {
+    fn new(title: &'static str, desc: Desc, control: Control) -> Row {
+        Row { title, desc, control, enabled: None }
+    }
+
+    fn when(mut self, rule: GetB) -> Row {
+        self.enabled = Some(rule);
+        self
+    }
+}
+
+fn toggle(title: &'static str, desc: Desc, get: GetB, set: SetB) -> Row {
+    Row::new(title, desc, Control::Toggle { get, set })
+}
+
+fn number(title: &'static str, desc: Desc, spec: NumSpec, get: GetF, set: SetF) -> Row {
+    Row::new(title, desc, Control::Number { spec, get, set })
+}
+
+fn choice(title: &'static str, desc: Desc, items: Vec<&'static str>, get: GetI, set: SetI) -> Row {
+    Row::new(title, desc, Control::Choice { items, get, set })
+}
+
+fn text(s: &'static str) -> Desc {
+    Desc::Text(s)
+}
+
+fn group(heading: Option<&'static str>, rows: Vec<Row>) -> Group {
+    Group { heading, rows }
+}
+
+const PERCENT: NumSpec = NumSpec { min: 0.0, max: 1.0, decimals: 0, scale: 100.0, unit: Unit::Percent };
+
+// ------------------------------------------------------------------ pages
+
+/// Build `section`'s page in `lang`.
+pub fn page(section: Section, lang: Language) -> Page {
+    let t = |key: &'static str| tr(lang, key);
+    let (title, subtitle) = (
+        section.title(lang),
+        match section {
+            Section::Glass => t("glass.subtitle"),
+            Section::Island => t("island.subtitle"),
+            Section::Lyrics => t("lyrics.subtitle"),
+            Section::Media => t("media.subtitle"),
+            Section::System => t("system.subtitle"),
+            Section::About => "",
+        },
+    );
+    let (hero, groups) = match section {
+        Section::Glass => (None, glass(lang)),
+        Section::Island => (None, island(lang)),
+        Section::Lyrics => (None, lyrics(lang)),
+        Section::Media => (None, media(lang)),
+        Section::System => (None, system(lang)),
+        Section::About => about(lang),
+    };
+    Page { section, title, subtitle, hero, groups }
+}
+
+fn glass(lang: Language) -> Vec<Group> {
+    let t = |key: &'static str| tr(lang, key);
+    let presets = GlassPreset::ALL
+        .iter()
+        .map(|g| match g {
+            GlassPreset::Liquid => t("glass.liquid"),
+            GlassPreset::Crystal => t("glass.crystal"),
+            GlassPreset::Frosted => t("glass.frosted"),
+            GlassPreset::Smoked => t("glass.smoked"),
+        })
+        .collect();
+    vec![
+        group(
+            Some(t("glass.group.material")),
+            vec![
+                choice(
+                    t("glass.preset"),
+                    text(t("glass.preset.desc")),
+                    presets,
+                    |c| GlassPreset::ALL.iter().position(|g| *g == c.glass.preset).unwrap_or(0),
+                    |c, i| {
+                        let preset = GlassPreset::ALL[i.min(GlassPreset::ALL.len() - 1)];
+                        if preset != c.glass.preset {
+                            c.glass.preset = preset;
+                            c.glass.dim = preset.default_dim();
+                        }
+                    },
+                ),
+                number(t("glass.dim"), text(t("glass.dim.desc")), PERCENT, |c| c.glass.dim, |c, v| c.glass.dim = v),
+                toggle(t("glass.shadow"), Desc::None, |c| c.glass.shadow, |c, v| c.glass.shadow = v),
+            ],
+        ),
+        group(
+            Some(t("glass.group.light")),
+            vec![
+                toggle(t("glass.rim"), text(t("glass.rim.desc")), |c| c.glass.rim_light, |c, v| c.glass.rim_light = v),
+                number(
+                    t("glass.rim_intensity"),
+                    Desc::None,
+                    PERCENT,
+                    |c| c.glass.rim_intensity,
+                    |c, v| c.glass.rim_intensity = v,
+                )
+                .when(|c| c.glass.rim_light),
+                toggle(t("glass.glint"), text(t("glass.glint.desc")), |c| c.glass.glint, |c, v| c.glass.glint = v),
+            ],
+        ),
+        group(
+            Some(t("glass.group.color")),
+            vec![Row::new(t("glass.accent"), Desc::Live(|c, lang| tr(lang, c.accent.key()).to_string()), Control::Accent)],
+        ),
+    ]
+}
+
+fn island(lang: Language) -> Vec<Group> {
+    let t = |key: &'static str| tr(lang, key);
+    vec![
+        group(
+            Some(t("island.group.behavior")),
+            vec![
+                toggle(t("island.hover_open"), Desc::None, |c| c.island.hover_open, |c, v| c.island.hover_open = v),
+                number(
+                    t("island.hover_delay"),
+                    Desc::None,
+                    NumSpec { min: 0.0, max: f64::from(Config::HOVER_DELAY_MAX_MS), decimals: 0, scale: 1.0, unit: Unit::Key("unit.ms") },
+                    |c| f64::from(c.island.hover_delay_ms),
+                    |c, v| c.island.hover_delay_ms = v.round() as u32,
+                )
+                .when(|c| c.island.hover_open),
+                number(
+                    t("island.scale"),
+                    Desc::None,
+                    NumSpec { min: Config::SCALE_RANGE.0, max: Config::SCALE_RANGE.1, decimals: 2, scale: 1.0, unit: Unit::Times },
+                    |c| c.island.scale,
+                    |c, v| c.island.scale = v,
+                ),
+            ],
+        ),
+        group(
+            Some(t("island.group.show")),
+            vec![
+                toggle(t("island.show_clock"), Desc::None, |c| c.island.show_clock, |c, v| c.island.show_clock = v),
+                toggle(t("island.show_battery"), Desc::None, |c| c.island.show_battery, |c, v| c.island.show_battery = v),
+                toggle(t("island.show_cpu_ram"), Desc::None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v),
+                toggle(t("island.privacy_dots"), Desc::None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v),
+            ],
+        ),
+        group(
+            Some(t("island.group.visibility")),
+            vec![
+                toggle(
+                    t("island.fullscreen_autohide"),
+                    Desc::None,
+                    |c| c.island.fullscreen_autohide,
+                    |c, v| c.island.fullscreen_autohide = v,
+                ),
+                toggle(
+                    t("island.ghost_mode"),
+                    text(t("island.ghost_mode.desc")),
+                    |c| c.island.ghost_mode,
+                    |c, v| c.island.ghost_mode = v,
+                ),
+                toggle(
+                    t("island.auto_hide_top_edge"),
+                    text(t("island.auto_hide_top_edge.desc")),
+                    |c| c.island.auto_hide_top_edge,
+                    |c, v| c.island.auto_hide_top_edge = v,
+                ),
+            ],
+        ),
+        // No "Developer › Fake notch" group: Windows has no notch to simulate.
+    ]
+}
+
+fn lyrics(lang: Language) -> Vec<Group> {
+    let t = |key: &'static str| tr(lang, key);
+    const ALIGNS: [Align; 3] = [Align::Left, Align::Center, Align::Right];
+    const TRANSITIONS: [Transition; 4] = [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant];
+    let (off_lo, off_hi) = Lyrics::OFFSET_RANGE;
+    vec![
+        group(
+            None,
+            vec![toggle(t("lyrics.enabled"), Desc::None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v)],
+        ),
+        group(
+            Some(t("lyrics.group.pill")),
+            vec![
+                choice(
+                    t("lyrics.pill_lines"),
+                    Desc::None,
+                    vec!["1", "2", "3"],
+                    |c| usize::from(c.lyrics.pill_lines.max(1) - 1),
+                    |c, i| c.lyrics.pill_lines = (i.min(2) + 1) as u8,
+                ),
+                choice(
+                    t("lyrics.pill_width"),
+                    Desc::None,
+                    vec![t("lyrics.width.auto"), t("lyrics.width.fixed")],
+                    |c| usize::from(matches!(c.lyrics.pill_width, PillWidth::Fixed(_))),
+                    |c, i| {
+                        c.lyrics.pill_width = match (i, c.lyrics.pill_width) {
+                            (0, _) => PillWidth::Auto,
+                            (_, PillWidth::Fixed(px)) => PillWidth::Fixed(px),
+                            (_, PillWidth::Auto) => PillWidth::Fixed(PillWidth::DEFAULT_FIXED),
+                        }
+                    },
+                ),
+                number(
+                    t("lyrics.fixed_width"),
+                    Desc::None,
+                    NumSpec { min: PillWidth::MIN, max: PillWidth::MAX, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+                    |c| match c.lyrics.pill_width {
+                        PillWidth::Fixed(px) => px,
+                        PillWidth::Auto => PillWidth::DEFAULT_FIXED,
+                    },
+                    |c, v| c.lyrics.pill_width = PillWidth::Fixed(v),
+                )
+                .when(|c| matches!(c.lyrics.pill_width, PillWidth::Fixed(_))),
+                choice(
+                    t("lyrics.align"),
+                    Desc::None,
+                    vec![t("lyrics.align.left"), t("lyrics.align.center"), t("lyrics.align.right")],
+                    |c| ALIGNS.iter().position(|a| *a == c.lyrics.align).unwrap_or(1),
+                    |c, i| c.lyrics.align = ALIGNS[i.min(ALIGNS.len() - 1)],
+                ),
+                toggle(t("lyrics.show_icon"), Desc::None, |c| c.lyrics.show_icon, |c, v| c.lyrics.show_icon = v),
+            ],
+        ),
+        group(
+            Some(t("lyrics.group.motion")),
+            vec![
+                choice(
+                    t("lyrics.transition"),
+                    Desc::None,
+                    vec![
+                        t("lyrics.transition.fade"),
+                        t("lyrics.transition.slide"),
+                        t("lyrics.transition.wipe"),
+                        t("lyrics.transition.instant"),
+                    ],
+                    |c| TRANSITIONS.iter().position(|x| *x == c.lyrics.transition).unwrap_or(0),
+                    |c, i| c.lyrics.transition = TRANSITIONS[i.min(TRANSITIONS.len() - 1)],
+                ),
+                number(
+                    t("lyrics.transition_speed"),
+                    Desc::None,
+                    NumSpec { min: Config::SPEED_RANGE.0, max: Config::SPEED_RANGE.1, decimals: 1, scale: 1.0, unit: Unit::Times },
+                    |c| c.lyrics.transition_speed,
+                    |c, v| c.lyrics.transition_speed = v,
+                )
+                .when(|c| c.lyrics.transition != Transition::Instant),
+            ],
+        ),
+        group(
+            Some(t("lyrics.group.timing")),
+            vec![
+                number(
+                    t("lyrics.global_offset"),
+                    text(t("lyrics.global_offset.desc")),
+                    NumSpec { min: off_lo, max: off_hi, decimals: 1, scale: 1.0, unit: Unit::Key("unit.s") },
+                    |c| c.lyrics.global_offset_s,
+                    |c, v| c.lyrics.global_offset_s = v,
+                ),
+                toggle(
+                    t("lyrics.auto_bt_offset"),
+                    text(t("lyrics.auto_bt_offset.desc")),
+                    |c| c.lyrics.auto_bluetooth_offset,
+                    |c, v| c.lyrics.auto_bluetooth_offset = v,
+                ),
+                number(
+                    t("lyrics.bt_offset"),
+                    Desc::None,
+                    NumSpec { min: off_lo, max: off_hi, decimals: 2, scale: 1.0, unit: Unit::Key("unit.s") },
+                    |c| c.lyrics.bluetooth_offset_s,
+                    |c, v| c.lyrics.bluetooth_offset_s = v,
+                )
+                .when(|c| c.lyrics.auto_bluetooth_offset),
+                Row::new(
+                    t("lyrics.per_track"),
+                    Desc::Live(|c, lang| match c.lyrics.per_track_offsets.len() {
+                        0 => tr(lang, "lyrics.per_track.none").to_string(),
+                        n => tr(lang, "lyrics.per_track.count").replace("{n}", &n.to_string()),
+                    }),
+                    Control::ClearOffsets { label: t("lyrics.per_track.clear") },
+                )
+                .when(|c| !c.lyrics.per_track_offsets.is_empty()),
+            ],
+        ),
+    ]
+}
+
+fn media(lang: Language) -> Vec<Group> {
+    let t = |key: &'static str| tr(lang, key);
+    vec![group(
+        Some(t("media.group.sources")),
+        vec![toggle(
+            t("media.web_browsing_mode"),
+            text(t("media.web_browsing_mode.desc")),
+            |c| c.media.web_browsing_mode,
+            |c, v| c.media.web_browsing_mode = v,
+        )],
+    )]
+}
+
+fn system(lang: Language) -> Vec<Group> {
+    let t = |key: &'static str| tr(lang, key);
+    vec![
+        group(
+            Some(t("system.group.activities")),
+            vec![
+                // No "Replace system HUD" row: Windows cannot hide its own volume flyout, so the
+                // island always mirrors volume changes (the setting is kept for macOS).
+                toggle(
+                    t("system.charging"),
+                    text(t("system.charging.desc")),
+                    |c| c.system.charging_activity,
+                    |c, v| c.system.charging_activity = v,
+                ),
+                toggle(
+                    t("system.bluetooth"),
+                    text(t("system.bluetooth.desc")),
+                    |c| c.system.bluetooth_activity,
+                    |c, v| c.system.bluetooth_activity = v,
+                ),
+            ],
+        ),
+        group(
+            Some(t("system.group.general")),
+            vec![
+                toggle(
+                    t("system.launch_at_login"),
+                    // The app applies the change (Run key); the line shows the stored state.
+                    Desc::Live(|c, lang| tr(lang, if c.system.launch_at_login { "login.enabled" } else { "login.off" }).to_string()),
+                    |c| c.system.launch_at_login,
+                    |c, v| c.system.launch_at_login = v,
+                ),
+                choice(
+                    t("system.language"),
+                    Desc::None,
+                    Language::ALL.iter().map(|l| l.native_name()).collect(),
+                    |c| Language::ALL.iter().position(|l| *l == c.system.language).unwrap_or(0),
+                    |c, i| c.system.language = Language::ALL[i.min(Language::ALL.len() - 1)],
+                ),
+            ],
+        ),
+    ]
+}
+
+fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
+    let t = |key: &'static str| tr(lang, key);
+    let hero = Hero {
+        name: t("app.name"),
+        version: t("about.version").replace("{n}", env!("CARGO_PKG_VERSION")),
+        tagline: t("about.tagline"),
+        github_label: t("about.github"),
+    };
+    // The macOS "mediaremote-adapter" credit does not apply to the Windows build.
+    let credits = group(
+        Some(t("about.group.credits")),
+        vec![
+            Row::new(t("about.lyrics_credit"), Desc::Text("lrclib.net · music.163.com"), Control::None),
+            Row::new(t("about.license"), text(t("about.license.desc")), Control::None),
+        ],
+    );
+    (Some(hero), vec![credits])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dyn_settings::config::Accent;
+
+    fn all_pages(lang: Language) -> Vec<Page> {
+        Section::ALL.iter().map(|s| page(*s, lang)).collect()
+    }
+
+    fn rows(p: &Page) -> impl Iterator<Item = &Row> {
+        p.groups.iter().flat_map(|g| g.rows.iter())
+    }
+
+    fn find<'a>(p: &'a Page, title: &str) -> &'a Row {
+        rows(p).find(|r| r.title == title).unwrap_or_else(|| panic!("no row {title:?}"))
+    }
+
+    fn en(section: Section) -> Page {
+        page(section, Language::En)
+    }
+
+    #[test]
+    fn every_page_builds_in_every_language_with_real_strings() {
+        for lang in Language::ALL {
+            for p in all_pages(lang) {
+                assert!(!p.title.trim().is_empty());
+                assert!(!p.subtitle.trim().is_empty() || p.section == Section::About);
+                assert_eq!(p.title, p.section.title(lang));
+                for g in &p.groups {
+                    assert!(g.heading.is_none_or(|h| !h.trim().is_empty()));
+                    for r in &g.rows {
+                        assert!(!r.title.trim().is_empty(), "{:?}", p.section);
+                        if let Desc::Text(d) = r.desc {
+                            assert!(!d.trim().is_empty());
+                        }
+                        if let Control::Choice { items, .. } = &r.control {
+                            assert!(items.iter().all(|i| !i.trim().is_empty()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_are_translated() {
+        let vi = page(Section::Glass, Language::Vi);
+        assert_eq!(vi.title, "Kính");
+        assert_eq!(vi.groups[0].heading, Some("Chất liệu"));
+        let zh = page(Section::Island, Language::Zh);
+        assert_eq!(zh.groups[0].rows[0].title, "悬停时展开");
+    }
+
+    #[test]
+    fn sections_have_the_same_rows_as_the_macos_studio() {
+        // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD.
+        let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
+        assert_eq!(shape(Section::Glass), [3, 3, 1]);
+        assert_eq!(shape(Section::Island), [3, 4, 3]);
+        assert_eq!(shape(Section::Lyrics), [1, 5, 2, 4]);
+        assert_eq!(shape(Section::Media), [1]);
+        assert_eq!(shape(Section::System), [2, 2]);
+        assert_eq!(shape(Section::About), [2]);
+        let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
+        assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
+        assert_eq!(headings(Section::Lyrics)[0], None);
+    }
+
+    #[test]
+    fn toggles_write_both_ways() {
+        let mut n = 0;
+        for p in all_pages(Language::En) {
+            for r in rows(&p) {
+                if let Control::Toggle { get, set } = &r.control {
+                    n += 1;
+                    let mut c = Config::default();
+                    set(&mut c, true);
+                    assert!(get(&c), "{}", r.title);
+                    set(&mut c, false);
+                    assert!(!get(&c), "{}", r.title);
+                }
+            }
+        }
+        assert_eq!(n, 18);
+    }
+
+    #[test]
+    fn numbers_write_through_their_whole_range() {
+        let mut n = 0;
+        for p in all_pages(Language::En) {
+            for r in rows(&p) {
+                if let Control::Number { spec, get, set } = &r.control {
+                    n += 1;
+                    let d = Config::default();
+                    let v = get(&d);
+                    assert!(v >= spec.min && v <= spec.max, "{}: default {v} outside range", r.title);
+                    for pos in [0, spec.steps() / 3, spec.steps()] {
+                        let mut c = Config::default();
+                        let stored = spec.value_at(pos);
+                        set(&mut c, stored);
+                        let before = c.clone();
+                        c.clamp();
+                        assert_eq!(c, before, "{}: pos {pos} -> {stored} is not a valid setting", r.title);
+                        assert_eq!(spec.pos_of(get(&c)), pos, "{}: pos {pos}", r.title);
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 8);
+    }
+
+    #[test]
+    fn choices_select_every_item() {
+        let mut n = 0;
+        for p in all_pages(Language::En) {
+            for r in rows(&p) {
+                if let Control::Choice { items, get, set } = &r.control {
+                    n += 1;
+                    for i in 0..items.len() {
+                        let mut c = Config::default();
+                        set(&mut c, i);
+                        assert_eq!(get(&c), i, "{} item {i}", r.title);
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 6);
+    }
+
+    #[test]
+    fn glass_preset_choice_resets_dim_like_macos() {
+        let p = en(Section::Glass);
+        let Control::Choice { items, get, set } = &find(&p, "Style").control else { panic!() };
+        assert_eq!(items, &["Liquid", "Crystal", "Frosted", "Smoked"]);
+        let mut c = Config::default();
+        c.glass.dim = 0.9;
+        set(&mut c, 3);
+        assert_eq!(c.glass.preset, GlassPreset::Smoked);
+        assert_eq!(c.glass.dim, GlassPreset::Smoked.default_dim());
+        // Re-picking the same style keeps a hand-tuned dim.
+        c.glass.dim = 0.5;
+        set(&mut c, 3);
+        assert_eq!(c.glass.dim, 0.5);
+        assert_eq!(get(&c), 3);
+    }
+
+    #[test]
+    fn pill_width_choice_keeps_the_fixed_width() {
+        let p = en(Section::Lyrics);
+        let Control::Choice { items, get, set } = &find(&p, "Width").control else { panic!() };
+        assert_eq!(items, &["Auto", "Fixed"]);
+        let mut c = Config::default();
+        assert_eq!(get(&c), 0);
+        set(&mut c, 1);
+        assert_eq!(c.lyrics.pill_width, PillWidth::Fixed(PillWidth::DEFAULT_FIXED));
+        c.lyrics.pill_width = PillWidth::Fixed(400.0);
+        set(&mut c, 1);
+        assert_eq!(c.lyrics.pill_width, PillWidth::Fixed(400.0));
+        set(&mut c, 0);
+        assert_eq!(c.lyrics.pill_width, PillWidth::Auto);
+
+        let Control::Number { get, set, .. } = &find(&p, "Fixed width").control else { panic!() };
+        assert_eq!(get(&c), PillWidth::DEFAULT_FIXED);
+        set(&mut c, 250.0);
+        assert_eq!(c.lyrics.pill_width, PillWidth::Fixed(250.0));
+        assert_eq!(get(&c), 250.0);
+    }
+
+    #[test]
+    fn lines_alignment_and_transition_map_to_the_config_enums() {
+        let p = en(Section::Lyrics);
+        let Control::Choice { items, get, set } = &find(&p, "Lines").control else { panic!() };
+        assert_eq!(items, &["1", "2", "3"]);
+        let mut c = Config::default();
+        set(&mut c, 2);
+        assert_eq!(c.lyrics.pill_lines, 3);
+        assert_eq!(get(&c), 2);
+        c.lyrics.pill_lines = 0; // never panics on an out-of-range value
+        assert_eq!(get(&c), 0);
+
+        let Control::Choice { set, .. } = &find(&p, "Alignment").control else { panic!() };
+        set(&mut c, 0);
+        assert_eq!(c.lyrics.align, Align::Left);
+        set(&mut c, 2);
+        assert_eq!(c.lyrics.align, Align::Right);
+
+        let Control::Choice { items, set, .. } = &find(&p, "Transition").control else { panic!() };
+        assert_eq!(items, &["Fade", "Slide", "Wipe", "Instant"]);
+        set(&mut c, 3);
+        assert_eq!(c.lyrics.transition, Transition::Instant);
+    }
+
+    #[test]
+    fn language_choice_lists_native_names() {
+        let p = en(Section::System);
+        let Control::Choice { items, get, set } = &find(&p, "Language").control else { panic!() };
+        assert_eq!(items, &["English", "Tiếng Việt", "中文"]);
+        let mut c = Config::default();
+        set(&mut c, 2);
+        assert_eq!(c.system.language, Language::Zh);
+        assert_eq!(get(&c), 2);
+    }
+
+    #[test]
+    fn enable_when_rules_mirror_macos() {
+        let enabled = |p: &Page, title: &str, c: &Config| find(p, title).enabled.is_none_or(|f| f(c));
+
+        let glass = en(Section::Glass);
+        let mut c = Config::default();
+        assert!(enabled(&glass, "Rim intensity", &c));
+        c.glass.rim_light = false;
+        assert!(!enabled(&glass, "Rim intensity", &c));
+        assert!(enabled(&glass, "Dim", &c));
+
+        let island = en(Section::Island);
+        let mut c = Config::default();
+        assert!(enabled(&island, "Hover delay", &c));
+        c.island.hover_open = false;
+        assert!(!enabled(&island, "Hover delay", &c));
+        assert!(enabled(&island, "Size", &c));
+
+        let lyrics = en(Section::Lyrics);
+        let mut c = Config::default();
+        assert!(!enabled(&lyrics, "Fixed width", &c));
+        c.lyrics.pill_width = PillWidth::Fixed(300.0);
+        assert!(enabled(&lyrics, "Fixed width", &c));
+        assert!(enabled(&lyrics, "Transition speed", &c));
+        c.lyrics.transition = Transition::Instant;
+        assert!(!enabled(&lyrics, "Transition speed", &c));
+        assert!(enabled(&lyrics, "Bluetooth offset", &c));
+        c.lyrics.auto_bluetooth_offset = false;
+        assert!(!enabled(&lyrics, "Bluetooth offset", &c));
+        assert!(!enabled(&lyrics, "Per-track offsets", &c));
+        c.lyrics.per_track_offsets.insert("a — b".into(), 0.5);
+        assert!(enabled(&lyrics, "Per-track offsets", &c));
+    }
+
+    #[test]
+    fn per_track_row_describes_and_clears_the_offsets() {
+        let p = en(Section::Lyrics);
+        let row = find(&p, "Per-track offsets");
+        let Desc::Live(text) = row.desc else { panic!("live description") };
+        let Control::ClearOffsets { label } = row.control else { panic!() };
+        assert_eq!(label, "Clear");
+        let mut c = Config::default();
+        assert_eq!(text(&c, Language::En), "None yet — adjust from the island.");
+        c.lyrics.per_track_offsets.insert("a — b".into(), 0.5);
+        c.lyrics.per_track_offsets.insert("c — d".into(), -0.5);
+        assert_eq!(text(&c, Language::En), "2 tracks adjusted");
+        assert_eq!(text(&c, Language::Vi), "Đã chỉnh 2 bài");
+    }
+
+    #[test]
+    fn accent_row_names_the_current_colour() {
+        let p = en(Section::Glass);
+        let row = find(&p, "Accent color");
+        assert!(matches!(row.control, Control::Accent));
+        let Desc::Live(text) = row.desc else { panic!("live description") };
+        let mut c = Config::default();
+        assert_eq!(text(&c, Language::En), "Blue");
+        c.accent = Accent::AlbumArt;
+        assert_eq!(text(&c, Language::En), "Album art");
+        assert_eq!(text(&c, Language::Vi), "Theo ảnh bìa");
+    }
+
+    #[test]
+    fn launch_at_login_row_shows_its_state() {
+        let p = en(Section::System);
+        let row = find(&p, "Launch at login");
+        let Desc::Live(text) = row.desc else { panic!("live description") };
+        let mut c = Config::default();
+        assert_eq!(text(&c, Language::En), "Off.");
+        c.system.launch_at_login = true;
+        assert_eq!(text(&c, Language::En), "On — opens when you log in.");
+    }
+
+    #[test]
+    fn about_shows_the_crate_version_and_github() {
+        let p = en(Section::About);
+        let hero = p.hero.expect("hero");
+        assert_eq!(hero.version, format!("Version {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(hero.name, "22nd Dynamic");
+        assert_eq!(hero.github_label, "View on GitHub");
+        // The tagline has a `.win` platform variant, so it only says "Windows" on Windows.
+        assert_eq!(hero.tagline, t_in(Language::En, "about.tagline"));
+        if cfg!(windows) {
+            assert!(hero.tagline.contains("Windows"), "{}", hero.tagline);
+        }
+        assert!(GITHUB_URL.starts_with("https://github.com/"));
+        assert_eq!(page(Section::About, Language::Vi).hero.unwrap().version, format!("Phiên bản {}", env!("CARGO_PKG_VERSION")));
+        assert!(en(Section::Glass).hero.is_none());
+    }
+
+    #[test]
+    fn media_toggle_is_web_browsing_mode() {
+        let p = en(Section::Media);
+        let row = find(&p, "Web Browsing Mode");
+        assert!(matches!(row.desc, Desc::Text(_)));
+        let Control::Toggle { get, set } = row.control else { panic!() };
+        let mut c = Config::default();
+        assert!(get(&c));
+        set(&mut c, false);
+        assert!(!c.media.web_browsing_mode);
+    }
+
+    #[test]
+    fn offset_ranges_match_the_config() {
+        let p = en(Section::Lyrics);
+        let Control::Number { spec, .. } = &find(&p, "Global offset").control else { panic!() };
+        assert_eq!((spec.min, spec.max), Lyrics::OFFSET_RANGE);
+        assert_eq!(spec.decimals, 1);
+        let Control::Number { spec, .. } = &find(&p, "Bluetooth offset").control else { panic!() };
+        assert_eq!(spec.decimals, 2);
+        let island = en(Section::Island);
+        let Control::Number { spec, .. } = &find(&island, "Hover delay").control else { panic!() };
+        assert_eq!(spec.max, f64::from(Config::HOVER_DELAY_MAX_MS));
+        assert_eq!(spec.unit, Unit::Key("unit.ms"));
+        let Control::Number { spec, .. } = &find(&island, "Size").control else { panic!() };
+        assert_eq!((spec.min, spec.max), Config::SCALE_RANGE);
+    }
+
+    /// Every i18n key literal in this file exists in the shared string table.
+    #[test]
+    fn every_key_used_exists() {
+        for lit in dyn_settings::i18n::key_literals(include_str!("model.rs")) {
+            assert!(dyn_settings::i18n::has_key(lit), "unknown i18n key {lit:?}");
+        }
+        assert_eq!(t_in(Language::En, "studio.title"), "Studio");
+    }
+}

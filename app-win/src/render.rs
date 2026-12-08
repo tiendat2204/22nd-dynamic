@@ -1,0 +1,901 @@
+//! Content rendering: text (DirectWrite) and artwork (WIC) drawn with Direct2D
+//! into Composition drawing surfaces.
+//!
+//! ```text
+//! D3D11 device (WARP) → D2D device → CompositionGraphicsDevice
+//!                                     (ICompositorInterop::CreateGraphicsDevice)
+//!   └─ CompositionDrawingSurface per text / image → surface brush → SpriteVisual
+//! ```
+//!
+//! - **WARP**: the surfaces are tiny and drawn only when their content changes,
+//!   so a software device costs nothing per frame, keeps the GPU driver's
+//!   per-process memory out of the working set, and survives GPU switches
+//!   (hybrid laptops) and driver resets.
+//! - **Redraw only on change**: each surface remembers what it last drew
+//!   (text, style, size, DPI scale) and skips identical updates.
+//! - **DPI-correct**: a surface is allocated in physical pixels
+//!   (`ceil(DIPs × scale)`) and drawn with the D2D DPI set to `96 × scale`;
+//!   its sprite is sized `pixels / scale` DIPs and placed on a whole pixel, so
+//!   after the root's DPI scale it maps 1:1 onto the screen.
+//! - **Device lost**: a failed draw with a device-removed error recreates the
+//!   D2D device and hands it to Composition (`SetRenderingDevice`). Composition
+//!   then raises `RenderingDeviceReplaced` (also raised when it replaces the
+//!   device itself); the handler posts [`crate::window::WM_DEVICE_REPLACED`]
+//!   to the panel, and the app calls [`Renderer::redraw_all`], which redraws
+//!   every live surface.
+
+use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
+use std::rc::{Rc, Weak};
+
+use windows::core::{w, Interface, Result, HRESULT, PCWSTR};
+use windows::Foundation::{Size, TypedEventHandler};
+use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::Graphics::SizeInt32;
+use windows::UI::Composition::{
+    CompositionDrawingSurface, CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, Compositor,
+    RenderingDeviceReplacedEventArgs, SpriteVisual,
+};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, IWICBitmapFrameDecode,
+    IWICBitmapSource, IWICImagingFactory, IWICPalette,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::WinRT::Composition::{
+    ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop, ICompositorInterop,
+};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows_numerics::{Matrix3x2, Vector2, Vector3};
+
+use crate::layout::{snap, Rect};
+
+/// sRGB + alpha, 0..1.
+pub type Rgba = (f32, f32, f32, f32);
+
+/// Which font a text uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    /// Segoe UI Variable (Text optical size below 14.5 DIPs, Display above);
+    /// Segoe UI when the variable font is missing.
+    Text,
+    /// Segoe Fluent Icons; Segoe MDL2 Assets when missing.
+    Icons,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weight {
+    Regular,
+    Medium,
+    Semibold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// How a [`TextSurface`] draws its text. Always vertically centred in its
+/// box, single-line with a tail ellipsis unless `lines > 1`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    pub face: Face,
+    pub size: f32,
+    pub weight: Weight,
+    pub color: Rgba,
+    pub align: HAlign,
+    /// Lines before the tail ellipsis.
+    pub lines: u8,
+    /// Tabular (monospaced) digits — the macOS `monospacedDigitSystemFont`.
+    pub tabular: bool,
+}
+
+impl TextStyle {
+    /// White text at `alpha`, left-aligned, one line.
+    pub const fn text(size: f32, weight: Weight, alpha: f32) -> TextStyle {
+        TextStyle {
+            face: Face::Text,
+            size,
+            weight,
+            color: (1.0, 1.0, 1.0, alpha),
+            align: HAlign::Left,
+            lines: 1,
+            tabular: false,
+        }
+    }
+
+    /// Medium weight with tabular digits (clock, times).
+    pub const fn mono(size: f32, alpha: f32) -> TextStyle {
+        let mut s = TextStyle::text(size, Weight::Medium, alpha);
+        s.tabular = true;
+        s
+    }
+
+    /// An icon glyph, centred.
+    pub const fn icon(size: f32, color: Rgba) -> TextStyle {
+        TextStyle {
+            face: Face::Icons,
+            size,
+            weight: Weight::Regular,
+            color,
+            align: HAlign::Center,
+            lines: 1,
+            tabular: false,
+        }
+    }
+
+    pub const fn align(mut self, align: HAlign) -> TextStyle {
+        self.align = align;
+        self
+    }
+}
+
+/// A surface the renderer can redraw from its stored state.
+trait Redraw {
+    /// Draw again even if nothing changed (device replaced).
+    fn invalidate(&self);
+    /// Draw if the state (or DPI scale) differs from what was last drawn.
+    fn sync(&self) -> Result<()>;
+}
+
+struct Fonts {
+    text: PCWSTR,
+    display: PCWSTR,
+    icons: PCWSTR,
+}
+
+struct Shared {
+    compositor: Compositor,
+    graphics: CompositionGraphicsDevice,
+    d2d_factory: ID2D1Factory1,
+    /// Current rendering device (replaced on device loss).
+    d2d: RefCell<ID2D1Device>,
+    dwrite: IDWriteFactory,
+    wic: IWICImagingFactory,
+    fonts: Fonts,
+    /// DIP → pixel factor surfaces are drawn for.
+    scale: Cell<f32>,
+    live: RefCell<Vec<Weak<dyn Redraw>>>,
+    replaced_token: i64,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let _ = self.graphics.RemoveRenderingDeviceReplaced(self.replaced_token);
+    }
+}
+
+/// Owns the devices and factories; creates and redraws surfaces.
+#[derive(Clone)]
+pub struct Renderer(Rc<Shared>);
+
+fn create_d2d_device(factory: &ID2D1Factory1) -> Result<ID2D1Device> {
+    unsafe {
+        let mut device: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+        let dxgi: IDXGIDevice = device.ok_or_else(windows::core::Error::empty)?.cast()?;
+        factory.CreateDevice(&dxgi)
+    }
+}
+
+/// HRESULTs that mean "recreate the device": DXGI_ERROR_DEVICE_REMOVED,
+/// DXGI_ERROR_DEVICE_RESET, D2DERR_RECREATE_TARGET.
+fn is_device_lost(code: HRESULT) -> bool {
+    matches!(code.0 as u32, 0x887A_0005 | 0x887A_0007 | 0x8899_000C)
+}
+
+fn family_exists(collection: &IDWriteFontCollection, name: PCWSTR) -> bool {
+    let mut index = 0u32;
+    let mut exists = windows::core::BOOL(0);
+    unsafe { collection.FindFamilyName(name, &mut index, &mut exists).is_ok() && exists.as_bool() }
+}
+
+fn color_f(c: Rgba) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.0, g: c.1, b: c.2, a: c.3 }
+}
+
+impl Renderer {
+    /// Devices, factories and the Composition graphics device. `hwnd` gets
+    /// [`crate::window::WM_DEVICE_REPLACED`] when the rendering device is replaced.
+    pub fn new(compositor: &Compositor, hwnd: HWND) -> Result<Renderer> {
+        unsafe {
+            let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let d2d = create_d2d_device(&d2d_factory)?;
+            let interop: ICompositorInterop = compositor.cast()?;
+            let graphics = interop.CreateGraphicsDevice(&d2d)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+
+            let mut collection: Option<IDWriteFontCollection> = None;
+            dwrite.GetSystemFontCollection(&mut collection, false)?;
+            let collection = collection.ok_or_else(windows::core::Error::empty)?;
+            let variable = family_exists(&collection, w!("Segoe UI Variable Text"));
+            let fluent = family_exists(&collection, w!("Segoe Fluent Icons"));
+            let fonts = Fonts {
+                text: if variable { w!("Segoe UI Variable Text") } else { w!("Segoe UI") },
+                display: if variable { w!("Segoe UI Variable Display") } else { w!("Segoe UI") },
+                icons: if fluent { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") },
+            };
+
+            // The event comes on the UI thread, but the handler type must be
+            // Send: post to the panel instead of touching the surfaces here.
+            let target = hwnd.0 as isize;
+            let replaced_token = graphics.RenderingDeviceReplaced(&TypedEventHandler::<
+                CompositionGraphicsDevice,
+                RenderingDeviceReplacedEventArgs,
+            >::new(move |_, _| {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    crate::window::WM_DEVICE_REPLACED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                Ok(())
+            }))?;
+
+            Ok(Renderer(Rc::new(Shared {
+                compositor: compositor.clone(),
+                graphics,
+                d2d_factory,
+                d2d: RefCell::new(d2d),
+                dwrite,
+                wic,
+                fonts,
+                scale: Cell::new(1.0),
+                live: RefCell::new(Vec::new()),
+                replaced_token,
+            })))
+        }
+    }
+
+    pub fn compositor(&self) -> &Compositor {
+        &self.0.compositor
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.0.scale.get()
+    }
+
+    /// New DPI scale: every live surface is redrawn at the new pixel size.
+    pub fn set_scale(&self, scale: f32) -> Result<()> {
+        if self.0.scale.replace(scale) != scale {
+            self.each_live(|s| s.sync())?;
+        }
+        Ok(())
+    }
+
+    /// The rendering device was replaced (device lost, GPU switch): redraw
+    /// every live surface.
+    pub fn redraw_all(&self) -> Result<()> {
+        self.each_live(|s| {
+            s.invalidate();
+            s.sync()
+        })
+    }
+
+    /// Recreate the D2D device and hand it to Composition, which raises
+    /// `RenderingDeviceReplaced` (→ [`Renderer::redraw_all`]). Also usable to
+    /// exercise the device-lost path (`--simulate-device-lost`).
+    pub fn recover(&self) -> Result<()> {
+        let device = create_d2d_device(&self.0.d2d_factory)?;
+        let interop: ICompositionGraphicsDeviceInterop = self.0.graphics.cast()?;
+        unsafe { interop.SetRenderingDevice(&device)? };
+        *self.0.d2d.borrow_mut() = device;
+        Ok(())
+    }
+
+    fn each_live(&self, mut f: impl FnMut(&dyn Redraw) -> Result<()>) -> Result<()> {
+        let live: Vec<Rc<dyn Redraw>> = {
+            let mut list = self.0.live.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut first_err = Ok(());
+        for s in live {
+            if let Err(e) = f(&*s) {
+                if first_err.is_ok() {
+                    first_err = Err(e);
+                }
+            }
+        }
+        first_err
+    }
+
+    fn register(&self, s: Weak<dyn Redraw>) {
+        self.0.live.borrow_mut().push(s);
+    }
+
+    fn new_surface(&self) -> Result<(SpriteVisual, CompositionDrawingSurface, ICompositionDrawingSurfaceInterop)> {
+        let surface = self.0.graphics.CreateDrawingSurface(
+            Size { Width: 1.0, Height: 1.0 },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let sprite = self.0.compositor.CreateSpriteVisual()?;
+        sprite.SetBrush(&self.0.compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        Ok((sprite, surface, interop))
+    }
+
+    /// Run `paint` on the surface's D2D context, set up for drawing in DIPs
+    /// at the current scale, starting from a transparent clear.
+    fn draw(
+        &self,
+        interop: &ICompositionDrawingSurfaceInterop,
+        paint: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
+    ) -> Result<()> {
+        let s = self.scale();
+        unsafe {
+            let mut offset = POINT::default();
+            let ctx: ID2D1DeviceContext = match interop.BeginDraw(None, &mut offset) {
+                Ok(ctx) => ctx,
+                Err(e) if is_device_lost(e.code()) => return self.recover(),
+                Err(e) => return Err(e),
+            };
+            ctx.SetDpi(96.0 * s, 96.0 * s);
+            ctx.SetTransform(&Matrix3x2::translation(offset.x as f32 / s, offset.y as f32 / s));
+            ctx.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let painted = paint(&ctx);
+            let ended = interop.EndDraw();
+            match ended {
+                Err(e) if is_device_lost(e.code()) => return self.recover(),
+                other => other?,
+            }
+            painted
+        }
+    }
+
+    fn format(&self, style: &TextStyle) -> Result<IDWriteTextFormat> {
+        let f = &self.0.fonts;
+        let family = match style.face {
+            Face::Icons => f.icons,
+            Face::Text if style.size >= 14.5 => f.display,
+            Face::Text => f.text,
+        };
+        let weight: DWRITE_FONT_WEIGHT = match style.weight {
+            Weight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+            Weight::Medium => DWRITE_FONT_WEIGHT_MEDIUM,
+            Weight::Semibold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        };
+        unsafe {
+            let format = self.0.dwrite.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                style.size,
+                w!("en-us"),
+            )?;
+            format.SetTextAlignment(match style.align {
+                HAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                HAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                HAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(if style.lines > 1 { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
+            let sign = self.0.dwrite.CreateEllipsisTrimmingSign(&format)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            format.SetTrimming(&trimming, &sign)?;
+            Ok(format)
+        }
+    }
+
+    fn layout(&self, text: &str, style: &TextStyle, w: f32, h: f32) -> Result<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let format = self.format(style)?;
+        unsafe {
+            let layout = self.0.dwrite.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0))?;
+            if style.tabular {
+                let typography = self.0.dwrite.CreateTypography()?;
+                typography.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                })?;
+                layout.SetTypography(&typography, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 })?;
+            }
+            Ok(layout)
+        }
+    }
+
+    /// Decode `bytes` (PNG, JPEG, …) and scale the whole image to
+    /// `side × side` straight-alpha RGBA8 pixels (no aspect crop, like
+    /// drawing into a small bitmap context) — for the album-art accent.
+    /// Fails for bytes WIC can't decode.
+    pub fn thumbnail_rgba(&self, bytes: &[u8], side: u32) -> Result<Vec<u8>> {
+        thumbnail_rgba(&self.0.wic, bytes, side)
+    }
+
+    /// Width of `text` in DIPs on one line per `\n`-separated line (the
+    /// widest), as drawn with `style` — the macOS `fittingSize().width`.
+    pub fn measure(&self, text: &str, style: &TextStyle) -> Result<f32> {
+        if text.is_empty() {
+            return Ok(0.0);
+        }
+        let mut one_line = *style;
+        one_line.lines = 1;
+        let layout = self.layout(text, &one_line, 100_000.0, 10_000.0)?;
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut m)? };
+        Ok(m.widthIncludingTrailingWhitespace.ceil())
+    }
+}
+
+/// Size the surface for `w × h` DIPs at `scale` and the sprite to match.
+fn fit_surface(
+    surface: &CompositionDrawingSurface,
+    sprite: &SpriteVisual,
+    w: f32,
+    h: f32,
+    scale: f32,
+    current: &Cell<(i32, i32)>,
+) -> Result<(i32, i32)> {
+    let px = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
+    if current.get() != px {
+        surface.Resize(SizeInt32 { Width: px.0, Height: px.1 })?;
+        current.set(px);
+    }
+    sprite.SetSize(Vector2 { X: px.0 as f32 / scale, Y: px.1 as f32 / scale })?;
+    Ok(px)
+}
+
+fn place(sprite: &SpriteVisual, x: f32, y: f32, scale: f32) -> Result<()> {
+    sprite.SetOffset(Vector3 { X: snap(x, scale), Y: snap(y, scale), Z: 0.0 })
+}
+
+// ---------------------------------------------------------------- text
+
+#[derive(Clone, Debug, PartialEq)]
+struct TextState {
+    text: String,
+    style: TextStyle,
+    frame: Rect,
+}
+
+struct TextInner {
+    renderer: Renderer,
+    sprite: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    interop: ICompositionDrawingSurfaceInterop,
+    pixels: Cell<(i32, i32)>,
+    state: RefCell<TextState>,
+    /// What is on the surface: state + scale (`None` = must draw).
+    drawn: RefCell<Option<(TextState, f32)>>,
+}
+
+impl Redraw for TextInner {
+    fn invalidate(&self) {
+        *self.drawn.borrow_mut() = None;
+    }
+
+    fn sync(&self) -> Result<()> {
+        let state = self.state.borrow().clone();
+        let scale = self.renderer.scale();
+        if self.drawn.borrow().as_ref().is_some_and(|(s, k)| *s == state && *k == scale) {
+            return Ok(());
+        }
+        place(&self.sprite, state.frame.x, state.frame.y, scale)?;
+        let visible = !state.text.is_empty() && state.frame.w > 0.0 && state.frame.h > 0.0;
+        self.sprite.SetIsVisible(visible)?;
+        if visible {
+            let (w, h) = (state.frame.w, state.frame.h);
+            fit_surface(&self.surface, &self.sprite, w, h, scale, &self.pixels)?;
+            let layout = self.renderer.layout(&state.text, &state.style, w, h)?;
+            let color = color_f(state.style.color);
+            self.renderer.draw(&self.interop, |ctx| unsafe {
+                ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let brush = ctx.CreateSolidColorBrush(&color, None)?;
+                ctx.DrawTextLayout(Vector2 { X: 0.0, Y: 0.0 }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                Ok(())
+            })?;
+        }
+        *self.drawn.borrow_mut() = Some((state, scale));
+        Ok(())
+    }
+}
+
+/// A text label: a sprite showing a DirectWrite-rendered surface.
+pub struct TextSurface(Rc<TextInner>);
+
+impl TextSurface {
+    pub fn new(renderer: &Renderer, style: TextStyle) -> Result<TextSurface> {
+        let (sprite, surface, interop) = renderer.new_surface()?;
+        sprite.SetIsVisible(false)?;
+        let inner = Rc::new(TextInner {
+            renderer: renderer.clone(),
+            sprite,
+            surface,
+            interop,
+            pixels: Cell::new((1, 1)),
+            state: RefCell::new(TextState { text: String::new(), style, frame: Rect::default() }),
+            drawn: RefCell::new(None),
+        });
+        let weak: Weak<dyn Redraw> = Rc::downgrade(&inner) as Weak<dyn Redraw>;
+        renderer.register(weak);
+        Ok(TextSurface(inner))
+    }
+
+    pub fn visual(&self) -> &SpriteVisual {
+        &self.0.sprite
+    }
+
+    /// The text currently set.
+    pub fn text(&self) -> String {
+        self.0.state.borrow().text.clone()
+    }
+
+    pub fn set_text(&self, text: &str) -> Result<()> {
+        if self.0.state.borrow().text != text {
+            self.0.state.borrow_mut().text = text.to_string();
+        }
+        self.0.sync()
+    }
+
+    /// Text, style and frame at once (one draw at most).
+    pub fn set_content(&self, text: &str, style: TextStyle, frame: Rect) -> Result<()> {
+        {
+            let mut s = self.0.state.borrow_mut();
+            if s.text != text {
+                s.text = text.to_string();
+            }
+            s.style = style;
+            s.frame = frame;
+        }
+        self.0.sync()
+    }
+
+    pub fn set_style(&self, style: TextStyle) -> Result<()> {
+        self.0.state.borrow_mut().style = style;
+        self.0.sync()
+    }
+
+    pub fn set_color(&self, color: Rgba) -> Result<()> {
+        self.0.state.borrow_mut().style.color = color;
+        self.0.sync()
+    }
+
+    /// Position (DIPs, in the parent; snapped to whole pixels) and box size.
+    pub fn set_frame(&self, frame: Rect) -> Result<()> {
+        self.0.state.borrow_mut().frame = frame;
+        self.0.sync()
+    }
+}
+
+// ---------------------------------------------------------------- image
+
+struct ImageState {
+    /// Encoded PNG / JPEG / … bytes; `None` = no image.
+    bytes: Option<Rc<[u8]>>,
+    /// Bumped whenever `bytes` changes.
+    generation: u64,
+    frame: Rect,
+    radius: f32,
+}
+
+struct ImageInner {
+    renderer: Renderer,
+    sprite: SpriteVisual,
+    surface: CompositionDrawingSurface,
+    interop: ICompositionDrawingSurfaceInterop,
+    clip: CompositionRoundedRectangleGeometry,
+    pixels: Cell<(i32, i32)>,
+    state: RefCell<ImageState>,
+    /// (generation, frame, scale) on the surface.
+    drawn: Cell<Option<(u64, Rect, f32)>>,
+    /// The bytes decoded and drew.
+    ok: Cell<bool>,
+    /// The owner hides the image (e.g. timer-only compact). The sprite shows
+    /// only while `ok && !hidden`; every redraw applies both.
+    hidden: Cell<bool>,
+}
+
+/// Aspect-fill crop: the part of a `src_w × src_h` image (already scaled by
+/// `k = max(dst_w / src_w, dst_h / src_h)`) that fills `dst_w × dst_h`,
+/// centred. Returns `(scaled_w, scaled_h, crop_x, crop_y)` in pixels.
+pub fn fill_crop(src: (u32, u32), dst: (i32, i32)) -> (u32, u32, f32, f32) {
+    let (sw, sh) = (src.0.max(1) as f32, src.1.max(1) as f32);
+    let (dw, dh) = (dst.0.max(1) as f32, dst.1.max(1) as f32);
+    let k = (dw / sw).max(dh / sh);
+    let (w, h) = ((sw * k).round().max(dw), (sh * k).round().max(dh));
+    (w as u32, h as u32, ((w - dw) / 2.0).floor(), ((h - dh) / 2.0).floor())
+}
+
+/// See [`Renderer::thumbnail_rgba`].
+fn thumbnail_rgba(wic: &IWICImagingFactory, bytes: &[u8], side: u32) -> Result<Vec<u8>> {
+    let side = side.max(1);
+    unsafe {
+        let (frame, _) = decode(wic, bytes)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, side, side, WICBitmapInterpolationModeFant)?;
+        let converter = wic.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )?;
+        let mut buf = vec![0u8; (side * side * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), side * 4, &mut buf)?;
+        Ok(buf)
+    }
+}
+
+/// First frame of encoded image bytes (PNG, JPEG, BMP, GIF, …) and its size.
+/// `bytes` must outlive the returned frame's use (WIC reads it lazily).
+fn decode(wic: &IWICImagingFactory, bytes: &[u8]) -> Result<(IWICBitmapFrameDecode, (u32, u32))> {
+    unsafe {
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h)?;
+        Ok((frame, (w, h)))
+    }
+}
+
+impl ImageInner {
+    fn paint(&self, bytes: &[u8], px: (i32, i32)) -> Result<()> {
+        let wic = &self.renderer.0.wic;
+        unsafe {
+            let (frame, (iw, ih)) = decode(wic, bytes)?;
+            let (sw, sh, cx, cy) = fill_crop((iw, ih), px);
+            let scaler = wic.CreateBitmapScaler()?;
+            let mode = if sw < iw { WICBitmapInterpolationModeFant } else { WICBitmapInterpolationModeHighQualityCubic };
+            scaler.Initialize(&frame, sw, sh, mode)?;
+            let converter = wic.CreateFormatConverter()?;
+            converter.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeMedianCut,
+            )?;
+            let source: IWICBitmapSource = converter.cast()?;
+            let scale = self.renderer.scale();
+            self.renderer.draw(&self.interop, |ctx| {
+                // 96 DPI bitmap: one bitmap pixel = one unit of the source rect.
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: ManuallyDrop::new(None),
+                };
+                let bitmap = ctx.CreateBitmapFromWicBitmap(&source, Some(&props))?;
+                let dest = D2D_RECT_F { left: 0.0, top: 0.0, right: px.0 as f32 / scale, bottom: px.1 as f32 / scale };
+                let src = D2D_RECT_F { left: cx, top: cy, right: cx + px.0 as f32, bottom: cy + px.1 as f32 };
+                ctx.DrawBitmap(&bitmap, Some(&dest), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&src), None);
+                Ok(())
+            })
+        }
+    }
+}
+
+impl Redraw for ImageInner {
+    fn invalidate(&self) {
+        self.drawn.set(None);
+    }
+
+    fn sync(&self) -> Result<()> {
+        let (bytes, generation, frame, radius) = {
+            let s = self.state.borrow();
+            (s.bytes.clone(), s.generation, s.frame, s.radius)
+        };
+        let scale = self.renderer.scale();
+        if self.drawn.get() == Some((generation, frame, scale)) {
+            return Ok(());
+        }
+        place(&self.sprite, frame.x, frame.y, scale)?;
+        let mut ok = false;
+        if let Some(bytes) = bytes.filter(|_| frame.w > 0.0 && frame.h > 0.0) {
+            let px = fit_surface(&self.surface, &self.sprite, frame.w, frame.h, scale, &self.pixels)?;
+            let size = Vector2 { X: px.0 as f32 / scale, Y: px.1 as f32 / scale };
+            self.clip.SetSize(size)?;
+            let r = radius.min(size.X / 2.0).min(size.Y / 2.0).max(0.0);
+            self.clip.SetCornerRadius(Vector2 { X: r, Y: r })?;
+            // Undecodable bytes are not an app error: the caller shows its placeholder.
+            ok = self.paint(&bytes, px).is_ok();
+        }
+        self.ok.set(ok);
+        self.sprite.SetIsVisible(ok && !self.hidden.get())?;
+        self.drawn.set(Some((generation, frame, scale)));
+        Ok(())
+    }
+}
+
+/// Artwork: WIC-decoded image bytes drawn aspect-fill into a sprite clipped
+/// to a rounded rect.
+pub struct ImageSurface(Rc<ImageInner>);
+
+impl ImageSurface {
+    pub fn new(renderer: &Renderer) -> Result<ImageSurface> {
+        let (sprite, surface, interop) = renderer.new_surface()?;
+        sprite.SetIsVisible(false)?;
+        let c = renderer.compositor();
+        let clip = c.CreateRoundedRectangleGeometry()?;
+        sprite.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
+        let inner = Rc::new(ImageInner {
+            renderer: renderer.clone(),
+            sprite,
+            surface,
+            interop,
+            clip,
+            pixels: Cell::new((1, 1)),
+            state: RefCell::new(ImageState { bytes: None, generation: 0, frame: Rect::default(), radius: 0.0 }),
+            drawn: Cell::new(None),
+            ok: Cell::new(false),
+            hidden: Cell::new(false),
+        });
+        let weak: Weak<dyn Redraw> = Rc::downgrade(&inner) as Weak<dyn Redraw>;
+        renderer.register(weak);
+        Ok(ImageSurface(inner))
+    }
+
+    pub fn visual(&self) -> &SpriteVisual {
+        &self.0.sprite
+    }
+
+    /// New image bytes (`None` clears), shared without a copy. Returns
+    /// whether an image now shows (false for no bytes or bytes WIC can't decode).
+    pub fn set(&self, bytes: Option<Rc<[u8]>>) -> Result<bool> {
+        let same = {
+            let s = self.0.state.borrow();
+            match (&s.bytes, &bytes) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b) || **a == **b,
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        if !same {
+            let mut s = self.0.state.borrow_mut();
+            s.bytes = bytes;
+            s.generation += 1;
+        }
+        self.0.sync()?;
+        Ok(self.0.ok.get())
+    }
+
+    /// Hide the image even when it decodes (the owner shows a placeholder).
+    pub fn set_hidden(&self, hidden: bool) -> Result<()> {
+        if self.0.hidden.replace(hidden) != hidden {
+            self.0.sprite.SetIsVisible(self.0.ok.get() && !hidden)?;
+        }
+        Ok(())
+    }
+
+    /// Whether an image shows (decoded and not hidden).
+    pub fn shown(&self) -> bool {
+        self.0.ok.get() && !self.0.hidden.get()
+    }
+
+    /// Position, size (DIPs) and corner radius.
+    pub fn set_frame(&self, frame: Rect, radius: f32) -> Result<()> {
+        {
+            let mut s = self.0.state.borrow_mut();
+            if s.radius != radius {
+                s.radius = radius;
+                s.generation += 1;
+            }
+            s.frame = frame;
+        }
+        self.0.sync()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_lost_codes() {
+        assert!(is_device_lost(HRESULT(0x887A_0005_u32 as i32)));
+        assert!(is_device_lost(HRESULT(0x887A_0007_u32 as i32)));
+        assert!(is_device_lost(HRESULT(0x8899_000C_u32 as i32)));
+        assert!(!is_device_lost(HRESULT(0x8007_000E_u32 as i32))); // E_OUTOFMEMORY
+    }
+
+    #[test]
+    fn fill_crop_square_into_square() {
+        assert_eq!(fill_crop((600, 600), (96, 96)), (96, 96, 0.0, 0.0));
+    }
+
+    #[test]
+    fn fill_crop_wide_image_crops_the_sides() {
+        // 16:9 thumbnail into a 64 px square: scaled to 114×64, 25 px cut each side.
+        let (w, h, x, y) = fill_crop((1280, 720), (64, 64));
+        assert_eq!((w, h), (114, 64));
+        assert_eq!((x, y), (25.0, 0.0));
+    }
+
+    #[test]
+    fn fill_crop_tall_image_crops_top_and_bottom() {
+        let (w, h, x, y) = fill_crop((100, 200), (50, 50));
+        assert_eq!((w, h), (50, 100));
+        assert_eq!((x, y), (0.0, 25.0));
+    }
+
+    fn wic() -> IWICImagingFactory {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap()
+        }
+    }
+
+    #[test]
+    fn decodes_png_artwork() {
+        let (_, size) = decode(&wic(), include_bytes!("../assets/demo-art.png")).unwrap();
+        assert_eq!(size, (160, 160));
+    }
+
+    #[test]
+    fn rejects_garbage_bytes() {
+        assert!(decode(&wic(), b"not an image at all").is_err());
+        assert!(decode(&wic(), &[]).is_err());
+    }
+
+    #[test]
+    fn thumbnail_is_side_squared_rgba() {
+        let px = thumbnail_rgba(&wic(), include_bytes!("../assets/demo-art.png"), 24).unwrap();
+        assert_eq!(px.len(), 24 * 24 * 4);
+        // The centre of the cover is opaque.
+        assert_eq!(px[(12 * 24 + 12) * 4 + 3], 255);
+        assert!(thumbnail_rgba(&wic(), b"nope", 24).is_err());
+    }
+
+    #[test]
+    fn demo_art_has_an_accent() {
+        let px = thumbnail_rgba(&wic(), include_bytes!("../assets/demo-art.png"), crate::tint::SIDE).unwrap();
+        assert!(crate::tint::dominant(&px).is_some());
+    }
+
+    #[test]
+    fn fill_crop_upscales_small_images() {
+        assert_eq!(fill_crop((32, 32), (96, 96)), (96, 96, 0.0, 0.0));
+    }
+}

@@ -1,0 +1,526 @@
+//! The Focus timer page of the expanded island (behaviour of
+//! `app/src/widgets/timer.rs`).
+//!
+//! * [`TimerEngine`]: `dyn_widgets::timer::FocusTimer` driven by an injected
+//!   `Instant`.
+//! * [`view_model`]: what the page shows for a timer state (pure, tested).
+//! * [`TimerPage`]: the Composition visuals: progress ring, start / pause
+//!   button, status line, big countdown, reset, preset chips and the "custom"
+//!   chip.
+//!
+//! The ring is a stroked ellipse whose `TrimEnd` runs one linear keyframe
+//! animation for the whole remaining time, so the ring never redraws per
+//! second; only the countdown text does (one one-shot timer per displayed
+//! second, armed from `FocusTimer::next_wake`).
+
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
+
+use dyn_settings::Language;
+use dyn_widgets::timer::{FocusTimer, Phase, PRESETS};
+use windows::core::{Result, HSTRING};
+use windows::UI::Composition::{
+    CompositionColorBrush, CompositionEllipseGeometry, CompositionStrokeCap, ContainerVisual, ShapeVisual,
+};
+use windows_numerics::{Vector2, Vector3};
+
+use super::layout::timer as lay;
+use super::strings::{self, Status};
+use super::vis::{add, color, container, secs, white, Rounded};
+use crate::layout::Rect;
+use crate::motion;
+use crate::render::{HAlign, Renderer, Rgba, TextStyle, TextSurface, Weight};
+
+/// The timer's orange (macOS `ACCENT`).
+pub const ACCENT: (f32, f32, f32) = (1.0, 0.62, 0.18);
+const RING_TRACK: Rgba = (1.0, 1.0, 1.0, 0.12);
+
+// ------------------------------------------------------------------ engine
+
+/// The focus timer, driven by an injected `Instant` (`QueryPerformanceCounter`
+/// on Windows, which keeps counting while the PC sleeps, so a countdown that
+/// spans a sleep is exact without any wall-clock bookkeeping).
+#[derive(Clone, Debug, Default)]
+pub struct TimerEngine {
+    timer: FocusTimer,
+}
+
+impl TimerEngine {
+    pub fn timer(&self) -> &FocusTimer {
+        &self.timer
+    }
+
+    /// Finish a run whose deadline passed. Returns `true` exactly once per
+    /// run, on the finishing transition: play the sound and show the activity
+    /// when it does.
+    pub fn sync(&mut self, now: Instant) -> bool {
+        self.timer.poll(now)
+    }
+
+    /// Start / pause button. Returns whether a pending finish was reported first.
+    pub fn toggle(&mut self, now: Instant) -> bool {
+        let finished = self.sync(now);
+        self.timer.toggle(now);
+        finished
+    }
+
+    pub fn reset(&mut self, now: Instant) -> bool {
+        let finished = self.sync(now);
+        self.timer.reset();
+        finished
+    }
+
+    /// A preset chip: pick the length (and reset to ready). Returns the finish flag.
+    pub fn set_minutes(&mut self, minutes: u32, now: Instant) -> bool {
+        let finished = self.sync(now);
+        self.timer.set_minutes(minutes);
+        finished
+    }
+
+    /// Move a running countdown forward by `by` (dev previews).
+    #[cfg(any(debug_assertions, test))]
+    pub fn skip(&mut self, by: std::time::Duration, now: Instant) {
+        self.timer.skip(by, now);
+    }
+
+    /// "24:59" while running or paused, `None` otherwise (the compact island
+    /// shows the timer only while it is active).
+    pub fn compact_text(&self, now: Instant) -> Option<String> {
+        self.timer.is_active().then(|| self.timer.compact_text(now))
+    }
+
+    /// Milliseconds until the displayed second changes (at least 1), if running.
+    pub fn next_wake_ms(&self, now: Instant) -> Option<u32> {
+        let wake = self.timer.next_wake(now)?;
+        // +1 ms: a timer that fires a hair early would show the old second.
+        let ms = wake.saturating_duration_since(now).as_millis() as u32 + 1;
+        Some(ms.max(1))
+    }
+}
+
+// ------------------------------------------------------------------ view model
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleGlyph {
+    Play,
+    Pause,
+    Restart,
+}
+
+/// How the ring is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ring {
+    /// A still arc covering `fraction` of the circle.
+    Still(f32),
+    /// Counting down: from `from` to nothing, linearly over `secs`.
+    Run { from: f32, secs: f64 },
+}
+
+/// Everything the page shows for one timer state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewModel {
+    pub status: Status,
+    /// Status in the accent colour (running or done).
+    pub hot: bool,
+    pub digits: String,
+    pub toggle: ToggleGlyph,
+    pub reset_enabled: bool,
+    pub preset_selected: Vec<bool>,
+    pub custom_title: String,
+    pub custom_selected: bool,
+    pub ring: Ring,
+}
+
+pub fn view_model(t: &FocusTimer, now: Instant) -> ViewModel {
+    let mins = t.minutes();
+    let left = t.remaining(now);
+    let frac = (left.as_secs_f64() / t.duration().as_secs_f64()).clamp(0.0, 1.0) as f32;
+    let phase = t.phase();
+    let preset_selected: Vec<bool> = PRESETS.iter().map(|&m| m == mins).collect();
+    let preset_hit = preset_selected.iter().any(|&s| s);
+    ViewModel {
+        status: match phase {
+            Phase::Ready => Status::Ready(mins),
+            Phase::Running { .. } => Status::Running,
+            Phase::Paused { .. } => Status::Paused,
+            Phase::Finished => Status::Finished,
+        },
+        hot: matches!(phase, Phase::Running { .. } | Phase::Finished),
+        digits: t.compact_text(now),
+        toggle: match phase {
+            Phase::Running { .. } => ToggleGlyph::Pause,
+            Phase::Finished => ToggleGlyph::Restart,
+            _ => ToggleGlyph::Play,
+        },
+        reset_enabled: phase != Phase::Ready,
+        preset_selected,
+        custom_title: if preset_hit { "···".to_string() } else { format!("{mins}m") },
+        custom_selected: !preset_hit,
+        ring: match phase {
+            Phase::Running { .. } if !left.is_zero() => Ring::Run { from: frac, secs: left.as_secs_f64() },
+            _ => Ring::Still(frac),
+        },
+    }
+}
+
+// ------------------------------------------------------------------ visuals
+
+struct Chip {
+    bg: Rounded,
+    label: TextSurface,
+}
+
+#[derive(Default)]
+struct PageState {
+    vm: Option<ViewModel>,
+    hover: Option<lay::Hit>,
+    lang: Language,
+}
+
+pub struct TimerPage {
+    r: Renderer,
+    _track: ShapeVisual,
+    ring: ShapeVisual,
+    ring_geo: CompositionEllipseGeometry,
+    toggle: Rounded,
+    toggle_glyph: TextSurface,
+    status: TextSurface,
+    digits: TextSurface,
+    reset: Rounded,
+    reset_glyph: TextSurface,
+    chips: Vec<Chip>,
+    custom: Chip,
+    state: RefCell<PageState>,
+    /// A ring animation is running (stopped when the page is hidden).
+    animating: Cell<bool>,
+}
+
+const DIGITS: TextStyle = {
+    let mut s = TextStyle::text(50.0, Weight::Regular, 0.97);
+    s.tabular = true;
+    s
+};
+const STATUS: TextStyle = TextStyle::text(11.0, Weight::Semibold, 0.5);
+
+fn ring_shape(
+    r: &Renderer,
+    parent: &ContainerVisual,
+    brush: &CompositionColorBrush,
+    round: bool,
+) -> Result<(ShapeVisual, CompositionEllipseGeometry)> {
+    let c = r.compositor();
+    let rect = lay::RING;
+    let visual = c.CreateShapeVisual()?;
+    visual.SetOffset(Vector3 { X: rect.x, Y: rect.y, Z: 0.0 })?;
+    visual.SetSize(Vector2 { X: rect.w, Y: rect.h })?;
+    // An ellipse geometry's path starts at 12 o'clock and runs clockwise (checked
+    // on screen), so `TrimEnd` retracts the arc towards 12 like the macOS ring.
+    let geo = c.CreateEllipseGeometry()?;
+    geo.SetCenter(Vector2 { X: rect.w / 2.0, Y: rect.h / 2.0 })?;
+    let radius = (rect.w - lay::RING_WIDTH) / 2.0;
+    geo.SetRadius(Vector2 { X: radius, Y: radius })?;
+    let shape = c.CreateSpriteShapeWithGeometry(&geo)?;
+    shape.SetStrokeBrush(brush)?;
+    shape.SetStrokeThickness(lay::RING_WIDTH)?;
+    if round {
+        shape.SetStrokeStartCap(CompositionStrokeCap::Round)?;
+        shape.SetStrokeEndCap(CompositionStrokeCap::Round)?;
+    }
+    visual.Shapes()?.Append(&shape)?;
+    add(parent, &visual)?;
+    Ok((visual, geo))
+}
+
+impl TimerPage {
+    /// Build the page's visuals inside `parent` (the island's timer page container).
+    pub fn new(r: &Renderer, parent: &ContainerVisual) -> Result<TimerPage> {
+        let c = r.compositor();
+        let k = r.scale();
+        let root = container(c, parent)?;
+
+        let track_brush = c.CreateColorBrushWithColor(color(RING_TRACK))?;
+        let (track, _) = ring_shape(r, &root, &track_brush, false)?;
+        let accent = c.CreateColorBrushWithColor(color((ACCENT.0, ACCENT.1, ACCENT.2, 1.0)))?;
+        let (ring, ring_geo) = ring_shape(r, &root, &accent, true)?;
+
+        let text = |style: TextStyle, frame: Rect| -> Result<TextSurface> {
+            let t = TextSurface::new(r, style)?;
+            add(&root, t.visual())?;
+            t.set_frame(frame)?;
+            Ok(t)
+        };
+
+        let toggle = Rounded::new(c, &root, lay::TOGGLE, lay::TOGGLE.w / 2.0, white(0.08), k)?;
+        let toggle_glyph = text(TextStyle::icon(30.0, white(0.95)), lay::TOGGLE)?;
+        let status = text(STATUS, lay::STATUS)?;
+        let digits = text(DIGITS, lay::DIGITS)?;
+        let reset = Rounded::new(c, &root, lay::RESET, lay::RESET.w / 2.0, white(0.12), k)?;
+        let reset_glyph = text(TextStyle::icon(13.0, white(0.95)), lay::RESET)?;
+        reset_glyph.set_text(super::glyph::RESET)?;
+
+        let chip_style = TextStyle::mono(12.0, 0.85).align(HAlign::Center);
+        let chip = |rect: Rect| -> Result<Chip> {
+            let bg = Rounded::new(c, &root, rect, lay::CHIP_H / 2.0, white(0.10), k)?;
+            let label = text(chip_style, rect)?;
+            Ok(Chip { bg, label })
+        };
+        let mut chips = Vec::new();
+        for (i, m) in PRESETS.iter().enumerate() {
+            let ch = chip(lay::chip(i))?;
+            ch.label.set_text(&format!("{m}m"))?;
+            chips.push(ch);
+        }
+        let custom = chip(lay::custom_chip(PRESETS.len()))?;
+
+        Ok(TimerPage {
+            r: r.clone(),
+            _track: track,
+            ring,
+            ring_geo,
+            toggle,
+            toggle_glyph,
+            status,
+            digits,
+            reset,
+            reset_glyph,
+            chips,
+            custom,
+            state: RefCell::new(PageState::default()),
+            animating: Cell::new(false),
+        })
+    }
+
+    /// Show a whole timer state (state changes, language change, page shown).
+    pub fn apply(&self, vm: &ViewModel, lang: Language) -> Result<()> {
+        {
+            let mut st = self.state.borrow_mut();
+            st.vm = Some(vm.clone());
+            st.lang = lang;
+        }
+        self.digits.set_text(&vm.digits)?;
+        self.status.set_text(&strings::status_text(lang, vm.status))?;
+        self.toggle_glyph.set_text(super::glyph::toggle(vm.toggle))?;
+        self.custom.label.set_text(&vm.custom_title)?;
+        self.paint()?;
+        self.set_ring(vm.ring)
+    }
+
+    /// The displayed second changed: the countdown text only.
+    pub fn tick(&self, digits: &str) -> Result<()> {
+        if let Some(vm) = self.state.borrow_mut().vm.as_mut() {
+            vm.digits = digits.to_string();
+        }
+        self.digits.set_text(digits)
+    }
+
+    /// The pointer moved over `hit` (or off every control).
+    pub fn set_hover(&self, hit: Option<lay::Hit>) -> Result<()> {
+        {
+            let mut st = self.state.borrow_mut();
+            if st.hover == hit {
+                return Ok(());
+            }
+            st.hover = hit;
+        }
+        self.paint()
+    }
+
+    /// Stop the ring animation (the page is no longer shown): nothing animates
+    /// off screen. `apply` starts it again.
+    pub fn suspend(&self) -> Result<()> {
+        if self.animating.replace(false) {
+            motion::stop(&self.ring_geo, "TrimEnd")?;
+        }
+        Ok(())
+    }
+
+    fn set_ring(&self, ring: Ring) -> Result<()> {
+        motion::stop(&self.ring_geo, "TrimEnd")?;
+        self.animating.set(false);
+        match ring {
+            Ring::Still(f) => {
+                self.ring_geo.SetTrimEnd(f)?;
+                // A zero-length round cap would still draw a dot.
+                self.ring.SetIsVisible(f > 0.001)
+            }
+            Ring::Run { from, secs: s } => {
+                self.ring.SetIsVisible(true)?;
+                let c = self.r.compositor();
+                let linear = c.CreateLinearEasingFunction()?;
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(0.0, from, &linear)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &linear)?;
+                a.SetDuration(secs(s))?;
+                self.ring_geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)?;
+                self.animating.set(true);
+                Ok(())
+            }
+        }
+    }
+
+    /// Button, chip and label colours from the current state and hover.
+    fn paint(&self) -> Result<()> {
+        let st = self.state.borrow();
+        let Some(vm) = st.vm.as_ref() else { return Ok(()) };
+        let on = |h: lay::Hit| st.hover == Some(h);
+        self.toggle.set_fill(white(if on(lay::Hit::Toggle) { 0.14 } else { 0.08 }))?;
+
+        let live = if vm.reset_enabled { 1.0 } else { 0.35 };
+        self.reset.set_fill(white((if on(lay::Hit::Reset) && vm.reset_enabled { 0.20 } else { 0.12 }) * live))?;
+        self.reset_glyph.set_color(white(0.95 * live))?;
+
+        let (r, g, b) = ACCENT;
+        self.status.set_color(if vm.hot { (r, g, b, 0.95) } else { white(0.5) })?;
+
+        let paint_chip = |chip: &Chip, selected: bool, hover: bool| -> Result<()> {
+            let (bg, fg) = if selected {
+                (white(if hover { 1.0 } else { 0.92 }), (0.0, 0.0, 0.0, 0.9))
+            } else {
+                (white(if hover { 0.16 } else { 0.10 }), white(0.85))
+            };
+            chip.bg.set_fill(bg)?;
+            chip.label.set_color(fg)
+        };
+        for (i, chip) in self.chips.iter().enumerate() {
+            paint_chip(chip, vm.preset_selected.get(i).copied().unwrap_or(false), on(lay::Hit::Preset(i)))?;
+        }
+        paint_chip(&self.custom, vm.custom_selected, on(lay::Hit::Custom))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn secs_after(base: Instant, s: u64) -> Instant {
+        base + Duration::from_secs(s)
+    }
+
+    fn started(minutes: u32) -> (TimerEngine, Instant) {
+        let base = Instant::now();
+        let mut e = TimerEngine::default();
+        e.set_minutes(minutes, base);
+        e.toggle(base);
+        (e, base)
+    }
+
+    // ---- view model
+
+    #[test]
+    fn ready_state() {
+        let now = Instant::now();
+        let vm = view_model(&FocusTimer::new(25), now);
+        assert_eq!(vm.status, Status::Ready(25));
+        assert!(!vm.hot);
+        assert_eq!(vm.digits, "25:00");
+        assert_eq!(vm.toggle, ToggleGlyph::Play);
+        assert!(!vm.reset_enabled);
+        assert_eq!(vm.preset_selected, [false, false, true, false]);
+        assert_eq!(vm.custom_title, "···");
+        assert!(!vm.custom_selected);
+        assert_eq!(vm.ring, Ring::Still(1.0));
+    }
+
+    #[test]
+    fn custom_length_selects_the_custom_chip() {
+        let vm = view_model(&FocusTimer::new(45), Instant::now());
+        assert_eq!(vm.preset_selected, [false; 4]);
+        assert_eq!(vm.custom_title, "45m");
+        assert!(vm.custom_selected);
+        assert_eq!(vm.status, Status::Ready(45));
+    }
+
+    #[test]
+    fn running_state_runs_the_ring() {
+        let (e, base) = started(25);
+        let vm = view_model(e.timer(), secs_after(base, 60));
+        assert_eq!(vm.status, Status::Running);
+        assert!(vm.hot);
+        assert_eq!(vm.toggle, ToggleGlyph::Pause);
+        assert!(vm.reset_enabled);
+        assert_eq!(vm.digits, "24:00");
+        let Ring::Run { from, secs } = vm.ring else { panic!("ring should run: {:?}", vm.ring) };
+        assert!((from - 24.0 / 25.0).abs() < 1e-6);
+        assert_eq!(secs, 24.0 * 60.0);
+    }
+
+    #[test]
+    fn paused_and_finished_rings_are_still() {
+        let (mut e, base) = started(5);
+        e.toggle(secs_after(base, 60)); // pause with 4 min left
+        let vm = view_model(e.timer(), secs_after(base, 600));
+        assert_eq!(vm.status, Status::Paused);
+        assert!(!vm.hot);
+        assert_eq!(vm.toggle, ToggleGlyph::Play);
+        assert_eq!(vm.ring, Ring::Still(0.8));
+        assert_eq!(vm.digits, "04:00");
+
+        e.toggle(secs_after(base, 100)); // resume
+        assert!(e.sync(secs_after(base, 100 + 240)));
+        let vm = view_model(e.timer(), secs_after(base, 400));
+        assert_eq!(vm.status, Status::Finished);
+        assert!(vm.hot);
+        assert_eq!(vm.toggle, ToggleGlyph::Restart);
+        assert_eq!(vm.digits, "00:00");
+        assert_eq!(vm.ring, Ring::Still(0.0));
+    }
+
+    // ---- engine
+
+    #[test]
+    fn finish_is_reported_once() {
+        let (mut e, base) = started(1);
+        assert!(!e.sync(secs_after(base, 30)));
+        assert!(e.sync(secs_after(base, 60)));
+        assert!(!e.sync(secs_after(base, 61)));
+        assert!(!e.timer().is_running());
+    }
+
+    #[test]
+    fn a_click_after_the_deadline_still_reports_the_finish_first() {
+        let (mut e, base) = started(1);
+        // The wake never ran (say the UI thread was stuck): the toggle click
+        // reports the finish, then starts a new run.
+        assert!(e.toggle(secs_after(base, 90)));
+        assert!(e.timer().is_running());
+        assert_eq!(e.timer().remaining(secs_after(base, 90)), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn compact_text_only_while_active() {
+        let (mut e, base) = started(25);
+        assert_eq!(e.compact_text(secs_after(base, 1)), Some("24:59".to_string()));
+        e.toggle(secs_after(base, 1)); // pause
+        assert_eq!(e.compact_text(secs_after(base, 50)), Some("24:59".to_string()));
+        e.reset(secs_after(base, 2));
+        assert_eq!(e.compact_text(secs_after(base, 50)), None);
+    }
+
+    #[test]
+    fn picking_a_length_resets_a_run() {
+        let (mut e, base) = started(25);
+        e.set_minutes(15, secs_after(base, 10));
+        assert!(!e.timer().is_active());
+        assert_eq!(e.timer().minutes(), 15);
+        assert_eq!(e.compact_text(secs_after(base, 11)), None);
+    }
+
+    #[test]
+    fn skip_moves_a_running_countdown() {
+        let (mut e, base) = started(25);
+        e.skip(Duration::from_secs(7 * 60 + 23), base);
+        assert_eq!(e.compact_text(base), Some("17:37".to_string()));
+    }
+
+    #[test]
+    fn next_wake_is_the_next_displayed_second() {
+        let (e, base) = started(25);
+        // 400 ms in: the shown "25:00" (rounded up) changes at the 1 s mark.
+        let ms = e.next_wake_ms(base + Duration::from_millis(400)).unwrap();
+        assert!((600..=602).contains(&ms), "{ms}");
+        // Not running: no wake.
+        let idle = TimerEngine::default();
+        assert_eq!(idle.next_wake_ms(base), None);
+    }
+}

@@ -15,6 +15,10 @@
 //! Requires Accessibility permission (see [`accessibility_trusted`]); with only
 //! Input Monitoring a listen-only tap is used and nothing can be swallowed.
 
+// AppKit / CoreAudio / IOKit: macOS only. Empty on other targets so the
+// workspace (which also holds the Windows app) checks everywhere.
+#![cfg(target_os = "macos")]
+
 mod brightness;
 pub mod decode;
 mod ffi;

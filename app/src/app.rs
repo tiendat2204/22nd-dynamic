@@ -1,0 +1,284 @@
+//! The macOS app: delegate, status item, clock, screen changes and `run`.
+
+use crate::{controller, island, screen, settings, single, widgets};
+
+use std::cell::OnceCell;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSImage, NSMenu,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+};
+use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSString};
+
+use island::{Display, Island};
+
+#[derive(Debug, Default)]
+struct Ivars {
+    status: OnceCell<Retained<NSStatusItem>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _n: &NSNotification) {
+            let mtm = self.mtm();
+            let args: Vec<String> = std::env::args().collect();
+            let cfg = settings::load();
+            let fake_notch = args.iter().any(|a| a == "--fake-notch") || cfg.island.fake_notch;
+            let demo = args.iter().any(|a| a == "--demo");
+
+            // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
+            if let Some(kind) = widgets::Preview::from_args(&args) {
+                let window = widgets::open_preview(mtm, kind);
+                std::mem::forget(window);
+                return;
+            }
+
+            let geo = screen::detect(mtm, fake_notch);
+            let island = Island::install(mtm, geo);
+            *island.host().ivars().on_action.borrow_mut() = Some(Box::new(move |name: &str| match name {
+                "settings" => settings::open_studio(mtm),
+                other => controller::action(other),
+            }));
+            self.install_status_item(mtm);
+            observe_screen_changes(args.iter().any(|a| a == "--fake-notch"));
+
+            tick_clock();
+            if !demo {
+                controller::start();
+            }
+            // Studio settings: apply now and on every change.
+            island.apply_settings(&cfg);
+            if !demo {
+                controller::on_settings(&cfg);
+            }
+            settings::subscribe(Box::new(move |c| {
+                island::with(|i| i.apply_settings(c));
+                if !demo {
+                    controller::on_settings(c);
+                }
+            }));
+            if demo {
+                island.set_display(Display {
+                    title: "Midnight City".into(),
+                    artist: "M83".into(),
+                    source: "Spotify".into(),
+                    playing: true,
+                    has_media: true,
+                    position: 84.0,
+                    duration: 243.0,
+                    lyric: Some("We're in the city, it's the dark city".into()),
+                    has_lyrics: true,
+                    clock: clock_string(),
+                    accent: Some((0.98, 0.45, 0.62)),
+                    ..Default::default()
+                });
+                if args.iter().any(|a| a == "--demo-activity") {
+                    island::dispatch_after(0.8, || {
+                        island::with(|i| {
+                            let mut d = i.display_snapshot();
+                            d.activity = Some(island::Activity {
+                                icon: "speaker.wave.2.fill".into(),
+                                text: "Volume".into(),
+                                level: Some(0.62),
+                                tint: (1.0, 1.0, 1.0),
+                                id: 1,
+                            });
+                            i.set_display(d);
+                        });
+                    });
+                }
+            }
+            if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--page=")) {
+                let page = match p {
+                    "shelf" => island::Page::Shelf,
+                    "timer" => island::Page::Timer,
+                    _ => island::Page::Media,
+                };
+                island.set_page(page);
+            }
+            // `--studio [section]` opens the settings window on launch.
+            if let Some(i) = args.iter().position(|a| a == "--studio") {
+                match args.get(i + 1).filter(|a| !a.starts_with("--")) {
+                    Some(section) => settings::open_studio_section(mtm, section),
+                    None => settings::open_studio(mtm),
+                }
+            }
+            if args.iter().any(|a| a == "--expanded") {
+                let i = island.clone();
+                island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));
+            }
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _n: &NSNotification) {
+            settings::flush();
+        }
+    }
+
+    impl AppDelegate {
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            settings::open_studio(self.mtm());
+        }
+    }
+);
+
+impl AppDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn install_status_item(&self, mtm: MainThreadMarker) {
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("capsule.fill"),
+                Some(&NSString::from_str("22nd Dynamic")),
+            );
+            button.setImage(img.as_deref());
+        }
+        let menu = NSMenu::new(mtm);
+        let studio = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(settings::t("menu.settings")),
+                Some(sel!(openSettings:)),
+                &NSString::from_str(","),
+            )
+        };
+        unsafe { studio.setTarget(Some(self)) };
+        menu.addItem(&studio);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let quit = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(settings::t("menu.quit")),
+                Some(sel!(terminate:)),
+                &NSString::from_str("q"),
+            )
+        };
+        menu.addItem(&quit);
+        item.setMenu(Some(&menu));
+        let _ = self.ivars().status.set(item);
+    }
+}
+
+fn clock_string() -> String {
+    // Local time via libc to avoid a date crate.
+    let mut t: libc_time::time_t = 0;
+    let mut tm = std::mem::MaybeUninit::<libc_time::tm>::zeroed();
+    unsafe {
+        libc_time::time(&mut t);
+        libc_time::localtime_r(&t, tm.as_mut_ptr());
+        let tm = tm.assume_init();
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+/// Minimal libc bindings for local time.
+mod libc_time {
+    #[allow(non_camel_case_types)]
+    pub type time_t = i64;
+    #[repr(C)]
+    #[allow(non_camel_case_types)]
+    pub struct tm {
+        pub tm_sec: i32,
+        pub tm_min: i32,
+        pub tm_hour: i32,
+        pub tm_mday: i32,
+        pub tm_mon: i32,
+        pub tm_year: i32,
+        pub tm_wday: i32,
+        pub tm_yday: i32,
+        pub tm_isdst: i32,
+        pub tm_gmtoff: i64,
+        pub tm_zone: *const i8,
+    }
+    extern "C" {
+        pub fn time(t: *mut time_t) -> time_t;
+        pub fn localtime_r(t: *const time_t, out: *mut tm) -> *mut tm;
+    }
+}
+
+/// Update the clock now and again at the start of every minute.
+fn tick_clock() {
+    island::with(|i| {
+        let mut d = i.display_snapshot();
+        d.clock = clock_string();
+        i.set_display(d);
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let wait = 60.0 - (now % 60.0) + 0.05;
+    island::dispatch_after(wait, tick_clock);
+}
+
+thread_local! {
+    static SCREEN_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Re-detect the island's display when displays are added, removed or rearranged.
+fn observe_screen_changes(fake_notch_arg: bool) {
+    let block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
+        // Displays change in bursts: settle first, then re-detect once.
+        let gen = SCREEN_GEN.with(|g| {
+            g.set(g.get() + 1);
+            g.get()
+        });
+        island::dispatch_after(0.3, move || {
+            if SCREEN_GEN.with(|g| g.get()) != gen {
+                return;
+            }
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let fake = fake_notch_arg || settings::read(|c| c.island.fake_notch);
+            let geo = screen::detect(mtm, fake);
+            island::with(|i| i.set_geometry(geo));
+        });
+    });
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    // Lives as long as the app.
+    std::mem::forget(token);
+}
+
+pub fn run() {
+    // One island per session: a second launch just exits.
+    let _instance = match single::acquire() {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            eprintln!("22nd Dynamic is already running");
+            return;
+        }
+        Err(e) => {
+            eprintln!("22nd Dynamic: instance lock unavailable ({e}); continuing");
+            None
+        }
+    };
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let delegate = AppDelegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}

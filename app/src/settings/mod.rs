@@ -10,8 +10,8 @@
 //! settings::open_studio(mtm);                        // the settings window
 //! ```
 
-pub mod config;
-pub mod i18n;
+#[cfg(test)]
+mod key_lint;
 mod login;
 mod studio;
 
@@ -21,12 +21,13 @@ use std::rc::Rc;
 
 use objc2_foundation::MainThreadMarker;
 
+// The model and the string table live in the shared `dyn-settings` crate; the
+// module paths (`settings::config::…`) and names are re-exported unchanged.
+pub use dyn_settings::config;
 #[allow(unused_imports)]
-pub use config::{
+pub use dyn_settings::config::{
     track_key, Accent, Align, Config, GlassPreset, Language, PillWidth, Transition,
 };
-#[allow(unused_imports)]
-pub use i18n::t;
 
 /// Delay between the last change and writing `config.json`.
 const SAVE_DEBOUNCE_S: f64 = 0.3;
@@ -91,6 +92,11 @@ pub fn read<R>(f: impl FnOnce(&Config) -> R) -> R {
 /// The current UI language.
 pub fn language() -> Language {
     read(|c| c.system.language)
+}
+
+/// Look `key` up in the current settings language (see [`dyn_settings::i18n::t_in`]).
+pub fn t(key: &'static str) -> &'static str {
+    dyn_settings::i18n::t_in(language(), key)
 }
 
 /// Change settings. The result is clamped; if anything changed, listeners are

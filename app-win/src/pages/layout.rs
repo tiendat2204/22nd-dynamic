@@ -1,0 +1,352 @@
+//! Pure layout and hit-testing of the Shelf and Timer pages.
+//!
+//! The frames are the macOS ones (`app/src/widgets/{shelf,timer}.rs`, laid out
+//! in a 420 × 178 root with a bottom-left origin) flipped to a top-left
+//! origin. All coordinates are DIPs relative to the page's top-left corner,
+//! which sits just below the tab row. No Windows types: everything here is
+//! unit-tested.
+
+use crate::layout::{Rect, EXPANDED, TAB_ROW};
+
+/// Top-left of the page area inside the island (the island is exactly as wide
+/// as the page, so only the 4 DIP top pad and the tab row count).
+pub const ORIGIN: (f32, f32) = (0.0, 4.0 + TAB_ROW);
+
+/// Island-local DIPs to page-local DIPs.
+pub fn to_page(island: (f32, f32)) -> (f32, f32) {
+    (island.0 - ORIGIN.0, island.1 - ORIGIN.1)
+}
+
+/// Client pixels of the island's hit window to island-local DIPs.
+pub fn px_to_dips(px: (i32, i32), scale: f32) -> (f32, f32) {
+    let k = if scale > 0.0 { scale } else { 1.0 };
+    (px.0 as f32 / k, px.1 as f32 / k)
+}
+
+pub fn contains(r: Rect, p: (f32, f32)) -> bool {
+    p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom()
+}
+
+/// The page area is 420 × 178.
+pub fn inside_page(p: (f32, f32)) -> bool {
+    contains(Rect::new(0.0, 0.0, EXPANDED.0, EXPANDED.1), p)
+}
+
+// ------------------------------------------------------------------ shelf
+
+pub mod shelf {
+    use super::{contains, Rect};
+
+    pub const HEADER_GLYPH: Rect = Rect::new(22.0, 20.0, 20.0, 18.0);
+    /// Title ("Shelf") starts here; its width is measured.
+    pub const TITLE_X: f32 = 46.0;
+    pub const TITLE_Y: f32 = 20.0;
+    pub const TITLE_H: f32 = 18.0;
+    pub const COUNT_Y: f32 = 21.0;
+    pub const COUNT_H: f32 = 16.0;
+    /// "Clear" pill, right end of the header.
+    pub const CLEAR: Rect = Rect::new(328.0, 16.0, 74.0, 26.0);
+    /// Dashed drop zone (shown when empty or while a drag hovers).
+    pub const ZONE: Rect = Rect::new(18.0, 52.0, 384.0, 112.0);
+    pub const ZONE_RADIUS: f32 = 20.0;
+    /// The tile row (clipped; scrolls sideways).
+    pub const ROW: Rect = Rect::new(12.0, 52.0, 396.0, 112.0);
+    pub const TILE_W: f32 = 80.0;
+    pub const TILE_H: f32 = 104.0;
+    pub const TILE_GAP: f32 = 4.0;
+    pub const TILE_INSET: f32 = 6.0;
+    pub const TILE_RADIUS: f32 = 16.0;
+    /// Inside a tile.
+    pub const ICON: Rect = Rect::new(16.0, 16.0, 48.0, 48.0);
+    pub const NAME: Rect = Rect::new(4.0, 74.0, 72.0, 16.0);
+    pub const REMOVE: Rect = Rect::new(58.0, 2.0, 20.0, 20.0);
+    /// Empty state, in the drop zone.
+    pub const EMPTY_GLYPH: Rect = Rect::new(18.0, 78.0, 384.0, 34.0);
+    pub const EMPTY_HINT: Rect = Rect::new(18.0, 120.0, 384.0, 18.0);
+
+    pub fn title(width: f32) -> Rect {
+        Rect::new(TITLE_X, TITLE_Y, width, TITLE_H)
+    }
+
+    /// Item count, after the title.
+    pub fn count(title_w: f32) -> Rect {
+        Rect::new(TITLE_X + title_w + 8.0, COUNT_Y, 120.0, COUNT_H)
+    }
+
+    /// Width of the scrolling strip for `n` tiles (at least the row).
+    pub fn strip_width(n: usize) -> f32 {
+        (TILE_INSET * 2.0 + n as f32 * (TILE_W + TILE_GAP) - TILE_GAP).max(ROW.w)
+    }
+
+    /// How far the strip can scroll.
+    pub fn max_scroll(n: usize) -> f32 {
+        (strip_width(n) - ROW.w).max(0.0)
+    }
+
+    /// A short row is centred in the strip; a long one starts at the inset.
+    pub fn first_x(n: usize) -> f32 {
+        let used = n as f32 * (TILE_W + TILE_GAP) - TILE_GAP;
+        if used < ROW.w - 2.0 * TILE_INSET {
+            (ROW.w - used) / 2.0
+        } else {
+            TILE_INSET
+        }
+    }
+
+    /// Tile `i` of `n` in strip coordinates.
+    pub fn tile_in_strip(i: usize, n: usize) -> Rect {
+        Rect::new(first_x(n) + i as f32 * (TILE_W + TILE_GAP), (ROW.h - TILE_H) / 2.0, TILE_W, TILE_H)
+    }
+
+    /// Tile `i` of `n` in page coordinates, with the strip scrolled by `scroll`.
+    pub fn tile(i: usize, n: usize, scroll: f32) -> Rect {
+        let t = tile_in_strip(i, n);
+        Rect::new(ROW.x + t.x - scroll, ROW.y + t.y, t.w, t.h)
+    }
+
+    /// The tile under `p` (page coordinates), if any. Gaps and the area
+    /// outside the row hit nothing.
+    pub fn tile_at(p: (f32, f32), n: usize, scroll: f32) -> Option<usize> {
+        if !contains(ROW, p) {
+            return None;
+        }
+        (0..n).find(|&i| contains(tile(i, n, scroll), p))
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Hit {
+        Clear,
+        /// The × on a hovered tile.
+        Remove(usize),
+        Tile(usize),
+    }
+
+    /// What `p` (page coordinates) is over. The × of a tile only exists while
+    /// the pointer is over that tile, so it needs no hover state here.
+    pub fn hit(p: (f32, f32), n: usize, scroll: f32) -> Option<Hit> {
+        if n > 0 && contains(CLEAR, p) {
+            return Some(Hit::Clear);
+        }
+        let i = tile_at(p, n, scroll)?;
+        let t = tile(i, n, scroll);
+        let remove = Rect::new(t.x + REMOVE.x, t.y + REMOVE.y, REMOVE.w, REMOVE.h);
+        Some(if contains(remove, p) { Hit::Remove(i) } else { Hit::Tile(i) })
+    }
+
+    /// Scroll offset after `delta` DIPs, clamped to the strip.
+    pub fn scrolled(scroll: f32, delta: f32, n: usize) -> f32 {
+        (scroll + delta).clamp(0.0, max_scroll(n))
+    }
+
+    /// Scroll that keeps `i` fully inside the row (after adding / removing).
+    pub fn scroll_to_show(i: usize, n: usize, scroll: f32) -> f32 {
+        let t = tile_in_strip(i, n);
+        let s = if t.x < scroll + TILE_INSET {
+            t.x - TILE_INSET
+        } else if t.right() > scroll + ROW.w - TILE_INSET {
+            t.right() - ROW.w + TILE_INSET
+        } else {
+            scroll
+        };
+        s.clamp(0.0, max_scroll(n))
+    }
+}
+
+// ------------------------------------------------------------------ timer
+
+pub mod timer {
+    use super::{contains, Rect};
+
+    /// Progress ring (128 DIP square, 8 DIP stroke).
+    pub const RING: Rect = Rect::new(26.0, 25.0, 128.0, 128.0);
+    pub const RING_WIDTH: f32 = 8.0;
+    /// Start / pause button, a 64 DIP disc in the middle of the ring.
+    pub const TOGGLE: Rect = Rect::new(58.0, 57.0, 64.0, 64.0);
+    pub const STATUS: Rect = Rect::new(178.0, 23.0, 200.0, 15.0);
+    pub const DIGITS: Rect = Rect::new(174.0, 42.0, 186.0, 62.0);
+    pub const RESET: Rect = Rect::new(366.0, 56.0, 32.0, 32.0);
+    pub const CHIP_W: f32 = 40.0;
+    pub const CHIP_H: f32 = 28.0;
+    pub const CHIP_GAP: f32 = 6.0;
+    pub const CHIPS_X: f32 = 176.0;
+    pub const CHIPS_Y: f32 = 120.0;
+    /// Right margin shared with the reset button.
+    pub const RIGHT_MARGIN: f32 = 22.0;
+
+    /// Preset chip `i` (0..4).
+    pub fn chip(i: usize) -> Rect {
+        Rect::new(CHIPS_X + i as f32 * (CHIP_W + CHIP_GAP), CHIPS_Y, CHIP_W, CHIP_H)
+    }
+
+    /// The "custom length" chip after the presets, up to the right margin.
+    pub fn custom_chip(presets: usize) -> Rect {
+        let x = CHIPS_X + presets as f32 * (CHIP_W + CHIP_GAP);
+        Rect::new(x, CHIPS_Y, crate::layout::EXPANDED.0 - RIGHT_MARGIN - x, CHIP_H)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Hit {
+        Toggle,
+        Reset,
+        Preset(usize),
+        Custom,
+    }
+
+    /// What `p` (page coordinates) is over, for `presets` preset chips.
+    pub fn hit(p: (f32, f32), presets: usize) -> Option<Hit> {
+        // The toggle is a disc: its corners belong to the ring beneath.
+        let c = (TOGGLE.x + TOGGLE.w / 2.0, TOGGLE.y + TOGGLE.h / 2.0);
+        if (p.0 - c.0).hypot(p.1 - c.1) <= TOGGLE.w / 2.0 {
+            return Some(Hit::Toggle);
+        }
+        if (p.0 - (RESET.x + RESET.w / 2.0)).hypot(p.1 - (RESET.y + RESET.h / 2.0)) <= RESET.w / 2.0 {
+            return Some(Hit::Reset);
+        }
+        if let Some(i) = (0..presets).find(|&i| contains(chip(i), p)) {
+            return Some(Hit::Preset(i));
+        }
+        contains(custom_chip(presets), p).then_some(Hit::Custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_sits_below_the_tab_row() {
+        assert_eq!(ORIGIN, (0.0, 32.0));
+        assert_eq!(to_page((10.0, 40.0)), (10.0, 8.0));
+        assert_eq!(px_to_dips((150, 75), 1.5), (100.0, 50.0));
+        assert_eq!(px_to_dips((150, 75), 0.0), (150.0, 75.0));
+        assert!(inside_page((0.0, 0.0)));
+        assert!(inside_page((419.9, 177.9)));
+        assert!(!inside_page((420.0, 10.0)));
+        assert!(!inside_page((10.0, -0.1)));
+    }
+
+    // ---- shelf
+
+    #[test]
+    fn macos_frames_flipped() {
+        // macOS (bottom-left, 178 high): zone (18, 14, 384, 112) → top 52.
+        assert_eq!(shelf::ZONE, Rect::new(18.0, 178.0 - 14.0 - 112.0, 384.0, 112.0));
+        assert_eq!(shelf::CLEAR.y, 178.0 - 136.0 - 26.0);
+        assert_eq!(shelf::ROW.y, shelf::ZONE.y);
+        // Timer: ring (26, 25) is symmetric; chips y 30 → top 120; reset y 90 → top 56.
+        assert_eq!(timer::RING.y, 178.0 - 25.0 - 128.0);
+        assert_eq!(timer::CHIPS_Y, 178.0 - 30.0 - 28.0);
+        assert_eq!(timer::RESET.y, 178.0 - 90.0 - 32.0);
+        assert_eq!(timer::DIGITS.y, 178.0 - 74.0 - 62.0);
+        assert_eq!(timer::STATUS.y, 178.0 - 140.0 - 15.0);
+        // The toggle is centred on the ring.
+        assert_eq!(timer::TOGGLE.x + 32.0, timer::RING.x + 64.0);
+        assert_eq!(timer::TOGGLE.y + 32.0, timer::RING.y + 64.0);
+    }
+
+    #[test]
+    fn strip_and_scroll_limits() {
+        // A few tiles fit in the row: no scrolling.
+        assert_eq!(shelf::strip_width(0), 396.0);
+        assert_eq!(shelf::max_scroll(4), 0.0);
+        // 24 tiles: 12 + 24 · 84 − 4 = 2024.
+        assert_eq!(shelf::strip_width(24), 2024.0);
+        assert_eq!(shelf::max_scroll(24), 2024.0 - 396.0);
+        assert_eq!(shelf::scrolled(0.0, -50.0, 24), 0.0);
+        assert_eq!(shelf::scrolled(0.0, 100.0, 24), 100.0);
+        assert_eq!(shelf::scrolled(1600.0, 100.0, 24), 2024.0 - 396.0);
+        assert_eq!(shelf::scrolled(5.0, 100.0, 3), 0.0);
+    }
+
+    #[test]
+    fn short_rows_are_centred_and_long_ones_start_at_the_inset() {
+        // One tile: centred in the 396 row.
+        assert_eq!(shelf::first_x(1), (396.0 - 80.0) / 2.0);
+        // Four tiles (332 wide) still centred; five (416) overflow → inset.
+        assert_eq!(shelf::first_x(4), (396.0 - 332.0) / 2.0);
+        assert_eq!(shelf::first_x(5), shelf::TILE_INSET);
+        let t = shelf::tile(0, 24, 0.0);
+        assert_eq!((t.x, t.y, t.w, t.h), (12.0 + 6.0, 52.0 + 4.0, 80.0, 104.0));
+        // Scrolling moves tiles left.
+        assert_eq!(shelf::tile(0, 24, 50.0).x, t.x - 50.0);
+        // Tiles are spaced by width + gap.
+        assert_eq!(shelf::tile(1, 24, 0.0).x - t.x, 84.0);
+    }
+
+    #[test]
+    fn tile_hit_testing() {
+        let n = 3;
+        let t1 = shelf::tile(1, n, 0.0);
+        // Middle of the icon.
+        assert_eq!(shelf::hit((t1.x + 40.0, t1.y + 40.0), n, 0.0), Some(shelf::Hit::Tile(1)));
+        // The × corner of the same tile.
+        assert_eq!(shelf::hit((t1.x + 68.0, t1.y + 10.0), n, 0.0), Some(shelf::Hit::Remove(1)));
+        // The gap between two tiles hits nothing.
+        let gap = (t1.right() + 2.0, t1.y + 40.0);
+        assert_eq!(shelf::hit(gap, n, 0.0), None);
+        // Above the row (header) and below it.
+        assert_eq!(shelf::hit((t1.x + 40.0, shelf::ROW.y - 1.0), n, 0.0), None);
+        assert_eq!(shelf::hit((t1.x + 40.0, shelf::ROW.bottom() + 1.0), n, 0.0), None);
+        // Scrolled-away tiles are not hit outside the row.
+        let t0 = shelf::tile(0, 24, 100.0);
+        assert!(t0.right() < shelf::ROW.x + 80.0);
+        assert_eq!(shelf::tile_at((shelf::ROW.x + 2.0, t0.y + 20.0), 24, 100.0), Some(1));
+    }
+
+    #[test]
+    fn clear_button_only_with_items() {
+        let p = (shelf::CLEAR.x + 5.0, shelf::CLEAR.y + 5.0);
+        assert_eq!(shelf::hit(p, 2, 0.0), Some(shelf::Hit::Clear));
+        assert_eq!(shelf::hit(p, 0, 0.0), None);
+    }
+
+    #[test]
+    fn scroll_to_show_keeps_a_tile_in_view() {
+        let n = 24;
+        assert_eq!(shelf::scroll_to_show(0, n, 0.0), 0.0);
+        // A tile far to the right scrolls its right edge into view.
+        let s = shelf::scroll_to_show(10, n, 0.0);
+        let t = shelf::tile_in_strip(10, n);
+        assert!(t.right() <= s + shelf::ROW.w);
+        assert!(t.x >= s);
+        // Already visible: unchanged.
+        assert_eq!(shelf::scroll_to_show(10, n, s), s);
+        // Never past the ends.
+        assert_eq!(shelf::scroll_to_show(23, n, 0.0), shelf::max_scroll(n));
+    }
+
+    // ---- timer
+
+    #[test]
+    fn chip_geometry() {
+        assert_eq!(timer::chip(0), Rect::new(176.0, 120.0, 40.0, 28.0));
+        assert_eq!(timer::chip(3).x, 176.0 + 3.0 * 46.0);
+        // The custom chip runs from after the last preset to the 22 DIP margin.
+        let c = timer::custom_chip(4);
+        assert_eq!(c.x, 360.0);
+        assert_eq!(c.right(), 420.0 - 22.0);
+        // It lines up under the reset button's right edge.
+        assert_eq!(c.right(), timer::RESET.right());
+    }
+
+    #[test]
+    fn timer_hit_testing() {
+        use timer::Hit;
+        let centre = (timer::TOGGLE.x + 32.0, timer::TOGGLE.y + 32.0);
+        assert_eq!(timer::hit(centre, 4), Some(Hit::Toggle));
+        // The toggle's bounding-box corner is outside the disc.
+        assert_eq!(timer::hit((timer::TOGGLE.x + 1.0, timer::TOGGLE.y + 1.0), 4), None);
+        assert_eq!(timer::hit((timer::RESET.x + 16.0, timer::RESET.y + 16.0), 4), Some(Hit::Reset));
+        for i in 0..4 {
+            let c = timer::chip(i);
+            assert_eq!(timer::hit((c.x + 20.0, c.y + 14.0), 4), Some(Hit::Preset(i)));
+        }
+        // The gap between chips.
+        assert_eq!(timer::hit((timer::chip(0).right() + 3.0, 134.0), 4), None);
+        let c = timer::custom_chip(4);
+        assert_eq!(timer::hit((c.x + 5.0, c.y + 5.0), 4), Some(Hit::Custom));
+        // The ring itself and empty space hit nothing.
+        assert_eq!(timer::hit((timer::RING.x + 4.0, timer::RING.y + 64.0), 4), None);
+        assert_eq!(timer::hit((300.0, 100.0), 4), None);
+    }
+}

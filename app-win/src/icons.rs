@@ -1,0 +1,105 @@
+//! SF Symbol names (as used by the shared controller / island code) → glyphs
+//! of the Windows icon font.
+//!
+//! The island draws icons as text in **Segoe Fluent Icons** (Windows 11),
+//! falling back to **Segoe MDL2 Assets**; every code point below exists in
+//! both fonts (checked by rendering them side by side on Windows 11 26300).
+
+/// Private-use code point for `symbol`, or `None` for an unknown name.
+pub fn glyph(symbol: &str) -> Option<char> {
+    let cp = match symbol {
+        // Volume HUD.
+        "speaker.slash.fill" => 0xE74F,  // Mute
+        "speaker.wave.1.fill" => 0xE993, // Volume1
+        "speaker.wave.2.fill" => 0xE994, // Volume2
+        "speaker.wave.3.fill" => 0xE995, // Volume3
+        // Display / keyboard brightness HUD.
+        "sun.max.fill" => 0xE706, // Brightness
+        "light.max" => 0xEA80,    // Lightbulb (keyboard backlight)
+        // Charging.
+        "battery.100.bolt" => 0xEA93, // BatteryCharging10
+        "battery.75.bolt" => 0xE861,  // BatteryCharging7
+        // Bluetooth audio.
+        "airpods" => 0xF4C0,    // Earbuds
+        "headphones" => 0xE7F6, // Headphone
+        // Focus timer finished.
+        "checkmark.circle.fill" => 0xEC61, // CompletedSolid
+        // Media.
+        "music.note" => 0xEC4F,    // MusicNote
+        "backward.fill" => 0xF8AC, // filled Previous
+        "play.fill" => 0xF5B0,     // PlaySolid
+        "pause.fill" => 0xF8AE,    // filled Pause
+        "forward.fill" => 0xF8AD,  // filled Next
+        // Tabs and settings.
+        "timer" => 0xE916,                        // Stopwatch
+        "tray.full.fill" => 0xE7B8,               // Archive box (Shelf tab)
+        "gearshape" | "gearshape.fill" => 0xE713, // Settings
+        _ => return None,
+    };
+    char::from_u32(cp)
+}
+
+/// Glyph for `symbol` as a string; an unknown name falls back to the music
+/// note so the slot never renders as an empty box.
+pub fn glyph_str(symbol: &str) -> String {
+    glyph(symbol).or_else(|| glyph("music.note")).map(String::from).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every SF Symbol name the controller and island use.
+    const USED: [&str; 21] = [
+        "speaker.slash.fill",
+        "speaker.wave.1.fill",
+        "speaker.wave.2.fill",
+        "speaker.wave.3.fill",
+        "sun.max.fill",
+        "light.max",
+        "battery.100.bolt",
+        "battery.75.bolt",
+        "airpods",
+        "headphones",
+        "checkmark.circle.fill",
+        "music.note",
+        "timer",
+        "backward.fill",
+        "play.fill",
+        "pause.fill",
+        "forward.fill",
+        "gearshape",
+        "gearshape.fill",
+        "tray.full.fill",
+        "speaker.wave.2.fill",
+    ];
+
+    #[test]
+    fn every_used_symbol_has_a_glyph() {
+        for name in USED {
+            assert!(glyph(name).is_some(), "no glyph for {name}");
+        }
+    }
+
+    #[test]
+    fn glyphs_are_private_use() {
+        for name in USED {
+            let c = glyph(name).unwrap() as u32;
+            assert!((0xE000..=0xF8FF).contains(&c), "{name} → {c:X} is not in the PUA");
+        }
+    }
+
+    #[test]
+    fn known_code_points() {
+        assert_eq!(glyph("play.fill"), Some('\u{F5B0}'));
+        assert_eq!(glyph("pause.fill"), Some('\u{F8AE}'));
+        assert_eq!(glyph("speaker.wave.2.fill"), Some('\u{E994}'));
+        assert_eq!(glyph("gearshape"), glyph("gearshape.fill"));
+    }
+
+    #[test]
+    fn unknown_falls_back_to_music_note() {
+        assert_eq!(glyph("no.such.symbol"), None);
+        assert_eq!(glyph_str("no.such.symbol"), "\u{EC4F}");
+    }
+}

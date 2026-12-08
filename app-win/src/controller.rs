@@ -1,0 +1,986 @@
+//! Glue between the backends (background threads) and the island (UI
+//! thread) — the Windows port of `app/src/controller.rs`.
+//!
+//! Every backend publishes `dyn_core::Event`s through [`ui::sink`], which
+//! hops to the UI thread; [`handle`] folds them into `State` and pushes a
+//! `Display` to the island. Nothing here polls while idle:
+//!
+//! - lyrics are scheduled exactly at the next line (one-shot);
+//! - the elapsed / remaining labels are pushed about once per second, and only
+//!   while the island is expanded on the media page and playing (the bar
+//!   itself runs on the compositor) — a one-shot chain that stops otherwise;
+//! - the music guard and the artwork gate each get one re-check one-shot;
+//! - an activity (charging, Bluetooth, volume HUD, "Focus complete") gets one
+//!   clear one-shot; CPU/RAM is sampled only while the idle pill shows it.
+//!
+//! System events (power, audio, Bluetooth, HUD, privacy, load, fullscreen) are
+//! folded by [`crate::system::SystemState`]; the controller applies its
+//! [`Reaction`](crate::system::Reaction)s. It also owns what the pointer does
+//! ([`Pointer`], the input layer's sink), the Shelf / Timer page events, the
+//! tray icon, and keeps an open Studio in sync with the settings.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dyn_core::clock::LyricClock;
+use dyn_core::{active_line, Event, LyricLine, MediaCommand, NowPlaying};
+use dyn_lyrics::LyricsService;
+use dyn_media::{ArtDecision, ArtworkGate, MusicGuard};
+use dyn_win_media::MediaController;
+
+use crate::input::{InputSink, InputState, Point};
+use crate::island::{Display, Island, Mode, Page};
+use crate::layout::Control;
+use crate::pages::PagesEvent;
+use crate::settings::{self, Config, Language};
+use crate::system::{self, Reaction, SystemHooks, SystemState};
+use crate::tray::Tray;
+use crate::ui::{self, OneShot};
+
+/// How long the "Focus complete" activity stays (macOS: 3 s).
+const FOCUS_DONE_SECS: f64 = 3.0;
+
+#[derive(Default)]
+struct State {
+    media: Option<MediaController>,
+    lyrics: Option<LyricsService>,
+    /// System monitor + fullscreen hook (after [`start`]).
+    hooks: Option<SystemHooks>,
+    /// Activities, idle status, privacy dots, fullscreen auto-hide.
+    sys: SystemState,
+    /// Without the backends (demo): the id of the activity we put on screen
+    /// ourselves ("Focus complete"), so its clear only removes that one.
+    demo_activity: Option<u64>,
+    tray: Option<Tray>,
+    /// The tray tooltip's language.
+    lang: Option<Language>,
+    /// A file drag expanded the island (collapse again if it leaves).
+    opened_by_drag: bool,
+    /// The control the left button went down on.
+    pressed: Option<Control>,
+    now: Option<NowPlaying>,
+    /// Latest unfiltered sample from the media source (re-filtered when the
+    /// music guard expires or Web Browsing Mode is toggled).
+    raw_now: Option<NowPlaying>,
+    /// Last track seen (survives `None` gaps) — the artwork gate compares against it.
+    last_track: Option<NowPlaying>,
+    /// Id of the artwork currently shown.
+    artwork_id: Option<String>,
+    artwork: Option<Rc<[u8]>>,
+    /// Artwork hidden by the stale gate, kept in case it is accepted again.
+    stale_art: Option<(String, Rc<[u8]>)>,
+    art_gate: ArtworkGate,
+    /// Keeps real music on screen while browser clips grab "now playing".
+    guard: MusicGuard,
+    /// Monotonic playback position for lyrics and the progress labels.
+    clock: LyricClock,
+    accent: Option<(f64, f64, f64)>,
+    /// Lyrics for `lyrics_key` (a `NowPlaying::track_key`).
+    lyrics_key: String,
+    lines: Arc<Vec<LyricLine>>,
+    lyric: Option<String>,
+    /// Lines after `lyric` for a multi-line lyric pill (only meaningful while `lyric` is set).
+    lyric_next: Vec<String>,
+    /// Web Browsing Mode: hide short social / web clips.
+    web_filter: bool,
+    lyrics_enabled: bool,
+    /// The backends run (after [`start`]).
+    started: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<State> =
+        RefCell::new(State { web_filter: true, lyrics_enabled: true, ..Default::default() });
+    static ISLAND: RefCell<Option<Rc<Island>>> = const { RefCell::new(None) };
+    /// One pending wake-up per chain; scheduling again replaces it.
+    static LYRIC_T: OneShot = const { OneShot::new() };
+    static ART_T: OneShot = const { OneShot::new() };
+    static GUARD_T: OneShot = const { OneShot::new() };
+    static TICK_T: OneShot = const { OneShot::new() };
+    static TRIM_T: OneShot = const { OneShot::new() };
+    static ACTIVITY_T: OneShot = const { OneShot::new() };
+}
+
+/// Seconds after launch / a track change before the working set is trimmed
+/// (lyrics fetched, artwork decoded by then).
+const TRIM_AFTER_S: f64 = 8.0;
+
+fn schedule_trim() {
+    TRIM_T.with(|t| t.schedule(TRIM_AFTER_S, ui::trim_working_set));
+}
+
+/// Run `f` on the island (no controller borrow may be held).
+fn with_island<R>(f: impl FnOnce(&Rc<Island>) -> R) -> Option<R> {
+    let island = ISLAND.with(|i| i.borrow().clone())?;
+    Some(f(&island))
+}
+
+fn log_err(what: &str, r: windows::core::Result<()>) {
+    if let Err(e) = r {
+        eprintln!("22nd Dynamic: {what}: {e}");
+    }
+}
+
+/// Drive `island` (pointer, pages, tray, actions, settings). [`start`] adds
+/// the backends.
+pub fn attach(island: Rc<Island>) {
+    island.on_mode_change(|| ui::post(mode_changed));
+    // The Shelf / Timer pages take their input on the hit window; without it
+    // (subclassing refused) the rest of the island still works.
+    if let Err(e) = island.pages().attach(island.panel().hit_hwnd()) {
+        eprintln!("22nd Dynamic: Shelf / Timer input unavailable: {e}");
+    }
+    island.pages().on_event(on_pages_event);
+    #[cfg(debug_assertions)]
+    log_err("pages dev flags", crate::pages::dev_flags(island.pages()));
+    crate::input::install(Rc::new(Pointer));
+    ISLAND.with(|i| *i.borrow_mut() = Some(island));
+    match Tray::new() {
+        Ok(tray) => STATE.with(|s| s.borrow_mut().tray = Some(tray)),
+        Err(e) => eprintln!("22nd Dynamic: tray icon unavailable: {e}"),
+    }
+    settings::subscribe(Box::new(apply_settings));
+}
+
+/// Start the backends (after [`attach`]). Settings must be loaded.
+pub fn start() {
+    ui::set_event_handler(handle);
+    let sink = ui::sink();
+    let media = MediaController::start(sink.clone());
+    let lyrics = LyricsService::new(cache_dir(), sink.clone());
+    // Fullscreen means a fullscreen app on the island's monitor.
+    let panel = with_island(|i| i.panel().hwnd().0 as isize).unwrap_or(0);
+    let hooks = SystemHooks::start(sink, panel);
+    let cfg = settings::current();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.media = Some(media);
+        s.lyrics = Some(lyrics);
+        s.hooks = Some(hooks);
+        s.sys = SystemState::new(system::Settings::from_config(&cfg));
+        s.started = true;
+    });
+    apply_settings(&cfg);
+    schedule_trim();
+}
+
+/// Stop the backends and let go of the island (before it is torn down).
+pub fn shutdown() {
+    for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T] {
+        t.with(|t| t.cancel());
+    }
+    let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    drop(old); // backends stop their threads
+    if let Some(island) = ISLAND.with(|i| i.borrow_mut().take()) {
+        island.clear_mode_listener();
+    }
+}
+
+/// Settings changed (or at launch): the island's look, the tray, an open
+/// Studio, then the controller's part.
+fn apply_settings(cfg: &Config) {
+    log_err("settings", with_island(|i| i.apply_settings(cfg)).unwrap_or(Ok(())));
+    let lang = cfg.system.language;
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.lang.replace(lang) != Some(lang) {
+            if let Some(t) = s.tray.as_ref() {
+                t.set_language(lang);
+            }
+        }
+    });
+    // The change may come from the tray or a dev action: the Studio re-reads its
+    // controls (after the current message, never inside its own notification).
+    if dyn_win_studio::is_open() {
+        ui::post(dyn_win_studio::refresh);
+    }
+    // Without the backends (demo) the island's content isn't ours to refresh.
+    if STATE.with(|s| s.borrow().started) {
+        on_settings(cfg);
+    }
+}
+
+/// Apply Studio settings that live in the controller.
+fn on_settings(cfg: &Config) {
+    let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
+    apply_system(r);
+    let (relyric, refilter) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let refilter = s.web_filter != cfg.media.web_browsing_mode;
+        s.web_filter = cfg.media.web_browsing_mode;
+        let relyric = s.lyrics_enabled != cfg.lyrics.enabled;
+        s.lyrics_enabled = cfg.lyrics.enabled;
+        if relyric {
+            s.lines = Arc::new(Vec::new());
+            s.lyric = None;
+            s.lyrics_key.clear();
+        }
+        (relyric, refilter && s.started)
+    });
+    if refilter {
+        // Apply the new Web Browsing Mode to what is playing right now.
+        let raw = STATE.with(|s| s.borrow().raw_now.clone());
+        on_now_playing(raw);
+    }
+    if relyric && cfg.lyrics.enabled {
+        STATE.with(|s| {
+            let s = s.borrow();
+            if let (Some(l), Some(n)) = (s.lyrics.as_ref(), s.now.as_ref()) {
+                l.request(n);
+            }
+        });
+    }
+    schedule_lyrics();
+}
+
+/// `%LOCALAPPDATA%\22nd Dynamic\lyrics`.
+fn cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("22nd Dynamic").join("lyrics")
+}
+
+/// `DYN_DEBUG` set: log events to stderr (development).
+fn debug_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DYN_DEBUG").is_some())
+}
+
+fn debug_event(ev: &Event) {
+    match ev {
+        Event::NowPlaying(Some(n)) => eprintln!(
+            "[now] {} — {} ({}) {:.1}/{:.1}s rate {} playing {} art {:?}",
+            n.title,
+            n.artist,
+            n.bundle_id,
+            n.position_now(),
+            n.duration,
+            n.playback_rate,
+            n.is_playing,
+            n.artwork_id
+        ),
+        Event::NowPlaying(None) => eprintln!("[now] none"),
+        Event::Lyrics(u) => eprintln!("[lyrics] {} lines from {}", u.lines.len(), u.source),
+        Event::Audio(a) => eprintln!("[audio] bluetooth {} volume {:.3}", a.default_is_bluetooth(), a.volume),
+        Event::Load(_) => {}
+        other => eprintln!("[system] {other:?}"),
+    }
+}
+
+fn handle(ev: Event) {
+    if debug_on() {
+        debug_event(&ev);
+    }
+    match ev {
+        Event::NowPlaying(np) => on_now_playing(np),
+        Event::Lyrics(u) => {
+            let matches = STATE.with(|s| {
+                let s = s.borrow();
+                s.lyrics_enabled && s.now.as_ref().is_some_and(|n| n.track_key() == u.track_key)
+            });
+            if matches {
+                STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.lyrics_key = u.track_key;
+                    s.lines = u.lines;
+                });
+                schedule_lyrics();
+            }
+        }
+        Event::Audio(_)
+        | Event::Power(_)
+        | Event::Load(_)
+        | Event::Privacy(_)
+        | Event::Bluetooth(_)
+        | Event::Hud(_)
+        | Event::Fullscreen(_) => {
+            let r = STATE.with(|s| s.borrow_mut().sys.handle(&ev));
+            apply_system(r);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- system
+
+/// Carry out what the system state asks for after an event or a setting.
+fn apply_system(r: Reaction) {
+    if let Some(hide) = r.suppress {
+        log_err("fullscreen", with_island(|i| i.set_suppressed(hide)).unwrap_or(Ok(())));
+    }
+    if let Some(e) = r.expire {
+        // One clear per activity; a newer one re-arms it (and a stale generation
+        // could not clear the newer activity anyway).
+        ACTIVITY_T.with(|t| {
+            t.schedule(e.secs, move || {
+                if STATE.with(|s| s.borrow_mut().sys.expire_activity(e.gen)) {
+                    refresh();
+                }
+            })
+        });
+    }
+    if r.audio_route_changed {
+        // Switching to / from Bluetooth changes the lyric offset (refreshes too).
+        schedule_lyrics();
+    } else if r.refresh {
+        refresh();
+    } else if r.suppress.is_some() {
+        sync_load_sampling();
+    }
+}
+
+/// CPU/RAM is sampled only while the floating idle pill shows it.
+fn sync_load_sampling() {
+    let Some(visible) = with_island(|i| i.shows_idle_status()) else { return };
+    STATE.with(|s| {
+        let s = s.borrow();
+        if let Some(h) = s.hooks.as_ref() {
+            h.set_load_sampling(s.sys.wants_load_sampling(visible));
+        }
+    });
+}
+
+/// Scroll over the island: `steps` volume steps (+ = up), then the HUD. This
+/// app's own volume changes come back as `Audio` only, so the HUD is shown here.
+fn volume_steps(steps: i32) {
+    let mut hud = None;
+    for _ in 0..steps.unsigned_abs() {
+        if let Some(h) = system::nudge_volume(steps > 0) {
+            hud = Some(h);
+        }
+    }
+    if let Some(h) = hud {
+        let r = STATE.with(|s| s.borrow_mut().sys.handle(&Event::Hud(h)));
+        apply_system(r);
+    }
+}
+
+// ---------------------------------------------------------------- pages
+
+fn on_pages_event(e: PagesEvent) {
+    match e {
+        PagesEvent::DragHover(true) => {
+            let opened = with_island(|i| -> windows::core::Result<bool> {
+                i.set_page(Page::Shelf)?;
+                if i.mode() == Mode::Expanded {
+                    return Ok(false);
+                }
+                i.apply(Mode::Expanded, true)?;
+                Ok(true)
+            });
+            match opened {
+                Some(Ok(true)) => STATE.with(|s| s.borrow_mut().opened_by_drag = true),
+                Some(Err(e)) => log_err("drag", Err(e)),
+                _ => {}
+            }
+        }
+        PagesEvent::DragHover(false) => {
+            if STATE.with(|s| std::mem::take(&mut s.borrow_mut().opened_by_drag)) {
+                let r = with_island(|i| if i.mode() == Mode::Expanded { i.apply(i.resting_mode(), true) } else { Ok(()) });
+                log_err("drag", r.unwrap_or(Ok(())));
+            }
+        }
+        PagesEvent::Dropped => STATE.with(|s| s.borrow_mut().opened_by_drag = false),
+        PagesEvent::TimerChanged => push_timer(),
+        PagesEvent::TimerFinished => {
+            let done = crate::pages::focus_done_activity(settings::language(), 0);
+            let r = STATE.with(|s| s.borrow_mut().sys.show_activity(done, FOCUS_DONE_SECS));
+            apply_system(r);
+        }
+    }
+}
+
+/// The compact countdown ("24:59") changed: patch it into the display.
+fn push_timer() {
+    let r = with_island(|i| {
+        let text = i.pages().timer_compact_text();
+        let mut d = i.display_snapshot();
+        if d.timer == text {
+            return Ok(());
+        }
+        d.timer = text;
+        i.set_display(d)
+    });
+    log_err("timer", r.unwrap_or(Ok(())));
+}
+
+// ---------------------------------------------------------------- pointer
+
+/// What the pointer does on the island (the input layer's sink): hover opens,
+/// a click opens, double-click activates the source app, middle-click plays /
+/// pauses, scroll changes the volume, and the expanded island's controls (tab
+/// row, gear, media buttons, progress bar) act on release.
+pub struct Pointer;
+
+impl Pointer {
+    fn activate(c: Control) {
+        match c {
+            Control::Tab(page) => log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(()))),
+            Control::Gear => settings::open_studio(None),
+            Control::Prev => action("prev"),
+            Control::Toggle => action("toggle"),
+            Control::Next => action("next"),
+            Control::Seek(f) => {
+                let duration = STATE.with(|s| s.borrow().now.as_ref().map_or(0.0, |n| n.duration));
+                if duration > 0.0 {
+                    action(&format!("seek:{}", f64::from(f) * duration));
+                }
+            }
+        }
+    }
+}
+
+impl InputSink for Pointer {
+    fn state(&self) -> InputState {
+        with_island(|i| i.input_state())
+            .unwrap_or(InputState { mode: Mode::Idle, hover_open: false, hover_delay_ms: 0 })
+    }
+
+    fn hover(&self, inside: bool) {
+        log_err("hover", with_island(|i| i.set_hover_inside(inside)).unwrap_or(Ok(())));
+        // Auto-hide may have tucked / revealed the idle pill.
+        sync_load_sampling();
+    }
+
+    fn expand(&self) {
+        let r = with_island(|i| if i.mode() != Mode::Expanded { i.apply(Mode::Expanded, true) } else { Ok(()) });
+        log_err("expand", r.unwrap_or(Ok(())));
+    }
+
+    fn collapse(&self) {
+        log_err("collapse", with_island(|i| i.apply(i.resting_mode(), true)).unwrap_or(Ok(())));
+    }
+
+    fn click(&self) {
+        self.expand();
+    }
+
+    fn double_click(&self) {
+        action("activate-source");
+    }
+
+    fn middle_click(&self) {
+        action("toggle");
+    }
+
+    fn scroll_steps(&self, steps: i32) {
+        volume_steps(steps);
+    }
+
+    fn pointer_down(&self, p: Point) -> bool {
+        let Some(c) = with_island(|i| i.control_at(p)).flatten() else { return false };
+        STATE.with(|s| s.borrow_mut().pressed = Some(c));
+        // A press on the progress bar seeks at once (macOS).
+        if matches!(c, Control::Seek(_)) {
+            Pointer::activate(c);
+        }
+        true
+    }
+
+    fn pointer_up(&self, p: Point) {
+        let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) else { return };
+        let now = with_island(|i| i.control_at(p)).flatten();
+        match (pressed, now) {
+            // Released somewhere else on the bar: seek there.
+            (Control::Seek(a), Some(Control::Seek(b))) if a != b => Pointer::activate(Control::Seek(b)),
+            (Control::Seek(_), _) => {}
+            (c, Some(n)) if n == c => Pointer::activate(c),
+            _ => {}
+        }
+    }
+
+    fn pointer_cancel(&self) {
+        STATE.with(|s| s.borrow_mut().pressed = None);
+    }
+}
+
+// ---------------------------------------------------------------- media
+
+fn on_now_playing(np: Option<NowPlaying>) {
+    let now = Instant::now();
+    let (np, track_changed, recheck, guard_expiry) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.raw_now = np.clone();
+        let raw_key = np.as_ref().map(|n| n.track_key());
+        let np = if s.web_filter { s.guard.filter(np) } else { np };
+        // Showing a held track instead of the raw sample: re-check when it ends.
+        let guard_expiry = if holding(np.as_ref(), raw_key.as_deref()) { s.guard.expires_in() } else { None };
+        let old_key = s.now.as_ref().map(|n| n.track_key());
+        let new_key = np.as_ref().map(|n| n.track_key());
+        // Nothing playing (`None`): the artwork is kept (the island hides it). If
+        // the same track comes back, the gate says Keep and the cover is still there.
+        if let Some(n) = &np {
+            let last = s.last_track.take();
+            let changed_for_art = last.as_ref().map(|l| l.track_key()) != Some(n.track_key());
+            let d = s.art_gate.observe(last.as_ref(), n, changed_for_art, now);
+            apply_art(&mut s, d, n);
+            s.clock.observe(&n.track_key(), n.position_now(), n.playback_rate, n.is_playing, n.duration, now);
+            s.last_track = Some(n.clone());
+        }
+        s.now = np.clone();
+        let changed = old_key != new_key;
+        if changed {
+            s.lines = Arc::new(Vec::new());
+            s.lyric = None;
+            s.lyrics_key.clear();
+        }
+        (np, changed, s.art_gate.recheck_at(), guard_expiry)
+    });
+    schedule_guard_recheck(guard_expiry);
+    if track_changed {
+        schedule_trim();
+        if let Some(n) = &np {
+            STATE.with(|s| {
+                let s = s.borrow();
+                if let (true, Some(l)) = (s.lyrics_enabled, s.lyrics.as_ref()) {
+                    l.request(n);
+                }
+            });
+        }
+    }
+    if let Some(at) = recheck {
+        schedule_art_recheck(at);
+    }
+    push_artwork();
+    schedule_lyrics();
+}
+
+/// The guard shows a held track instead of the raw sample (`raw_key`).
+fn holding(shown: Option<&NowPlaying>, raw_key: Option<&str>) -> bool {
+    shown.is_some_and(|n| Some(n.track_key().as_str()) != raw_key)
+}
+
+/// While the guard holds a track, nothing may arrive from the source (a clip
+/// keeps playing): re-filter the latest raw sample once the held track ends.
+fn schedule_guard_recheck(after: Option<Duration>) {
+    GUARD_T.with(|t| match after {
+        Some(after) => t.schedule(after.as_secs_f64() + 0.05, || {
+            let raw = STATE.with(|s| s.borrow().raw_now.clone());
+            on_now_playing(raw);
+        }),
+        None => t.cancel(),
+    });
+}
+
+/// Apply an artwork-gate decision to the shown artwork.
+fn apply_art(s: &mut State, d: ArtDecision, n: &NowPlaying) {
+    match d {
+        ArtDecision::Keep => {}
+        ArtDecision::Clear => {
+            if let (Some(id), Some(img)) = (s.artwork_id.take(), s.artwork.take()) {
+                s.stale_art = Some((id, img));
+            }
+            s.artwork_id = None;
+            s.accent = None;
+        }
+        ArtDecision::Show(id) => {
+            let image = match &n.artwork {
+                Some(bytes) => Some(Rc::<[u8]>::from(bytes.as_slice())),
+                None => s.stale_art.take().filter(|(sid, _)| *sid == id).map(|(_, img)| img),
+            };
+            // Bytes WIC can't decode count as no artwork (placeholder, no accent).
+            let decoded = image.and_then(|img| decode_accent(&img).map(|accent| (img, accent)));
+            s.accent = decoded.as_ref().and_then(|(_, a)| *a);
+            s.artwork = decoded.map(|(img, _)| img);
+            s.artwork_id = Some(id);
+        }
+    }
+}
+
+/// Decode the artwork once at the accent sample size: `None` if undecodable,
+/// else the album tint (if it has a vibrant hue).
+fn decode_accent(bytes: &[u8]) -> Option<Option<(f64, f64, f64)>> {
+    let rgba = with_island(|i| i.renderer().thumbnail_rgba(bytes, crate::tint::SIDE))?.ok()?;
+    Some(crate::tint::dominant(&rgba))
+}
+
+/// Re-run the artwork gate once a held-back shared cover becomes acceptable.
+fn schedule_art_recheck(at: Instant) {
+    let secs = at.saturating_duration_since(Instant::now()).as_secs_f64() + 0.02;
+    ART_T.with(|t| {
+        t.schedule(secs, || {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                let Some(n) = s.now.clone() else { return };
+                let d = s.art_gate.observe(Some(&n), &n, false, Instant::now());
+                apply_art(&mut s, d, &n);
+            });
+            push_artwork();
+            refresh();
+        })
+    });
+}
+
+fn push_artwork() {
+    let art = STATE.with(|s| s.borrow().artwork.clone());
+    log_err("artwork", with_island(|i| i.set_artwork(art)).unwrap_or(Ok(())));
+}
+
+// ---------------------------------------------------------------- lyrics
+
+/// What the lyric display shows at a position.
+#[derive(Clone, Debug, PartialEq)]
+struct LyricView {
+    lyric: Option<String>,
+    next: Vec<String>,
+    /// Seconds until the next line starts (None: last line, paused).
+    next_in: Option<f64>,
+}
+
+/// The active line at `pos` (with `offset`), the `extra` lines after it, and
+/// when the next line starts at playback `rate` (only while playing).
+fn lyric_view(lines: &[LyricLine], pos: f64, offset: f64, extra: usize, playing: bool, rate: f64) -> LyricView {
+    let idx = active_line(lines, pos, offset);
+    let lyric = idx.map(|i| lines[i].text.clone()).filter(|t| !t.trim().is_empty());
+    let next = dyn_core::status::upcoming_lines(lines, idx, extra);
+    let next_in = if playing && rate > 0.0 {
+        let n = idx.map_or(0, |i| i + 1);
+        lines.get(n).map(|l| ((l.start + offset - pos) / rate).max(0.02))
+    } else {
+        None
+    };
+    LyricView { lyric, next, next_in }
+}
+
+/// Show the active lyric line and schedule a wake-up exactly at the next one.
+fn schedule_lyrics() {
+    let next_in = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(now) = s.now.clone() else {
+            s.lyric = None;
+            return None;
+        };
+        if s.lyrics_key != now.track_key() || s.lines.is_empty() {
+            s.lyric = None;
+            return None;
+        }
+        let pos = s.clock.position(Instant::now());
+        let on_bt = s.sys.audio().is_some_and(|a| a.default_is_bluetooth());
+        let (offset, extra) = settings::read(|c| {
+            (c.lyrics.offset_for(&now.artist, &now.title, on_bt), usize::from(c.lyrics.pill_lines).saturating_sub(1))
+        });
+        let view = lyric_view(&s.lines, pos, offset, extra, now.is_playing, now.playback_rate);
+        if debug_on() && view.lyric != s.lyric {
+            eprintln!("[line] {pos:.2}s {:?} (next in {:?})", view.lyric, view.next_in);
+        }
+        s.lyric = view.lyric;
+        s.lyric_next = view.next;
+        view.next_in
+    });
+    refresh();
+    LYRIC_T.with(|t| match next_in {
+        Some(secs) => t.schedule(secs + 0.01, schedule_lyrics),
+        None => t.cancel(),
+    });
+}
+
+// ---------------------------------------------------------------- render
+
+/// Push current state into the island.
+pub fn refresh() {
+    let (now, lyric, accent, has_lyrics, position, lyric_next, started) = STATE.with(|s| {
+        let s = s.borrow();
+        let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
+        let pos = s.clock.position(Instant::now());
+        let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
+        (s.now.clone(), s.lyric.clone(), s.accent, has, pos, next, s.started)
+    });
+    let named = settings::read(|c| c.accent.rgb());
+    let r = with_island(|i| {
+        let mut d: Display = i.display_snapshot();
+        d.timer = i.pages().timer_compact_text();
+        if !started {
+            // Demo: the content is the demo's; only our own activity comes and goes.
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                let ours = s.sys.activity().cloned();
+                let shown = d.activity.as_ref().map(|a| a.id);
+                match ours {
+                    Some(a) => {
+                        s.demo_activity = Some(a.id);
+                        d.activity = Some(a);
+                    }
+                    None if shown.is_some() && shown == s.demo_activity.take() => d.activity = None,
+                    None => {}
+                }
+            });
+            return i.set_display(d);
+        }
+        STATE.with(|s| s.borrow().sys.apply_to(&mut d));
+        // A named accent wins; "Album art" uses the artwork tint.
+        d.accent = named.or(accent);
+        d.has_lyrics = has_lyrics;
+        d.lyric = lyric;
+        d.lyric_next = lyric_next;
+        match &now {
+            Some(n) => {
+                d.has_media = true;
+                d.title = n.title.clone();
+                d.artist = n.artist.clone();
+                d.source = dyn_win_media::app_name(&n.bundle_id);
+                d.playing = n.is_playing;
+                d.position = position;
+                d.duration = n.duration;
+                d.rate = n.playback_rate;
+            }
+            None => {
+                d.has_media = false;
+                d.playing = false;
+                d.title.clear();
+                d.artist.clear();
+                d.source.clear();
+                d.position = 0.0;
+                d.duration = 0.0;
+                d.rate = 0.0;
+            }
+        }
+        i.set_display(d)
+    });
+    log_err("refresh", r.unwrap_or(Ok(())));
+    sync_progress_tick();
+    sync_load_sampling();
+}
+
+/// Seconds until the next progress-label update, or `None` (no tick): only
+/// while the media page is on screen and playing. Lands just after the next
+/// whole second of playback, so the labels flip on time.
+fn progress_tick_delay(media_page_visible: bool, playing: bool, rate: f64, position: f64) -> Option<f64> {
+    if !media_page_visible || !playing {
+        return None;
+    }
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    let frac = if position.is_finite() { position.max(0.0).fract() } else { 0.0 };
+    Some(((1.0 - frac) / rate).max(0.05) + 0.02)
+}
+
+/// The island changed mode or page. Entering the media page: push the
+/// current position now (the labels were last drawn whenever they were last
+/// visible), which also arms the tick; otherwise just re-sync the tick.
+fn mode_changed() {
+    let media_page = with_island(|i| i.mode() == Mode::Expanded && i.page() == Page::Media).unwrap_or(false);
+    if media_page && STATE.with(|s| s.borrow().started) {
+        refresh();
+    } else {
+        sync_progress_tick();
+        sync_load_sampling();
+    }
+}
+
+/// (Re)arm the label tick for the current mode and playback, or stop it.
+fn sync_progress_tick() {
+    let Some(visible) = with_island(|i| i.mode() == Mode::Expanded && i.page() == Page::Media) else { return };
+    let (playing, rate, pos) = STATE.with(|s| {
+        let s = s.borrow();
+        let n = s.now.as_ref();
+        (n.is_some_and(|n| n.is_playing), n.map_or(1.0, |n| n.playback_rate), s.clock.position(Instant::now()))
+    });
+    TICK_T.with(|t| match progress_tick_delay(visible, playing, rate, pos) {
+        Some(secs) => t.schedule(secs, refresh),
+        None => t.cancel(),
+    });
+}
+
+// ---------------------------------------------------------------- actions
+
+/// Island buttons and the `--action=` hook: `prev`, `next`, `toggle`,
+/// `seek:<secs>`, `activate-source`, `volume-up`, `volume-down`, `quit`.
+/// Debug builds add development aids (see [`dev_action`]).
+pub fn action(name: &str) {
+    match name {
+        "quit" => {
+            unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+            return;
+        }
+        "volume-up" => return volume_steps(1),
+        "volume-down" => return volume_steps(-1),
+        _ => {}
+    }
+    #[cfg(debug_assertions)]
+    if dev_action(name) {
+        return;
+    }
+    // Media actions need the backends (not in the demo modes).
+    if !STATE.with(|s| s.borrow().started) {
+        return;
+    }
+    if let Some(secs) = name.strip_prefix("seek:").and_then(|v| v.parse::<f64>().ok()) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let target = guarded_target(s.now.as_ref(), s.raw_now.as_ref(), s.guard.is_holding());
+            if let Some(m) = s.media.as_ref() {
+                match &target {
+                    Some(app) => m.send_to(app, MediaCommand::Seek(secs)),
+                    None => m.send(MediaCommand::Seek(secs)),
+                }
+            }
+            s.guard.note_seek(secs);
+            // Optimistic local update so the bar and lyrics don't jump back.
+            if let Some(n) = s.now.as_mut() {
+                n.elapsed = secs;
+                n.timestamp = std::time::SystemTime::now();
+            }
+            s.clock.seek(secs, Instant::now());
+        });
+        schedule_lyrics();
+        return;
+    }
+    let cmd = match name {
+        "prev" => Some(MediaCommand::Previous),
+        "next" => Some(MediaCommand::Next),
+        "toggle" => Some(MediaCommand::TogglePlayPause),
+        _ => None,
+    };
+    STATE.with(|s| {
+        let s = s.borrow();
+        let Some(media) = s.media.as_ref() else { return };
+        // While the guard shows held music, the system's current session is
+        // the browser clip: address the app the island actually shows.
+        let target = guarded_target(s.now.as_ref(), s.raw_now.as_ref(), s.guard.is_holding());
+        match (cmd, name, &target) {
+            (Some(c), _, Some(app)) => media.send_to(app, c),
+            (Some(c), _, None) => media.send(c),
+            (None, "activate-source", Some(_)) => {
+                if let Some(n) = s.now.as_ref() {
+                    media.activate(n);
+                }
+            }
+            (None, "activate-source", None) => media.activate_source_app(),
+            _ => {}
+        }
+    });
+}
+
+/// Debug-build aids for screenshots and live checks: `mode:<idle|compact|
+/// expanded|activity>`, `page:<media|shelf|timer>`, `settings:<json>` (merged
+/// into the settings like a Studio change), `studio[:<section>]`. True if
+/// `name` was one.
+#[cfg(debug_assertions)]
+fn dev_action(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("studio") {
+        settings::open_studio(rest.strip_prefix(':'));
+        return true;
+    }
+    if let Some(patch) = name.strip_prefix("settings:") {
+        match settings::patched(&settings::current(), patch) {
+            Ok(next) => settings::update(|c| *c = next),
+            Err(e) => eprintln!("22nd Dynamic: settings patch: {e}"),
+        }
+        return true;
+    }
+    if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
+        log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
+        return true;
+    }
+    if let Some(p) = name.strip_prefix("page:") {
+        let page = match p {
+            "shelf" => Page::Shelf,
+            "timer" => Page::Timer,
+            _ => Page::Media,
+        };
+        log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(())));
+        return true;
+    }
+    false
+}
+
+/// App id of the shown track when it differs from the raw now-playing app
+/// (the music guard is holding it).
+fn guarded_target(shown: Option<&NowPlaying>, raw: Option<&NowPlaying>, holding: bool) -> Option<String> {
+    let shown = shown?;
+    let raw = raw.map(|n| n.bundle_id.as_str());
+    (holding && raw != Some(shown.bundle_id.as_str())).then(|| shown.bundle_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn np(title: &str, app: &str) -> NowPlaying {
+        NowPlaying {
+            title: title.into(),
+            artist: "A".into(),
+            album: String::new(),
+            duration: 200.0,
+            elapsed: 0.0,
+            timestamp: std::time::SystemTime::now(),
+            playback_rate: 1.0,
+            is_playing: true,
+            bundle_id: app.into(),
+            artwork: None,
+            artwork_id: None,
+        }
+    }
+
+    fn line(start: f64, text: &str) -> LyricLine {
+        LyricLine { start, text: text.into(), translation: None }
+    }
+
+    #[test]
+    fn guard_target_only_while_holding_another_app() {
+        let spotify = np("Song", "Spotify.exe");
+        let clip = np("Clip", "MSEdge");
+        assert_eq!(guarded_target(Some(&spotify), Some(&clip), true), Some("Spotify.exe".into()));
+        // Not holding, or the raw app is the shown one: the current session.
+        assert_eq!(guarded_target(Some(&spotify), Some(&clip), false), None);
+        assert_eq!(guarded_target(Some(&spotify), Some(&spotify), true), None);
+        assert_eq!(guarded_target(None, Some(&clip), true), None);
+        // Raw went away (clip closed) while holding: still address the shown app.
+        assert_eq!(guarded_target(Some(&spotify), None, true), Some("Spotify.exe".into()));
+    }
+
+    #[test]
+    fn holding_means_showing_something_else_than_raw() {
+        let song = np("Song", "Spotify.exe");
+        assert!(!holding(Some(&song), Some(&song.track_key())));
+        assert!(holding(Some(&song), Some("clip")));
+        assert!(holding(Some(&song), None));
+        assert!(!holding(None, Some("clip")));
+    }
+
+    #[test]
+    fn lyric_view_active_line_and_next_wakeup() {
+        let lines = vec![line(1.0, "one"), line(5.0, "two"), line(9.0, " "), line(12.0, "four")];
+        // Before the first line: nothing shown, wake at the first.
+        let v = lyric_view(&lines, 0.5, 0.0, 0, true, 1.0);
+        assert_eq!(v.lyric, None);
+        assert!((v.next_in.unwrap() - 0.5).abs() < 1e-9);
+        // On line two, with the next two sung lines (the blank one is skipped).
+        let v = lyric_view(&lines, 6.0, 0.0, 2, true, 1.0);
+        assert_eq!(v.lyric.as_deref(), Some("two"));
+        assert_eq!(v.next, vec!["four".to_string()]);
+        assert!((v.next_in.unwrap() - 3.0).abs() < 1e-9);
+        // An instrumental break shows nothing.
+        assert_eq!(lyric_view(&lines, 10.0, 0.0, 0, true, 1.0).lyric, None);
+        // Offset: lyrics 2 s later.
+        assert_eq!(lyric_view(&lines, 6.0, 2.0, 0, true, 1.0).lyric.as_deref(), Some("one"));
+        // Double speed halves the wait; paused or last line: no wake-up.
+        assert!((lyric_view(&lines, 6.0, 0.0, 0, true, 2.0).next_in.unwrap() - 1.5).abs() < 1e-9);
+        assert_eq!(lyric_view(&lines, 6.0, 0.0, 0, false, 1.0).next_in, None);
+        assert_eq!(lyric_view(&lines, 13.0, 0.0, 0, true, 1.0).next_in, None);
+        // Never a zero / negative wait.
+        assert_eq!(lyric_view(&lines, 4.999_999, 0.0, 0, true, 1.0).next_in, Some(0.02));
+    }
+
+    #[test]
+    fn progress_tick_only_while_media_page_shows_and_plays() {
+        assert_eq!(progress_tick_delay(false, true, 1.0, 10.0), None);
+        assert_eq!(progress_tick_delay(true, false, 1.0, 10.0), None);
+        // Lands just after the next whole second.
+        let d = progress_tick_delay(true, true, 1.0, 10.25).unwrap();
+        assert!((d - 0.77).abs() < 1e-9, "{d}");
+        // Faster playback reaches it sooner; a bad rate counts as 1×.
+        assert!((progress_tick_delay(true, true, 2.0, 10.0).unwrap() - 0.52).abs() < 1e-9);
+        assert_eq!(progress_tick_delay(true, true, 0.0, 10.25), progress_tick_delay(true, true, 1.0, 10.25));
+        // Never busy-loops, never waits more than ~a second at 1×.
+        assert!(progress_tick_delay(true, true, 1.0, 10.999).unwrap() >= 0.05);
+        assert!(progress_tick_delay(true, true, 1.0, 10.0).unwrap() <= 1.03);
+        assert!(progress_tick_delay(true, true, 1.0, f64::NAN).is_some());
+    }
+
+    #[test]
+    fn lyrics_cache_lives_in_local_appdata() {
+        let dir = cache_dir();
+        assert!(dir.ends_with("22nd Dynamic\\lyrics") || dir.ends_with("22nd Dynamic/lyrics"));
+    }
+}
