@@ -8,13 +8,13 @@
 
 **Tech Stack:** Rust 1.100 (edition 2021), objc2 / AppKit, Core Animation. Zig (`pip install ziglang`) as the C compiler for `ring` when checking the macOS target from Windows.
 
-**Spec:** `docs/superpowers/specs/2026-12-08-mac-gap-fill-design.md`. Behaviour reference: DynamicRust (GPL-3.0), local clone at `C:/Users/Admin/AppData/Local/Temp/claude/s/063297950846/scratchpad/ref/DynamicRust` (files named per task). Ported code keeps an attribution comment and an entry in `THIRD_PARTY_NOTICES.md`.
+**Spec:** `docs/superpowers/specs/2026-12-08-mac-gap-fill-design.md`. Behaviour reference: DynamicRust (GPL-3.0), local clone at `C:/Users/Admin/AppData/Local/Temp/claude/s/063297950846/scratchpad/ref/DynamicRust` (files named per task). Ported code keeps a one-line source comment; `THIRD_PARTY_NOTICES.md` is left to the owner.
 
 ## Global Constraints
 
 - Idle CPU stays ~0%: no new repeating timers. Only one-shot `dispatch_after` with a generation counter.
 - Lyric offset sign everywhere: **positive = lyrics appear later** (matches `dyn_core::active_line` and DynamicRust `eff_pos = pos - offset`).
-- Copying code from DynamicRust is allowed (owner decision 2026-12-08; both projects GPL-3.0). Each copied/adapted block gets a comment `// Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), <file>, modified 2026-12-08` and `THIRD_PARTY_NOTICES.md` lists DynamicRust with its NOTICE text (required by its NOTICE: keep copyright, state changes + date).
+- Copying code from DynamicRust is allowed (owner decision 2026-12-08; both projects GPL-3.0). Each copied/adapted block gets a comment `// Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), <file>, modified 2026-12-08` . Do NOT edit `THIRD_PARTY_NOTICES.md` (owner adds it later).
 - Never use the names "Rustamic" / "Dynamic Rust" or their logo in UI strings.
 - New user-visible strings go through `settings::t` with en / vi / zh entries in `app/src/settings/i18n.rs`.
 - Every task ends green on: `cargo test -p dyn-core -p dyn-media -p dyn-lyrics` and `bash scripts/check-macos.sh` (clippy `-D warnings`, macOS target, all targets).
@@ -199,7 +199,7 @@ Rules: on `track_changed`: stale = current id (taken), `allow_after = shares_art
 
 **Files:**
 - Create: `crates/dyn-lyrics/src/clean.rs` (credit / notice detection, ported from DynamicRust `src/lyrics.rs` L611–702 with attribution comment)
-- Modify: `crates/dyn-lyrics/src/lrc.rs` (apply cleanup in `parse_lrc`), `crates/dyn-lyrics/src/providers.rs` (delete NetEase-only `is_credit_line`, keep its test cases moved to `clean.rs`), `crates/dyn-lyrics/src/service.rs` (disk cache key), `crates/dyn-lyrics/src/lib.rs`, `THIRD_PARTY_NOTICES.md` (DynamicRust entry: name, author AndrewNg (AndrewQng), URL, GPL-3.0, "credit-line tag lists ported 2026-12-08")
+- Modify: `crates/dyn-lyrics/src/lrc.rs` (apply cleanup in `parse_lrc`), `crates/dyn-lyrics/src/providers.rs` (delete NetEase-only `is_credit_line`, keep its test cases moved to `clean.rs`), `crates/dyn-lyrics/src/service.rs` (disk cache key), `crates/dyn-lyrics/src/lib.rs`
 
 **Interfaces:**
 - Produces: `pub fn is_credit_or_notice_line(text: &str) -> bool` (clean.rs); `pub(crate) fn cache_key(track_key: &str, duration: f64) -> String` (service.rs) = `format!("{track_key}\u{1f}{}", duration.round() as i64)`; `pub const WORD_TAIL_SECS: f64 = 0.6;` (lrc.rs).
