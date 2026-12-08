@@ -48,8 +48,9 @@ Picked A because the Mac is unavailable until tomorrow and only tests catch logi
 3. **Lyrics in compact mode on notch Macs.** Compact notch island shows the current
    lyric line beside the notch (trailing side, truncated), honoring
    `lyrics.enabled`, `pill_width`, `align`.
-4. **Lyric offset.** New `lyrics.bluetooth_offset_s` (default 0.22, range 0..1) added
-   when the default output is Bluetooth/AirPods, plus global and per-track offsets
+4. **Lyric offset.** New `lyrics.bluetooth_offset_s` (default 0.22, clamped like the
+   other offsets) *replaces* the global offset while the default output is
+   Bluetooth/AirPods (as DynamicRust does), plus per-track offsets
    (fields exist). **Sign is unified**: today `config.rs` says "positive = earlier"
    but `dyn_core::active_line` says "positive = later". Settle on: user-facing offset
    positive = lyrics later (audio delay); one function `effective_offset(..)` in
@@ -80,6 +81,10 @@ controller: glass preset/dim/rim/glint, accent (named or album art), hover on/de
 scale, clock, lyrics enabled/offsets/transition, web browsing mode, HUD replacement,
 charging & Bluetooth activity toggles, fullscreen autohide; island strings via
 `settings::t`.
+
+*Amended during implementation:* island scale, shadow and the other layout-dependent
+fields (battery, CPU/RAM, privacy dots, ghost mode, top-edge auto-hide, pill
+lines/width/icon) are deferred — they need layout rework.
 
 ## Non-goals
 
