@@ -34,6 +34,26 @@ pub enum Event {
     Bluetooth(BluetoothEvent),
     /// Frontmost app entered / left fullscreen on the island's screen.
     Fullscreen(bool),
+    /// A system HUD key was handled (volume, brightness, keyboard backlight).
+    Hud(HudState),
+}
+
+// ---------------------------------------------------------------- hud
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudKind {
+    Volume,
+    Brightness,
+    KeyboardBacklight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudState {
+    pub kind: HudKind,
+    /// 0.0..=1.0 after the change.
+    pub level: f32,
+    /// Volume only: output is muted.
+    pub muted: bool,
 }
 
 // ---------------------------------------------------------------- media
