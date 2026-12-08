@@ -71,8 +71,23 @@ Studio wiring — change each and watch the island live:
 - Text transitions (title and lyric) follow Lyrics → Transition (default Fade; titles
   used to slide).
 
-Not wired yet (need layout work): Glass shadow, Island size (scale), Battery, CPU & RAM,
-Camera & mic dots, Ghost mode, Auto-hide at top edge, Lyrics pill lines / width / icon.
+Also wired (2026-12-08, following DynamicRust):
+- Glass → Shadow: soft shadow under the glass island (not under the notch-black one).
+- Island → Ghost mode: take a screenshot / share the screen → island absent.
+- Island → Battery / CPU & RAM: idle floating pill shows "12:30  ⚡85%  CPU 12% · RAM 50%"
+  and widens to fit (CPU/RAM sampled every 2 s only while on). Notch idle island stays
+  hidden in the notch.
+- Island → Camera & mic indicators: open FaceTime / Photo Booth → green dot right of the
+  island; a call app using the mic → orange dot.
+- Island → Size 0.85–1.25: floating pill and its expanded view scale (hover/click areas
+  too). Notch displays ignore it (must match the hardware notch).
+- Island → Auto-hide at top edge (floating, idle only): pill tucks up leaving a 4 pt sliver;
+  hover the sliver → opens.
+- Lyrics (floating compact pill while a line is showing): Width Auto → pill springs to each
+  line's width (160–520 pt), Fixed → set width; Lines 2–3 → current + next lines, taller
+  pill; Show icon off → no artwork, text uses the room; Align applies.
+
+Everything in Studio is now wired.
 
 ## Next
 
