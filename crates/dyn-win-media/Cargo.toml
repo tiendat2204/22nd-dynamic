@@ -1,0 +1,30 @@
+[package]
+name = "dyn-win-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows now-playing backend (GSMTC) producing dyn_core::Event::NowPlaying"
+
+# Everything is Windows-only; on other targets this is an empty crate.
+[target.'cfg(windows)'.dependencies]
+dyn-core = { path = "../dyn-core" }
+dyn-media = { path = "../dyn-media" }
+windows-future = "0.3"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]

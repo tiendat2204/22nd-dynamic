@@ -21,8 +21,46 @@ const BROWSER_PREFIXES: &[&str] = &[
     "net.imput.helium",
 ];
 
+/// Windows AppUserModelId prefixes (lowercase) of web browsers, as reported by
+/// the system media transport controls (`SourceAppUserModelId`). Compared
+/// against the AUMID's package/app part (before `!`, without `.exe`).
+const WINDOWS_BROWSER_PREFIXES: &[&str] = &[
+    "chrome", // Chrome, Chrome.Canary, ChromeBeta, chrome.exe
+    "chromium",
+    "msedge", // Edge, MSEdgeBeta, msedge.exe
+    "microsoft.microsoftedge",
+    "microsoftedge",
+    "308046b0af4a39cb", // Firefox (default install)
+    "firefox",
+    "brave", // Brave, BraveSoftware.Brave-Browser
+    "opera", // Opera, OperaGXStable
+    "vivaldi",
+    "thebrowsercompany.", // Arc, Dia
+    "coccoc",
+    "waterfox",
+    "librewolf",
+    "zen.",
+    "zenbrowser",
+];
+
+/// Windows AUMIDs that are exactly a (short) browser name.
+const WINDOWS_BROWSER_EXACT: &[&str] = &["arc", "zen"];
+
+fn is_windows_browser(aumid: &str) -> bool {
+    let lower = aumid.to_ascii_lowercase();
+    // Installed web apps (PWAs: `Chrome._crx_<id>`, `MSEdge._crx_<id>`) are
+    // dedicated apps with their own window, not browser tabs.
+    if lower.contains("_crx_") {
+        return false;
+    }
+    let head = lower.split('!').next().unwrap_or_default();
+    let head = head.strip_suffix(".exe").unwrap_or(head);
+    WINDOWS_BROWSER_EXACT.contains(&head) || WINDOWS_BROWSER_PREFIXES.iter().any(|p| head.starts_with(p))
+}
+
+/// True when `bundle_id` (macOS bundle id, or Windows AUMID) is a web browser.
 pub fn is_browser(bundle_id: &str) -> bool {
-    BROWSER_PREFIXES.iter().any(|p| bundle_id.starts_with(p))
+    BROWSER_PREFIXES.iter().any(|p| bundle_id.starts_with(p)) || is_windows_browser(bundle_id)
 }
 
 /// Whole words (case-insensitive) that identify short-form/social clips.
@@ -104,6 +142,64 @@ mod tests {
         assert!(is_noise(&np("com.microsoft.edgemac", "Reels", "Instagram", 300.0)));
         assert!(is_noise(&np("com.google.Chrome.canary", "post", "X", 300.0)));
         assert!(is_noise(&np("org.mozilla.firefox", "Someone on X: \"hi\"", "a", 300.0)));
+    }
+
+    #[test]
+    fn windows_browser_aumids_are_browsers() {
+        for id in [
+            "Chrome",
+            "chrome.exe",
+            "Chrome.Canary",
+            "ChromeBeta",
+            "MSEdge",
+            "MSEdgeBeta",
+            "MSEdge.edgeprofile.Default",
+            "msedge.exe",
+            "Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge",
+            "308046B0AF4A39CB",
+            "firefox.exe",
+            "Brave",
+            "BraveSoftware.Brave-Browser.Beta",
+            "Opera",
+            "OperaGXStable",
+            "Vivaldi.W3Q5EK6RZ7CLEJLQA2OHDG5MBY",
+            "TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc",
+            "Arc",
+            "CocCoc",
+            "Chromium",
+        ] {
+            assert!(is_browser(id), "{id} should be a browser");
+        }
+    }
+
+    #[test]
+    fn windows_music_apps_are_not_browsers() {
+        for id in [
+            "Spotify.exe",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+            "AppleInc.iTunes_nzyj5cx40ttqa!iTunes",
+            "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+            "VLC media player",
+            "foobar2000.exe",
+            "Arcade.Player",
+            "Zenith.Music",
+            "",
+            // Installed web apps (PWAs) are dedicated apps, not browser tabs.
+            "Chrome._crx_cinhimbnkkaeohfgghhklpknlkffjgod",
+            "MSEdge._crx_abcdefghijklmnop",
+        ] {
+            assert!(!is_browser(id), "{id} should not be a browser");
+        }
+    }
+
+    #[test]
+    fn short_windows_browser_clip_is_noise_but_spotify_is_not() {
+        assert!(is_noise(&np("MSEdge", "Funny cat", "Chan", 30.0)));
+        assert!(is_noise(&np("Chrome", "Video", "", 600.0)));
+        assert!(is_noise(&np("308046B0AF4A39CB", "post", "Someone", 20.0)));
+        assert!(!is_noise(&np("Spotify.exe", "Intro", "", 20.0)));
+        assert!(!is_noise(&np("MSEdge", "Bohemian Rhapsody", "Queen Official", 355.0)));
     }
 
     #[test]
