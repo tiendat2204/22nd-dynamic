@@ -1,0 +1,42 @@
+// Windows resources for 22nd Dynamic: application icon + VERSIONINFO.
+//
+// This is a template: build.rs substitutes @ICON@, @VERSION@ and
+// @VERSION_COMMA@ (from CARGO_PKG_VERSION) and compiles the result with rc.exe.
+// Keep it ASCII and free of #includes so it builds without an INCLUDE path;
+// the constants below are the winver.h values written out.
+//
+// The manifest (DPI awareness, supportedOS, Common Controls) is NOT here: it is
+// linked by build.rs through /MANIFESTINPUT, so there is a single manifest.
+
+// Resource id 1 = the application icon (LoadIconW(hinstance, MAKEINTRESOURCE(1))).
+// It is also the icon Explorer shows for the .exe (lowest numeric id wins).
+1 ICON "@ICON@"
+
+1 VERSIONINFO
+FILEVERSION @VERSION_COMMA@
+PRODUCTVERSION @VERSION_COMMA@
+FILEFLAGSMASK 0x3fL      // VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0x0L
+FILEOS 0x40004L          // VOS_NT_WINDOWS32
+FILETYPE 0x1L            // VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0" // en-US, Unicode
+        BEGIN
+            VALUE "CompanyName", "tiendat2204"
+            VALUE "FileDescription", "22nd Dynamic - a Dynamic Island for Windows 11"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "22nd-dynamic"
+            VALUE "LegalCopyright", "Copyright (C) 2026 tiendat2204. Licensed under GPL-3.0."
+            VALUE "OriginalFilename", "22nd-dynamic.exe"
+            VALUE "ProductName", "22nd Dynamic"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END
