@@ -1,0 +1,319 @@
+//! The island's windows: a fixed-size, never-activated popup at the top
+//! centre of the primary monitor, rendered only by Composition, plus an
+//! invisible "hit" window that takes the island's clicks.
+//!
+//! The panel is as big as the largest island state (× the maximum island
+//! scale), like the macOS `PANEL`; the island moves and morphs inside it.
+//!
+//! ## Click-through
+//!
+//! Answering `WM_NCHITTEST` with `HTTRANSPARENT` only passes a click on to
+//! windows of the *same thread*: measured on Windows 11, a click outside the
+//! pill still landed on the panel, never on another app's window below. So:
+//!
+//! - the panel is `WS_EX_LAYERED | WS_EX_TRANSPARENT`: the system skips it for
+//!   all mouse input, across processes;
+//! - a content-less `WS_EX_NOREDIRECTIONBITMAP` window, owned by the panel (so
+//!   always just above it), covers exactly the island's rect
+//!   ([`Panel::set_hit_rect`]) and receives the island's mouse input. It
+//!   draws nothing; a window is hit-tested by its rect, not its pixels.
+
+use std::cell::{Cell, RefCell};
+
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
+};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
+    RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::System::DispatcherQueueController;
+
+/// Window size in DIPs: the largest island state at the maximum island scale
+/// (1.25×), plus room for the shadow — the macOS `PANEL`.
+pub const PANEL: (f32, f32) = (640.0, 330.0);
+
+/// Something the app has to react to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelEvent {
+    /// A one-shot timer started with [`Panel::start_timer`] fired.
+    Timer(usize),
+    /// DPI, display or work area changed: call [`Panel::anchor`], then
+    /// re-apply the composition scale and the hit rect.
+    Relayout,
+    /// Transparency / power settings may have changed: re-check the material.
+    Material,
+}
+
+type Handler = Box<dyn FnMut(PanelEvent)>;
+
+thread_local! {
+    static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+}
+
+/// Opt the process into per-monitor-v2 DPI awareness (before any window exists).
+pub fn set_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// A DispatcherQueue on the current (UI) thread; Composition needs one. Keep
+/// the controller alive for the life of the thread.
+pub fn dispatcher_queue() -> Result<DispatcherQueueController> {
+    unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })
+    }
+}
+
+/// Holds the single-instance mutex for the life of the process.
+pub struct SingleInstance(HANDLE);
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// `None` when another instance already runs (in this session).
+pub fn single_instance() -> Option<SingleInstance> {
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\22ndDynamic.SingleInstance")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstance(handle))
+    }
+}
+
+/// Pump messages until `WM_QUIT`. The DispatcherQueue of this thread is
+/// serviced by the same loop.
+pub fn run_loop() {
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// The island's top-level window.
+pub struct Panel {
+    hwnd: HWND,
+    /// Takes the island's mouse input; owned by `hwnd`.
+    hit: HWND,
+    /// DIP → pixel factor of the monitor the panel sits on.
+    scale: Cell<f32>,
+    /// Panel's top-left on screen, pixels.
+    origin: Cell<POINT>,
+}
+
+type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+unsafe fn create(
+    hinstance: HINSTANCE,
+    ex_style: WINDOW_EX_STYLE,
+    class: PCWSTR,
+    proc: WndProc,
+    owner: Option<HWND>,
+) -> Result<HWND> {
+    RegisterClassW(&WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: hinstance,
+        lpszClassName: class,
+        ..Default::default()
+    });
+    CreateWindowExW(ex_style, class, w!("22nd Dynamic"), WS_POPUP, 0, 0, 0, 0, owner, None, Some(hinstance), None)
+}
+
+impl Panel {
+    /// Create the (hidden) panel and anchor it to the primary monitor.
+    pub fn create() -> Result<Panel> {
+        unsafe {
+            let hinstance: HINSTANCE = GetModuleHandleW(None)?.into();
+            let common = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let hwnd = create(
+                hinstance,
+                common | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("22ndDynamic.Island"),
+                panel_proc,
+                None,
+            )?;
+            // A layered window shows nothing until its alpha is set; fully opaque
+            // here (the composition content carries its own transparency).
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+            // Lets Composition's host backdrop brush sample what is behind the window.
+            let on: i32 = 1;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &on as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            )?;
+            let hit = create(hinstance, common, w!("22ndDynamic.IslandHit"), hit_proc, Some(hwnd))?;
+            let panel = Panel { hwnd, hit, scale: Cell::new(1.0), origin: Cell::new(POINT::default()) };
+            panel.anchor();
+            Ok(panel)
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// DIP → pixel factor (1.0 at 96 DPI).
+    pub fn scale(&self) -> f32 {
+        self.scale.get()
+    }
+
+    /// Route window events to `handler` (one handler per thread).
+    pub fn on_event(&self, handler: impl FnMut(PanelEvent) + 'static) {
+        HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(handler)));
+    }
+
+    pub fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(self.hit, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// Size the panel for the primary monitor's DPI and put it at the top
+    /// centre of that monitor's work area.
+    pub fn anchor(&self) {
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() {
+                dpi_x = 96;
+            }
+            let scale = dpi_x as f32 / 96.0;
+            self.scale.set(scale);
+            let w = (PANEL.0 * scale).round() as i32;
+            let h = (PANEL.1 * scale).round() as i32;
+            let work = info.rcWork;
+            let x = work.left + (work.right - work.left - w) / 2;
+            self.origin.set(POINT { x, y: work.top });
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                work.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    /// The island's rect in panel (client) pixels. Only this rect takes
+    /// clicks; everything else on the panel passes them to the window below.
+    pub fn set_hit_rect(&self, rect: RECT) {
+        let o = self.origin.get();
+        unsafe {
+            let _ = SetWindowPos(
+                self.hit,
+                None,
+                o.x + rect.left,
+                o.y + rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    /// Fire [`PanelEvent::Timer`]`(id)` once, after `ms` milliseconds.
+    pub fn start_timer(&self, id: usize, ms: u32) {
+        unsafe {
+            SetTimer(Some(self.hwnd), id, ms, None);
+        }
+    }
+}
+
+/// Call the app's handler. It is taken out while it runs, so a message sent
+/// re-entrantly from inside it (e.g. by `SetWindowPos`) can't double-borrow.
+fn dispatch(event: PanelEvent) {
+    let Some(mut handler) = HANDLER.with(|h| h.borrow_mut().take()) else { return };
+    handler(event);
+    HANDLER.with(|h| {
+        let mut slot = h.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(handler);
+        }
+    });
+}
+
+extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER => {
+            // One-shot: the app re-arms if it wants another tick.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wparam.0);
+            }
+            dispatch(PanelEvent::Timer(wparam.0));
+            LRESULT(0)
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            // We always sit on the primary monitor: ignore the suggested rect
+            // and re-anchor (size for the new DPI, top centre of the work area).
+            dispatch(PanelEvent::Relayout);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Work area (taskbar moved / resized) or transparency toggled.
+            dispatch(PanelEvent::Relayout);
+            dispatch(PanelEvent::Material);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_POWERBROADCAST => {
+            // Energy Saver on/off arrives as a power status change.
+            dispatch(PanelEvent::Material);
+            LRESULT(1)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The hit window: takes the island's clicks without activating. (Mouse
+/// handling — hover, click, scroll — lands here.)
+extern "system" fn hit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}

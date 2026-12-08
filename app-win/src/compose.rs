@@ -1,0 +1,200 @@
+//! Composition visual tree for the island.
+//!
+//! ```text
+//! root (ContainerVisual, Scale = DPI factor, so everything below is in DIPs)
+//! └── island (ContainerVisual; Offset + Size spring; Clip = rounded-rect geometry)
+//!     ├── backdrop (SpriteVisual: host backdrop brush = system acrylic blur,
+//!     │             or a solid fill when there is no blur)
+//!     ├── tint     (SpriteVisual: preset tint colour)
+//!     ├── dim      (SpriteVisual: black, Opacity = glass dim)
+//!     └── rim      (ShapeVisual: the same geometry stroked with a white
+//!                   gradient, brighter at the top)
+//! ```
+//!
+//! The children size themselves to the island (`RelativeSizeAdjustment` 1,1),
+//! and the island clips them to its rounded rect, so a morph is just springs
+//! on the geometry's `Size` / `CornerRadius` and the island's `Offset` / `Size`
+//! — all run by DWM, no CPU per frame.
+
+use windows::core::{Interface, Result};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::UI::Color;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ShapeVisual,
+    SpriteVisual,
+};
+use windows_numerics::{Vector2, Vector3};
+
+use crate::defaults::{GlassLook, SOLID};
+use crate::motion::{self, Spring};
+
+fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
+    let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color { A: c(a), R: c(r), G: c(g), B: c(b) }
+}
+
+/// The island's outline: a rounded rect that springs between modes.
+pub struct Shape {
+    compositor: Compositor,
+    geometry: CompositionRoundedRectangleGeometry,
+    island: ContainerVisual,
+}
+
+impl Shape {
+    /// Spring to `size` / `radius` at `offset` (top-left, DIPs inside the
+    /// panel). Interruptible: each channel starts from its on-screen value.
+    pub fn set(&self, size: Vector2, radius: f32, offset: Vector2, spring: Spring) -> Result<()> {
+        let r = radius.min(size.X / 2.0).min(size.Y / 2.0).max(0.0);
+        let anim = motion::natural_motion(&self.compositor, spring)?;
+        let g = &self.geometry;
+        let v = &self.island;
+        motion::spring_to(g, "Size.X", size.X, &anim)?;
+        motion::spring_to(g, "Size.Y", size.Y, &anim)?;
+        motion::spring_to(g, "CornerRadius.X", r, &anim)?;
+        motion::spring_to(g, "CornerRadius.Y", r, &anim)?;
+        motion::spring_to(v, "Size.X", size.X, &anim)?;
+        motion::spring_to(v, "Size.Y", size.Y, &anim)?;
+        motion::spring_to(v, "Offset.X", offset.X, &anim)?;
+        motion::spring_to(v, "Offset.Y", offset.Y, &anim)?;
+        Ok(())
+    }
+
+    /// Jump to the shape without animating (first layout, DPI change).
+    pub fn jump(&self, size: Vector2, radius: f32, offset: Vector2) -> Result<()> {
+        let r = radius.min(size.X / 2.0).min(size.Y / 2.0).max(0.0);
+        let g = &self.geometry;
+        let v = &self.island;
+        for p in ["Size.X", "Size.Y", "CornerRadius.X", "CornerRadius.Y"] {
+            motion::stop(g, p)?;
+        }
+        for p in ["Size.X", "Size.Y", "Offset.X", "Offset.Y"] {
+            motion::stop(v, p)?;
+        }
+        g.SetSize(size)?;
+        g.SetCornerRadius(Vector2 { X: r, Y: r })?;
+        v.SetSize(size)?;
+        v.SetOffset(Vector3 { X: offset.X, Y: offset.Y, Z: 0.0 })?;
+        Ok(())
+    }
+}
+
+/// Is a blurred backdrop available right now? No when the user turned
+/// transparency effects off, or Energy Saver is on (Windows drops blur then).
+pub fn translucency_allowed() -> bool {
+    unsafe {
+        let mut value: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let err = RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            windows::core::w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut _),
+            Some(&mut size),
+        );
+        let transparency = err.is_err() || value != 0;
+        let mut power = SYSTEM_POWER_STATUS::default();
+        let saver = GetSystemPowerStatus(&mut power).is_ok() && power.SystemStatusFlag == 1;
+        transparency && !saver
+    }
+}
+
+/// The composition side of the island window.
+pub struct Glass {
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    pub shape: Shape,
+    backdrop: SpriteVisual,
+    tint: SpriteVisual,
+    dim: SpriteVisual,
+    host: Option<CompositionBrush>,
+    solid: CompositionBrush,
+}
+
+impl Glass {
+    pub fn new(hwnd: HWND, look: &GlassLook) -> Result<Glass> {
+        let compositor = Compositor::new()?;
+        let interop: ICompositorDesktopInterop = compositor.cast()?;
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
+
+        let root = compositor.CreateContainerVisual()?;
+        root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        target.SetRoot(&root)?;
+
+        let geometry = compositor.CreateRoundedRectangleGeometry()?;
+        let island = compositor.CreateContainerVisual()?;
+        island.SetClip(&compositor.CreateGeometricClipWithGeometry(&geometry)?)?;
+        root.Children()?.InsertAtTop(&island)?;
+
+        let fill = |brush: &CompositionBrush| -> Result<SpriteVisual> {
+            let s = compositor.CreateSpriteVisual()?;
+            s.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            s.SetBrush(brush)?;
+            island.Children()?.InsertAtTop(&s)?;
+            Ok(s)
+        };
+
+        let host: Option<CompositionBrush> = compositor.CreateHostBackdropBrush().ok().and_then(|b| b.cast().ok());
+        let (sr, sg, sb) = SOLID;
+        let solid: CompositionBrush = compositor.CreateColorBrushWithColor(color(sr, sg, sb, 1.0))?.cast()?;
+        let backdrop = fill(host.as_ref().unwrap_or(&solid))?;
+
+        let (tr, tg, tb, ta) = look.tint;
+        let tint = fill(&compositor.CreateColorBrushWithColor(color(tr, tg, tb, ta))?.cast()?)?;
+        let dim = fill(&compositor.CreateColorBrushWithColor(color(0.0, 0.0, 0.0, 1.0))?.cast()?)?;
+        dim.SetOpacity(look.dim.clamp(0.0, 1.0))?;
+
+        // Rim (after app/src/island.rs `Rim`): hairline edge light, bright top
+        // edge fading down the sides, faint bottom lip. The stroke is 2 DIPs
+        // centred on the outline; the island clip keeps the inner 1 DIP.
+        let rim: ShapeVisual = compositor.CreateShapeVisual()?;
+        rim.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let gradient = compositor.CreateLinearGradientBrush()?;
+        gradient.SetStartPoint(Vector2 { X: 0.5, Y: 0.0 })?;
+        gradient.SetEndPoint(Vector2 { X: 0.5, Y: 1.0 })?;
+        for (offset, alpha) in [(0.0, 0.55), (0.20, 0.18), (0.55, 0.05), (1.0, 0.10)] {
+            let stop = compositor.CreateColorGradientStopWithOffsetAndColor(offset, color(1.0, 1.0, 1.0, alpha))?;
+            gradient.ColorStops()?.Append(&stop)?;
+        }
+        let stroke = compositor.CreateSpriteShapeWithGeometry(&geometry)?;
+        stroke.SetStrokeBrush(&gradient)?;
+        stroke.SetStrokeThickness(2.0)?;
+        rim.Shapes()?.Append(&stroke)?;
+        rim.SetOpacity(look.rim_intensity.clamp(0.0, 1.0))?;
+        rim.SetIsVisible(look.rim_light)?;
+        island.Children()?.InsertAtTop(&rim)?;
+
+        let glass = Glass {
+            _target: target,
+            root,
+            shape: Shape { compositor, geometry, island },
+            backdrop,
+            tint,
+            dim,
+            host,
+            solid,
+        };
+        glass.set_translucent(translucency_allowed())?;
+        Ok(glass)
+    }
+
+    /// DIP → pixel factor of the window's monitor.
+    pub fn set_scale(&self, scale: f32) -> Result<()> {
+        self.root.SetScale(Vector3 { X: scale, Y: scale, Z: 1.0 })
+    }
+
+    /// Blurred glass + tint + dim, or (no blur available) a solid pill.
+    pub fn set_translucent(&self, on: bool) -> Result<()> {
+        let glass = on && self.host.is_some();
+        let brush = if glass { self.host.as_ref().unwrap_or(&self.solid) } else { &self.solid };
+        self.backdrop.SetBrush(brush)?;
+        self.tint.SetIsVisible(glass)?;
+        self.dim.SetIsVisible(glass)?;
+        Ok(())
+    }
+}
