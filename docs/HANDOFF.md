@@ -101,7 +101,7 @@ Everything in Studio is now wired.
 
 Plan: `docs/superpowers/plans/2026-12-08-windows.md`, spec `docs/superpowers/specs/2026-12-08-windows-design.md`.
 Windows 11 22000+. Run: `cargo run -p app-win --release` (bin `22nd-dynamic-win`); package:
-`powershell -ExecutionPolicy Bypass -File scriptsuild-windows.ps1` → `dist\`.
+`powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1` → `dist\`.
 Measured on the dev laptop (release): idle 0.026 % of one core, working set 13 MB (private 12 MB);
 compact lyric pill 0.04 %, expanded + playing 0.10 %. Exe 0.4 MB.
 
