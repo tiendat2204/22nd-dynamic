@@ -39,6 +39,7 @@ use windows::UI::Composition::{
 use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Glass};
+use crate::defaults::GlassLook;
 use crate::icons::glyph_str;
 use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
@@ -205,12 +206,14 @@ fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&windo
 
 // ---------------------------------------------------------------- artwork
 
-/// Album art with a placeholder glyph: rounded container, faint background,
-/// a glyph (music note / timer) and the image on top when there is one.
+/// Album art with a placeholder glyph: rounded container, a placeholder
+/// (faint background + music note / timer glyph) and the image on top when
+/// there is one. The placeholder's own container carries its visibility, so
+/// a label redraw (DPI change) can't bring it back over the image.
 struct Artwork {
     root: ContainerVisual,
     clip: CompositionRoundedRectangleGeometry,
-    bg: SpriteVisual,
+    placeholder: ContainerVisual,
     glyph: TextSurface,
     image: ImageSurface,
 }
@@ -220,14 +223,16 @@ impl Artwork {
         let c = r.compositor();
         let root = container(c, parent)?;
         let clip = round_clip(c, &root, (1.0, 1.0), 0.0)?;
-        let (bg, _) = solid(c, &root, bg)?;
+        let placeholder = container(c, &root)?;
+        placeholder.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let (bg, _) = solid(c, &placeholder, bg)?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let glyph = TextSurface::new(r, TextStyle::icon(glyph_size, WHITE(glyph_alpha)))?;
         glyph.set_text(&glyph_str("music.note"))?;
-        add(&root, glyph.visual())?;
+        add(&placeholder, glyph.visual())?;
         let image = ImageSurface::new(r)?;
         add(&root, image.visual())?;
-        Ok(Artwork { root, clip, bg, glyph, image })
+        Ok(Artwork { root, clip, placeholder, glyph, image })
     }
 
     fn set_frame(&self, r: Rect, radius: f32, scale: f32) -> Result<()> {
@@ -241,10 +246,9 @@ impl Artwork {
     /// Image bytes (or none → glyph). `show_image` false keeps the glyph
     /// (timer-only compact).
     fn set_image(&self, bytes: Option<Rc<[u8]>>, show_image: bool) -> Result<()> {
-        let shown = self.image.set(bytes)? && show_image;
-        self.image.visual().SetIsVisible(shown)?;
-        self.glyph.visual().SetIsVisible(!shown)?;
-        self.bg.SetIsVisible(!shown)
+        self.image.set_hidden(!show_image)?;
+        self.image.set(bytes)?;
+        self.placeholder.SetIsVisible(!self.image.shown())
     }
 
     fn set_glyph(&self, symbol: &str, tint: Rgba) -> Result<()> {
@@ -355,6 +359,7 @@ impl Progress {
                     a.track == track && a.duration == d.duration,
                     a.playing == d.playing,
                     a.rate == rate,
+                    d.playing,
                 )
             }
         };
@@ -450,6 +455,8 @@ struct ActivityView {
     track_clip: CompositionRoundedRectangleGeometry,
     fill: SpriteVisual,
     fill_brush: CompositionColorBrush,
+    /// Level the fill springs to (a repeat of the same level doesn't restart it).
+    level: Cell<Option<f32>>,
 }
 
 struct BubbleView {
@@ -576,7 +583,7 @@ impl Views {
             let (fill, fill_brush) = solid(c, &track, WHITE(1.0))?;
             fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
-            ActivityView { root, icon: icon_s, text: text_s, track, track_clip, fill, fill_brush }
+            ActivityView { root, icon: icon_s, text: text_s, track, track_clip, fill, fill_brush, level: Cell::new(None) }
         };
 
         let bubble = {
@@ -586,9 +593,8 @@ impl Views {
             round_clip(c, &root, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
             let (bg, _) = solid(c, &root, (0.0, 0.0, 0.0, 0.92))?;
             bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            // Framed for the current scale by `Island::layout_bubble_art`.
             let art = Artwork::new(r, &root, 11.0, 0.85, (0.0, 0.0, 0.0, 0.0))?;
-            let inner = BUBBLE - 10.0;
-            art.set_frame(Rect::new(5.0, 5.0, inner, inner), inner / 2.0, 1.0)?;
             // 1 DIP border (white 0.16), like the macOS layer border.
             let rim = c.CreateShapeVisual()?;
             rim.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
@@ -642,13 +648,15 @@ pub struct Island {
     mode: Cell<Mode>,
     page: Cell<Page>,
     display: RefCell<Display>,
-    /// Settings (defaults until the settings store is wired up).
+    /// Settings as last applied ([`Island::apply_settings`]; defaults until then).
     cfg: RefCell<Config>,
     /// Current artwork bytes (shared by the compact, expanded and bubble art).
     artwork: RefCell<Option<Rc<[u8]>>>,
     /// Pointer over the island (set by the input handling).
     hover_inside: Cell<bool>,
     shown_playing: Cell<Option<bool>>,
+    /// Told when the mode or the expanded page changed ([`Island::on_mode_change`]).
+    mode_listener: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Island {
@@ -672,10 +680,56 @@ impl Island {
             artwork: RefCell::new(None),
             hover_inside: Cell::new(false),
             shown_playing: Cell::new(None),
+            mode_listener: RefCell::new(None),
         };
+        island.layout_bubble_art()?;
         island.render_content()?;
         island.apply(Mode::Idle, false)?;
         Ok(island)
+    }
+
+    /// Call `f` whenever the mode or the expanded page changes. `f` runs
+    /// inside island calls: it must not call back into the island (post).
+    pub fn on_mode_change(&self, f: impl Fn() + 'static) {
+        *self.mode_listener.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn mode_changed(&self) {
+        if let Some(f) = self.mode_listener.borrow().as_ref() {
+            f();
+        }
+    }
+
+    /// Drop the mode listener (and what it captured). Call at shutdown.
+    pub fn clear_mode_listener(&self) {
+        let old = self.mode_listener.borrow_mut().take();
+        drop(old);
+    }
+
+    pub fn page(&self) -> Page {
+        self.page.get()
+    }
+
+    /// New settings (glass look, lyric pill, clock, transitions…): restyle
+    /// and re-lay out what they touch.
+    pub fn apply_settings(&self, cfg: &Config) -> Result<()> {
+        let mode = self.mode();
+        let old_size = self.size_for(mode)?;
+        let old = self.cfg.replace(cfg.clone());
+        if old.glass != cfg.glass {
+            self.glass.set_look(&GlassLook::from_settings(&cfg.glass))?;
+        }
+        self.render_content()?;
+        if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
+            self.apply(mode, true)?;
+        }
+        Ok(())
+    }
+
+    /// The bubble's artwork, framed for the current DPI scale.
+    fn layout_bubble_art(&self) -> Result<()> {
+        let inner = BUBBLE - 10.0;
+        self.views.bubble.art.set_frame(Rect::new(5.0, 5.0, inner, inner), inner / 2.0, self.scale())
     }
 
     pub fn panel(&self) -> &Panel {
@@ -780,7 +834,7 @@ impl Island {
         self.render_content()?;
         let mode = self.mode();
         let rearm = self.views.expanded.progress.observe(&self.display.borrow());
-        if rearm && mode == Mode::Expanded {
+        if rearm && mode == Mode::Expanded && self.page.get() == Page::Media {
             self.views.expanded.progress.arm(self.compositor())?;
         }
         self.update_eq()?;
@@ -825,9 +879,18 @@ impl Island {
         }
     }
 
-    /// New artwork (encoded image bytes, e.g. from GSMTC), or none.
-    pub fn set_artwork(&self, bytes: Option<&[u8]>) -> Result<()> {
-        *self.artwork.borrow_mut() = bytes.map(Rc::from);
+    /// New artwork (encoded image bytes, e.g. from GSMTC), or none. The same
+    /// `Rc` again is a no-op.
+    pub fn set_artwork(&self, bytes: Option<Rc<[u8]>>) -> Result<()> {
+        let same = match (&*self.artwork.borrow(), &bytes) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(());
+        }
+        *self.artwork.borrow_mut() = bytes;
         self.render_artwork()
     }
 
@@ -842,6 +905,9 @@ impl Island {
         }
         if self.mode() == Mode::Expanded {
             self.apply(Mode::Expanded, true)?;
+        }
+        if prev != page {
+            self.mode_changed();
         }
         Ok(())
     }
@@ -888,6 +954,9 @@ impl Island {
         self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
         self.layout_dots(mode, rect, spring)?;
         self.update_hit_rect(rect);
+        if prev != mode {
+            self.mode_changed();
+        }
         Ok(())
     }
 
@@ -897,6 +966,7 @@ impl Island {
         if self.panel.anchor() {
             self.glass.set_scale(self.scale())?;
             self.renderer.set_scale(self.scale())?;
+            self.layout_bubble_art()?;
             self.apply(self.mode(), false)?;
         }
         Ok(())
@@ -1088,14 +1158,17 @@ impl Island {
         let tint = rgb_a(act.tint, 1.0);
         a.icon.set_text(&glyph_str(&act.icon))?;
         a.icon.set_color(tint)?;
-        a.text.set_text(&act.text)?;
         let has_level = act.level.is_some();
+        // A level bar replaces the text (an empty label hides itself).
+        a.text.set_text(if has_level { "" } else { &act.text })?;
         a.track.SetIsVisible(has_level)?;
-        a.text.visual().SetIsVisible(!has_level)?;
         if let Some(level) = act.level {
             a.fill_brush.SetColor(color(tint))?;
-            let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
-            motion::spring_to(&a.fill, "Scale.X", level.clamp(0.0, 1.0), &anim)?;
+            let level = level.clamp(0.0, 1.0);
+            if a.level.replace(Some(level)) != Some(level) {
+                let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
+                motion::spring_to(&a.fill, "Scale.X", level, &anim)?;
+            }
         }
         Ok(())
     }

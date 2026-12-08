@@ -21,7 +21,7 @@
 //! | Frosted | 0.22 (white) | 0.033 (white) | 0.35 | — |
 //! | Smoked | 0.95 | 0.143 | 0.82 | ≈ 0.85 |
 
-use dyn_settings::{Config, Glass};
+use dyn_settings::Glass;
 
 /// Factor applied to the preset tint's alpha on Windows (see the module doc).
 pub const TINT_ALPHA_SCALE: f32 = 0.15;
@@ -61,8 +61,9 @@ impl GlassLook {
 }
 
 /// The default look (`Config::default().glass`: Liquid preset).
+#[cfg(test)]
 pub fn glass() -> GlassLook {
-    GlassLook::from_settings(&Config::default().glass)
+    GlassLook::from_settings(&dyn_settings::Config::default().glass)
 }
 
 /// Opaque fill used when there is no blurred backdrop (transparency effects

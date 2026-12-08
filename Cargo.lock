@@ -13,7 +13,12 @@ name = "app-win"
 version = "0.1.0"
 dependencies = [
  "dyn-core",
+ "dyn-lyrics",
+ "dyn-media",
  "dyn-settings",
+ "dyn-win-media",
+ "dyn-win-system",
+ "serde_json",
  "windows",
  "windows-numerics",
 ]

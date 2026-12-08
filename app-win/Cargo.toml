@@ -17,6 +17,11 @@ dyn-core = { path = "../crates/dyn-core" }
 # `cargo check --workspace` keeps working there.
 [target.'cfg(windows)'.dependencies]
 dyn-settings = { path = "../crates/dyn-settings" }
+dyn-lyrics = { path = "../crates/dyn-lyrics" }
+dyn-media = { path = "../crates/dyn-media" }
+dyn-win-media = { path = "../crates/dyn-win-media" }
+dyn-win-system = { path = "../crates/dyn-win-system" }
+serde_json.workspace = true
 windows-numerics = "0.3"
 
 [target.'cfg(windows)'.dependencies.windows]
@@ -36,6 +41,7 @@ features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectWrite",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -43,6 +49,7 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",

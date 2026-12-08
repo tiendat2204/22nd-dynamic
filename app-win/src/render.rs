@@ -61,8 +61,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory,
-    IWICPalette,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, IWICBitmapFrameDecode,
+    IWICBitmapSource, IWICImagingFactory, IWICPalette,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
     WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
 };
@@ -439,6 +439,14 @@ impl Renderer {
         }
     }
 
+    /// Decode `bytes` (PNG, JPEG, …) and scale the whole image to
+    /// `side × side` straight-alpha RGBA8 pixels (no aspect crop, like
+    /// drawing into a small bitmap context) — for the album-art accent.
+    /// Fails for bytes WIC can't decode.
+    pub fn thumbnail_rgba(&self, bytes: &[u8], side: u32) -> Result<Vec<u8>> {
+        thumbnail_rgba(&self.0.wic, bytes, side)
+    }
+
     /// Width of `text` in DIPs on one line per `\n`-separated line (the
     /// widest), as drawn with `style` — the macOS `fittingSize().width`.
     pub fn measure(&self, text: &str, style: &TextStyle) -> Result<f32> {
@@ -599,6 +607,9 @@ struct ImageInner {
     drawn: Cell<Option<(u64, Rect, f32)>>,
     /// The bytes decoded and drew.
     ok: Cell<bool>,
+    /// The owner hides the image (e.g. timer-only compact). The sprite shows
+    /// only while `ok && !hidden`; every redraw applies both.
+    hidden: Cell<bool>,
 }
 
 /// Aspect-fill crop: the part of a `src_w × src_h` image (already scaled by
@@ -610,6 +621,28 @@ pub fn fill_crop(src: (u32, u32), dst: (i32, i32)) -> (u32, u32, f32, f32) {
     let k = (dw / sw).max(dh / sh);
     let (w, h) = ((sw * k).round().max(dw), (sh * k).round().max(dh));
     (w as u32, h as u32, ((w - dw) / 2.0).floor(), ((h - dh) / 2.0).floor())
+}
+
+/// See [`Renderer::thumbnail_rgba`].
+fn thumbnail_rgba(wic: &IWICImagingFactory, bytes: &[u8], side: u32) -> Result<Vec<u8>> {
+    let side = side.max(1);
+    unsafe {
+        let (frame, _) = decode(wic, bytes)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, side, side, WICBitmapInterpolationModeFant)?;
+        let converter = wic.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )?;
+        let mut buf = vec![0u8; (side * side * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), side * 4, &mut buf)?;
+        Ok(buf)
+    }
 }
 
 /// First frame of encoded image bytes (PNG, JPEG, BMP, GIF, …) and its size.
@@ -691,7 +724,7 @@ impl Redraw for ImageInner {
             ok = self.paint(&bytes, px).is_ok();
         }
         self.ok.set(ok);
-        self.sprite.SetIsVisible(ok)?;
+        self.sprite.SetIsVisible(ok && !self.hidden.get())?;
         self.drawn.set(Some((generation, frame, scale)));
         Ok(())
     }
@@ -718,6 +751,7 @@ impl ImageSurface {
             state: RefCell::new(ImageState { bytes: None, generation: 0, frame: Rect::default(), radius: 0.0 }),
             drawn: Cell::new(None),
             ok: Cell::new(false),
+            hidden: Cell::new(false),
         });
         let weak: Weak<dyn Redraw> = Rc::downgrade(&inner) as Weak<dyn Redraw>;
         renderer.register(weak);
@@ -746,6 +780,19 @@ impl ImageSurface {
         }
         self.0.sync()?;
         Ok(self.0.ok.get())
+    }
+
+    /// Hide the image even when it decodes (the owner shows a placeholder).
+    pub fn set_hidden(&self, hidden: bool) -> Result<()> {
+        if self.0.hidden.replace(hidden) != hidden {
+            self.0.sprite.SetIsVisible(self.0.ok.get() && !hidden)?;
+        }
+        Ok(())
+    }
+
+    /// Whether an image shows (decoded and not hidden).
+    pub fn shown(&self) -> bool {
+        self.0.ok.get() && !self.0.hidden.get()
     }
 
     /// Position, size (DIPs) and corner radius.
@@ -812,6 +859,21 @@ mod tests {
     fn rejects_garbage_bytes() {
         assert!(decode(&wic(), b"not an image at all").is_err());
         assert!(decode(&wic(), &[]).is_err());
+    }
+
+    #[test]
+    fn thumbnail_is_side_squared_rgba() {
+        let px = thumbnail_rgba(&wic(), include_bytes!("../assets/demo-art.png"), 24).unwrap();
+        assert_eq!(px.len(), 24 * 24 * 4);
+        // The centre of the cover is opaque.
+        assert_eq!(px[(12 * 24 + 12) * 4 + 3], 255);
+        assert!(thumbnail_rgba(&wic(), b"nope", 24).is_err());
+    }
+
+    #[test]
+    fn demo_art_has_an_accent() {
+        let px = thumbnail_rgba(&wic(), include_bytes!("../assets/demo-art.png"), crate::tint::SIDE).unwrap();
+        assert!(crate::tint::dominant(&px).is_some());
     }
 
     #[test]
