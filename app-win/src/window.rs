@@ -37,9 +37,10 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
-    RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
+    MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, PM_REMOVE,
+    QS_ALLINPUT, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
     WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -55,8 +56,9 @@ pub const PANEL: (f32, f32) = (640.0, 330.0);
 pub enum PanelEvent {
     /// A one-shot timer started with [`Panel::start_timer`] fired.
     Timer(usize),
-    /// DPI, display or work area changed: call [`Panel::anchor`], then
-    /// re-apply the composition scale and the hit rect.
+    /// DPI, display or work area may have changed: call [`Panel::anchor`];
+    /// if it moved or resized the panel, re-apply the composition scale and
+    /// the hit rect.
     Relayout,
     /// Transparency / power settings may have changed: re-check the material.
     Material,
@@ -110,6 +112,32 @@ pub fn single_instance() -> Option<SingleInstance> {
     }
 }
 
+/// Drop the event handler (and whatever it captured). Call after
+/// [`run_loop`] returns, before tearing down the windows.
+pub fn clear_handler() {
+    let old = HANDLER.with(|h| h.borrow_mut().take());
+    drop(old);
+}
+
+/// Shut the thread's DispatcherQueue down: let it drain (pumping messages,
+/// at most ~1 s), then release the controller.
+pub fn shutdown_queue(controller: DispatcherQueueController) {
+    let Ok(action) = controller.ShutdownQueueAsync() else { return };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    unsafe {
+        // AsyncStatus::Started == 0 (the enum lives in windows-future, not re-exported).
+        while action.Status().is_ok_and(|s| s.0 == 0) && std::time::Instant::now() < deadline {
+            MsgWaitForMultipleObjects(None, false, 10, QS_ALLINPUT);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    drop(controller);
+}
+
 /// Pump messages until `WM_QUIT`. The DispatcherQueue of this thread is
 /// serviced by the same loop.
 pub fn run_loop() {
@@ -122,7 +150,7 @@ pub fn run_loop() {
     }
 }
 
-/// The island's top-level window.
+/// The island's top-level window. Dropping it destroys both windows.
 pub struct Panel {
     hwnd: HWND,
     /// Takes the island's mouse input; owned by `hwnd`.
@@ -131,6 +159,17 @@ pub struct Panel {
     scale: Cell<f32>,
     /// Panel's top-left on screen, pixels.
     origin: Cell<POINT>,
+    /// Panel's size, pixels.
+    size: Cell<(i32, i32)>,
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hit);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
 }
 
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -146,6 +185,7 @@ unsafe fn create(
         lpfnWndProc: Some(proc),
         hInstance: hinstance,
         lpszClassName: class,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         ..Default::default()
     });
     CreateWindowExW(ex_style, class, w!("22nd Dynamic"), WS_POPUP, 0, 0, 0, 0, owner, None, Some(hinstance), None)
@@ -176,7 +216,13 @@ impl Panel {
                 std::mem::size_of::<i32>() as u32,
             )?;
             let hit = create(hinstance, common, w!("22ndDynamic.IslandHit"), hit_proc, Some(hwnd))?;
-            let panel = Panel { hwnd, hit, scale: Cell::new(1.0), origin: Cell::new(POINT::default()) };
+            let panel = Panel {
+                hwnd,
+                hit,
+                scale: Cell::new(1.0),
+                origin: Cell::new(POINT::default()),
+                size: Cell::new((0, 0)),
+            };
             panel.anchor();
             Ok(panel)
         }
@@ -204,34 +250,38 @@ impl Panel {
     }
 
     /// Size the panel for the primary monitor's DPI and put it at the top
-    /// centre of that monitor's work area.
-    pub fn anchor(&self) {
+    /// centre of that monitor's work area. Returns whether the scale,
+    /// position or size changed.
+    pub fn anchor(&self) -> bool {
         unsafe {
             let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return;
+                return false;
             }
             let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
             if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() {
                 dpi_x = 96;
             }
             let scale = dpi_x as f32 / 96.0;
-            self.scale.set(scale);
             let w = (PANEL.0 * scale).round() as i32;
             let h = (PANEL.1 * scale).round() as i32;
             let work = info.rcWork;
-            let x = work.left + (work.right - work.left - w) / 2;
-            self.origin.set(POINT { x, y: work.top });
+            let origin = POINT { x: work.left + (work.right - work.left - w) / 2, y: work.top };
+            let changed = scale != self.scale.get() || origin != self.origin.get() || (w, h) != self.size.get();
+            self.scale.set(scale);
+            self.origin.set(origin);
+            self.size.set((w, h));
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                x,
-                work.top,
+                origin.x,
+                origin.y,
                 w,
                 h,
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+            changed
         }
     }
 

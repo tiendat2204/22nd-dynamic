@@ -16,6 +16,8 @@
 //! on the geometry's `Size` / `CornerRadius` and the island's `Offset` / `Size`
 //! — all run by DWM, no CPU per frame.
 
+use std::cell::Cell;
+
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -39,9 +41,9 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
 
 /// The island's outline: a rounded rect that springs between modes.
 pub struct Shape {
-    compositor: Compositor,
     geometry: CompositionRoundedRectangleGeometry,
     island: ContainerVisual,
+    compositor: Compositor,
 }
 
 impl Shape {
@@ -105,15 +107,21 @@ pub fn translucency_allowed() -> bool {
 }
 
 /// The composition side of the island window.
+///
+/// Field order is drop order: visuals and brushes first, then the window
+/// target, then the compositor.
 pub struct Glass {
-    _target: DesktopWindowTarget,
-    root: ContainerVisual,
     pub shape: Shape,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     dim: SpriteVisual,
     host: Option<CompositionBrush>,
     solid: CompositionBrush,
+    root: ContainerVisual,
+    /// Material currently shown (`None` before the first `set_translucent`).
+    translucent: Cell<Option<bool>>,
+    _target: DesktopWindowTarget,
+    _compositor: Compositor,
 }
 
 impl Glass {
@@ -170,14 +178,16 @@ impl Glass {
         island.Children()?.InsertAtTop(&rim)?;
 
         let glass = Glass {
-            _target: target,
-            root,
-            shape: Shape { compositor, geometry, island },
+            shape: Shape { geometry, island, compositor: compositor.clone() },
             backdrop,
             tint,
             dim,
             host,
             solid,
+            root,
+            translucent: Cell::new(None),
+            _target: target,
+            _compositor: compositor,
         };
         glass.set_translucent(translucency_allowed())?;
         Ok(glass)
@@ -191,6 +201,9 @@ impl Glass {
     /// Blurred glass + tint + dim, or (no blur available) a solid pill.
     pub fn set_translucent(&self, on: bool) -> Result<()> {
         let glass = on && self.host.is_some();
+        if self.translucent.replace(Some(glass)) == Some(glass) {
+            return Ok(());
+        }
         let brush = if glass { self.host.as_ref().unwrap_or(&self.solid) } else { &self.solid };
         self.backdrop.SetBrush(brush)?;
         self.tint.SetIsVisible(glass)?;

@@ -71,16 +71,18 @@ impl Mode {
     }
 }
 
+/// Field order is drop order: the visual tree (and its window target) goes
+/// before the windows it renders into.
 pub struct Island {
-    panel: Panel,
     glass: Glass,
+    panel: Panel,
     mode: Cell<Mode>,
 }
 
 impl Island {
     pub fn new(panel: Panel, glass: Glass) -> Result<Island> {
-        let island = Island { panel, glass, mode: Cell::new(Mode::Idle) };
-        island.relayout()?;
+        let island = Island { glass, panel, mode: Cell::new(Mode::Idle) };
+        island.layout()?;
         Ok(island)
     }
 
@@ -100,10 +102,18 @@ impl Island {
         Ok(())
     }
 
-    /// After a DPI / display change: re-anchor the panel, rescale the visual
-    /// tree and put the shape (without animating) where the mode wants it.
+    /// After a DPI / display / work-area change: re-anchor the panel and, if
+    /// that moved or resized it, lay the island out again.
     pub fn relayout(&self) -> Result<()> {
-        self.panel.anchor();
+        if self.panel.anchor() {
+            self.layout()?;
+        }
+        Ok(())
+    }
+
+    /// Rescale the visual tree and put the shape (without animating) where
+    /// the mode wants it.
+    fn layout(&self) -> Result<()> {
         self.glass.set_scale(self.panel.scale())?;
         let m = self.mode();
         self.glass.shape.jump(m.size(), m.radius(), m.offset())?;

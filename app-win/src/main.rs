@@ -50,10 +50,10 @@ fn run() -> windows::core::Result<()> {
         return Ok(()); // already running
     };
     window::set_dpi_awareness();
-    let _queue = window::dispatcher_queue()?;
+    let queue = window::dispatcher_queue()?;
 
     let panel = Panel::create()?;
-    let glass = compose::Glass::new(panel.hwnd(), &defaults::GLASS)?;
+    let glass = compose::Glass::new(panel.hwnd(), &defaults::glass())?;
     let island = Rc::new(Island::new(panel, glass)?);
 
     let handler = {
@@ -81,5 +81,12 @@ fn run() -> windows::core::Result<()> {
     }
 
     window::run_loop();
+
+    // Orderly teardown: the handler (and its island reference) first, then
+    // the island (visual tree, then both windows), then the DispatcherQueue.
+    window::clear_handler();
+    debug_assert_eq!(Rc::strong_count(&island), 1);
+    drop(island);
+    window::shutdown_queue(queue);
     Ok(())
 }
