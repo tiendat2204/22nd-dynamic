@@ -13,6 +13,10 @@ path = "src/main.rs"
 [dependencies]
 dyn-core = { path = "../crates/dyn-core" }
 
+# Compiles res/app.rc (icon + VERSIONINFO) with rc.exe at build time.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 # Windows-only: on macOS the crate builds to an empty binary so
 # `cargo check --workspace` keeps working there.
 [target.'cfg(windows)'.dependencies]

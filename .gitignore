@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 .DS_Store
 .claude/
+
+# Windows release packages (scripts/build-windows.ps1)
+dist/
