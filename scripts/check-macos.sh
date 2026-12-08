@@ -43,8 +43,11 @@ if [[ -z "$zig" ]]; then
 fi
 
 # ---- C compiler / archiver shims for cc-rs
-shim="${TMPDIR:-/tmp}/dyn-zigcc"
+# Per-user cache dir, not a shared /tmp path (no symlink tricks by other users).
+# The path stays the same between runs so cargo doesn't rebuild C crates every time.
+shim="${XDG_CACHE_HOME:-$HOME/.cache}/22nd-dynamic/zigcc"
 mkdir -p "$shim"
+chmod 700 "$shim" 2>/dev/null || true
 py="$(command -v python || command -v python3 || command -v py)"
 cat > "$shim/zcc.py" <<EOF
 import subprocess, sys
@@ -86,6 +89,7 @@ export AR_aarch64_apple_darwin="$ar"
 
 target=(--workspace --all-targets --target aarch64-apple-darwin)
 if [[ "$mode" == "check" ]]; then
-    exec cargo check "${target[@]}"
+    cargo check "${target[@]}"
+else
+    cargo clippy "${target[@]}" -- -D warnings
 fi
-exec cargo clippy "${target[@]}" -- -D warnings

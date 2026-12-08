@@ -23,11 +23,20 @@ const UNKNOWN_HOLD: Duration = Duration::from_secs(600);
 #[derive(Debug, Default)]
 pub struct MusicGuard {
     held: Option<NowPlaying>,
+    /// The previous raw sample was noise (a clip was frontmost). A following
+    /// `None` then means the clip went away, not the music app.
+    last_raw_noise: bool,
 }
 
 impl MusicGuard {
     /// Filter a now-playing update (Web Browsing Mode on). Returns what to show.
     pub fn filter(&mut self, next: Option<NowPlaying>) -> Option<NowPlaying> {
+        let after_noise = std::mem::replace(&mut self.last_raw_noise, next.as_ref().is_some_and(is_noise));
+        if next.is_none() && !after_noise {
+            // The held source itself stopped (e.g. the app quit).
+            self.held = None;
+            return None;
+        }
         if let Some(n) = next.filter(|n| !is_noise(n)) {
             if n.is_playing {
                 self.held = Some(n.clone());
@@ -46,17 +55,36 @@ impl MusicGuard {
     pub fn is_holding(&self) -> bool {
         self.held.is_some()
     }
+
+    /// The user seeked the shown (held) track.
+    pub fn note_seek(&mut self, secs: f64) {
+        if let Some(h) = self.held.as_mut() {
+            h.elapsed = secs;
+            h.timestamp = SystemTime::now();
+        }
+    }
+
+    /// How long until the held track expires (the caller re-filters then, since
+    /// no new now-playing event may arrive while a clip keeps playing).
+    pub fn expires_in(&self) -> Option<Duration> {
+        self.held.as_ref().map(remaining)
+    }
 }
 
-/// Still within the real track (never fakes endless playback).
-fn alive(h: &NowPlaying) -> bool {
+/// Time left before the held track stops being shown (never fakes endless playback).
+fn remaining(h: &NowPlaying) -> Duration {
+    let age = SystemTime::now().duration_since(h.timestamp).unwrap_or_default();
     if h.duration >= MIN_TIMED_TRACK_S {
-        let elapsed = SystemTime::now().duration_since(h.timestamp).unwrap_or_default().as_secs_f64();
         let rate = if h.playback_rate > 0.0 { h.playback_rate } else { 1.0 };
-        h.elapsed + elapsed * rate < h.duration
+        let left = (h.duration - (h.elapsed + age.as_secs_f64() * rate)) / rate;
+        Duration::from_secs_f64(left.max(0.0))
     } else {
-        SystemTime::now().duration_since(h.timestamp).unwrap_or_default() < UNKNOWN_HOLD
+        UNKNOWN_HOLD.saturating_sub(age)
     }
+}
+
+fn alive(h: &NowPlaying) -> bool {
+    !remaining(h).is_zero()
 }
 
 #[cfg(test)]
@@ -98,10 +126,30 @@ mod tests {
     }
 
     #[test]
-    fn none_while_guarded_keeps_music() {
+    fn none_after_clip_keeps_music() {
+        // The clip went away: the music is still playing underneath.
         let mut g = MusicGuard::default();
         g.filter(Some(spotify(0.0, true)));
+        g.filter(Some(shorts()));
         assert_eq!(g.filter(None).map(|n| n.title), Some("Midnight City".to_string()));
+    }
+
+    #[test]
+    fn none_after_held_source_drops_guard() {
+        // The music app itself went away (quit): don't fake it playing.
+        let mut g = MusicGuard::default();
+        g.filter(Some(spotify(0.0, true)));
+        assert_eq!(g.filter(None), None);
+        assert!(!g.is_holding());
+    }
+
+    #[test]
+    fn seek_moves_the_held_copy() {
+        let mut g = MusicGuard::default();
+        g.filter(Some(spotify(0.0, true)));
+        g.note_seek(120.0);
+        let shown = g.filter(Some(shorts())).unwrap();
+        assert!((shown.position_now() - 120.0).abs() < 0.5);
     }
 
     #[test]
@@ -136,6 +184,19 @@ mod tests {
         g.filter(Some(spotify(0.0, true)));
         let yt = np("com.google.Chrome", "Bohemian Rhapsody", "Queen Official", 355.0, 0.0, true);
         assert_eq!(g.filter(Some(yt)).map(|n| n.title), Some("Bohemian Rhapsody".to_string()));
+    }
+
+    #[test]
+    fn expires_in_tracks_the_held_song() {
+        let mut g = MusicGuard::default();
+        assert_eq!(g.expires_in(), None);
+        g.filter(Some(spotify(0.0, true))); // 10 s into 243 s
+        let left = g.expires_in().unwrap().as_secs_f64();
+        assert!((left - 233.0).abs() < 1.0, "{left}");
+        let mut g = MusicGuard::default();
+        g.filter(Some(np("com.spotify.client", "Radio", "Station", 0.0, 0.0, true)));
+        let left = g.expires_in().unwrap().as_secs_f64();
+        assert!((left - 600.0).abs() < 1.0, "{left}");
     }
 
     #[test]

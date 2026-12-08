@@ -3,8 +3,9 @@
 
 use dyn_core::NowPlaying;
 
-/// Elapsed-time drift (seconds) beyond which a sample counts as a seek.
-const SEEK_TOLERANCE: f64 = 1.5;
+/// Elapsed-time drift (seconds) from which a sample counts as a seek. Matches
+/// the lyric clock's snap threshold so every seek it would act on gets through.
+const SEEK_TOLERANCE: f64 = dyn_core::clock::LYRIC_SNAP_SECS;
 
 #[derive(Default)]
 pub struct Deduper {
@@ -64,7 +65,7 @@ pub fn meaningful_change(a: &NowPlaying, b: &NowPlaying) -> bool {
     }
     // Same track & state: only a position jump (seek) matters.
     let expected = extrapolate(a, b);
-    (expected - b.elapsed).abs() > SEEK_TOLERANCE
+    (expected - b.elapsed).abs() >= SEEK_TOLERANCE
 }
 
 /// Where `a` predicts playback to be at `b.timestamp`.
@@ -117,6 +118,21 @@ mod tests {
         let mut d = Deduper::new();
         d.filter(Some(np("t", 10.0, 100)));
         assert!(d.filter(Some(np("t", 15.2, 105))).is_none());
+    }
+
+    #[test]
+    fn small_backward_seek_is_emitted() {
+        // 1 s back: above the lyric clock's 0.35 s snap threshold.
+        let mut d = Deduper::new();
+        d.filter(Some(np("t", 10.0, 100)));
+        assert!(d.filter(Some(np("t", 10.0, 101))).is_some());
+    }
+
+    #[test]
+    fn steady_jitter_below_threshold_is_suppressed() {
+        let mut d = Deduper::new();
+        d.filter(Some(np("t", 10.0, 100)));
+        assert!(d.filter(Some(np("t", 10.8, 101))).is_none());
     }
 
     #[test]

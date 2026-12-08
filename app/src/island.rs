@@ -825,8 +825,10 @@ impl Island {
         if !self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
             return false;
         }
+        // Kept for the whole song (no height jump at every instrumental break);
+        // breaks show the title instead, as DynamicRust does.
         let d = self.display.borrow();
-        d.has_media && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
+        d.has_media && d.has_lyrics
     }
 
     // ------------------------------------------------------------ state
@@ -917,7 +919,11 @@ impl Island {
             if lyrics_changed {
                 self.apply(Mode::Expanded, true);
             }
-        } else if mode == Mode::Activity && self.resting_mode() != Mode::Activity && self.mouse_inside() {
+        } else if mode == Mode::Activity
+            && self.resting_mode() != Mode::Activity
+            && self.mouse_inside()
+            && crate::settings::read(|c| c.island.hover_open)
+        {
             // Activity ended with the pointer still over the island: reopen.
             self.apply(Mode::Expanded, true);
         } else if self.resting_mode() != mode {
@@ -1143,7 +1149,7 @@ impl Island {
             push_transition(&self.compact.text);
             self.compact.text.setStringValue(&ns(compact_text));
         }
-        let notch_lyric = d.lyric.as_deref().unwrap_or("");
+        let notch_lyric = d.lyric.as_deref().filter(|l| !l.trim().is_empty()).unwrap_or(&d.title);
         if self.compact.lyric.stringValue().to_string() != notch_lyric {
             push_transition(&self.compact.lyric);
             self.compact.lyric.setStringValue(&ns(notch_lyric));
@@ -1166,7 +1172,7 @@ impl Island {
         }
 
         let e = &self.expanded;
-        e.title.setStringValue(&ns(if d.has_media { &d.title } else { "Not Playing" }));
+        e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
         e.artist.setStringValue(&ns(&d.artist));
         e.source.setStringValue(&ns(&d.source));
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));

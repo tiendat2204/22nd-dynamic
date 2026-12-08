@@ -38,6 +38,9 @@ struct State {
     hud: Option<HudInterceptor>,
     _observers: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
     now: Option<NowPlaying>,
+    /// Latest unfiltered sample from the media source (re-filtered when the
+    /// music guard expires or Web Browsing Mode is toggled).
+    raw_now: Option<NowPlaying>,
     /// Last track seen (survives `None` gaps) — the artwork gate compares against it.
     last_track: Option<NowPlaying>,
     /// Id of the artwork currently shown.
@@ -74,6 +77,7 @@ thread_local! {
     static ACTIVITY_GEN: Cell<u64> = const { Cell::new(0) };
     static ACTIVITY_SEQ: Cell<u64> = const { Cell::new(0) };
     static ART_GEN: Cell<u64> = const { Cell::new(0) };
+    static GUARD_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Sink that hops every event onto the main queue.
@@ -97,7 +101,7 @@ pub fn start() {
         show_activity(
             Activity {
                 icon: "checkmark.circle.fill".into(),
-                text: crate::settings::t("island.focus_done").into(),
+                text: crate::settings::t("island.focus.done").into(),
                 level: None,
                 tint: (1.0, 0.7, 0.25),
                 id: 0,
@@ -140,8 +144,9 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
-    let (relyric, restart_hud) = STATE.with(|s| {
+    let (relyric, restart_hud, refilter) = STATE.with(|s| {
         let mut s = s.borrow_mut();
+        let refilter = s.web_filter != cfg.media.web_browsing_mode;
         s.web_filter = cfg.media.web_browsing_mode;
         let relyric = s.lyrics_enabled != cfg.lyrics.enabled;
         s.lyrics_enabled = cfg.lyrics.enabled;
@@ -151,8 +156,13 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             s.lyrics_key.clear();
         }
         let restart = s.sink.is_some() && cfg.system.replace_system_hud != s.hud_replace;
-        (relyric, restart.then(|| s.sink.clone()).flatten())
+        (relyric, restart.then(|| s.sink.clone()).flatten(), refilter && s.sink.is_some())
     });
+    if refilter {
+        // Apply the new Web Browsing Mode to what is playing right now.
+        let raw = STATE.with(|s| s.borrow().raw_now.clone());
+        on_now_playing(raw);
+    }
     if let Some(sink) = restart_hud {
         // Stop the old tap before starting the new one.
         STATE.with(|s| s.borrow_mut().hud = None);
@@ -213,7 +223,19 @@ fn handle(ev: Event) {
             }
         }
         Event::Power(p) => on_power(p),
-        Event::Audio(a) => STATE.with(|s| s.borrow_mut().audio = Some(a)),
+        Event::Audio(a) => {
+            let bt_changed = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                let was = s.audio.as_ref().is_some_and(|a| a.default_is_bluetooth());
+                let now = a.default_is_bluetooth();
+                s.audio = Some(a);
+                was != now
+            });
+            // Switching to / from Bluetooth changes the lyric offset.
+            if bt_changed {
+                schedule_lyrics();
+            }
+        }
         Event::Bluetooth(b) => on_bluetooth(b),
         Event::Hud(h) => on_hud(h),
         Event::Fullscreen(on) => {
@@ -228,26 +250,25 @@ fn handle(ev: Event) {
 
 fn on_now_playing(np: Option<NowPlaying>) {
     let now = Instant::now();
-    let (np, track_changed, recheck) = STATE.with(|s| {
+    let (np, track_changed, recheck, guard_expiry) = STATE.with(|s| {
         let mut s = s.borrow_mut();
+        s.raw_now = np.clone();
+        let raw_key = np.as_ref().map(|n| n.track_key());
         let np = if s.web_filter { s.guard.filter(np) } else { np };
+        // Showing a held track instead of the raw sample: re-check when it ends.
+        let holding = np.is_some() && np.as_ref().map(|n| n.track_key()) != raw_key;
+        let guard_expiry = if holding { s.guard.expires_in() } else { None };
         let old_key = s.now.as_ref().map(|n| n.track_key());
         let new_key = np.as_ref().map(|n| n.track_key());
-        match &np {
-            Some(n) => {
-                let last = s.last_track.take();
-                let changed_for_art = last.as_ref().map(|l| l.track_key()) != Some(n.track_key());
-                let d = s.art_gate.observe(last.as_ref(), n, changed_for_art, now);
-                apply_art(&mut s, d, n);
-                s.clock.observe(&n.track_key(), n.position_now(), n.playback_rate, n.is_playing, n.duration, now);
-                s.last_track = Some(n.clone());
-            }
-            None => {
-                if let (Some(id), Some(img)) = (s.artwork_id.take(), s.artwork.take()) {
-                    s.stale_art = Some((id, img));
-                }
-                s.accent = None;
-            }
+        // Nothing playing (`None`): the artwork is kept (the island hides it). If
+        // the same track comes back, the gate says Keep and the cover is still there.
+        if let Some(n) = &np {
+            let last = s.last_track.take();
+            let changed_for_art = last.as_ref().map(|l| l.track_key()) != Some(n.track_key());
+            let d = s.art_gate.observe(last.as_ref(), n, changed_for_art, now);
+            apply_art(&mut s, d, n);
+            s.clock.observe(&n.track_key(), n.position_now(), n.playback_rate, n.is_playing, n.duration, now);
+            s.last_track = Some(n.clone());
         }
         s.now = np.clone();
         let changed = old_key != new_key;
@@ -256,8 +277,9 @@ fn on_now_playing(np: Option<NowPlaying>) {
             s.lyric = None;
             s.lyrics_key.clear();
         }
-        (np, changed, s.art_gate.recheck_at())
+        (np, changed, s.art_gate.recheck_at(), guard_expiry)
     });
+    schedule_guard_recheck(guard_expiry);
     if track_changed {
         if let Some(n) = &np {
             STATE.with(|s| {
@@ -274,6 +296,22 @@ fn on_now_playing(np: Option<NowPlaying>) {
     push_artwork();
     schedule_lyrics();
     refresh();
+}
+
+/// While the guard holds a track, nothing may arrive from the source (a clip
+/// keeps playing): re-filter the latest raw sample once the held track ends.
+fn schedule_guard_recheck(after: Option<std::time::Duration>) {
+    let gen = GUARD_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    let Some(after) = after else { return };
+    island::dispatch_after(after.as_secs_f64() + 0.05, move || {
+        if GUARD_GEN.with(|g| g.get()) == gen {
+            let raw = STATE.with(|s| s.borrow().raw_now.clone());
+            on_now_playing(raw);
+        }
+    });
 }
 
 /// Apply an artwork-gate decision to the shown artwork.
@@ -547,9 +585,14 @@ pub fn action(name: &str) {
     if let Some(secs) = name.strip_prefix("seek:").and_then(|v| v.parse::<f64>().ok()) {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
+            let target = guarded_target(&s);
             if let Some(m) = s.media.as_ref() {
-                m.send(MediaCommand::Seek(secs));
+                match &target {
+                    Some(bundle) => m.send_to(bundle, MediaCommand::Seek(secs)),
+                    None => m.send(MediaCommand::Seek(secs)),
+                }
             }
+            s.guard.note_seek(secs);
             // Optimistic local update so the bar and lyrics don't jump back.
             if let Some(n) = s.now.as_mut() {
                 n.elapsed = secs;
@@ -569,12 +612,29 @@ pub fn action(name: &str) {
     STATE.with(|s| {
         let s = s.borrow();
         let Some(media) = s.media.as_ref() else { return };
-        match (cmd, name) {
-            (Some(c), _) => media.send(c),
-            (None, "activate-source") => media.activate_source_app(),
+        // While the guard shows held music, the system now-playing app is the
+        // browser clip: address the app the island actually shows.
+        let target = guarded_target(&s);
+        match (cmd, name, &target) {
+            (Some(c), _, Some(bundle)) => media.send_to(bundle, c),
+            (Some(c), _, None) => media.send(c),
+            (None, "activate-source", Some(_)) => {
+                if let Some(n) = s.now.as_ref() {
+                    media.activate(n);
+                }
+            }
+            (None, "activate-source", None) => media.activate_source_app(),
             _ => {}
         }
     });
+}
+
+/// Bundle id of the shown track when it differs from the system now-playing
+/// app (the music guard is holding it).
+fn guarded_target(s: &State) -> Option<String> {
+    let shown = s.now.as_ref()?;
+    let raw = s.raw_now.as_ref().map(|n| n.bundle_id.as_str());
+    (s.guard.is_holding() && raw != Some(shown.bundle_id.as_str())).then(|| shown.bundle_id.clone())
 }
 
 fn app_name(bundle_id: &str) -> String {

@@ -94,6 +94,9 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("lyrics.transition_speed", "Transition speed", "Tốc độ chuyển", "过渡速度"),
     ("lyrics.global_offset", "Global offset", "Độ lệch chung", "全局偏移"),
     ("lyrics.global_offset.desc", "Positive values show lines later.", "Giá trị dương hiện lời muộn hơn.", "正值会让歌词延后显示。"),
+    ("lyrics.auto_bt_offset", "Bluetooth sync", "Đồng bộ Bluetooth", "蓝牙同步"),
+    ("lyrics.auto_bt_offset.desc", "Use a separate offset while audio plays on Bluetooth (AirPods lag).", "Dùng độ lệch riêng khi phát qua Bluetooth (AirPods bị trễ).", "蓝牙输出时使用单独的偏移（AirPods 有延迟）。"),
+    ("lyrics.bt_offset", "Bluetooth offset", "Độ lệch Bluetooth", "蓝牙偏移"),
     ("lyrics.per_track", "Per-track offsets", "Độ lệch theo bài", "单曲偏移"),
     ("lyrics.per_track.count", "{n} tracks adjusted", "Đã chỉnh {n} bài", "已调整 {n} 首"),
     ("lyrics.per_track.none", "None yet — adjust from the island.", "Chưa có — chỉnh ngay trên đảo.", "暂无，可在灵动岛中调整。"),
@@ -136,7 +139,6 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("unit.px", "pt", "pt", "pt"),
     // ---- island runtime strings
     ("island.not_playing", "Not Playing", "Không phát", "未在播放"),
-    ("island.focus_done", "Focus done", "Hết giờ tập trung", "专注完成"),
     ("island.charging", "Charging", "Đang sạc", "正在充电"),
     ("island.charged", "Fully Charged", "Đã sạc đầy", "已充满"),
     ("island.on_battery", "On Battery", "Đang dùng pin", "使用电池"),

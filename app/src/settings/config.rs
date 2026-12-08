@@ -347,7 +347,7 @@ pub struct System {
 impl Default for System {
     fn default() -> Self {
         System {
-            replace_system_hud: false,
+            replace_system_hud: true,
             charging_activity: true,
             bluetooth_activity: true,
             launch_at_login: false,

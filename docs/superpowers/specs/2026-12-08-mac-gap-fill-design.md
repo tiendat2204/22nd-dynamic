@@ -45,9 +45,9 @@ Picked A because the Mac is unavailable until tomorrow and only tests catch logi
    showing the guarded track with an extrapolated position. Guard expires at track
    end (duration ≥ 15 s), after 10 min for unknown duration, or when the real source
    pauses / changes track.
-3. **Lyrics in compact mode on notch Macs.** Compact notch island shows the current
-   lyric line beside the notch (trailing side, truncated), honoring
-   `lyrics.enabled`, `pill_width`, `align`.
+3. **Lyrics in compact mode on notch Macs.** Compact notch island grows a row *under*
+   the notch with the current lyric line (title during instrumental breaks), honoring
+   `lyrics.enabled` and `align` (`pill_width` deferred).
 4. **Lyric offset.** New `lyrics.bluetooth_offset_s` (default 0.22, clamped like the
    other offsets) *replaces* the global offset while the default output is
    Bluetooth/AirPods (as DynamicRust does), plus per-track offsets
@@ -60,8 +60,9 @@ Picked A because the Mac is unavailable until tomorrow and only tests catch logi
    from the island) resets it. Used by `schedule_lyrics` and the progress bar.
 6. **Stale-artwork guard.** On track change, artwork whose id equals the previous
    track's is treated as stale: hidden immediately, the new one accepted when it
-   arrives; if none arrives within 2.2 s keep placeholder, and after 4.5 s accept
-   whatever the source reports (some tracks really share an album cover). Pure
+   arrives. When the two tracks share album or artist, the old cover is accepted again
+   after 2.2 s (re-checked once); for unrelated tracks it stays rejected (as DynamicRust).
+   The rejected id survives quick repeated skips. Pure
    state machine in core, timing driven by `dispatch_after` (no polling).
 7. **Hover-open delay.** Default `island.hover_delay_ms` → 90. Expand only if the
    pointer is still inside after the delay (generation-cancelled `dispatch_after`).

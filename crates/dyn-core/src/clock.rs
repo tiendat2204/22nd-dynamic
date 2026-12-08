@@ -4,10 +4,14 @@
 //! `estimate_pos_at` / snap rule and `effective_lyrics_offset`, modified 2026-12-08:
 //! event-driven (no per-frame convergence), backward jitter is held instead of eased.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A backward correction larger than this is a real seek and is applied at once.
 pub const LYRIC_SNAP_SECS: f64 = 0.35;
+
+/// After the user seeks, samples for the same track are ignored this long: players
+/// often still report the old position (or a paused blip) right after a seek.
+pub const SEEK_HOLD: Duration = Duration::from_millis(1200);
 
 /// Monotonic playback position: follows now-playing samples forward, but never
 /// steps back for small backward jitter, so a lyric line never flickers back.
@@ -19,6 +23,7 @@ pub struct LyricClock {
     rate: f64,
     playing: bool,
     duration: f64,
+    hold_until: Option<Instant>,
 }
 
 impl Default for LyricClock {
@@ -36,17 +41,22 @@ impl LyricClock {
             rate: 1.0,
             playing: false,
             duration: 0.0,
+            hold_until: None,
         }
     }
 
     /// Feed a now-playing sample (`sample_pos` = position at `now`).
     pub fn observe(&mut self, track_key: &str, sample_pos: f64, rate: f64, playing: bool, duration: f64, now: Instant) {
+        if track_key == self.key && self.hold_until.is_some_and(|t| now < t) {
+            return;
+        }
+        self.hold_until = None;
         let predicted = self.position(now);
         let snap = track_key != self.key
             || !playing
             || !self.playing
             || sample_pos > predicted
-            || predicted - sample_pos > LYRIC_SNAP_SECS;
+            || predicted - sample_pos >= LYRIC_SNAP_SECS;
         self.anchor_pos = if snap { sample_pos } else { predicted };
         self.anchor_at = now;
         if track_key != self.key {
@@ -61,6 +71,7 @@ impl LyricClock {
     pub fn seek(&mut self, pos: f64, now: Instant) {
         self.anchor_pos = pos;
         self.anchor_at = now;
+        self.hold_until = Some(now + SEEK_HOLD);
     }
 
     /// Position at `now`, clamped to `[0, duration]` when the duration is known.
@@ -160,6 +171,20 @@ mod tests {
         c.seek(60.0, t0 + s(1.0));
         c.observe("k", 59.8, 1.0, true, 200.0, t0 + s(1.1));
         assert!(close(c.position(t0 + s(1.1)), 60.1));
+    }
+
+    #[test]
+    fn samples_ignored_briefly_after_seek() {
+        // Players often report the old position (or a paused blip) right after a seek.
+        let t0 = Instant::now();
+        let mut c = LyricClock::new();
+        c.observe("k", 10.0, 1.0, true, 200.0, t0);
+        c.seek(60.0, t0 + s(1.0));
+        c.observe("k", 10.5, 1.0, false, 200.0, t0 + s(1.1));
+        assert!(close(c.position(t0 + s(1.1)), 60.1));
+        // After the hold, samples count again.
+        c.observe("k", 30.0, 1.0, true, 200.0, t0 + s(2.5));
+        assert!(close(c.position(t0 + s(2.5)), 30.0));
     }
 
     #[test]

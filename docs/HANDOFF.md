@@ -29,17 +29,23 @@ Checklist (do in order; each line = action → expected):
    1/16 step per 26 pt; lift fingers mid-flick → the glide adds nothing. Mouse wheel →
    one step per notch.
 2. **Music guard** (Studio → Media → Web Browsing Mode on). Play Spotify, then open a
-   YouTube Short / TikTok in Chrome with sound → island keeps Spotify + lyrics. Pause
-   Spotify from its own window → island shows it paused. Spotify track ends while the
-   clip still plays → island lets go.
+   YouTube Short / TikTok in Chrome with sound → island keeps Spotify + lyrics. Press
+   pause / next / middle-click on the island → **Spotify** reacts (sent via AppleScript),
+   not the clip. Close the clip tab → Spotify stays. Quit Spotify → island lets go at once.
+   Spotify track ends while the clip still plays → island lets go (one-shot re-check).
+   Known limit: pausing Spotify from its own window while the clip is the system
+   now-playing app is invisible to the island until the track ends.
+   Toggling Web Browsing Mode in Studio re-filters what is playing immediately.
 3. **Compact lyric under the notch** (`--fake-notch` on the Mac mini). Song with synced
    lyrics, pointer away → compact island grows a 22 pt row under the notch with the current
-   line; it shrinks back when the lyric is empty or Lyrics are disabled in Studio.
+   line; instrumental breaks show the song title (no height jump); it shrinks back for a
+   song without lyrics or when Lyrics are disabled in Studio.
 4. **Lyric offset.** Studio → Lyrics → Global offset +1.0 s → lines change ~1 s *later*.
-   AirPods as output → 0.22 s Bluetooth offset replaces the global one (no Studio row yet:
-   edit `bluetooth_offset_s` / `auto_bluetooth_offset` in config.json).
+   AirPods as output → Bluetooth offset (default 0.22 s, Studio → Lyrics → Bluetooth
+   sync / Bluetooth offset) replaces the global one; switching output re-times at once.
 5. **Monotonic clock.** Watch a lyric line change: it never flickers back to the previous
-   line. Seek with the progress bar → lyric jumps immediately and does not snap back.
+   line. Seek with the progress bar → lyric jumps immediately and does not snap back
+   (samples ignored 1.2 s after a seek). Seek back 1 s in Spotify itself → lyric follows.
 6. **Stale artwork.** Skip from an album track to an unrelated artist → old cover never
    shows on the new track (placeholder until the new one arrives). Skip to the next
    track of the same album → cover reappears within ~2.2 s.
@@ -59,13 +65,14 @@ Studio wiring — change each and watch the island live:
 - Accent: named colour → progress bar/lyric tint fixed; "Album art" → artwork tint.
 - Island: Clock on/off (idle pill), Hide in full screen, hover settings (item 7).
 - Lyrics: enabled on/off, transition (Fade / Slide / Wipe / Instant) + speed.
-- Media: Web Browsing Mode. System: Replace system HUD (**now off by default**: turn on
-  to swallow volume/brightness keys; Accessibility prompt appears only then), Charging
-  activity, Bluetooth activity. Language → "Focus done" text.
+- Media: Web Browsing Mode. System: Replace system HUD (on by default, as DynamicRust;
+  turning it off stops swallowing keys and the Accessibility prompt), Charging
+  activity, Bluetooth activity. Language → "Focus complete" / "Not Playing" text.
+- Text transitions (title and lyric) follow Lyrics → Transition (default Fade; titles
+  used to slide).
 
 Not wired yet (need layout work): Glass shadow, Island size (scale), Battery, CPU & RAM,
-Camera & mic dots, Ghost mode, Auto-hide at top edge, Lyrics pill lines / width / icon,
-Studio row for the Bluetooth offset.
+Camera & mic dots, Ghost mode, Auto-hide at top edge, Lyrics pill lines / width / icon.
 
 ## Next
 

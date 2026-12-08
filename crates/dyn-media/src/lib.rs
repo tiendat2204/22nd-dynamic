@@ -163,7 +163,23 @@ impl Shared {
 pub struct MediaController {
     shared: Arc<Shared>,
     /// Commands run one at a time, in order, on a dedicated thread.
-    commands: std::sync::mpsc::Sender<MediaCommand>,
+    commands: std::sync::mpsc::Sender<Job>,
+}
+
+/// A queued command; `target` = AppleScript app to address directly instead
+/// of the system now-playing app.
+struct Job {
+    cmd: MediaCommand,
+    target: Option<&'static str>,
+}
+
+/// AppleScript name of a player that can be commanded directly.
+pub fn applescript_target(bundle_id: &str) -> Option<&'static str> {
+    match bundle_id {
+        applescript::SPOTIFY => Some("Spotify"),
+        applescript::MUSIC => Some("Music"),
+        _ => None,
+    }
 }
 
 impl MediaController {
@@ -188,7 +204,7 @@ impl MediaController {
             .name("dyn-media".into())
             .spawn(move || worker(s))
             .expect("spawn dyn-media worker");
-        let (tx, rx) = std::sync::mpsc::channel::<MediaCommand>();
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let s = Arc::clone(&shared);
         thread::Builder::new()
             .name("dyn-media-cmd".into())
@@ -201,7 +217,19 @@ impl MediaController {
     /// Commands execute sequentially in send order; queued seeks collapse to
     /// the latest one, so an older seek can never land after a newer one.
     pub fn send(&self, cmd: MediaCommand) {
-        let _ = self.commands.send(cmd);
+        let _ = self.commands.send(Job { cmd, target: None });
+    }
+
+    /// Send `cmd` to a specific player (the one the island shows) when it can be
+    /// scripted; otherwise to the system now-playing app.
+    pub fn send_to(&self, bundle_id: &str, cmd: MediaCommand) {
+        let _ = self.commands.send(Job { cmd, target: applescript_target(bundle_id) });
+    }
+
+    /// Bring a specific track's app to the front (see [`Self::activate_source_app`]).
+    pub fn activate(&self, np: &NowPlaying) {
+        let (bundle, title) = (np.bundle_id.clone(), np.title.clone());
+        thread::spawn(move || activate::activate(&bundle, &title));
     }
 
     /// Brings the source app to the front; for browsers, best-effort selects the
@@ -372,23 +400,32 @@ fn run_applescript(s: &Arc<Shared>) {
 
 /// Executes media commands one at a time, in order. Consecutive queued seeks
 /// collapse into the newest, so a drag/re-seek never lands on a stale spot.
-fn command_worker(shared: Arc<Shared>, rx: std::sync::mpsc::Receiver<MediaCommand>) {
-    while let Ok(mut cmd) = rx.recv() {
-        if matches!(cmd, MediaCommand::Seek(_)) {
+fn command_worker(shared: Arc<Shared>, rx: std::sync::mpsc::Receiver<Job>) {
+    while let Ok(mut job) = rx.recv() {
+        if matches!(job.cmd, MediaCommand::Seek(_)) {
             let mut later = Vec::new();
             while let Ok(next) = rx.try_recv() {
-                match next {
-                    MediaCommand::Seek(_) if later.is_empty() => cmd = next,
-                    other => later.push(other),
+                match next.cmd {
+                    MediaCommand::Seek(_) if later.is_empty() && next.target == job.target => job = next,
+                    _ => later.push(next),
                 }
             }
-            run_command(&shared, cmd);
-            for c in later {
-                run_command(&shared, c);
+            run_job(&shared, job);
+            for j in later {
+                run_job(&shared, j);
             }
         } else {
-            run_command(&shared, cmd);
+            run_job(&shared, job);
         }
+    }
+}
+
+fn run_job(shared: &Shared, job: Job) {
+    match job.target {
+        Some(app) => {
+            let _ = applescript::osascript(&applescript::command_script(app, job.cmd), &[]);
+        }
+        None => run_command(shared, job.cmd),
     }
 }
 
@@ -421,6 +458,13 @@ fn run_command(shared: &Shared, cmd: MediaCommand) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scriptable_players() {
+        assert_eq!(applescript_target("com.spotify.client"), Some("Spotify"));
+        assert_eq!(applescript_target("com.apple.Music"), Some("Music"));
+        assert_eq!(applescript_target("com.google.Chrome"), None);
+    }
 
     #[test]
     fn command_ids() {

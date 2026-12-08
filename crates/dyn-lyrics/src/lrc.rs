@@ -112,8 +112,11 @@ fn insert_word_timing_breaks(raw: Vec<(f64, Option<f64>, String)>) -> Vec<(f64, 
         let (start, end, ref text) = raw[i];
         out.push((start, end, text.clone()));
         let (Some(e), false) = (end, text.is_empty()) else { continue };
-        if let Some((next_start, _, next_text)) = raw.get(i + 1) {
-            if !next_text.is_empty() && e > start && next_start - e > BREAK_MIN_GAP {
+        // Gap to the next *sung* line; an explicit break in between doesn't matter.
+        let next_entry = raw.get(i + 1).map(|(s, _, _)| *s);
+        let next_sung = raw[i + 1..].iter().find(|(_, _, t)| !t.is_empty()).map(|(s, _, _)| *s);
+        if let (Some(ne), Some(ns)) = (next_entry, next_sung) {
+            if e > start && ne > e && ns - e > BREAK_MIN_GAP {
                 out.push((e, None, String::new()));
             }
         }
@@ -294,6 +297,15 @@ mod tests {
     #[test]
     fn word_timing_gap_inserts_break() {
         let l = parse_lrc("[00:01.00]<00:01.00>Hello <00:02.00>world\n[00:20.00]Next");
+        assert_eq!(texts(&l), ["Hello world", "", "Next"]);
+        assert_eq!(starts(&l), [1.0, 2.6, 20.0]);
+    }
+
+    #[test]
+    fn word_timing_gap_before_note_break() {
+        let l = parse_lrc("[00:01.00]<00:01.00>Hello <00:02.00>world
+[00:10.00]♪
+[00:20.00]Next");
         assert_eq!(texts(&l), ["Hello world", "", "Next"]);
         assert_eq!(starts(&l), [1.0, 2.6, 20.0]);
     }

@@ -121,8 +121,9 @@ impl Worker {
             if job.generation != self.generation.load(Ordering::SeqCst) {
                 continue;
             }
+            let memo_key = cache_key(&job.key, job.duration);
             if let Some((key, lines, source)) = &self.memo {
-                if *key == job.key {
+                if *key == memo_key {
                     self.emit(&job.key, lines.clone(), source);
                     continue;
                 }
@@ -133,7 +134,7 @@ impl Worker {
             }
             let lines = Arc::new(r.lines);
             if r.definitive {
-                self.memo = Some((job.key.clone(), lines.clone(), r.source));
+                self.memo = Some((memo_key, lines.clone(), r.source));
             }
             self.emit(&job.key, lines, r.source);
         }
@@ -287,6 +288,21 @@ mod tests {
         let u = rx.recv_timeout(T).unwrap();
         assert_eq!(u.source, "cache");
         assert_eq!(u.lines.len(), 2);
+    }
+
+    #[test]
+    fn memo_respects_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(lrclib_only("[00:01.00]a
+[00:02.00]b"));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        svc.request(&np("Song", "A", 200.0));
+        rx.recv_timeout(T).unwrap();
+        let calls = http.calls.lock().unwrap().len();
+        // Same tags, different edit: must not be answered from memory.
+        svc.request(&np("Song", "A", 240.0));
+        rx.recv_timeout(T).unwrap();
+        assert!(http.calls.lock().unwrap().len() > calls, "looked up again");
     }
 
     #[test]

@@ -36,7 +36,10 @@ pub struct ArtworkGate {
 impl ArtworkGate {
     pub fn observe(&mut self, prev: Option<&NowPlaying>, next: &NowPlaying, track_changed: bool, now: Instant) -> ArtDecision {
         if track_changed {
-            self.stale = self.current.take();
+            // Keep the rejected id across quick skips until a new cover is accepted.
+            if let Some(c) = self.current.take() {
+                self.stale = Some(c);
+            }
             self.allow_after = match prev {
                 Some(p) if shares_art(p, next) => Some(now + STALE_GRACE),
                 _ => None,
@@ -123,6 +126,20 @@ mod tests {
         assert_eq!(g.observe(Some(&a), &b, true, t0), ArtDecision::Clear);
         assert_eq!(g.recheck_at(), Some(t0 + STALE_GRACE));
         assert_eq!(g.observe(Some(&b), &b, false, t0 + Duration::from_millis(2300)), ArtDecision::Show("a".into()));
+    }
+
+    #[test]
+    fn second_change_during_grace_keeps_stale_id() {
+        let t0 = Instant::now();
+        let mut g = ArtworkGate::default();
+        let a = t("X", "Z", Some("a"));
+        let b = t("X", "Z", Some("a"));
+        let c = t("Y", "", Some("a"));
+        g.observe(None, &a, true, t0);
+        assert_eq!(g.observe(Some(&a), &b, true, t0), ArtDecision::Clear);
+        // Skip again before the grace ends; source still reports A's cover.
+        assert_eq!(g.observe(Some(&b), &c, true, t0 + Duration::from_millis(500)), ArtDecision::Clear);
+        assert_eq!(g.observe(Some(&c), &c, false, t0 + Duration::from_secs(5)), ArtDecision::Keep);
     }
 
     #[test]

@@ -1118,6 +1118,20 @@ fn lyrics_page(p: &mut Page) {
         |c| c.lyrics.global_offset_s,
         |c, v| c.lyrics.global_offset_s = v,
     );
+    p.toggle(
+        t("lyrics.auto_bt_offset"),
+        Some(t("lyrics.auto_bt_offset.desc")),
+        |c| c.lyrics.auto_bluetooth_offset,
+        |c, v| c.lyrics.auto_bluetooth_offset = v,
+    );
+    let bt = p.number(
+        t("lyrics.bt_offset"),
+        None,
+        NumSpec { min: lo, max: hi, decimals: 2, scale: 1.0, unit: Unit::Key("unit.s") },
+        |c| c.lyrics.bluetooth_offset_s,
+        |c, v| c.lyrics.bluetooth_offset_s = v,
+    );
+    p.enable_when(|c| c.lyrics.auto_bluetooth_offset, bt);
     let clear = unsafe {
         NSButton::buttonWithTitle_target_action(
             &NSString::from_str(t("lyrics.per_track.clear")),
