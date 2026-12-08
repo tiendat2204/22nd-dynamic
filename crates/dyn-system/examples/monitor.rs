@@ -1,10 +1,18 @@
 //! Prints system events for a few seconds: `cargo run -p dyn-system --example monitor [secs]`.
 
+#[cfg(target_os = "macos")]
 use dyn_core::{Event, EventSink};
+#[cfg(target_os = "macos")]
 use dyn_system::SystemMonitor;
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
 fn main() {
     let secs: u64 = std::env::args()
         .nth(1)
