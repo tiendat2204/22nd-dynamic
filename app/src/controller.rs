@@ -1,29 +1,61 @@
 //! Glue between feature crates (background threads) and the island (main thread).
+//!
+//! Every feature crate publishes `dyn_core::Event`s through a sink that hops to
+//! the main queue; `handle` folds them into `State` and pushes a `Display` to
+//! the island. Nothing here polls while idle: lyrics are scheduled exactly at
+//! the next line, the progress bar ticks only while expanded and playing.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use dyn_core::{Event, EventSink, MediaCommand, NowPlaying};
+use dyn_core::{
+    active_line, AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LyricLine,
+    MediaCommand, NowPlaying, PowerState,
+};
+use dyn_hud::HudInterceptor;
+use dyn_lyrics::LyricsService;
 use dyn_media::MediaController;
+use dyn_system::SystemMonitor;
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
 use objc2_app_kit::NSImage;
 use objc2_foundation::NSData;
 
-use crate::island::{self, Display};
+use crate::island::{self, Activity, Display};
+
+/// How long transient activities stay before the island settles back.
+const ACTIVITY_SECS: f64 = 2.2;
+const HUD_SECS: f64 = 1.4;
 
 #[derive(Default)]
 struct State {
     media: Option<MediaController>,
+    lyrics: Option<LyricsService>,
+    system: Option<SystemMonitor>,
+    hud: Option<HudInterceptor>,
+    _observers: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
     now: Option<NowPlaying>,
     artwork_id: Option<String>,
     artwork: Option<Retained<NSImage>>,
+    accent: Option<(f64, f64, f64)>,
+    /// Lyrics for `lyrics_key` (a `NowPlaying::track_key`).
+    lyrics_key: String,
+    lines: Arc<Vec<LyricLine>>,
+    lyric: Option<String>,
+    power: Option<PowerState>,
+    audio: Option<AudioState>,
+    activity: Option<Activity>,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
+    lyrics_offset: f64,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State { web_filter: true, ..Default::default() });
+    /// Generation counters cancel stale scheduled callbacks.
+    static LYRIC_GEN: Cell<u64> = const { Cell::new(0) };
+    static ACTIVITY_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Sink that hops every event onto the main queue.
@@ -34,35 +66,118 @@ fn main_sink() -> EventSink {
 }
 
 pub fn start() {
-    let media = MediaController::start(main_sink());
-    STATE.with(|s| s.borrow_mut().media = Some(media));
+    let sink = main_sink();
+    let media = MediaController::start(sink.clone());
+    let lyrics = LyricsService::new(cache_dir(), sink.clone());
+    let system = SystemMonitor::start(sink.clone());
+    // HUD replacement needs Accessibility to swallow keys; without it we
+    // still mirror system changes (listen-only) and ask once for permission.
+    let trusted = dyn_hud::accessibility_trusted(true);
+    let hud = HudInterceptor::start(sink.clone(), trusted)
+        .or_else(|_| HudInterceptor::start(sink, false))
+        .map_err(|e| eprintln!("22nd Dynamic: HUD disabled: {e}"))
+        .ok();
+    let observers = observe_fullscreen();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.media = Some(media);
+        s.lyrics = Some(lyrics);
+        s.system = Some(system);
+        s.hud = hud;
+        s._observers = observers;
+    });
     tick_progress();
+}
+
+/// Re-check "is a fullscreen app frontmost?" when the active app or Space changes.
+fn observe_fullscreen() -> Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>> {
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification};
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let block = block2::RcBlock::new(|_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+        // Fullscreen transitions animate; check once they settle.
+        island::dispatch_after(0.6, || handle(Event::Fullscreen(dyn_system::is_fullscreen_app_active())));
+    });
+    let names = unsafe { [NSWorkspaceDidActivateApplicationNotification, NSWorkspaceActiveSpaceDidChangeNotification] };
+    names
+        .iter()
+        .map(|name| unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) })
+        .collect()
+}
+
+fn cache_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    home.join("Library/Caches/22nd Dynamic/lyrics")
 }
 
 fn handle(ev: Event) {
     match ev {
         Event::NowPlaying(np) => on_now_playing(np),
-        _ => {}
+        Event::Lyrics(u) => {
+            let matches = STATE.with(|s| s.borrow().now.as_ref().is_some_and(|n| n.track_key() == u.track_key));
+            if matches {
+                STATE.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.lyrics_key = u.track_key;
+                    s.lines = u.lines;
+                });
+                schedule_lyrics();
+            }
+        }
+        Event::Power(p) => on_power(p),
+        Event::Audio(a) => STATE.with(|s| s.borrow_mut().audio = Some(a)),
+        Event::Bluetooth(b) => on_bluetooth(b),
+        Event::Hud(h) => on_hud(h),
+        Event::Fullscreen(on) => island::with(|i| i.set_suppressed(on)).unwrap_or(()),
+        Event::Privacy(_) | Event::Load(_) => {}
     }
 }
 
+// ---------------------------------------------------------------- media
+
 fn on_now_playing(np: Option<NowPlaying>) {
     let np = np.filter(|n| !STATE.with(|s| s.borrow().web_filter) || !dyn_media::is_noise(n));
-    STATE.with(|s| {
+    let track_changed = STATE.with(|s| {
         let mut s = s.borrow_mut();
+        let old_key = s.now.as_ref().map(|n| n.track_key());
         if let Some(n) = &np {
             if n.artwork_id != s.artwork_id {
                 s.artwork_id = n.artwork_id.clone();
-                s.artwork = n.artwork.as_ref().and_then(|b| decode_image(b));
+                if let Some(bytes) = &n.artwork {
+                    s.artwork = decode_image(bytes);
+                    s.accent = s.artwork.as_deref().and_then(crate::tint::accent_for);
+                } else if n.artwork_id.is_none() {
+                    s.artwork = None;
+                    s.accent = None;
+                }
             }
         } else {
             s.artwork_id = None;
             s.artwork = None;
+            s.accent = None;
         }
-        s.now = np;
+        let new_key = np.as_ref().map(|n| n.track_key());
+        s.now = np.clone();
+        if old_key != new_key {
+            s.lines = Arc::new(Vec::new());
+            s.lyric = None;
+            s.lyrics_key.clear();
+            true
+        } else {
+            false
+        }
     });
+    if track_changed {
+        if let Some(n) = &np {
+            STATE.with(|s| {
+                if let Some(l) = s.borrow().lyrics.as_ref() {
+                    l.request(n);
+                }
+            });
+        }
+    }
     let art = STATE.with(|s| s.borrow().artwork.clone());
     island::with(|i| i.set_artwork(art.as_deref()));
+    schedule_lyrics();
     refresh();
 }
 
@@ -71,11 +186,158 @@ fn decode_image(bytes: &[u8]) -> Option<Retained<NSImage>> {
     NSImage::initWithData(NSImage::alloc(), &data)
 }
 
+// ---------------------------------------------------------------- lyrics
+
+/// Show the active lyric line and schedule a wake-up exactly at the next one.
+fn schedule_lyrics() {
+    let gen = LYRIC_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    let next_in = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(now) = s.now.clone() else {
+            s.lyric = None;
+            return None;
+        };
+        if s.lyrics_key != now.track_key() || s.lines.is_empty() {
+            s.lyric = None;
+            return None;
+        }
+        let pos = now.position_now();
+        let idx = active_line(&s.lines, pos, s.lyrics_offset);
+        s.lyric = idx.map(|i| s.lines[i].text.clone()).filter(|t| !t.trim().is_empty());
+        if !now.is_playing || now.playback_rate <= 0.0 {
+            return None;
+        }
+        let next = idx.map_or(0, |i| i + 1);
+        s.lines
+            .get(next)
+            .map(|l| ((l.start + s.lyrics_offset - pos) / now.playback_rate).max(0.02))
+    });
+    refresh();
+    if let Some(secs) = next_in {
+        island::dispatch_after(secs + 0.01, move || {
+            if LYRIC_GEN.with(|g| g.get()) == gen {
+                schedule_lyrics();
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------- activities
+
+fn show_activity(a: Activity, secs: f64) {
+    STATE.with(|s| s.borrow_mut().activity = Some(a));
+    let gen = ACTIVITY_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    refresh();
+    island::dispatch_after(secs, move || {
+        if ACTIVITY_GEN.with(|g| g.get()) == gen {
+            STATE.with(|s| s.borrow_mut().activity = None);
+            refresh();
+        }
+    });
+}
+
+fn on_power(p: PowerState) {
+    let prev = STATE.with(|s| s.borrow_mut().power.replace(p));
+    let plugged_in = p.has_battery && p.on_ac && prev.is_some_and(|o| !o.on_ac);
+    if plugged_in {
+        show_activity(
+            Activity {
+                icon: if p.percent >= 100 { "battery.100.bolt".into() } else { "battery.75.bolt".into() },
+                text: format!("{}%", p.percent),
+                level: Some(p.percent as f32 / 100.0),
+                tint: (0.2, 0.85, 0.4),
+            },
+            ACTIVITY_SECS,
+        );
+    }
+}
+
+fn on_bluetooth(b: BluetoothEvent) {
+    let text = match (b.connected, b.battery) {
+        (true, Some(pct)) => format!("{} · {pct}%", short(&b.name, 14)),
+        (true, None) => short(&b.name, 18),
+        (false, _) => format!("{} ✕", short(&b.name, 16)),
+    };
+    show_activity(
+        Activity {
+            icon: if b.name.to_lowercase().contains("airpods") { "airpods".into() } else { "headphones".into() },
+            text,
+            level: None,
+            tint: if b.connected { (0.35, 0.65, 1.0) } else { (0.7, 0.7, 0.75) },
+        },
+        ACTIVITY_SECS,
+    );
+}
+
+fn on_hud(h: HudState) {
+    let icon = match h.kind {
+        HudKind::Volume if h.muted || h.level <= 0.0 => "speaker.slash.fill",
+        HudKind::Volume if h.level < 0.34 => "speaker.wave.1.fill",
+        HudKind::Volume if h.level < 0.67 => "speaker.wave.2.fill",
+        HudKind::Volume => "speaker.wave.3.fill",
+        HudKind::Brightness => "sun.max.fill",
+        HudKind::KeyboardBacklight => "light.max",
+    };
+    show_activity(
+        Activity {
+            icon: icon.into(),
+            text: String::new(),
+            level: Some(if h.muted { 0.0 } else { h.level }),
+            tint: (1.0, 1.0, 1.0),
+        },
+        HUD_SECS,
+    );
+}
+
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max - 1).collect::<String>())
+    }
+}
+
+/// Scroll over the island = volume, in 1/16 steps, shown as a HUD activity.
+fn nudge_volume(up: bool) {
+    let cur = STATE.with(|s| s.borrow().audio.as_ref().map(|a| (a.volume, a.muted)));
+    let (vol, _muted) = cur.unwrap_or_else(|| {
+        let a = dyn_system::read_audio_state();
+        (a.volume, a.muted)
+    });
+    let step = 1.0 / 16.0;
+    let target = ((vol / step).round() * step + if up { step } else { -step }).clamp(0.0, 1.0);
+    if dyn_system::set_volume(target).is_ok() {
+        STATE.with(|s| {
+            if let Some(a) = s.borrow_mut().audio.as_mut() {
+                a.volume = target;
+                a.muted = false;
+            }
+        });
+        on_hud(HudState { kind: HudKind::Volume, level: target, muted: false });
+    }
+}
+
+// ---------------------------------------------------------------- render
+
 /// Push current state into the island.
 pub fn refresh() {
-    let now = STATE.with(|s| s.borrow().now.clone());
+    let (now, lyric, accent, activity, has_lyrics) = STATE.with(|s| {
+        let s = s.borrow();
+        let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
+        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has)
+    });
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
+        d.activity = activity;
+        d.accent = accent;
+        d.has_lyrics = has_lyrics;
+        d.lyric = lyric;
         match &now {
             Some(n) => {
                 d.has_media = true;
@@ -100,7 +362,7 @@ pub fn refresh() {
     });
 }
 
-/// Keep the progress bar moving while expanded and playing (1 Hz, otherwise idle).
+/// Keep the progress bar moving while expanded and playing (2 Hz), else sleep.
 fn tick_progress() {
     let busy = island::with(|i| i.mode() == island::Mode::Expanded).unwrap_or(false)
         && STATE.with(|s| s.borrow().now.as_ref().is_some_and(|n| n.is_playing));
@@ -111,6 +373,11 @@ fn tick_progress() {
 }
 
 pub fn action(name: &str) {
+    match name {
+        "volume-up" => return nudge_volume(true),
+        "volume-down" => return nudge_volume(false),
+        _ => {}
+    }
     let cmd = match name {
         "prev" => Some(MediaCommand::Previous),
         "next" => Some(MediaCommand::Next),

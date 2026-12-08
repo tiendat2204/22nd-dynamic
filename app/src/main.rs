@@ -4,6 +4,7 @@ mod controller;
 mod island;
 mod motion;
 mod screen;
+mod tint;
 
 use std::cell::OnceCell;
 
@@ -57,9 +58,26 @@ define_class!(
                     has_media: true,
                     position: 84.0,
                     duration: 243.0,
-                    lyric: None,
+                    lyric: Some("We're in the city, it's the dark city".into()),
+                    has_lyrics: true,
                     clock: clock_string(),
+                    accent: Some((0.98, 0.45, 0.62)),
+                    ..Default::default()
                 });
+                if args.iter().any(|a| a == "--demo-activity") {
+                    island::dispatch_after(0.8, || {
+                        island::with(|i| {
+                            let mut d = i.display_snapshot();
+                            d.activity = Some(island::Activity {
+                                icon: "speaker.wave.2.fill".into(),
+                                text: "Volume".into(),
+                                level: Some(0.62),
+                                tint: (1.0, 1.0, 1.0),
+                            });
+                            i.set_display(d);
+                        });
+                    });
+                }
             }
             if args.iter().any(|a| a == "--expanded") {
                 let i = island.clone();

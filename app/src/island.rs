@@ -19,7 +19,7 @@ use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThrea
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
     NSFontWeightMedium, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel, NSScreenSaverWindowLevel,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
     NSStatusWindowLevel, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowStyleMask,
@@ -42,10 +42,30 @@ pub enum Mode {
     Compact,
     /// Hovered / opened: the full activity view.
     Expanded,
+    /// A transient activity (HUD, charging, Bluetooth…) — wider compact with a bounce.
+    /// If media is playing it splits off into the minimal bubble beside the island.
+    Activity,
+}
+
+/// A transient live activity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    /// SF Symbol name for the leading icon.
+    pub icon: String,
+    /// Trailing text ("Charging 85%", "AirPods", …).
+    pub text: String,
+    /// Optional level bar 0..=1 (volume, brightness, battery).
+    pub level: Option<f32>,
+    /// Tint for icon + level bar (sRGB).
+    pub tint: (f64, f64, f64),
 }
 
 /// Panel big enough for the expanded island; the transparent rest lets clicks through.
 const PANEL: NSSize = NSSize { width: 640.0, height: 260.0 };
+/// Extra height of the expanded island when a lyric row is shown.
+const LYRIC_ROW: CGFloat = 28.0;
+/// Diameter of the minimal bubble.
+const BUBBLE: CGFloat = 30.0;
 /// Gap between the screen top and a floating (non-notch) island.
 const FLOAT_GAP: CGFloat = 6.0;
 
@@ -60,7 +80,12 @@ pub struct Display {
     pub position: f64,
     pub duration: f64,
     pub lyric: Option<String>,
+    /// Lyrics exist for this track (expanded view gets a lyric row).
+    pub has_lyrics: bool,
     pub clock: String,
+    pub activity: Option<Activity>,
+    /// Accent for the progress bar and lyric highlight (album-art tint).
+    pub accent: Option<(f64, f64, f64)>,
 }
 
 pub struct Island {
@@ -68,12 +93,16 @@ pub struct Island {
     panel: Retained<NSPanel>,
     host: Retained<HostView>,
     body: Retained<NSView>,
-    glass: Retained<NSView>,
     black: Retained<NSView>,
     rim: Rim,
     idle: Retained<NSView>,
     compact: CompactView,
     expanded: ExpandedView,
+    activity: ActivityView,
+    bubble: Retained<NSView>,
+    bubble_art: Retained<NSImageView>,
+    shown_lyric: RefCell<String>,
+    shown_playing: Cell<Option<bool>>,
     mode: Cell<Mode>,
     display: RefCell<Display>,
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
@@ -92,9 +121,12 @@ pub fn with<R>(f: impl FnOnce(&Island) -> R) -> Option<R> {
 
 // ---------------------------------------------------------------- host view
 
+/// Button / gesture callback: receives an action name.
+pub type ActionFn = Box<dyn Fn(&str)>;
+
 pub struct HostIvars {
     /// Called for button actions: "prev", "toggle", "next", "settings".
-    pub on_action: RefCell<Option<Box<dyn Fn(&str)>>>,
+    pub on_action: RefCell<Option<ActionFn>>,
 }
 
 define_class!(
@@ -284,7 +316,7 @@ impl Rim {
             anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
         }
         anim.setDuration(0.9);
-        anim.setBeginTime(unsafe { objc2_quartz_core::CACurrentMediaTime() } + 0.12);
+        anim.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + 0.12);
         unsafe { anim.setFillMode(objc2_quartz_core::kCAFillModeBoth) };
         self.glint.addAnimation_forKey(&anim, Some(&NSString::from_str("sweep")));
 
@@ -302,7 +334,7 @@ impl Rim {
             ])));
         }
         kf.setDuration(0.9);
-        kf.setBeginTime(unsafe { objc2_quartz_core::CACurrentMediaTime() } + 0.12);
+        kf.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + 0.12);
         self.glint.addAnimation_forKey(&kf, Some(&NSString::from_str("sweepFade")));
     }
 }
@@ -317,6 +349,14 @@ fn set_gradient_colors(layer: &CAGradientLayer, colors: &[Retained<NSColor>]) {
 }
 
 // ---------------------------------------------------------------- content
+
+struct ActivityView {
+    root: Retained<NSView>,
+    icon: Retained<NSImageView>,
+    text: Retained<NSTextField>,
+    track: Retained<NSView>,
+    fill: Retained<NSView>,
+}
 
 struct CompactView {
     root: Retained<NSView>,
@@ -372,8 +412,7 @@ impl Island {
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(false);
         // Above the menu bar (and the notch area), below screensavers.
-        panel.setLevel(unsafe { NSStatusWindowLevel } + 2);
-        let _ = unsafe { NSScreenSaverWindowLevel };
+        panel.setLevel(NSStatusWindowLevel + 2);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::Stationary
@@ -499,11 +538,51 @@ impl Island {
             prev.setFrame(r(150.0, 22.0, 36.0, 32.0));
             toggle.setFrame(r(192.0, 18.0, 36.0, 40.0));
             next.setFrame(r(234.0, 22.0, 36.0, 32.0));
-            lyric.setFrame(r(22.0, 88.0, 376.0, 0.0));
+            // Lyric row lives below the controls; the root's bounds origin is
+            // shifted down when lyrics exist (see layout_content).
+            lyric.setFrame(r(22.0, -22.0, 376.0, 20.0));
+            lyric.setWantsLayer(true);
 
             body.addSubview(&root);
             ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, toggle, lyric }
         };
+
+        let activity = {
+            let root = layer_view(mtm, NSRect::ZERO);
+            let icon = NSImageView::imageViewWithImage(&symbol("speaker.wave.2.fill", 14.0).unwrap(), mtm);
+            icon.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.95)));
+            let text = label(mtm, 12.0, unsafe { NSFontWeightSemibold }, 0.95);
+            text.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            let track = layer_view(mtm, NSRect::ZERO);
+            layer(&track).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.18).CGColor()));
+            layer(&track).setCornerRadius(2.5);
+            let fill = layer_view(mtm, NSRect::ZERO);
+            layer(&fill).setCornerRadius(2.5);
+            track.addSubview(&fill);
+            root.addSubview(&icon);
+            root.addSubview(&text);
+            root.addSubview(&track);
+            body.addSubview(&root);
+            ActivityView { root, icon, text, track, fill }
+        };
+
+        // Minimal bubble: the media activity, split off while another activity shows.
+        let bubble = layer_view(mtm, NSRect::ZERO);
+        {
+            let l = layer(&bubble);
+            l.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.92).CGColor()));
+            l.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.16).CGColor()));
+            l.setBorderWidth(1.0);
+            l.setMasksToBounds(true);
+            l.setOpacity(0.0);
+        }
+        let bubble_art = NSImageView::imageViewWithImage(&symbol("music.note", 11.0).unwrap(), mtm);
+        bubble_art.setWantsLayer(true);
+        bubble_art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        bubble_art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.85)));
+        layer(&bubble_art).setMasksToBounds(true);
+        bubble.addSubview(&bubble_art);
+        host.addSubview(&bubble);
 
         let rim = Rim::new();
         bl.addSublayer(&rim.container);
@@ -513,12 +592,16 @@ impl Island {
             panel,
             host,
             body,
-            glass,
             black,
             rim,
             idle,
             compact,
             expanded,
+            activity,
+            bubble,
+            bubble_art,
+            shown_lyric: RefCell::new(String::new()),
+            shown_playing: Cell::new(None),
             mode: Cell::new(Mode::Idle),
             display: RefCell::new(Display::default()),
             tracking: RefCell::new(None),
@@ -536,13 +619,16 @@ impl Island {
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
+        let lyric_row = if self.display.borrow().has_lyrics { LYRIC_ROW } else { 0.0 };
         match (self.geo.notch, mode) {
             (Some(n), Mode::Idle) => n,
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
-            (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0),
+            (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
+            (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + lyric_row),
             (None, Mode::Idle) => NSSize::new(110.0, 30.0),
             (None, Mode::Compact) => NSSize::new(250.0, 34.0),
-            (None, Mode::Expanded) => NSSize::new(420.0, 178.0),
+            (None, Mode::Activity) => NSSize::new(290.0, 36.0),
+            (None, Mode::Expanded) => NSSize::new(420.0, 178.0 + lyric_row),
         }
     }
 
@@ -575,12 +661,19 @@ impl Island {
 
     /// The mode the island rests in when not hovered.
     fn resting_mode(&self) -> Mode {
-        if self.display.borrow().has_media { Mode::Compact } else { Mode::Idle }
+        let d = self.display.borrow();
+        if d.activity.is_some() {
+            Mode::Activity
+        } else if d.has_media {
+            Mode::Compact
+        } else {
+            Mode::Idle
+        }
     }
 
     fn hover(&self, inside: bool) {
         match (inside, self.mode()) {
-            (true, Mode::Idle | Mode::Compact) => self.apply(Mode::Expanded, true),
+            (true, Mode::Idle | Mode::Compact | Mode::Activity) => self.apply(Mode::Expanded, true),
             (false, Mode::Expanded) => self.apply(self.resting_mode(), true),
             _ => {}
         }
@@ -591,12 +684,24 @@ impl Island {
     }
 
     pub fn set_display(&self, d: Display) {
-        let had_media = self.display.borrow().has_media;
-        let has_media = d.has_media;
+        let (old_activity, old_lyrics) = {
+            let o = self.display.borrow();
+            (o.activity.clone(), o.has_lyrics)
+        };
+        let activity_changed = old_activity != d.activity;
+        let lyrics_changed = old_lyrics != d.has_lyrics;
         *self.display.borrow_mut() = d;
         self.render_content();
-        if self.mode() != Mode::Expanded && had_media != has_media {
+        let mode = self.mode();
+        if mode == Mode::Expanded {
+            if lyrics_changed {
+                self.apply(Mode::Expanded, true);
+            }
+        } else if self.resting_mode() != mode {
             self.apply(self.resting_mode(), true);
+        } else if mode == Mode::Activity && activity_changed {
+            // Same mode, new activity: a small bounce re-asserts it.
+            self.apply(Mode::Activity, true);
         }
     }
 
@@ -608,6 +713,8 @@ impl Island {
             Spring { duration: 0.001, bounce: 0.0 }
         } else if mode == Mode::Expanded {
             Spring::SNAPPY
+        } else if mode == Mode::Activity {
+            Spring::BOUNCY
         } else {
             Spring::SMOOTH
         };
@@ -636,7 +743,12 @@ impl Island {
         // Content cross-fade. Incoming content waits for the shape to open.
         let layout_size = frame.size;
         self.layout_content(mode, layout_size);
-        let views: [(&NSView, Mode); 3] = [(&self.idle, Mode::Idle), (&self.compact.root, Mode::Compact), (&self.expanded.root, Mode::Expanded)];
+        let views: [(&NSView, Mode); 4] = [
+            (&self.idle, Mode::Idle),
+            (&self.compact.root, Mode::Compact),
+            (&self.expanded.root, Mode::Expanded),
+            (&self.activity.root, Mode::Activity),
+        ];
         for (v, m) in views {
             let on = m == mode;
             v.setHidden(false);
@@ -647,7 +759,12 @@ impl Island {
         let hide = move || {
             with(|i| {
                 if i.mode() == token {
-                    for (v, m) in [(&*i.idle, Mode::Idle), (&*i.compact.root, Mode::Compact), (&*i.expanded.root, Mode::Expanded)] {
+                    for (v, m) in [
+                        (&*i.idle, Mode::Idle),
+                        (&*i.compact.root, Mode::Compact),
+                        (&*i.expanded.root, Mode::Expanded),
+                        (&*i.activity.root, Mode::Activity),
+                    ] {
                         v.setHidden(m != token);
                     }
                 }
@@ -655,7 +772,25 @@ impl Island {
         };
         dispatch_after(0.15, hide);
 
+        self.layout_bubble(mode, frame, spring);
         self.update_tracking(mode);
+    }
+
+    /// Split the media activity into a bubble beside the island while a
+    /// transient activity owns the island; merge it back afterwards.
+    fn layout_bubble(&self, mode: Mode, island: NSRect, spring: Spring) {
+        let show = mode == Mode::Activity && self.display.borrow().has_media;
+        let y = island.origin.y + island.size.height - BUBBLE - if self.geo.has_notch() { 0.0 } else { (island.size.height - BUBBLE) / 2.0 };
+        let docked = NSRect::new(NSPoint::new(island.origin.x + island.size.width - BUBBLE, y), NSSize::new(BUBBLE, BUBBLE));
+        let out = NSRect::new(NSPoint::new(island.origin.x + island.size.width + 8.0, y), NSSize::new(BUBBLE, BUBBLE));
+        let bl = layer(&self.bubble);
+        motion::spring_change(&bl, spring, || {
+            self.bubble.setFrame(if show { out } else { docked });
+            bl.setCornerRadius(BUBBLE / 2.0);
+        });
+        self.bubble_art.setFrame(NSRect::new(NSPoint::new(5.0, 5.0), NSSize::new(BUBBLE - 10.0, BUBBLE - 10.0)));
+        layer(&self.bubble_art).setCornerRadius((BUBBLE - 10.0) / 2.0);
+        motion::fade(&bl, if show { 1.0 } else { 0.0 }, if show { 0.25 } else { 0.18 }, if show { 0.06 } else { 0.0 });
     }
 
     fn layout_content(&self, mode: Mode, size: NSSize) {
@@ -679,10 +814,39 @@ impl Island {
                 self.compact.text.setFrame(NSRect::new(NSPoint::new(16.0 + art, (h - 16.0) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + art) - 18.0, 16.0)));
             }
             Mode::Expanded => {
-                // Center the fixed 420×178 layout inside the island.
+                // Center the fixed 420×178 layout inside the island; a lyric row
+                // extends it downward (negative bounds origin keeps the rest fixed).
+                let extra = if self.display.borrow().has_lyrics { LYRIC_ROW } else { 0.0 };
                 let w = 420.0;
-                let h = 178.0;
-                self.expanded.root.setFrame(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - if self.geo.has_notch() { 8.0 } else { 0.0 }), NSSize::new(w, h)));
+                let h = 178.0 + extra;
+                let top_pad = if self.geo.has_notch() { 8.0 } else { 0.0 };
+                self.expanded.root.setFrame(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - top_pad), NSSize::new(w, h)));
+                self.expanded.root.setBoundsOrigin(NSPoint::new(0.0, -extra));
+                self.expanded.lyric.setHidden(extra == 0.0);
+            }
+            Mode::Activity => {
+                let a = &self.activity;
+                a.root.setFrame(full);
+                let h = size.height;
+                let wing = if let Some(n) = self.geo.notch { (size.width - n.width) / 2.0 } else { size.width / 2.0 };
+                a.icon.setFrame(NSRect::new(NSPoint::new(12.0, (h - 18.0) / 2.0), NSSize::new(22.0, 18.0)));
+                let has_level = self.display.borrow().activity.as_ref().is_some_and(|x| x.level.is_some());
+                let right_x = size.width - wing + 6.0;
+                let right_w = wing - 18.0;
+                if has_level {
+                    a.track.setHidden(false);
+                    a.text.setHidden(true);
+                    a.track.setFrame(NSRect::new(NSPoint::new(right_x, (h - 5.0) / 2.0), NSSize::new(right_w, 5.0)));
+                } else {
+                    a.track.setHidden(true);
+                    a.text.setHidden(false);
+                    a.text.setFrame(NSRect::new(NSPoint::new(right_x - 20.0, (h - 16.0) / 2.0), NSSize::new(right_w + 20.0, 16.0)));
+                }
+                // Floating pill has room for text even with a level bar: show both.
+                if self.geo.notch.is_none() && has_level {
+                    a.track.setFrame(NSRect::new(NSPoint::new(size.width / 2.0 - 10.0, (h - 5.0) / 2.0), NSSize::new(size.width / 2.0 - 4.0, 5.0)));
+                }
+                self.render_activity();
             }
         }
     }
@@ -721,7 +885,11 @@ impl Island {
             }
         }
         let ns = |s: &str| NSString::from_str(s);
-        self.compact.text.setStringValue(&ns(d.lyric.as_deref().unwrap_or(&d.title)));
+        let compact_text = d.lyric.as_deref().filter(|l| !l.is_empty()).unwrap_or(&d.title);
+        if self.compact.text.stringValue().to_string() != compact_text {
+            push_transition(&self.compact.text);
+            self.compact.text.setStringValue(&ns(compact_text));
+        }
         set_eq_running(&self.compact.eq, d.playing);
 
         let e = &self.expanded;
@@ -733,18 +901,72 @@ impl Island {
         let frac = if d.duration > 0.0 { (d.position / d.duration).clamp(0.0, 1.0) } else { 0.0 };
         let tf = e.track.frame();
         e.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tf.size.width * frac, tf.size.height)));
-        if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
-            e.toggle.setImage(Some(&img));
+        if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
+            if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
+                e.toggle.setImage(Some(&img));
+            }
         }
-        e.lyric.setStringValue(&ns(d.lyric.as_deref().unwrap_or("")));
+        let lyric = d.lyric.clone().unwrap_or_default();
+        if *self.shown_lyric.borrow() != lyric {
+            push_transition(&e.lyric);
+            e.lyric.setStringValue(&ns(&lyric));
+            *self.shown_lyric.borrow_mut() = lyric;
+        }
+        let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
+        layer(&e.fill).setBackgroundColor(Some(&color(r, g, b, 0.95).CGColor()));
+        e.lyric.setTextColor(Some(&color(r * 0.35 + 0.65, g * 0.35 + 0.65, b * 0.35 + 0.65, 0.95)));
+        drop(d);
+        self.render_activity();
+    }
+
+    fn render_activity(&self) {
+        let d = self.display.borrow();
+        let Some(act) = d.activity.as_ref() else { return };
+        let a = &self.activity;
+        let (r, g, b) = act.tint;
+        if let Some(img) = symbol(&act.icon, 14.0) {
+            a.icon.setImage(Some(&img));
+        }
+        a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
+        a.text.setStringValue(&NSString::from_str(&act.text));
+        if let Some(level) = act.level {
+            let tw = a.track.frame().size;
+            let fl = layer(&a.fill);
+            fl.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
+            motion::spring_change(&fl, Spring::SNAPPY, || {
+                a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
+            });
+        }
+    }
+
+    /// Hide the island while a fullscreen app is frontmost (fades out/in).
+    pub fn set_suppressed(&self, hide: bool) {
+        let bl = layer(&self.body);
+        motion::fade(&bl, if hide { 0.0 } else { 1.0 }, 0.2, 0.0);
+        self.panel.setIgnoresMouseEvents(hide);
     }
 
     pub fn set_artwork(&self, image: Option<&NSImage>) {
         let fallback_small = symbol("music.note", 12.0);
         let fallback_big = symbol("music.note", 26.0);
         self.compact.art.setImage(image.or(fallback_small.as_deref()));
+        self.bubble_art.setImage(image.or(fallback_small.as_deref()));
         self.expanded.art.setImage(image.or(fallback_big.as_deref()));
     }
+}
+
+/// Slide the next text in from below (lyrics / titles).
+fn push_transition(v: &NSView) {
+    v.setWantsLayer(true);
+    let Some(l) = v.layer() else { return };
+    let t = objc2_quartz_core::CATransition::new();
+    unsafe {
+        t.setType(objc2_quartz_core::kCATransitionPush);
+        t.setSubtype(Some(objc2_quartz_core::kCATransitionFromTop));
+        t.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+    }
+    t.setDuration(0.32);
+    l.addAnimation_forKey(&t, Some(&NSString::from_str("text")));
 }
 
 fn fmt_time(s: f64) -> String {

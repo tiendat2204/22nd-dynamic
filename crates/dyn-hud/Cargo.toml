@@ -1,0 +1,9 @@
+[package]
+name = "dyn-hud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Volume / brightness / keyboard-backlight HUD replacement (CGEventTap)"
+
+[dependencies]
+dyn-core.workspace = true

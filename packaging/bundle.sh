@@ -34,6 +34,8 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$EXE" "$OUT/Contents/MacOS/$BIN"
 ditto "$HELPER" "$OUT/Contents/Resources/media-helper"
 [[ -f packaging/AppIcon.icns ]] && cp packaging/AppIcon.icns "$OUT/Contents/Resources/"
+cp LICENSE "$OUT/Contents/Resources/LICENSE"
+[[ -f THIRD_PARTY_NOTICES.md ]] && cp THIRD_PARTY_NOTICES.md "$OUT/Contents/Resources/"
 
 cat > "$OUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

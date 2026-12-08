@@ -85,6 +85,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-hud"
+version = "0.1.0"
+dependencies = [
+ "dyn-core",
+]
+
+[[package]]
 name = "dyn-lyrics"
 version = "0.1.0"
 dependencies = [
@@ -733,7 +740,10 @@ dependencies = [
  "block2",
  "dispatch2",
  "dyn-core",
+ "dyn-hud",
+ "dyn-lyrics",
  "dyn-media",
+ "dyn-system",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

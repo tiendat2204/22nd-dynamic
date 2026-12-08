@@ -105,18 +105,6 @@ pub fn spring_change(layer: &CALayer, spring: Spring, apply: impl FnOnce()) {
     }
 }
 
-/// Spring a layer's opacity.
-pub fn spring_opacity(layer: &CALayer, spring: Spring, to: f32) {
-    let from = presentation(layer).opacity();
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    layer.setOpacity(to);
-    CATransaction::commit();
-    if (from - to).abs() > 0.001 {
-        add(layer, spring, "opacity", Val::Num(from as f64), Val::Num(to as f64));
-    }
-}
-
 /// Ease-in-out fade with a delay — used to bring content in after the shape
 /// has started to open (Apple staggers content behind the morph).
 pub fn fade(layer: &CALayer, to: f32, duration: f64, delay: f64) {

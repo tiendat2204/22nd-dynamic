@@ -22,7 +22,8 @@ impl Geometry {
 const FAKE_NOTCH: NSSize = NSSize { width: 185.0, height: 32.0 };
 
 /// Pick the screen to live on: the built-in display if it has a notch,
-/// otherwise the main screen.
+/// otherwise the primary display (the one with the menu bar, `screens[0]`).
+/// `NSScreen::mainScreen` is *not* used: it follows keyboard focus.
 pub fn detect(mtm: MainThreadMarker, fake_notch: bool) -> Geometry {
     let screens = NSScreen::screens(mtm);
     for s in screens.iter() {
@@ -30,7 +31,7 @@ pub fn detect(mtm: MainThreadMarker, fake_notch: bool) -> Geometry {
             return Geometry { frame: s.frame(), notch: Some(n) };
         }
     }
-    let main = NSScreen::mainScreen(mtm).or_else(|| screens.firstObject()).expect("no screen");
+    let main = screens.firstObject().or_else(|| NSScreen::mainScreen(mtm)).expect("no screen");
     Geometry {
         frame: main.frame(),
         notch: fake_notch.then_some(FAKE_NOTCH),
