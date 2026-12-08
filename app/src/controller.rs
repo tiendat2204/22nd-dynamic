@@ -58,6 +58,8 @@ struct State {
     lyrics_key: String,
     lines: Arc<Vec<LyricLine>>,
     lyric: Option<String>,
+    /// Lines after `lyric` for a multi-line lyric pill (only meaningful while `lyric` is set).
+    lyric_next: Vec<String>,
     power: Option<PowerState>,
     load: Option<dyn_core::LoadSample>,
     privacy: dyn_core::PrivacyState,
@@ -413,6 +415,8 @@ fn schedule_lyrics() {
         let offset = crate::settings::read(|c| c.lyrics.offset_for(&now.artist, &now.title, on_bt));
         let idx = active_line(&s.lines, pos, offset);
         s.lyric = idx.map(|i| s.lines[i].text.clone()).filter(|t| !t.trim().is_empty());
+        let extra = usize::from(crate::settings::read(|c| c.lyrics.pill_lines)).saturating_sub(1);
+        s.lyric_next = dyn_core::status::upcoming_lines(&s.lines, idx, extra);
         if !now.is_playing || now.playback_rate <= 0.0 {
             return None;
         }
@@ -552,7 +556,7 @@ fn nudge_volume(up: bool) {
 
 /// Push current state into the island.
 pub fn refresh() {
-    let (now, lyric, accent, activity, has_lyrics, position, status, privacy) = STATE.with(|s| {
+    let (now, lyric, accent, activity, has_lyrics, position, status, privacy, lyric_next) = STATE.with(|s| {
         let s = s.borrow();
         let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
         let pos = s.clock.position(Instant::now());
@@ -566,7 +570,8 @@ pub fn refresh() {
             status.extend(s.load.as_ref().map(dyn_core::status::load_label));
         }
         let privacy = if show_dots { (s.privacy.camera_in_use, s.privacy.mic_in_use) } else { (false, false) };
-        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has, pos, status.join("  "), privacy)
+        let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
+        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has, pos, status.join("  "), privacy, next)
     });
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
@@ -577,6 +582,7 @@ pub fn refresh() {
         d.status = status;
         d.privacy = privacy;
         d.lyric = lyric;
+        d.lyric_next = lyric_next;
         d.timer = crate::widgets::timer::is_active().then(crate::widgets::timer::compact_text);
         match &now {
             Some(n) => {

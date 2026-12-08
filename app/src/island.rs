@@ -71,7 +71,8 @@ pub struct Activity {
 }
 
 /// Panel big enough for the expanded island; the transparent rest lets clicks through.
-const PANEL: NSSize = NSSize { width: 640.0, height: 260.0 };
+/// Tall enough for the expanded island at the largest Size (1.25×).
+const PANEL: NSSize = NSSize { width: 640.0, height: 330.0 };
 /// Height of the tab row on top of the expanded island.
 const TAB_ROW: CGFloat = 28.0;
 /// Extra height of the expanded island when a lyric row is shown.
@@ -106,6 +107,8 @@ pub struct Display {
     pub status: String,
     /// Camera, microphone in use (privacy dots).
     pub privacy: (bool, bool),
+    /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
+    pub lyric_next: Vec<String>,
 }
 
 pub struct Island {
@@ -114,6 +117,8 @@ pub struct Island {
     host: Retained<HostView>,
     /// Unclipped parent of `body` that carries the drop shadow.
     lift: Retained<NSView>,
+    /// Full-panel file-drop catcher (resized with the Size setting).
+    catcher: Retained<NSView>,
     body: Retained<NSView>,
     black: Retained<NSView>,
     rim: Rim,
@@ -508,6 +513,7 @@ impl Island {
         } else {
             objc2_app_kit::NSWindowSharingType::ReadOnly
         });
+        self.apply_scale();
         self.render_content();
         self.apply(self.mode(), false);
     }
@@ -516,6 +522,7 @@ impl Island {
     pub fn set_geometry(&self, geo: Geometry) {
         self.geo.set(geo);
         self.panel.setFrame_display(panel_frame(&geo), true);
+        self.apply_scale();
         self.apply(self.mode(), false);
     }
 
@@ -774,6 +781,7 @@ impl Island {
             with(|i| i.drop_files(paths));
         });
         host.addSubview(&catcher);
+        let catcher_view: Retained<NSView> = Retained::into_super(catcher);
 
         let rim = Rim::new();
         bl.addSublayer(&rim.container);
@@ -783,6 +791,7 @@ impl Island {
             panel,
             host,
             lift,
+            catcher: catcher_view,
             body,
             black,
             rim,
@@ -819,8 +828,42 @@ impl Island {
     /// Island rect in panel coordinates for a mode.
     fn rect_for(&self, mode: Mode) -> NSRect {
         let size = self.size_for(mode);
-        let top = if self.geo.get().has_notch() { PANEL.height } else { PANEL.height - FLOAT_GAP };
-        NSRect::new(NSPoint::new((PANEL.width - size.width) / 2.0, top - size.height), size)
+        let space = self.space();
+        let notch = self.geo.get().has_notch();
+        let tucked = !notch && mode == Mode::Idle && crate::settings::read(|c| c.island.auto_hide_top_edge);
+        let top = if notch {
+            space.height
+        } else if tucked {
+            // Auto-hide at top edge: only a 4 pt sliver stays on screen; hovering it opens.
+            space.height + size.height - 4.0
+        } else {
+            space.height - FLOAT_GAP
+        };
+        NSRect::new(NSPoint::new((space.width - size.width) / 2.0, top - size.height), size)
+    }
+
+    /// Size setting: floating pill only (the notch island must match the hardware notch).
+    fn scale(&self) -> CGFloat {
+        if self.geo.get().has_notch() {
+            1.0
+        } else {
+            crate::settings::read(|c| c.island.scale)
+        }
+    }
+
+    /// Host coordinate space: the panel shrunk by the scale, so everything drawn
+    /// in it (and hit-tested) is magnified by `scale`.
+    fn space(&self) -> NSSize {
+        let s = self.scale();
+        NSSize::new(PANEL.width / s, PANEL.height / s)
+    }
+
+    fn apply_scale(&self) {
+        let space = self.space();
+        self.host.setBoundsSize(space);
+        let full = NSRect::new(NSPoint::ZERO, space);
+        self.lift.setFrame(full);
+        self.catcher.setFrame(full);
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
@@ -834,7 +877,7 @@ impl Island {
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
             (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + TAB_ROW + lyric_row),
             (None, Mode::Idle) => NSSize::new(self.idle_width(), 30.0),
-            (None, Mode::Compact) => NSSize::new(250.0, 34.0),
+            (None, Mode::Compact) => self.floating_compact_size(),
             (None, Mode::Activity) => NSSize::new(290.0, 36.0),
             (None, Mode::Expanded) => NSSize::new(420.0, 178.0 + TAB_ROW + lyric_row),
         }
@@ -942,8 +985,9 @@ impl Island {
         let idle_changed = old_idle != idle_text(&d);
         let activity_changed = old_activity != d.activity;
         let lyrics_changed = old_lyrics != d.has_lyrics;
-        let old_compact_lyric = self.compact_lyric_visible();
+        let old_compact = self.size_for(Mode::Compact);
         *self.display.borrow_mut() = d;
+        self.render_content();
         if privacy_changed {
             let mode = self.mode();
             self.layout_dots(mode, self.rect_for(mode), Spring::SMOOTH);
@@ -954,20 +998,17 @@ impl Island {
             && !self.geo.get().has_notch()
         {
             // The floating idle pill resizes to its text (clock, battery, CPU/RAM).
-            self.render_content();
             self.apply(Mode::Idle, true);
             return;
         }
         if self.mode() == Mode::Compact
             && self.resting_mode() == Mode::Compact
-            && self.compact_lyric_visible() != old_compact_lyric
+            && self.size_for(Mode::Compact) != old_compact
         {
-            // The notch island grows / shrinks for the lyric row.
-            self.render_content();
+            // Lyric pill stretches to each line; notch island grows its lyric row.
             self.apply(Mode::Compact, true);
             return;
         }
-        self.render_content();
         let mode = self.mode();
         let new_activity = activity_changed && self.display.borrow().activity.is_some();
         if mode == Mode::Expanded && new_activity {
@@ -1071,6 +1112,32 @@ impl Island {
         self.update_tracking(mode);
     }
 
+    /// A lyric line is showing in the floating compact pill.
+    fn lyric_pill(&self) -> bool {
+        if self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
+            return false;
+        }
+        let d = self.display.borrow();
+        d.has_media && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
+    }
+
+    /// Floating compact pill: 250×34 for a title; as a lyric pill it follows the
+    /// lyric settings (width Auto = stretch to the line, lines 1–3, icon).
+    fn floating_compact_size(&self) -> NSSize {
+        use crate::settings::config::PillWidth;
+        if !self.lyric_pill() {
+            return NSSize::new(250.0, 34.0);
+        }
+        let (lines, width, icon) = crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon));
+        let h = 34.0 + 15.0 * f64::from(lines.saturating_sub(1));
+        let art = if icon { 22.0 } else { 0.0 };
+        let w = match width {
+            PillWidth::Fixed(px) => px,
+            PillWidth::Auto => self.compact.text.fittingSize().width + 2.0 * (16.0 + art) + 18.0,
+        };
+        NSSize::new(w.clamp(PillWidth::MIN, PillWidth::MAX), h)
+    }
+
     /// Floating idle pill width: fits clock + battery + CPU/RAM text.
     fn idle_width(&self) -> CGFloat {
         let text = self
@@ -1149,7 +1216,26 @@ impl Island {
                 // Text only fits on floating pills (the notch hides the centre).
                 let show_text = !self.geo.get().has_notch();
                 self.compact.text.setHidden(!show_text);
-                self.compact.text.setFrame(NSRect::new(NSPoint::new(16.0 + art, (h - 16.0) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + art) - 18.0, 16.0)));
+                let lyric_pill = self.lyric_pill();
+                let (lines, icon, align) =
+                    crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.show_icon, c.lyrics.align));
+                // Lyric pill without icon: artwork hidden, text uses the room.
+                let hide_art = lyric_pill && !icon;
+                self.compact.art.setHidden(hide_art);
+                let slot = if hide_art { 0.0 } else { art };
+                let rows = if lyric_pill { f64::from(lines.max(1)) } else { 1.0 };
+                let th = 16.0 * rows;
+                self.compact.text.setMaximumNumberOfLines(rows as isize);
+                self.compact.text.setAlignment(if lyric_pill {
+                    match align {
+                        crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
+                        crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
+                        crate::settings::Align::Right => objc2_app_kit::NSTextAlignment::Right,
+                    }
+                } else {
+                    objc2_app_kit::NSTextAlignment::Left
+                });
+                self.compact.text.setFrame(NSRect::new(NSPoint::new(16.0 + slot, y0 + (h - th) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + slot) - 18.0, th)));
             }
             Mode::Expanded => {
                 // Center the fixed 420×178 layout inside the island; a lyric row
@@ -1208,9 +1294,9 @@ impl Island {
         let mut r = self.rect_for(mode);
         if mode != Mode::Expanded {
             // Generous hot zone around the resting island, reaching the screen top.
-            r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, PANEL.height - r.origin.y + 6.0));
+            r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, self.space().height - r.origin.y + 6.0));
         } else {
-            r.size.height = PANEL.height - r.origin.y;
+            r.size.height = self.space().height - r.origin.y;
         }
         let area = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(
@@ -1235,10 +1321,16 @@ impl Island {
             }
         }
         let ns = |s: &str| NSString::from_str(s);
-        let compact_text = d.lyric.as_deref().filter(|l| !l.is_empty()).unwrap_or(&d.title);
+        let lyric = d.lyric.as_deref().filter(|l| !l.is_empty());
+        // Multi-line lyric pill: the current line plus the next ones.
+        let compact_text = match lyric {
+            Some(l) if !d.lyric_next.is_empty() => std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n"),
+            Some(l) => l.to_string(),
+            None => d.title.clone(),
+        };
         if self.compact.text.stringValue().to_string() != compact_text {
             push_transition(&self.compact.text);
-            self.compact.text.setStringValue(&ns(compact_text));
+            self.compact.text.setStringValue(&ns(&compact_text));
         }
         let notch_lyric = d.lyric.as_deref().filter(|l| !l.trim().is_empty()).unwrap_or(&d.title);
         if self.compact.lyric.stringValue().to_string() != notch_lyric {
@@ -1361,12 +1453,14 @@ impl Island {
     /// Is the pointer over the (expanded) island area?
     fn mouse_inside(&self) -> bool {
         let p = NSEvent::mouseLocation();
-        let frame = self.panel.frame();
         let r = self.rect_for(Mode::Expanded);
-        p.x >= frame.origin.x + r.origin.x
-            && p.x <= frame.origin.x + r.origin.x + r.size.width
-            && p.y >= frame.origin.y + r.origin.y - 4.0
-            && p.y <= frame.origin.y + PANEL.height
+        // From the island's bottom edge (4 pt slack) up to the panel top, in screen points.
+        let zone = NSRect::new(
+            NSPoint::new(r.origin.x, r.origin.y - 4.0),
+            NSSize::new(r.size.width, self.space().height - r.origin.y + 4.0),
+        );
+        let s = self.panel.convertRectToScreen(self.host.convertRect_toView(zone, None));
+        p.x >= s.origin.x && p.x <= s.origin.x + s.size.width && p.y >= s.origin.y && p.y <= s.origin.y + s.size.height
     }
 
     /// Click / drag on the progress bar (expanded media page) → seek.
