@@ -732,7 +732,11 @@ mod tests {
         assert_eq!(hero.version, format!("Version {}", env!("CARGO_PKG_VERSION")));
         assert_eq!(hero.name, "22nd Dynamic");
         assert_eq!(hero.github_label, "View on GitHub");
-        assert!(hero.tagline.contains("Windows"), "{}", hero.tagline);
+        // The tagline has a `.win` platform variant, so it only says "Windows" on Windows.
+        assert_eq!(hero.tagline, t_in(Language::En, "about.tagline"));
+        if cfg!(windows) {
+            assert!(hero.tagline.contains("Windows"), "{}", hero.tagline);
+        }
         assert!(GITHUB_URL.starts_with("https://github.com/"));
         assert_eq!(page(Section::About, Language::Vi).hero.unwrap().version, format!("Phiên bản {}", env!("CARGO_PKG_VERSION")));
         assert!(en(Section::Glass).hero.is_none());

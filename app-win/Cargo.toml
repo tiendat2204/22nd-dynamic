@@ -7,7 +7,7 @@ description = "22nd Dynamic — a Dynamic Island for Windows 11"
 build = "build.rs"
 
 [[bin]]
-name = "22nd-dynamic"
+name = "22nd-dynamic-win"
 path = "src/main.rs"
 
 [dependencies]

@@ -115,7 +115,11 @@ Everything in Studio is now wired.
 - GitHub Actions is blocked by an account billing lock (not a code failure).
 - The `rtk` shell hook filters cargo output; use `rtk proxy cargo …` to see raw output.
 - Dev flags: `--demo`, `--demo-activity`, `--expanded`, `--fake-notch`, `--page=media|shelf|timer`,
-  `--studio [section]`, `--widget-preview=shelf|timer`, env `DYN_DEBUG=1`.
+  `--studio [section]`, `--widget-preview=shelf|timer`, env `DYN_DEBUG=1`. Windows debug builds
+  also read `DYN_SCALE=1.5` (fake DPI scale) and `DYN_INSTANCE=<tag>` (second instance); release ignores them.
+- Windows binary: `app-win` builds `22nd-dynamic-win` (`target\release\22nd-dynamic-win.exe`; process name
+  `22nd-dynamic-win`), distinct from the macOS `app` bin `22nd-dynamic` so `cargo build --workspace` has no
+  output-filename collision. `scripts\build-windows.ps1` packages it as `22nd Dynamic.exe`.
 - Windows: scroll-to-volume needs "Scroll inactive windows when I hover over them" (Settings ›
   Bluetooth & devices › Mouse, on by default); otherwise the wheel goes to the focused window.
 - Windows: auto-hide at the top edge watches the reveal band with Raw Input (registered only

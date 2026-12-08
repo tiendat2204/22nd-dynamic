@@ -84,8 +84,8 @@ mod tests {
     #[test]
     fn quotes_the_path() {
         assert_eq!(
-            run_command_for_exe(r"C:\Program Files\22nd Dynamic\22nd-dynamic.exe").as_deref(),
-            Some(r#""C:\Program Files\22nd Dynamic\22nd-dynamic.exe""#)
+            run_command_for_exe(r"C:\Program Files\22nd Dynamic\22nd Dynamic.exe").as_deref(),
+            Some(r#""C:\Program Files\22nd Dynamic\22nd Dynamic.exe""#)
         );
     }
 

@@ -28,9 +28,9 @@ BEGIN
             VALUE "CompanyName", "tiendat2204"
             VALUE "FileDescription", "22nd Dynamic - a Dynamic Island for Windows 11"
             VALUE "FileVersion", "@VERSION@"
-            VALUE "InternalName", "22nd-dynamic"
+            VALUE "InternalName", "22nd Dynamic"
             VALUE "LegalCopyright", "Copyright (C) 2026 tiendat2204. Licensed under GPL-3.0."
-            VALUE "OriginalFilename", "22nd-dynamic.exe"
+            VALUE "OriginalFilename", "22nd Dynamic.exe"
             VALUE "ProductName", "22nd Dynamic"
             VALUE "ProductVersion", "@VERSION@"
         END

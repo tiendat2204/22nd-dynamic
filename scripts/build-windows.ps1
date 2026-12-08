@@ -10,7 +10,7 @@
     The version is read from the app-win crate (workspace version).
 
 .PARAMETER SkipBuild
-    Package the existing target\release\22nd-dynamic.exe without running cargo.
+    Package the existing target\release\22nd-dynamic-win.exe without running cargo.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
@@ -45,7 +45,7 @@ $version = ($meta.packages | Where-Object { $_.name -eq 'app-win' }).version
 if (-not $version) { throw 'could not read the app-win version from cargo metadata' }
 $targetDir = $meta.target_directory
 
-$exe = Join-Path $targetDir 'release\22nd-dynamic.exe'
+$exe = Join-Path $targetDir 'release\22nd-dynamic-win.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "missing $exe - run without -SkipBuild"
 }

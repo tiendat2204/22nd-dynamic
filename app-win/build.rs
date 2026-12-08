@@ -1,4 +1,4 @@
-//! Windows build glue for the `22nd-dynamic` binary.
+//! Windows build glue for the `22nd-dynamic-win` binary.
 //!
 //! 1. **Manifest** (`app.manifest`: per-monitor-v2 DPI awareness, Windows 10/11
 //!    supportedOS, Common Controls v6, asInvoker). The MSVC linker embeds it

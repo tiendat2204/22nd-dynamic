@@ -87,7 +87,7 @@ Each permission is only needed by its own feature. Now playing works without any
 
 ## Build from source
 
-You need Rust (stable, 1.85+) and the Xcode Command Line Tools (`xcode-select --install`). The full Xcode app is not needed.
+You need Rust (stable, 1.88+) and the Xcode Command Line Tools (`xcode-select --install`). The full Xcode app is not needed.
 
 ```sh
 git clone https://github.com/tiendat2204/22nd-dynamic.git
@@ -120,7 +120,7 @@ The same island on Windows 11: springs that run on the DWM compositor (`Windows.
 ### Requirements
 
 - Windows 11, build 22000 or later. Windows 10 is not supported.
-- Rust (stable, 1.85+) with the MSVC toolchain (`x86_64-pc-windows-msvc`).
+- Rust (stable, 1.88+) with the MSVC toolchain (`x86_64-pc-windows-msvc`).
 - Visual Studio Build Tools with the **Desktop development with C++** workload and a Windows 11 SDK. This supplies `link.exe` and `rc.exe`, which embeds the icon and version info.
 
 ### Build and run
@@ -130,8 +130,9 @@ git clone https://github.com/tiendat2204/22nd-dynamic.git
 cd 22nd-dynamic
 
 cargo run -p app-win --release        # build and launch
-cargo build -p app-win --release      # → target\release\22nd-dynamic.exe
-scripts\build-windows.ps1             # → dist\22nd Dynamic\22nd Dynamic.exe and
+cargo build -p app-win --release      # → target\release\22nd-dynamic-win.exe
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
+                                      # → dist\22nd Dynamic\22nd Dynamic.exe and
                                       #   dist\22nd-Dynamic-windows-x64-<version>.zip
 ```
 
@@ -169,7 +170,7 @@ The Windows build (`app-win`) is also one process: a Win32 panel window whose vi
 | `crates/dyn-win-media` | Windows now playing through the Global System Media Transport Controls (GSMTC), plus playback commands |
 | `crates/dyn-win-system` | Event-driven Windows observers: power, CPU/RAM, camera/mic in use, audio outputs and volume, Bluetooth audio, fullscreen detection, start with Windows |
 | `crates/dyn-win-studio` | The Windows Studio settings window: native Win32 controls, dark mode, Mica |
-| `app-win` | The Windows app binary (`22nd-dynamic.exe`): panel window, Composition visual tree and springs, tray icon, icon and manifest |
+| `app-win` | The Windows app binary (`22nd-dynamic-win.exe`, packaged as `22nd Dynamic.exe`): panel window, Composition visual tree and springs, tray icon, icon and manifest |
 
 ```mermaid
 flowchart LR

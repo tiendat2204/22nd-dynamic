@@ -10,7 +10,7 @@
 //! - [`sink`]: the `EventSink` handed to the backends. Their threads push
 //!   events into a queue and post one wake-up; the UI thread drains the queue
 //!   into the handler set with [`set_event_handler`].
-//! - [`send_action`]: another process (`22nd-dynamic --action=toggle`) hands
+//! - [`send_action`]: another process (`22nd-dynamic-win --action=toggle`) hands
 //!   an action string to the running instance through `WM_COPYDATA`; it runs
 //!   on the UI thread via [`set_action_handler`]. A development and test aid
 //!   (prev / next / toggle / seek / mode switches without synthetic clicks).

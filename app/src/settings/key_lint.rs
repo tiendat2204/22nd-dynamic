@@ -11,6 +11,7 @@ fn every_used_key_exists() {
         include_str!("studio.rs"),
         include_str!("mod.rs"),
         include_str!("../main.rs"),
+        include_str!("../app.rs"), // menu.settings / menu.quit
     ];
     let mut checked = 0;
     for src in sources {
