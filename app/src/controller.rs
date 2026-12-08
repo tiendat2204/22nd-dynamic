@@ -59,6 +59,10 @@ struct State {
     lines: Arc<Vec<LyricLine>>,
     lyric: Option<String>,
     power: Option<PowerState>,
+    load: Option<dyn_core::LoadSample>,
+    privacy: dyn_core::PrivacyState,
+    /// CPU/RAM sampling currently requested from the system monitor.
+    load_on: bool,
     audio: Option<AudioState>,
     activity: Option<Activity>,
     /// Web Browsing Mode: hide short social / web clips.
@@ -156,6 +160,16 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             s.lyrics_key.clear();
         }
         let restart = s.sink.is_some() && cfg.system.replace_system_hud != s.hud_replace;
+        // CPU/RAM is sampled (every 2 s) only while it is shown.
+        if s.load_on != cfg.island.show_cpu_ram {
+            if let Some(m) = s.system.as_ref() {
+                m.set_load_sampling(cfg.island.show_cpu_ram);
+                s.load_on = cfg.island.show_cpu_ram;
+            }
+            if !cfg.island.show_cpu_ram {
+                s.load = None;
+            }
+        }
         (relyric, restart.then(|| s.sink.clone()).flatten(), refilter && s.sink.is_some())
     });
     if refilter {
@@ -242,7 +256,14 @@ fn handle(ev: Event) {
             let hide = on && crate::settings::read(|c| c.island.fullscreen_autohide);
             island::with(|i| i.set_suppressed(hide)).unwrap_or(())
         }
-        Event::Privacy(_) | Event::Load(_) => {}
+        Event::Privacy(p) => {
+            STATE.with(|s| s.borrow_mut().privacy = p);
+            refresh();
+        }
+        Event::Load(l) => {
+            STATE.with(|s| s.borrow_mut().load = Some(l));
+            refresh();
+        }
     }
 }
 
@@ -435,6 +456,9 @@ fn show_activity(mut a: Activity, secs: f64) {
 
 fn on_power(p: PowerState) {
     let prev = STATE.with(|s| s.borrow_mut().power.replace(p));
+    if prev.map(|o| (o.percent, o.charging)) != Some((p.percent, p.charging)) {
+        refresh(); // idle pill battery label
+    }
     let plugged_in = p.has_battery
         && p.on_ac
         && prev.is_some_and(|o| !o.on_ac)
@@ -528,11 +552,21 @@ fn nudge_volume(up: bool) {
 
 /// Push current state into the island.
 pub fn refresh() {
-    let (now, lyric, accent, activity, has_lyrics, position) = STATE.with(|s| {
+    let (now, lyric, accent, activity, has_lyrics, position, status, privacy) = STATE.with(|s| {
         let s = s.borrow();
         let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
         let pos = s.clock.position(Instant::now());
-        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has, pos)
+        let (show_batt, show_load, show_dots) =
+            crate::settings::read(|c| (c.island.show_battery, c.island.show_cpu_ram, c.island.privacy_dots));
+        let mut status: Vec<String> = Vec::new();
+        if show_batt {
+            status.extend(s.power.as_ref().and_then(dyn_core::status::battery_label));
+        }
+        if show_load {
+            status.extend(s.load.as_ref().map(dyn_core::status::load_label));
+        }
+        let privacy = if show_dots { (s.privacy.camera_in_use, s.privacy.mic_in_use) } else { (false, false) };
+        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has, pos, status.join("  "), privacy)
     });
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
@@ -540,6 +574,8 @@ pub fn refresh() {
         // A named accent wins; "Album art" uses the artwork tint.
         d.accent = crate::settings::read(|c| c.accent.rgb()).or(accent);
         d.has_lyrics = has_lyrics;
+        d.status = status;
+        d.privacy = privacy;
         d.lyric = lyric;
         d.timer = crate::widgets::timer::is_active().then(crate::widgets::timer::compact_text);
         match &now {

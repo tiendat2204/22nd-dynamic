@@ -102,6 +102,10 @@ pub struct Display {
     pub accent: Option<(f64, f64, f64)>,
     /// Focus timer countdown ("24:59") while a timer is active.
     pub timer: Option<String>,
+    /// Battery / CPU & RAM text for the idle pill (empty = none).
+    pub status: String,
+    /// Camera, microphone in use (privacy dots).
+    pub privacy: (bool, bool),
 }
 
 pub struct Island {
@@ -128,6 +132,10 @@ pub struct Island {
     pending_seek: RefCell<Option<(String, f64)>>,
     bubble: Retained<NSView>,
     bubble_art: Retained<NSImageView>,
+    /// Camera (green) / microphone (orange) dots beside the island.
+    dots: Retained<NSView>,
+    dot_cam: Retained<CALayer>,
+    dot_mic: Retained<CALayer>,
     shown_lyric: RefCell<String>,
     shown_playing: Cell<Option<bool>>,
     mode: Cell<Mode>,
@@ -743,6 +751,19 @@ impl Island {
         bubble.addSubview(&bubble_art);
         host.addSubview(&bubble);
 
+        let dots = layer_view(mtm, NSRect::ZERO);
+        let make_dot = |r: f64, g: f64, b: f64| {
+            let d = CALayer::new();
+            d.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
+            d.setCornerRadius(3.0);
+            layer(&dots).addSublayer(&d);
+            d
+        };
+        let dot_cam = make_dot(0.2, 0.84, 0.35);
+        let dot_mic = make_dot(1.0, 0.62, 0.04);
+        layer(&dots).setOpacity(0.0);
+        host.addSubview(&dots);
+
         // Transparent drop target on top: catches file drags only, never clicks.
         let catcher = crate::widgets::shelf::DropCatcherView::new(mtm, NSRect::new(NSPoint::ZERO, PANEL));
         catcher.setAutoresizingMask(full);
@@ -778,6 +799,9 @@ impl Island {
             pending_seek: RefCell::new(None),
             bubble,
             bubble_art,
+            dots,
+            dot_cam,
+            dot_mic,
             shown_lyric: RefCell::new(String::new()),
             shown_playing: Cell::new(None),
             mode: Cell::new(Mode::Idle),
@@ -809,7 +833,7 @@ impl Island {
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
             (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + TAB_ROW + lyric_row),
-            (None, Mode::Idle) => NSSize::new(110.0, 30.0),
+            (None, Mode::Idle) => NSSize::new(self.idle_width(), 30.0),
             (None, Mode::Compact) => NSSize::new(250.0, 34.0),
             (None, Mode::Activity) => NSSize::new(290.0, 36.0),
             (None, Mode::Expanded) => NSSize::new(420.0, 178.0 + TAB_ROW + lyric_row),
@@ -910,14 +934,30 @@ impl Island {
     }
 
     pub fn set_display(&self, d: Display) {
-        let (old_activity, old_lyrics) = {
+        let (old_activity, old_lyrics, old_privacy, old_idle) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.has_lyrics)
+            (o.activity.clone(), o.has_lyrics, o.privacy, idle_text(&o))
         };
+        let privacy_changed = old_privacy != d.privacy;
+        let idle_changed = old_idle != idle_text(&d);
         let activity_changed = old_activity != d.activity;
         let lyrics_changed = old_lyrics != d.has_lyrics;
         let old_compact_lyric = self.compact_lyric_visible();
         *self.display.borrow_mut() = d;
+        if privacy_changed {
+            let mode = self.mode();
+            self.layout_dots(mode, self.rect_for(mode), Spring::SMOOTH);
+        }
+        if idle_changed
+            && self.mode() == Mode::Idle
+            && self.resting_mode() == Mode::Idle
+            && !self.geo.get().has_notch()
+        {
+            // The floating idle pill resizes to its text (clock, battery, CPU/RAM).
+            self.render_content();
+            self.apply(Mode::Idle, true);
+            return;
+        }
         if self.mode() == Mode::Compact
             && self.resting_mode() == Mode::Compact
             && self.compact_lyric_visible() != old_compact_lyric
@@ -1027,7 +1067,38 @@ impl Island {
         dispatch_after(0.15, hide);
 
         self.layout_bubble(mode, frame, spring);
+        self.layout_dots(mode, frame, spring);
         self.update_tracking(mode);
+    }
+
+    /// Floating idle pill width: fits clock + battery + CPU/RAM text.
+    fn idle_width(&self) -> CGFloat {
+        let text = self
+            .idle
+            .viewWithTag(1)
+            .map(|v| v.fittingSize().width)
+            .unwrap_or(0.0);
+        (text + 28.0).max(110.0)
+    }
+
+    /// Privacy dots just right of the island (after the minimal bubble if shown).
+    fn layout_dots(&self, mode: Mode, island: NSRect, spring: Spring) {
+        let (cam, mic) = self.display.borrow().privacy;
+        let enabled = crate::settings::read(|c| c.island.privacy_dots);
+        let show = enabled && (cam || mic) && mode != Mode::Expanded;
+        let bubble = mode == Mode::Activity && self.display.borrow().has_media;
+        let x = island.origin.x + island.size.width + 6.0 + if bubble { BUBBLE + 10.0 } else { 0.0 };
+        let band = island.size.height.min(32.0);
+        let y = island.origin.y + island.size.height - band / 2.0 - 3.0;
+        let n = cam as u8 + mic as u8;
+        let w = if n == 2 { 16.0 } else { 6.0 };
+        let dl = layer(&self.dots);
+        motion::spring_change(&dl, spring, || self.dots.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, 6.0))));
+        self.dot_cam.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(6.0, 6.0)));
+        self.dot_cam.setHidden(!cam);
+        self.dot_mic.setFrame(CGRect::new(CGPoint::new(if cam { 10.0 } else { 0.0 }, 0.0), CGSize::new(6.0, 6.0)));
+        self.dot_mic.setHidden(!mic);
+        motion::fade(&dl, if show { 1.0 } else { 0.0 }, 0.2, 0.0);
     }
 
     /// Split the media activity into a bubble beside the island while a
@@ -1160,8 +1231,7 @@ impl Island {
         let d = self.display.borrow();
         if let Some(c) = self.idle.viewWithTag(1) {
             if let Ok(t) = c.downcast::<NSTextField>() {
-                let show = crate::settings::read(|c| c.island.show_clock);
-                t.setStringValue(&NSString::from_str(if show { &d.clock } else { "" }));
+                t.setStringValue(&NSString::from_str(&idle_text(&d)));
             }
         }
         let ns = |s: &str| NSString::from_str(s);
@@ -1403,6 +1473,19 @@ fn push_transition(v: &NSView) {
     }
     t.setDuration(0.32 / speed.max(0.1));
     l.addAnimation_forKey(&t, Some(&NSString::from_str("text")));
+}
+
+/// Idle pill text: clock (if enabled) and the status labels.
+fn idle_text(d: &Display) -> String {
+    let show_clock = crate::settings::read(|c| c.island.show_clock);
+    let mut parts: Vec<&str> = Vec::new();
+    if show_clock && !d.clock.is_empty() {
+        parts.push(&d.clock);
+    }
+    if !d.status.is_empty() {
+        parts.push(&d.status);
+    }
+    parts.join("  ")
 }
 
 fn fmt_time(s: f64) -> String {
