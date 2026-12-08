@@ -6,6 +6,7 @@
 //! thread and push them through an [`EventSink`]. The app forwards each event
 //! to the main thread.
 
+pub mod clock;
 pub mod input;
 
 use serde::{Deserialize, Serialize};
@@ -200,6 +201,15 @@ pub struct AudioState {
     /// 0.0..=1.0
     pub volume: f32,
     pub muted: bool,
+}
+
+impl AudioState {
+    /// The default output is a Bluetooth device (AirPods, BT headphones / speakers).
+    pub fn default_is_bluetooth(&self) -> bool {
+        self.default_output
+            .and_then(|id| self.outputs.iter().find(|d| d.id == id))
+            .is_some_and(|d| d.kind == AudioDeviceKind::Bluetooth)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
