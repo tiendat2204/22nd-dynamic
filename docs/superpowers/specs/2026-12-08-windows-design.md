@@ -1,7 +1,7 @@
 # 22nd Dynamic for Windows — Design
 
 Date: 2026-12-08
-Status: draft for owner approval
+Status: approved — owner: "làm đủ luôn theo DynamicRust" (full parity with the macOS app)
 
 ## Intent
 
@@ -24,14 +24,16 @@ with our own island engine. Testable on the dev machine (this Windows box).
 - Same settings model and `config.json` schema as macOS (shared crate), so Studio
   semantics match.
 
-## Non-goals (v1)
+- Full parity with the macOS app: **Studio settings window**, expanded tabs **Media /
+  Shelf (file drop) / Focus timer**, tray icon with Studio / Quit.
+
+## Non-goals
 
 - Windows 10 (no documented blurred backdrop for Win32 windows). Win11 22000+ only.
-- Studio settings *window* — v1 settings come from `config.json` plus a tray menu with
-  the common toggles and "Open settings file". A Studio window is the next project.
-- Shelf (file drop) and Focus timer tabs; notification banners; dock; visualizer.
-- Replacing the Windows volume flyout (not suppressible cleanly); the island mirrors
-  volume changes as an activity instead.
+- DynamicRust extras the macOS app doesn't have: Apps / Clipboard tabs, notification
+  banners, dock, visualizer, FPS/engine knobs.
+- Replacing the Windows volume flyout — DynamicRust doesn't either; the island shows a
+  volume activity when the volume changes.
 
 ## Anti-goals
 
@@ -75,7 +77,12 @@ app-win               NEW binary "22nd Dynamic.exe"
                WIC artwork into CompositionDrawingSurfaces; device-lost recovery
   island.rs    modes / layout / hover / input — mirrors app/src/island.rs logic
   controller.rs event fold — mirrors app/src/controller.rs (guard, art gate, lyric clock)
-  tray.rs      tray icon + menu (toggles, open settings file, quit)
+  tray.rs      tray icon + menu (Studio…, toggles, Quit)
+  studio/      Studio window: Win32 common controls (dark mode, Mica backdrop) laid out
+               like the macOS Studio (Glass / Island / Lyrics / Media / System / About),
+               bound to `dyn-settings`; created on demand, destroyed on close (no RAM idle)
+  widgets/     Shelf (IDropTarget + list of pinned paths, open / drag out / remove) and
+               Focus timer (presets, countdown, finish sound) — same behaviour as macOS
 ```
 
 Mac `app` switches to `dyn-settings` (mechanical move; checked with `scripts/check-macos.sh`).
@@ -99,7 +106,9 @@ Windows (`#![cfg]` stubs so `cargo check --workspace` works on both).
 ## Decided by the owner
 
 - Windows 11 only. Build around DynamicRust's code, own engine. Copy allowed (GPL-3.0).
-- Same settings / behaviour as macOS ("làm hết").
+- Same settings / behaviour as macOS ("làm hết"), full parity incl. Studio, Shelf, Timer.
+- Builder's call: Studio uses native Win32 controls (dark + Mica) rather than DynamicRust's
+  in-island custom-drawn Studio — fastest to build, zero cost while closed.
 
 ## Risks
 
