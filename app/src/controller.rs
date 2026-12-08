@@ -60,10 +60,15 @@ struct State {
     activity: Option<Activity>,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
+    lyrics_enabled: bool,
+    /// "Replace system HUD" as last applied (the interceptor is restarted when it changes).
+    hud_replace: bool,
+    sink: Option<EventSink>,
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State { web_filter: true, ..Default::default() });
+    static STATE: RefCell<State> =
+        RefCell::new(State { web_filter: true, lyrics_enabled: true, ..Default::default() });
     /// Generation counters cancel stale scheduled callbacks.
     static LYRIC_GEN: Cell<u64> = const { Cell::new(0) };
     static ACTIVITY_GEN: Cell<u64> = const { Cell::new(0) };
@@ -83,19 +88,20 @@ pub fn start() {
     let media = MediaController::start(sink.clone());
     let lyrics = LyricsService::new(cache_dir(), sink.clone());
     let system = SystemMonitor::start(sink.clone());
-    // HUD replacement needs Accessibility to swallow keys; without it we
-    // still mirror system changes (listen-only) and ask once for permission.
-    let trusted = dyn_hud::accessibility_trusted(true);
-    let hud = HudInterceptor::start(sink.clone(), trusted)
-        .or_else(|_| HudInterceptor::start(sink, false))
-        .map_err(|e| eprintln!("22nd Dynamic: HUD disabled: {e}"))
-        .ok();
+    let replace_hud = crate::settings::read(|c| c.system.replace_system_hud);
+    let (hud, _swallowing) = start_hud(sink.clone(), replace_hud);
     let observers = observe_fullscreen();
     crate::widgets::timer::set_on_update(refresh);
     crate::widgets::timer::set_on_finish(|| {
         crate::widgets::timer::play_finish_sound();
         show_activity(
-            Activity { icon: "checkmark.circle.fill".into(), text: "Focus done".into(), level: None, tint: (1.0, 0.7, 0.25), id: 0 },
+            Activity {
+                icon: "checkmark.circle.fill".into(),
+                text: crate::settings::t("island.focus_done").into(),
+                level: None,
+                tint: (1.0, 0.7, 0.25),
+                id: 0,
+            },
             3.0,
         );
     });
@@ -105,9 +111,68 @@ pub fn start() {
         s.lyrics = Some(lyrics);
         s.system = Some(system);
         s.hud = hud;
+        s.hud_replace = replace_hud;
+        s.sink = Some(sink);
         s._observers = observers;
     });
     tick_progress();
+}
+
+/// Start the HUD interceptor. Replacing the system HUD needs Accessibility to
+/// swallow keys; otherwise (or when the setting is off) it only mirrors changes.
+fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
+    let swallow = replace && dyn_hud::accessibility_trusted(true);
+    match HudInterceptor::start(sink.clone(), swallow) {
+        Ok(h) => (Some(h), swallow),
+        Err(_) if swallow => match HudInterceptor::start(sink, false) {
+            Ok(h) => (Some(h), false),
+            Err(e) => {
+                eprintln!("22nd Dynamic: HUD disabled: {e}");
+                (None, false)
+            }
+        },
+        Err(e) => {
+            eprintln!("22nd Dynamic: HUD disabled: {e}");
+            (None, false)
+        }
+    }
+}
+
+/// Apply Studio settings that live in the controller (called at launch and on change).
+pub fn on_settings(cfg: &crate::settings::Config) {
+    let (relyric, restart_hud) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.web_filter = cfg.media.web_browsing_mode;
+        let relyric = s.lyrics_enabled != cfg.lyrics.enabled;
+        s.lyrics_enabled = cfg.lyrics.enabled;
+        if relyric {
+            s.lines = Arc::new(Vec::new());
+            s.lyric = None;
+            s.lyrics_key.clear();
+        }
+        let restart = s.sink.is_some() && cfg.system.replace_system_hud != s.hud_replace;
+        (relyric, restart.then(|| s.sink.clone()).flatten())
+    });
+    if let Some(sink) = restart_hud {
+        // Stop the old tap before starting the new one.
+        STATE.with(|s| s.borrow_mut().hud = None);
+        let (hud, _swallowing) = start_hud(sink, cfg.system.replace_system_hud);
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.hud = hud;
+            s.hud_replace = cfg.system.replace_system_hud;
+        });
+    }
+    if relyric && cfg.lyrics.enabled {
+        STATE.with(|s| {
+            let s = s.borrow();
+            if let (Some(l), Some(n)) = (s.lyrics.as_ref(), s.now.as_ref()) {
+                l.request(n);
+            }
+        });
+    }
+    schedule_lyrics();
+    refresh();
 }
 
 /// Re-check "is a fullscreen app frontmost?" when the active app or Space changes.
@@ -134,7 +199,10 @@ fn handle(ev: Event) {
     match ev {
         Event::NowPlaying(np) => on_now_playing(np),
         Event::Lyrics(u) => {
-            let matches = STATE.with(|s| s.borrow().now.as_ref().is_some_and(|n| n.track_key() == u.track_key));
+            let matches = STATE.with(|s| {
+                let s = s.borrow();
+                s.lyrics_enabled && s.now.as_ref().is_some_and(|n| n.track_key() == u.track_key)
+            });
             if matches {
                 STATE.with(|s| {
                     let mut s = s.borrow_mut();
@@ -148,7 +216,10 @@ fn handle(ev: Event) {
         Event::Audio(a) => STATE.with(|s| s.borrow_mut().audio = Some(a)),
         Event::Bluetooth(b) => on_bluetooth(b),
         Event::Hud(h) => on_hud(h),
-        Event::Fullscreen(on) => island::with(|i| i.set_suppressed(on)).unwrap_or(()),
+        Event::Fullscreen(on) => {
+            let hide = on && crate::settings::read(|c| c.island.fullscreen_autohide);
+            island::with(|i| i.set_suppressed(hide)).unwrap_or(())
+        }
         Event::Privacy(_) | Event::Load(_) => {}
     }
 }
@@ -190,7 +261,8 @@ fn on_now_playing(np: Option<NowPlaying>) {
     if track_changed {
         if let Some(n) = &np {
             STATE.with(|s| {
-                if let Some(l) = s.borrow().lyrics.as_ref() {
+                let s = s.borrow();
+                if let (true, Some(l)) = (s.lyrics_enabled, s.lyrics.as_ref()) {
                     l.request(n);
                 }
             });
@@ -325,7 +397,10 @@ fn show_activity(mut a: Activity, secs: f64) {
 
 fn on_power(p: PowerState) {
     let prev = STATE.with(|s| s.borrow_mut().power.replace(p));
-    let plugged_in = p.has_battery && p.on_ac && prev.is_some_and(|o| !o.on_ac);
+    let plugged_in = p.has_battery
+        && p.on_ac
+        && prev.is_some_and(|o| !o.on_ac)
+        && crate::settings::read(|c| c.system.charging_activity);
     if plugged_in {
         show_activity(
             Activity {
@@ -341,6 +416,9 @@ fn on_power(p: PowerState) {
 }
 
 fn on_bluetooth(b: BluetoothEvent) {
+    if !crate::settings::read(|c| c.system.bluetooth_activity) {
+        return;
+    }
     let text = match (b.connected, b.battery) {
         (true, Some(pct)) => format!("{} · {pct}%", short(&b.name, 14)),
         (true, None) => short(&b.name, 18),
@@ -421,7 +499,8 @@ pub fn refresh() {
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
         d.activity = activity;
-        d.accent = accent;
+        // A named accent wins; "Album art" uses the artwork tint.
+        d.accent = crate::settings::read(|c| c.accent.rgb()).or(accent);
         d.has_lyrics = has_lyrics;
         d.lyric = lyric;
         d.timer = crate::widgets::timer::is_active().then(crate::widgets::timer::compact_text);

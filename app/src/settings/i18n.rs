@@ -136,6 +136,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("unit.px", "pt", "pt", "pt"),
     // ---- island runtime strings
     ("island.not_playing", "Not Playing", "Không phát", "未在播放"),
+    ("island.focus_done", "Focus done", "Hết giờ tập trung", "专注完成"),
     ("island.charging", "Charging", "Đang sạc", "正在充电"),
     ("island.charged", "Fully Charged", "Đã sạc đầy", "已充满"),
     ("island.on_battery", "On Battery", "Đang dùng pin", "使用电池"),

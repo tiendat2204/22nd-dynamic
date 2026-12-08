@@ -64,6 +64,17 @@ define_class!(
             if !demo {
                 controller::start();
             }
+            // Studio settings: apply now and on every change.
+            island.apply_settings(&cfg);
+            if !demo {
+                controller::on_settings(&cfg);
+            }
+            settings::subscribe(Box::new(move |c| {
+                island::with(|i| i.apply_settings(c));
+                if !demo {
+                    controller::on_settings(c);
+                }
+            }));
             if demo {
                 island.set_display(Display {
                     title: "Midnight City".into(),

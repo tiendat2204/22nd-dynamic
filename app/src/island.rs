@@ -133,6 +133,8 @@ pub struct Island {
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     /// Darkening over the glass (0 = clear glass, 1 = solid). "Glass Opacity" setting.
     glass_dim: Cell<f32>,
+    /// Liquid Glass view (macOS 26+) for the preset tint.
+    glass_effect: Option<Retained<NSGlassEffectView>>,
     /// Trackpad scroll → volume steps.
     scroll: RefCell<dyn_core::input::ScrollAccumulator>,
     /// Cancels a pending hover-open when the pointer leaves first.
@@ -369,6 +371,13 @@ impl Rim {
         });
     }
 
+    /// Brightness of the edge light (0..1).
+    fn set_intensity(&self, v: f32) {
+        if let Some(edge) = unsafe { self.container.sublayers() }.and_then(|s| s.firstObject()) {
+            edge.setOpacity(v.clamp(0.0, 1.0));
+        }
+    }
+
     fn set_visible(&self, on: bool) {
         motion::fade(&self.container, if on { 1.0 } else { 0.0 }, 0.25, if on { 0.05 } else { 0.0 });
     }
@@ -475,6 +484,18 @@ impl Island {
         &self.host
     }
 
+    /// Push Studio settings into the island (called at launch and on every change).
+    pub fn apply_settings(&self, cfg: &crate::settings::Config) {
+        self.glass_dim.set(cfg.glass.dim as f32);
+        if let Some(g) = &self.glass_effect {
+            let (r, gr, b, a) = cfg.glass.preset.tint();
+            g.setTintColor(Some(&color(r, gr, b, a)));
+        }
+        self.rim.set_intensity(cfg.glass.rim_intensity as f32);
+        self.render_content();
+        self.apply(self.mode(), false);
+    }
+
     /// Move to another display (or the same one with a new resolution).
     pub fn set_geometry(&self, geo: Geometry) {
         self.geo.set(geo);
@@ -520,10 +541,12 @@ impl Island {
         let full = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
 
         // Glass: Liquid Glass on macOS 26+, vibrancy otherwise.
+        let mut glass_effect: Option<Retained<NSGlassEffectView>> = None;
         let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some() {
             let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, PANEL));
             g.setTintColor(Some(&color(0.0, 0.0, 0.0, 0.82)));
             g.setCornerRadius(0.0);
+            glass_effect = Some(g.clone());
             Retained::into_super(g)
         } else {
             let v = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, PANEL));
@@ -742,6 +765,7 @@ impl Island {
             display: RefCell::new(Display::default()),
             tracking: RefCell::new(None),
             glass_dim: Cell::new(0.55),
+            glass_effect,
             scroll: RefCell::new(dyn_core::input::ScrollAccumulator::default()),
             hover_gen: Cell::new(0),
         }
@@ -937,8 +961,9 @@ impl Island {
         // everything else = glass.
         let black = self.geo.get().has_notch() && mode != Mode::Expanded;
         motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, 0.22, if black { 0.12 } else { 0.0 });
-        self.rim.set_visible(!black);
-        if expanding {
+        let (rim_on, glint_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint));
+        self.rim.set_visible(!black && rim_on);
+        if expanding && rim_on && glint_on {
             self.rim.sweep(bounds);
         }
 
@@ -1108,7 +1133,8 @@ impl Island {
         let d = self.display.borrow();
         if let Some(c) = self.idle.viewWithTag(1) {
             if let Ok(t) = c.downcast::<NSTextField>() {
-                t.setStringValue(&NSString::from_str(&d.clock));
+                let show = crate::settings::read(|c| c.island.show_clock);
+                t.setStringValue(&NSString::from_str(if show { &d.clock } else { "" }));
             }
         }
         let ns = |s: &str| NSString::from_str(s);
@@ -1325,15 +1351,30 @@ fn track_identity(d: &Display) -> String {
 
 /// Slide the next text in from below (lyrics / titles).
 fn push_transition(v: &NSView) {
+    use crate::settings::Transition;
+    let (kind, speed) = crate::settings::read(|c| (c.lyrics.transition, c.lyrics.transition_speed));
+    if kind == Transition::Instant {
+        return;
+    }
     v.setWantsLayer(true);
     let Some(l) = v.layer() else { return };
     let t = objc2_quartz_core::CATransition::new();
     unsafe {
-        t.setType(objc2_quartz_core::kCATransitionPush);
-        t.setSubtype(Some(objc2_quartz_core::kCATransitionFromTop));
+        match kind {
+            Transition::Fade => t.setType(objc2_quartz_core::kCATransitionFade),
+            Transition::Slide => {
+                t.setType(objc2_quartz_core::kCATransitionPush);
+                t.setSubtype(Some(objc2_quartz_core::kCATransitionFromTop));
+            }
+            Transition::Wipe => {
+                t.setType(objc2_quartz_core::kCATransitionMoveIn);
+                t.setSubtype(Some(objc2_quartz_core::kCATransitionFromRight));
+            }
+            Transition::Instant => {}
+        }
         t.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
     }
-    t.setDuration(0.32);
+    t.setDuration(0.32 / speed.max(0.1));
     l.addAnimation_forKey(&t, Some(&NSString::from_str("text")));
 }
 
