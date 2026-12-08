@@ -32,9 +32,13 @@ mod icons;
 #[cfg(windows)]
 mod island;
 #[cfg(windows)]
+mod input; // hook: input
+#[cfg(windows)]
 mod layout;
 #[cfg(windows)]
 mod motion;
+#[cfg(windows)]
+mod placement; // hook: input
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
