@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, PM_REMOVE,
     QS_ALLINPUT, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+    SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
     WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -49,7 +49,11 @@ use windows::System::DispatcherQueueController;
 
 /// Window size in DIPs: the largest island state at the maximum island scale
 /// (1.25×), plus room for the shadow — the macOS `PANEL`.
-pub const PANEL: (f32, f32) = (640.0, 330.0);
+pub use crate::layout::PANEL;
+
+/// Posted to the panel when Composition replaced the rendering device
+/// (see `render`): every surface has to be drawn again.
+pub const WM_DEVICE_REPLACED: u32 = WM_APP + 1;
 
 /// Something the app has to react to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +66,8 @@ pub enum PanelEvent {
     Relayout,
     /// Transparency / power settings may have changed: re-check the material.
     Material,
+    /// The rendering device was replaced: redraw all content surfaces.
+    DeviceReplaced,
 }
 
 type Handler = Box<dyn FnMut(PanelEvent)>;
@@ -263,7 +269,7 @@ impl Panel {
             if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() {
                 dpi_x = 96;
             }
-            let scale = dpi_x as f32 / 96.0;
+            let scale = scale_override().unwrap_or(dpi_x as f32 / 96.0);
             let w = (PANEL.0 * scale).round() as i32;
             let h = (PANEL.1 * scale).round() as i32;
             let work = info.rcWork;
@@ -310,6 +316,13 @@ impl Panel {
     }
 }
 
+/// `DYN_SCALE=1.5` (development aid): lay the island out and draw it as on a
+/// monitor at that scale, whatever the real DPI — for checking 100 / 150 /
+/// 200 % rendering on one screen.
+fn scale_override() -> Option<f32> {
+    std::env::var("DYN_SCALE").ok()?.parse::<f32>().ok().filter(|s| (0.5..=4.0).contains(s))
+}
+
 /// Call the app's handler. It is taken out while it runs, so a message sent
 /// re-entrantly from inside it (e.g. by `SetWindowPos`) can't double-borrow.
 fn dispatch(event: PanelEvent) {
@@ -350,6 +363,10 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             // Energy Saver on/off arrives as a power status change.
             dispatch(PanelEvent::Material);
             LRESULT(1)
+        }
+        WM_DEVICE_REPLACED => {
+            dispatch(PanelEvent::DeviceReplaced);
+            LRESULT(0)
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };

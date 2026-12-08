@@ -1,0 +1,590 @@
+//! Pure layout math for the island — the floating (no notch) case of
+//! `app/src/island.rs`, in DIPs with a **top-left** origin (AppKit's frames
+//! are bottom-left; every rect here is the macOS one flipped).
+//!
+//! No Windows types: everything here is unit-tested.
+
+use dyn_settings::PillWidth;
+
+use crate::motion::Spring;
+
+/// Panel (window) size in DIPs — the macOS `PANEL`.
+pub const PANEL: (f32, f32) = (640.0, 330.0);
+/// Height of the tab row on top of the expanded island.
+pub const TAB_ROW: f32 = 28.0;
+/// Extra height of the expanded island when a lyric row is shown.
+pub const LYRIC_ROW: f32 = 28.0;
+/// Diameter of the minimal bubble.
+pub const BUBBLE: f32 = 30.0;
+/// Gap between the screen top and the floating island.
+pub const FLOAT_GAP: f32 = 6.0;
+/// Size of the expanded island's page content (macOS `widgets::EXPANDED`).
+pub const EXPANDED: (f32, f32) = (420.0, 178.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Nothing to show: the small clock pill.
+    Idle,
+    /// Now playing (or a focus timer): art + text + equalizer.
+    Compact,
+    /// Hovered / opened: the full media page with a tab row.
+    Expanded,
+    /// A transient activity (volume, charging, Bluetooth…).
+    Activity,
+}
+
+impl Mode {
+    #[cfg(test)]
+    pub const ALL: [Mode; 4] = [Mode::Idle, Mode::Compact, Mode::Expanded, Mode::Activity];
+
+    /// Spring used to move *into* this mode (macOS `apply`).
+    pub fn spring(self) -> Spring {
+        match self {
+            Mode::Expanded => Spring::SNAPPY,
+            Mode::Activity => Spring::BOUNCY,
+            _ => Spring::SMOOTH,
+        }
+    }
+
+    /// `--demo` order: Idle → Compact → Expanded → Activity → Idle …
+    pub fn next_demo(self) -> Mode {
+        match self {
+            Mode::Idle => Mode::Compact,
+            Mode::Compact => Mode::Expanded,
+            Mode::Expanded => Mode::Activity,
+            Mode::Activity => Mode::Idle,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Mode> {
+        Some(match name {
+            "idle" => Mode::Idle,
+            "compact" => Mode::Compact,
+            "expanded" => Mode::Expanded,
+            "activity" => Mode::Activity,
+            _ => return None,
+        })
+    }
+}
+
+/// Pages of the expanded island (tab row at the top).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Media,
+    Shelf,
+    Timer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+}
+
+/// Round a DIP coordinate to whole device pixels (crisp text and art).
+pub fn snap(v: f32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return v;
+    }
+    (v * scale).round() / scale
+}
+
+/// The lyric pill (floating compact pill showing the current lyric line).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LyricPill {
+    /// Measured width of the widest line, DIPs.
+    pub text_w: f32,
+    /// Lines shown (1–3).
+    pub lines: u8,
+    pub width: PillWidth,
+    /// Artwork icon on the left.
+    pub icon: bool,
+}
+
+/// What the mode sizes depend on besides the mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SizeInput {
+    /// Measured width of the idle text (clock + status), DIPs.
+    pub idle_text_w: f32,
+    /// `Some` while the compact pill shows a lyric line.
+    pub lyric_pill: Option<LyricPill>,
+    /// The track has lyrics (the expanded media page gets a lyric row).
+    pub has_lyrics: bool,
+    pub page: Page,
+}
+
+impl Default for SizeInput {
+    fn default() -> Self {
+        SizeInput { idle_text_w: 0.0, lyric_pill: None, has_lyrics: false, page: Page::Media }
+    }
+}
+
+/// Floating idle pill width: fits clock + battery + CPU/RAM text.
+pub fn idle_width(text_w: f32) -> f32 {
+    (text_w + 28.0).max(110.0)
+}
+
+/// Floating compact pill: 250×34 for a title; as a lyric pill it follows the
+/// lyric settings (width Auto = stretch to the line, lines 1–3, icon).
+pub fn compact_size(pill: Option<LyricPill>) -> (f32, f32) {
+    let Some(p) = pill else { return (250.0, 34.0) };
+    let h = 34.0 + 15.0 * f32::from(p.lines.max(1) - 1);
+    let art = if p.icon { 22.0 } else { 0.0 };
+    let w = match p.width {
+        PillWidth::Fixed(px) => px as f32,
+        PillWidth::Auto => p.text_w + 2.0 * (16.0 + art) + 18.0,
+    };
+    // Keep room for the shadow and privacy dots inside the panel.
+    let max = (PillWidth::MAX as f32).min(PANEL.0 - 80.0);
+    (w.clamp(PillWidth::MIN as f32, max), h)
+}
+
+/// Island size per mode (macOS `size_for`, floating case).
+pub fn size_for(mode: Mode, input: &SizeInput) -> (f32, f32) {
+    let lyric_row = if input.has_lyrics && input.page == Page::Media { LYRIC_ROW } else { 0.0 };
+    match mode {
+        Mode::Idle => (idle_width(input.idle_text_w), 30.0),
+        Mode::Compact => compact_size(input.lyric_pill),
+        Mode::Activity => (290.0, 36.0),
+        Mode::Expanded => (EXPANDED.0, EXPANDED.1 + TAB_ROW + lyric_row),
+    }
+}
+
+/// Corner radius (macOS `radius_for`, floating case): a capsule, except the
+/// expanded card.
+pub fn radius_for(mode: Mode, size: (f32, f32)) -> f32 {
+    match mode {
+        Mode::Expanded => 36.0,
+        _ => size.1 / 2.0,
+    }
+}
+
+/// Island rect inside the panel: centred, `FLOAT_GAP` below the screen top.
+pub fn island_rect(size: (f32, f32)) -> Rect {
+    Rect::new((PANEL.0 - size.0) / 2.0, FLOAT_GAP, size.0, size.1)
+}
+
+// ------------------------------------------------------------ content rects
+// All relative to the island's top-left.
+
+/// Idle clock label: full width, 16 high, vertically centred.
+pub fn idle_clock(size: (f32, f32)) -> Rect {
+    Rect::new(0.0, (size.1 - 16.0) / 2.0, size.0, 16.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompactRects {
+    pub art: Rect,
+    /// Artwork visible (a lyric pill without icon hides it).
+    pub show_art: bool,
+    pub eq: Rect,
+    /// Right-wing text (timer countdown).
+    pub wing: Rect,
+    pub text: Rect,
+    /// Text lines (1 for a title, `pill_lines` for a lyric pill).
+    pub lines: u8,
+}
+
+/// Compact pill content (macOS `layout_content`, `Mode::Compact`, floating).
+pub fn compact_rects(size: (f32, f32), pill: Option<LyricPill>) -> CompactRects {
+    let (w, h) = size;
+    let art = (h - 12.0).min(22.0);
+    let show_art = !pill.is_some_and(|p| !p.icon);
+    let slot = if show_art { art } else { 0.0 };
+    let lines = pill.map_or(1, |p| p.lines.max(1));
+    let th = 16.0 * f32::from(lines);
+    CompactRects {
+        art: Rect::new(10.0, (h - art) / 2.0, art, art),
+        show_art,
+        eq: Rect::new(w - 10.0 - 20.0, (h - 14.0) / 2.0, 20.0, 14.0),
+        wing: Rect::new(w - 10.0 - 42.0, (h - 14.0) / 2.0, 42.0, 14.0),
+        text: Rect::new(16.0 + slot, (h - th) / 2.0, w - 2.0 * (16.0 + slot) - 18.0, th),
+        lines,
+    }
+}
+
+/// Equalizer bar `i` (0..4) inside the 20×14 eq box; scaled from its bottom.
+pub fn eq_bar(i: usize) -> Rect {
+    Rect::new(i as f32 * 5.5, 0.0, 2.5, 14.0)
+}
+
+/// Loop period of each equalizer bar (macOS `set_eq_running`).
+pub const EQ_DURATIONS: [f64; 4] = [0.42, 0.55, 0.37, 0.61];
+
+/// The expanded island's pages container (tab row + page), inside the island.
+pub fn pages_rect(size: (f32, f32), lyric_row: bool) -> Rect {
+    let h = EXPANDED.1 + if lyric_row { LYRIC_ROW } else { 0.0 };
+    Rect::new((size.0 - EXPANDED.0) / 2.0, 4.0, EXPANDED.0, h + TAB_ROW)
+}
+
+/// Tab button `n` (Media, Shelf, Timer) in the tab row.
+pub fn tab_rect(n: usize) -> Rect {
+    Rect::new(18.0 + n as f32 * 30.0, 4.0, 26.0, 22.0)
+}
+
+/// Settings (gear) button at the right of the tab row.
+pub fn gear_rect() -> Rect {
+    Rect::new(EXPANDED.0 - 18.0 - 26.0, 4.0, 26.0, 22.0)
+}
+
+/// The fixed media page layout (macOS frames in the 420 × 178 root, flipped),
+/// relative to the page's top-left (just below the tab row).
+pub mod media {
+    use super::Rect;
+    pub const ART: Rect = Rect::new(22.0, 22.0, 64.0, 64.0);
+    pub const ART_RADIUS: f32 = 14.0;
+    pub const TITLE: Rect = Rect::new(100.0, 40.0, 290.0, 20.0);
+    pub const ARTIST: Rect = Rect::new(100.0, 62.0, 290.0, 18.0);
+    pub const SOURCE: Rect = Rect::new(250.0, 28.0, 148.0, 14.0);
+    pub const ELAPSED: Rect = Rect::new(22.0, 102.0, 50.0, 14.0);
+    pub const TRACK: Rect = Rect::new(70.0, 107.0, 280.0, 4.0);
+    pub const REMAINING: Rect = Rect::new(352.0, 102.0, 46.0, 14.0);
+    pub const PREV: Rect = Rect::new(150.0, 124.0, 36.0, 32.0);
+    pub const TOGGLE: Rect = Rect::new(192.0, 120.0, 36.0, 40.0);
+    pub const NEXT: Rect = Rect::new(234.0, 124.0, 36.0, 32.0);
+    /// Lyric row, below the controls (only when the track has lyrics).
+    pub const LYRIC: Rect = Rect::new(22.0, 180.0, 376.0, 20.0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActivityRects {
+    pub icon: Rect,
+    pub text: Rect,
+    /// Level bar track (shown instead of the text when there is a level).
+    pub track: Rect,
+}
+
+/// Activity content (macOS `layout_content`, `Mode::Activity`, floating).
+pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
+    let (w, h) = size;
+    let wing = w / 2.0;
+    let right_x = w - wing + 6.0;
+    let right_w = wing - 18.0;
+    ActivityRects {
+        icon: Rect::new(12.0, (h - 18.0) / 2.0, 22.0, 18.0),
+        text: Rect::new(right_x - 20.0, (h - 16.0) / 2.0, right_w + 20.0, 16.0),
+        // The floating pill has room for a longer bar than the notch wing.
+        track: Rect::new(w / 2.0 - 10.0, (h - 5.0) / 2.0, w / 2.0 - 4.0, 5.0),
+    }
+}
+
+/// Minimal bubble beside the island (panel coordinates): `out` while a
+/// transient activity owns the island and media plays, else docked (hidden)
+/// under the island's right end.
+pub fn bubble_rect(island: Rect, out: bool) -> Rect {
+    let y = island.y + (island.h - BUBBLE) / 2.0;
+    let x = if out { island.right() + 8.0 } else { island.right() - BUBBLE };
+    Rect::new(x, y, BUBBLE, BUBBLE)
+}
+
+/// Privacy dots right of the island (after the bubble when it is out).
+pub fn dots_rect(island: Rect, bubble: bool, both: bool) -> Rect {
+    let x = island.right() + 6.0 + if bubble { BUBBLE + 10.0 } else { 0.0 };
+    let band = island.h.min(32.0);
+    let y = island.y + band / 2.0 - 3.0;
+    Rect::new(x, y, if both { 16.0 } else { 6.0 }, 6.0)
+}
+
+// ------------------------------------------------------------ text helpers
+
+/// Idle pill text: clock (if enabled) and the status labels.
+pub fn idle_text(clock: &str, status: &str, show_clock: bool) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if show_clock && !clock.is_empty() {
+        parts.push(clock);
+    }
+    if !status.is_empty() {
+        parts.push(status);
+    }
+    parts.join("  ")
+}
+
+/// `m:ss`.
+pub fn fmt_time(s: f64) -> String {
+    let s = if s.is_finite() { s.max(0.0) as u64 } else { 0 };
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+// ------------------------------------------------------------ progress
+
+/// Played fraction of the track, 0..=1 (0 for unknown duration).
+pub fn progress_fraction(position: f64, duration: f64) -> f32 {
+    if duration > 0.0 && position.is_finite() {
+        (position / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
+/// How the progress fill should move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProgressPlan {
+    /// Paused, unknown duration, or at the end: hold `Scale.X` at the fraction.
+    Still(f32),
+    /// Playing: linear `Scale.X` from `from` to 1.0 over `secs` seconds.
+    Run { from: f32, secs: f64 },
+}
+
+/// Longest linear progress animation armed at once (Composition caps an
+/// animation's duration at 24 days; a day is plenty and re-arms on change).
+pub const MAX_RUN_SECS: f64 = 86_400.0;
+
+pub fn progress_plan(position: f64, duration: f64, rate: f64, playing: bool) -> ProgressPlan {
+    let from = progress_fraction(position, duration);
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    if !playing || duration <= 0.0 || from >= 1.0 {
+        return ProgressPlan::Still(from);
+    }
+    let secs = ((duration - position.max(0.0)) / rate).clamp(0.0, MAX_RUN_SECS);
+    if secs <= 0.0 {
+        return ProgressPlan::Still(from);
+    }
+    ProgressPlan::Run { from, secs }
+}
+
+/// Where a running progress animation is now: started at `pos` with `rate`
+/// (`playing`), `elapsed` seconds ago.
+pub fn extrapolate(pos: f64, rate: f64, playing: bool, elapsed: f64, duration: f64) -> f64 {
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    let p = if playing { pos + elapsed.max(0.0) * rate } else { pos };
+    if duration > 0.0 {
+        p.min(duration)
+    } else {
+        p
+    }
+}
+
+/// A position update further than this from where the running animation is
+/// counts as a seek (re-arm); closer ones are just the player's clock ticking.
+pub const SEEK_TOLERANCE_S: f64 = 1.5;
+
+/// The progress animation must be re-armed: seek, pause/play, rate or track change.
+pub fn needs_rearm(expected_pos: f64, new_pos: f64, same_track: bool, same_playing: bool, same_rate: bool) -> bool {
+    !same_track || !same_playing || !same_rate || (expected_pos - new_pos).abs() > SEEK_TOLERANCE_S
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> SizeInput {
+        SizeInput::default()
+    }
+
+    #[test]
+    fn sizes_match_macos_floating() {
+        assert_eq!(size_for(Mode::Idle, &input()), (110.0, 30.0));
+        assert_eq!(size_for(Mode::Compact, &input()), (250.0, 34.0));
+        assert_eq!(size_for(Mode::Activity, &input()), (290.0, 36.0));
+        assert_eq!(size_for(Mode::Expanded, &input()), (420.0, 206.0));
+        let lyrics = SizeInput { has_lyrics: true, ..input() };
+        assert_eq!(size_for(Mode::Expanded, &lyrics), (420.0, 234.0));
+        // The lyric row belongs to the media page only.
+        let shelf = SizeInput { has_lyrics: true, page: Page::Shelf, ..input() };
+        assert_eq!(size_for(Mode::Expanded, &shelf), (420.0, 206.0));
+    }
+
+    #[test]
+    fn radii_match_macos_floating() {
+        for m in Mode::ALL {
+            let s = size_for(m, &input());
+            let want = if m == Mode::Expanded { 36.0 } else { s.1 / 2.0 };
+            assert_eq!(radius_for(m, s), want);
+        }
+        assert_eq!(radius_for(Mode::Idle, (110.0, 30.0)), 15.0);
+    }
+
+    #[test]
+    fn idle_grows_with_its_text() {
+        assert_eq!(idle_width(30.0), 110.0);
+        assert_eq!(idle_width(120.0), 148.0);
+        let wide = SizeInput { idle_text_w: 120.0, ..input() };
+        assert_eq!(size_for(Mode::Idle, &wide), (148.0, 30.0));
+    }
+
+    #[test]
+    fn lyric_pill_size() {
+        let pill = |text_w, lines, width, icon| Some(LyricPill { text_w, lines, width, icon });
+        // Auto: text + 2 × (16 + art 22) + 18.
+        assert_eq!(compact_size(pill(200.0, 1, PillWidth::Auto, true)), (200.0 + 76.0 + 18.0, 34.0));
+        // No icon: no art slot.
+        assert_eq!(compact_size(pill(200.0, 1, PillWidth::Auto, false)), (200.0 + 32.0 + 18.0, 34.0));
+        // Clamped to 160..520 and taller per extra line.
+        assert_eq!(compact_size(pill(10.0, 2, PillWidth::Auto, true)), (160.0, 49.0));
+        assert_eq!(compact_size(pill(900.0, 3, PillWidth::Auto, true)), (520.0, 64.0));
+        assert_eq!(compact_size(pill(10.0, 1, PillWidth::Fixed(300.0), true)), (300.0, 34.0));
+    }
+
+    #[test]
+    fn island_is_centred_below_the_top() {
+        let r = island_rect((250.0, 34.0));
+        assert_eq!(r, Rect::new(195.0, 6.0, 250.0, 34.0));
+    }
+
+    #[test]
+    fn largest_state_fits_panel_at_max_scale() {
+        let lyrics = SizeInput { has_lyrics: true, ..input() };
+        let (w, h) = size_for(Mode::Expanded, &lyrics);
+        assert!(w * 1.25 <= PANEL.0 + 0.1);
+        assert!((h + FLOAT_GAP) * 1.25 <= PANEL.1);
+        // Widest lyric pill + bubble room.
+        let (pw, _) = compact_size(Some(LyricPill { text_w: 2000.0, lines: 1, width: PillWidth::Auto, icon: true }));
+        assert!(pw <= PANEL.0 - 80.0);
+    }
+
+    #[test]
+    fn compact_rects_title() {
+        let c = compact_rects((250.0, 34.0), None);
+        assert_eq!(c.art, Rect::new(10.0, 6.0, 22.0, 22.0));
+        assert!(c.show_art);
+        assert_eq!(c.eq, Rect::new(220.0, 10.0, 20.0, 14.0));
+        assert_eq!(c.wing, Rect::new(198.0, 10.0, 42.0, 14.0));
+        assert_eq!(c.text, Rect::new(38.0, 9.0, 250.0 - 76.0 - 18.0, 16.0));
+        assert_eq!(c.lines, 1);
+    }
+
+    #[test]
+    fn compact_rects_lyric_pill_without_icon() {
+        let pill = LyricPill { text_w: 100.0, lines: 2, width: PillWidth::Auto, icon: false };
+        let c = compact_rects((300.0, 49.0), Some(pill));
+        assert!(!c.show_art);
+        assert_eq!(c.lines, 2);
+        assert_eq!(c.text, Rect::new(16.0, (49.0 - 32.0) / 2.0, 300.0 - 32.0 - 18.0, 32.0));
+    }
+
+    #[test]
+    fn expanded_rects() {
+        let p = pages_rect((420.0, 206.0), false);
+        assert_eq!(p, Rect::new(0.0, 4.0, 420.0, 206.0));
+        let p = pages_rect((420.0, 234.0), true);
+        assert_eq!(p.h, 234.0);
+        assert_eq!(tab_rect(2), Rect::new(78.0, 4.0, 26.0, 22.0));
+        assert_eq!(gear_rect().right(), 402.0);
+        // Flipped macOS frames: art (22, 92, 64, 64) in a 178-high root.
+        assert_eq!(media::ART.y, 178.0 - 92.0 - 64.0);
+        assert_eq!(media::TRACK.y, 178.0 - 67.0 - 4.0);
+        assert_eq!(media::TOGGLE.y, 178.0 - 18.0 - 40.0);
+        assert_eq!(media::LYRIC.y, 178.0 + 22.0 - 20.0);
+        // The lyric row fits in the extra row.
+        assert!(media::LYRIC.bottom() <= EXPANDED.1 + LYRIC_ROW);
+    }
+
+    #[test]
+    fn activity_rects_floating() {
+        let a = activity_rects((290.0, 36.0));
+        assert_eq!(a.icon, Rect::new(12.0, 9.0, 22.0, 18.0));
+        assert_eq!(a.track, Rect::new(135.0, 15.5, 141.0, 5.0));
+        assert_eq!(a.text.right(), 290.0 - 12.0);
+    }
+
+    #[test]
+    fn bubble_and_dots() {
+        let island = island_rect((290.0, 36.0));
+        let out = bubble_rect(island, true);
+        assert_eq!(out.x, island.right() + 8.0);
+        assert_eq!(out.y, island.y + 3.0);
+        let docked = bubble_rect(island, false);
+        assert_eq!(docked.right(), island.right());
+        let d = dots_rect(island, true, true);
+        assert_eq!(d.x, island.right() + 6.0 + 40.0);
+        assert_eq!(d.w, 16.0);
+        assert_eq!(dots_rect(island, false, false).w, 6.0);
+    }
+
+    #[test]
+    fn idle_text_parts() {
+        assert_eq!(idle_text("09:41", "", true), "09:41");
+        assert_eq!(idle_text("09:41", "85%", true), "09:41  85%");
+        assert_eq!(idle_text("09:41", "85%", false), "85%");
+        assert_eq!(idle_text("", "", true), "");
+    }
+
+    #[test]
+    fn time_format() {
+        assert_eq!(fmt_time(84.0), "1:24");
+        assert_eq!(fmt_time(243.0 - 84.0), "2:39");
+        assert_eq!(fmt_time(-3.0), "0:00");
+        assert_eq!(fmt_time(f64::NAN), "0:00");
+    }
+
+    #[test]
+    fn progress() {
+        assert!((progress_fraction(84.0, 243.0) - 0.345_679).abs() < 1e-5);
+        assert_eq!(progress_fraction(10.0, 0.0), 0.0);
+        assert_eq!(progress_fraction(300.0, 243.0), 1.0);
+        // Playing: run to the end over the remaining time / rate.
+        match progress_plan(84.0, 243.0, 1.0, true) {
+            ProgressPlan::Run { from, secs } => {
+                assert!((from - 0.345_679).abs() < 1e-5);
+                assert_eq!(secs, 159.0);
+            }
+            p => panic!("{p:?}"),
+        }
+        assert_eq!(progress_plan(84.0, 243.0, 2.0, true), ProgressPlan::Run { from: progress_fraction(84.0, 243.0), secs: 79.5 });
+        // A zero / bad rate counts as normal speed.
+        assert_eq!(progress_plan(84.0, 243.0, 0.0, true), progress_plan(84.0, 243.0, 1.0, true));
+        // Paused / live / finished: still.
+        assert_eq!(progress_plan(84.0, 243.0, 1.0, false), ProgressPlan::Still(progress_fraction(84.0, 243.0)));
+        assert_eq!(progress_plan(84.0, 0.0, 1.0, true), ProgressPlan::Still(0.0));
+        assert_eq!(progress_plan(243.0, 243.0, 1.0, true), ProgressPlan::Still(1.0));
+    }
+
+    #[test]
+    fn progress_rearm() {
+        // 3 s after arming at 84 s, playing at 1×: the player says 87.4 → keep.
+        let expected = extrapolate(84.0, 1.0, true, 3.0, 243.0);
+        assert_eq!(expected, 87.0);
+        assert!(!needs_rearm(expected, 87.4, true, true, true));
+        // Seek.
+        assert!(needs_rearm(expected, 120.0, true, true, true));
+        // Pause, rate change, new track.
+        assert!(needs_rearm(expected, 87.0, true, false, true));
+        assert!(needs_rearm(expected, 87.0, true, true, false));
+        assert!(needs_rearm(expected, 87.0, false, true, true));
+        // Paused clocks don't advance; the end clamps.
+        assert_eq!(extrapolate(84.0, 1.0, false, 30.0, 243.0), 84.0);
+        assert_eq!(extrapolate(240.0, 1.0, true, 30.0, 243.0), 243.0);
+    }
+
+    #[test]
+    fn snapping() {
+        assert_eq!(snap(10.3, 1.0), 10.0);
+        assert_eq!(snap(265.0, 1.25), 264.8); // 331 px
+        assert_eq!(snap(1.0, 1.5), 2.0 / 1.5); // 1.5 px → 2 px
+    }
+
+    #[test]
+    fn springs_match_macos() {
+        assert_eq!(Mode::Expanded.spring(), Spring::SNAPPY);
+        assert_eq!(Mode::Activity.spring(), Spring::BOUNCY);
+        assert_eq!(Mode::Idle.spring(), Spring::SMOOTH);
+        assert_eq!(Mode::Compact.spring(), Spring::SMOOTH);
+    }
+
+    #[test]
+    fn demo_cycle() {
+        let mut m = Mode::Idle;
+        let mut seen = vec![];
+        for _ in 0..4 {
+            m = m.next_demo();
+            seen.push(m);
+        }
+        assert_eq!(seen, [Mode::Compact, Mode::Expanded, Mode::Activity, Mode::Idle]);
+        assert_eq!(Mode::from_name("expanded"), Some(Mode::Expanded));
+        assert_eq!(Mode::from_name("nope"), None);
+    }
+}

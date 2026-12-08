@@ -1,88 +1,680 @@
-//! Island modes and their geometry — the floating (no notch) case of
-//! `app/src/island.rs`. Content (text, artwork, controls) comes later.
+//! The island: modes, content and layout — the floating (no notch) case of
+//! `app/src/island.rs`, on Composition.
+//!
+//! ```text
+//! Glass.content (inside the clipped island shape)
+//! ├── idle      clock (+ status) label
+//! ├── compact   artwork, equalizer bars, title / lyric text, timer wing
+//! ├── pages     tab row (Media / Shelf / Timer, gear) + pages:
+//! │             media: art 64, title, artist, source, progress, times,
+//! │                    prev / play-pause / next, lyric row
+//! │             shelf, timer: placeholders (Task 9)
+//! └── activity  icon + level bar or text
+//! Glass.overlay
+//! ├── bubble    minimal bubble (artwork) beside the island while an activity
+//! │             owns it and media plays
+//! └── dots      camera / microphone in use
+//! ```
+//!
+//! Content is drawn by [`crate::render`] only when it changes. Everything that
+//! moves runs on the compositor: content cross-fades (outgoing 0.10 s,
+//! incoming 0.28 s after 0.10 s, as on macOS), the equalizer (looping
+//! keyframes, only while playing and visible), the progress fill (one linear
+//! `Scale.X` keyframe animation over the remaining time, only while expanded)
+//! and the glint sweep on expand.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Instant;
 
-use windows::core::Result;
+use dyn_settings::Config;
+use windows::core::{Interface, Result, HSTRING};
+use windows::Foundation::TimeSpan;
 use windows::Win32::Foundation::RECT;
-use windows_numerics::Vector2;
+use windows::UI::Color;
+use windows::UI::Composition::{
+    AnimationDirection, AnimationIterationBehavior, CompositionColorBrush,
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ShapeVisual, SpriteVisual, Visual,
+};
+use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Glass};
-use crate::motion::Spring;
-use crate::window::{Panel, PANEL};
+use crate::icons::glyph_str;
+use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
+pub use crate::layout::{Mode, Page};
+use crate::motion::{self, Spring};
+use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
+use crate::window::Panel;
 
-/// Height of the tab row in the expanded island (macOS `TAB_ROW`).
-const TAB_ROW: f32 = 28.0;
-/// Gap between the screen top and the floating pill (macOS `FLOAT_GAP`).
-const FLOAT_GAP: f32 = 6.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Idle,
-    Compact,
-    Expanded,
-    Activity,
+/// A transient live activity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    /// SF Symbol name for the leading icon (mapped by [`crate::icons`]).
+    pub icon: String,
+    /// Trailing text ("Charging 85%", "AirPods", …).
+    pub text: String,
+    /// Optional level bar 0..=1 (volume, brightness, battery).
+    pub level: Option<f32>,
+    /// Tint for icon + level bar (sRGB).
+    pub tint: (f64, f64, f64),
+    /// Unique per event (assigned by the controller) so repeats are re-shown.
+    pub id: u64,
 }
 
-impl Mode {
-    /// Size in DIPs (macOS `size_for`, floating case, no lyric row yet).
-    pub fn size(self) -> Vector2 {
-        let (w, h) = match self {
-            Mode::Idle => (110.0, 30.0),
-            Mode::Compact => (250.0, 34.0),
-            Mode::Activity => (290.0, 36.0),
-            Mode::Expanded => (420.0, 178.0 + TAB_ROW),
+/// What the island currently shows (macOS `Display`).
+#[derive(Clone, Debug, Default)]
+pub struct Display {
+    pub title: String,
+    pub artist: String,
+    pub source: String,
+    pub playing: bool,
+    pub has_media: bool,
+    pub position: f64,
+    pub duration: f64,
+    /// Playback rate (1 = normal; 0 / unset counts as 1). Windows only: the
+    /// progress animation runs over `remaining / rate`.
+    pub rate: f64,
+    pub lyric: Option<String>,
+    /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
+    pub lyric_next: Vec<String>,
+    /// Lyrics exist for this track (expanded view gets a lyric row).
+    pub has_lyrics: bool,
+    pub clock: String,
+    pub activity: Option<Activity>,
+    /// Accent for the progress bar and lyric highlight (album-art tint).
+    pub accent: Option<(f64, f64, f64)>,
+    /// Focus timer countdown ("24:59") while a timer is active.
+    pub timer: Option<String>,
+    /// Battery / CPU & RAM text for the idle pill (empty = none).
+    pub status: String,
+    /// Camera, microphone in use (privacy dots).
+    pub privacy: (bool, bool),
+}
+
+// ---------------------------------------------------------------- styles (macOS fonts / alphas)
+
+const IDLE_CLOCK: TextStyle = TextStyle::mono(12.0, 0.9).align(HAlign::Center);
+const COMPACT_TEXT: TextStyle = TextStyle::text(12.0, Weight::Medium, 0.9);
+const TIMER_ORANGE: Rgba = (1.0, 0.7, 0.25, 1.0);
+const COMPACT_WING: TextStyle = {
+    let mut s = TextStyle::mono(11.0, 0.95).align(HAlign::Right);
+    s.color = TIMER_ORANGE;
+    s
+};
+const TITLE: TextStyle = TextStyle::text(15.0, Weight::Semibold, 0.96);
+const ARTIST: TextStyle = TextStyle::text(13.0, Weight::Medium, 0.6);
+const SOURCE: TextStyle = TextStyle::text(11.0, Weight::Medium, 0.45).align(HAlign::Right);
+const ELAPSED: TextStyle = TextStyle::mono(11.0, 0.55);
+const REMAINING: TextStyle = TextStyle::mono(11.0, 0.55).align(HAlign::Right);
+const LYRIC: TextStyle = TextStyle::text(13.0, Weight::Semibold, 0.85).align(HAlign::Center);
+const ACTIVITY_TEXT: TextStyle = TextStyle::text(12.0, Weight::Semibold, 0.95).align(HAlign::Right);
+const WHITE: fn(f32) -> Rgba = |a| (1.0, 1.0, 1.0, a);
+/// Media buttons: SF Symbol sizes 18 / 24 / 18 pt, white 0.95.
+const BUTTON_SMALL: f32 = 18.0;
+const BUTTON_BIG: f32 = 24.0;
+/// Tab row glyphs (13 pt): selected 0.95, others 0.38, gear 0.45.
+const TAB_GLYPH: f32 = 13.0;
+/// Activity icon: SF Symbol 14 pt; Segoe glyphs draw smaller per em, so 16.
+const ACTIVITY_GLYPH: f32 = 16.0;
+
+fn color((r, g, b, a): Rgba) -> Color {
+    let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color { A: c(a), R: c(r), G: c(g), B: c(b) }
+}
+
+fn rgb_a((r, g, b): (f64, f64, f64), a: f32) -> Rgba {
+    (r as f32, g as f32, b as f32, a)
+}
+
+fn secs(s: f64) -> TimeSpan {
+    TimeSpan { Duration: (s.max(0.0) * 1e7).round() as i64 }
+}
+
+fn container(c: &Compositor, parent: &ContainerVisual) -> Result<ContainerVisual> {
+    let v = c.CreateContainerVisual()?;
+    parent.Children()?.InsertAtTop(&v)?;
+    Ok(v)
+}
+
+fn add(parent: &ContainerVisual, child: &impl Interface) -> Result<()> {
+    parent.Children()?.InsertAtTop(&child.cast::<Visual>()?)
+}
+
+fn solid(c: &Compositor, parent: &ContainerVisual, fill: Rgba) -> Result<(SpriteVisual, CompositionColorBrush)> {
+    let brush = c.CreateColorBrushWithColor(color(fill))?;
+    let s = c.CreateSpriteVisual()?;
+    s.SetBrush(&brush)?;
+    add(parent, &s)?;
+    Ok((s, brush))
+}
+
+/// Offset (snapped to whole pixels) and size of a visual.
+fn frame(v: &impl Interface, r: Rect, scale: f32) -> Result<()> {
+    let v: Visual = v.cast()?;
+    v.SetOffset(Vector3 { X: snap(r.x, scale), Y: snap(r.y, scale), Z: 0.0 })?;
+    v.SetSize(Vector2 { X: r.w, Y: r.h })
+}
+
+/// Rounded-rect clip on a visual; returns the geometry to resize later.
+fn round_clip(c: &Compositor, v: &impl Interface, size: (f32, f32), radius: f32) -> Result<CompositionRoundedRectangleGeometry> {
+    let g = c.CreateRoundedRectangleGeometry()?;
+    set_round(&g, size, radius)?;
+    v.cast::<Visual>()?.SetClip(&c.CreateGeometricClipWithGeometry(&g)?)?;
+    Ok(g)
+}
+
+fn set_round(g: &CompositionRoundedRectangleGeometry, size: (f32, f32), radius: f32) -> Result<()> {
+    let r = radius.min(size.0 / 2.0).min(size.1 / 2.0).max(0.0);
+    g.SetSize(Vector2 { X: size.0, Y: size.1 })?;
+    g.SetCornerRadius(Vector2 { X: r, Y: r })
+}
+
+/// Fade `v`'s opacity to `to` over `duration` after `delay` (seconds), from
+/// whatever it shows now; immediate when `animate` is false.
+fn fade(c: &Compositor, v: &impl Interface, to: f32, duration: f64, delay: f64, animate: bool) -> Result<()> {
+    let v: Visual = v.cast()?;
+    if !animate {
+        motion::stop(&v, "Opacity")?;
+        return v.SetOpacity(to);
+    }
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+    a.InsertKeyFrame(1.0, to)?;
+    a.SetDuration(secs(duration))?;
+    if delay > 0.0 {
+        a.SetDelayTime(secs(delay))?;
+    }
+    v.StartAnimation(&HSTRING::from("Opacity"), &a)
+}
+
+/// Spring a visual's offset (whole pixels at rest) — or jump.
+fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&windows::UI::Composition::SpringScalarNaturalMotionAnimation>) -> Result<()> {
+    let (x, y) = (snap(x, scale), snap(y, scale));
+    match spring {
+        Some(anim) => {
+            motion::spring_to(v, "Offset.X", x, anim)?;
+            motion::spring_to(v, "Offset.Y", y, anim)
+        }
+        None => {
+            motion::stop(v, "Offset.X")?;
+            motion::stop(v, "Offset.Y")?;
+            v.cast::<Visual>()?.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- artwork
+
+/// Album art with a placeholder glyph: rounded container, faint background,
+/// a glyph (music note / timer) and the image on top when there is one.
+struct Artwork {
+    root: ContainerVisual,
+    clip: CompositionRoundedRectangleGeometry,
+    bg: SpriteVisual,
+    glyph: TextSurface,
+    image: ImageSurface,
+}
+
+impl Artwork {
+    fn new(r: &Renderer, parent: &ContainerVisual, glyph_size: f32, glyph_alpha: f32, bg: Rgba) -> Result<Artwork> {
+        let c = r.compositor();
+        let root = container(c, parent)?;
+        let clip = round_clip(c, &root, (1.0, 1.0), 0.0)?;
+        let (bg, _) = solid(c, &root, bg)?;
+        bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let glyph = TextSurface::new(r, TextStyle::icon(glyph_size, WHITE(glyph_alpha)))?;
+        glyph.set_text(&glyph_str("music.note"))?;
+        add(&root, glyph.visual())?;
+        let image = ImageSurface::new(r)?;
+        add(&root, image.visual())?;
+        Ok(Artwork { root, clip, bg, glyph, image })
+    }
+
+    fn set_frame(&self, r: Rect, radius: f32, scale: f32) -> Result<()> {
+        frame(&self.root, r, scale)?;
+        set_round(&self.clip, (r.w, r.h), radius)?;
+        let local = Rect::new(0.0, 0.0, r.w, r.h);
+        self.glyph.set_frame(local)?;
+        self.image.set_frame(local, radius)
+    }
+
+    /// Image bytes (or none → glyph). `show_image` false keeps the glyph
+    /// (timer-only compact).
+    fn set_image(&self, bytes: Option<Rc<[u8]>>, show_image: bool) -> Result<()> {
+        let shown = self.image.set(bytes)? && show_image;
+        self.image.visual().SetIsVisible(shown)?;
+        self.glyph.visual().SetIsVisible(!shown)?;
+        self.bg.SetIsVisible(!shown)
+    }
+
+    fn set_glyph(&self, symbol: &str, tint: Rgba) -> Result<()> {
+        self.glyph.set_text(&glyph_str(symbol))?;
+        self.glyph.set_color(tint)
+    }
+}
+
+// ---------------------------------------------------------------- equalizer
+
+struct Equalizer {
+    root: ContainerVisual,
+    bars: Vec<SpriteVisual>,
+    running: Cell<bool>,
+}
+
+impl Equalizer {
+    fn new(c: &Compositor, parent: &ContainerVisual) -> Result<Equalizer> {
+        let root = container(c, parent)?;
+        let mut bars = Vec::new();
+        for i in 0..4 {
+            let r = layout::eq_bar(i);
+            let (bar, _) = solid(c, &root, WHITE(0.9))?;
+            bar.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+            bar.SetSize(Vector2 { X: r.w, Y: r.h })?;
+            // Grow from the bottom.
+            bar.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h, Z: 0.0 })?;
+            bar.SetScale(Vector3 { X: 1.0, Y: 0.3, Z: 1.0 })?;
+            round_clip(c, &bar, (r.w, r.h), 1.25)?;
+            bars.push(bar);
+        }
+        Ok(Equalizer { root, bars, running: Cell::new(false) })
+    }
+
+    /// Looping bars (compositor keyframes) while `on`; at rest otherwise, so
+    /// nothing animates (or costs DWM work) when not playing or not visible.
+    fn set_running(&self, c: &Compositor, on: bool) -> Result<()> {
+        if self.running.replace(on) == on {
+            return Ok(());
+        }
+        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
+        for (i, bar) in self.bars.iter().enumerate() {
+            if on {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrame(0.0, 0.25)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
+                a.SetDuration(secs(layout::EQ_DURATIONS[i % 4]))?;
+                a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+                a.SetDirection(AnimationDirection::Alternate)?;
+                bar.StartAnimation(&HSTRING::from("Scale.Y"), &a)?;
+            } else {
+                motion::stop(bar, "Scale.Y")?;
+                bar.SetScale(Vector3 { X: 1.0, Y: 0.3, Z: 1.0 })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- progress
+
+/// Where the progress animation was last armed from.
+#[derive(Clone, Debug)]
+struct Anchor {
+    pos: f64,
+    rate: f64,
+    playing: bool,
+    duration: f64,
+    track: String,
+    at: Instant,
+}
+
+struct Progress {
+    track: ContainerVisual,
+    fill: SpriteVisual,
+    fill_brush: CompositionColorBrush,
+    anchor: RefCell<Option<Anchor>>,
+    /// The fill animates (expanded and visible).
+    armed: Cell<bool>,
+}
+
+impl Progress {
+    fn new(c: &Compositor, parent: &ContainerVisual) -> Result<Progress> {
+        let track = container(c, parent)?;
+        let r = media::TRACK;
+        round_clip(c, &track, (r.w, r.h), 2.0)?;
+        let (bg, _) = solid(c, &track, WHITE(0.16))?;
+        bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let (fill, fill_brush) = solid(c, &track, WHITE(0.92))?;
+        fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
+        Ok(Progress { track, fill, fill_brush, anchor: RefCell::new(None), armed: Cell::new(false) })
+    }
+
+    /// New playback state from the display. Returns true if the animation
+    /// has to be re-armed (seek, pause / play, rate or track change).
+    fn observe(&self, d: &Display) -> bool {
+        let now = Instant::now();
+        let rate = if d.rate.is_finite() && d.rate > 0.0 { d.rate } else { 1.0 };
+        let track = track_identity(d);
+        let rearm = match &*self.anchor.borrow() {
+            None => true,
+            Some(a) => {
+                let expected = layout::extrapolate(a.pos, a.rate, a.playing, (now - a.at).as_secs_f64(), a.duration);
+                layout::needs_rearm(
+                    expected,
+                    d.position,
+                    a.track == track && a.duration == d.duration,
+                    a.playing == d.playing,
+                    a.rate == rate,
+                )
+            }
         };
-        Vector2 { X: w, Y: h }
+        if rearm {
+            *self.anchor.borrow_mut() =
+                Some(Anchor { pos: d.position, rate, playing: d.playing, duration: d.duration, track, at: now });
+        }
+        rearm
     }
 
-    /// Corner radius (macOS `radius_for`, floating case): a capsule, except
-    /// the expanded card.
-    pub fn radius(self) -> f32 {
-        match self {
-            Mode::Expanded => 36.0,
-            m => m.size().Y / 2.0,
+    /// Start the fill from where playback is now: a linear `Scale.X`
+    /// keyframe animation to 1.0 over the remaining time / rate, or a still
+    /// fraction when paused.
+    fn arm(&self, c: &Compositor) -> Result<()> {
+        let Some(a) = self.anchor.borrow().clone() else { return Ok(()) };
+        let pos = layout::extrapolate(a.pos, a.rate, a.playing, a.at.elapsed().as_secs_f64(), a.duration);
+        self.armed.set(true);
+        match layout::progress_plan(pos, a.duration, a.rate, a.playing) {
+            ProgressPlan::Still(f) => {
+                motion::stop(&self.fill, "Scale.X")?;
+                self.fill.SetScale(Vector3 { X: f, Y: 1.0, Z: 1.0 })
+            }
+            ProgressPlan::Run { from, secs: s } => {
+                let linear = c.CreateLinearEasingFunction()?;
+                let anim = c.CreateScalarKeyFrameAnimation()?;
+                anim.InsertKeyFrameWithEasingFunction(0.0, from, &linear)?;
+                anim.InsertKeyFrameWithEasingFunction(1.0, 1.0, &linear)?;
+                anim.SetDuration(secs(s))?;
+                self.fill.StartAnimation(&HSTRING::from("Scale.X"), &anim)
+            }
         }
     }
 
-    /// Spring used to move *into* this mode (macOS `apply`).
-    pub fn spring(self) -> Spring {
-        match self {
-            Mode::Expanded => Spring::SNAPPY,
-            Mode::Activity => Spring::BOUNCY,
-            _ => Spring::SMOOTH,
+    /// Freeze the fill where it is (not visible: nothing animates).
+    fn disarm(&self) -> Result<()> {
+        if self.armed.replace(false) {
+            motion::stop(&self.fill, "Scale.X")?;
         }
-    }
-
-    /// `--demo` order: Idle → Compact → Expanded → Activity → Idle …
-    pub fn next_demo(self) -> Mode {
-        match self {
-            Mode::Idle => Mode::Compact,
-            Mode::Compact => Mode::Expanded,
-            Mode::Expanded => Mode::Activity,
-            Mode::Activity => Mode::Idle,
-        }
-    }
-
-    /// Top-left of the island inside the panel, in DIPs: centred, 6 DIPs
-    /// below the top of the screen.
-    pub fn offset(self) -> Vector2 {
-        Vector2 { X: (PANEL.0 - self.size().X) / 2.0, Y: FLOAT_GAP }
+        Ok(())
     }
 }
 
-/// Field order is drop order: the visual tree (and its window target) goes
-/// before the windows it renders into.
+/// Identity of the playing track (macOS `track_identity`).
+fn track_identity(d: &Display) -> String {
+    format!("{}\u{1f}{}\u{1f}{}", d.source, d.artist, d.title)
+}
+
+// ---------------------------------------------------------------- views
+
+struct IdleView {
+    root: ContainerVisual,
+    clock: TextSurface,
+}
+
+struct CompactView {
+    root: ContainerVisual,
+    art: Artwork,
+    eq: Equalizer,
+    text: TextSurface,
+    wing: TextSurface,
+}
+
+struct ExpandedView {
+    /// Tab row + pages.
+    root: ContainerVisual,
+    _tabbar: ContainerVisual,
+    tabs: [TextSurface; 3],
+    _gear: TextSurface,
+    media: ContainerVisual,
+    art: Artwork,
+    title: TextSurface,
+    artist: TextSurface,
+    source: TextSurface,
+    elapsed: TextSurface,
+    remaining: TextSurface,
+    progress: Progress,
+    prev: TextSurface,
+    toggle: TextSurface,
+    next: TextSurface,
+    lyric: TextSurface,
+    /// Placeholders until Task 9 builds the Shelf and Timer pages.
+    shelf: ContainerVisual,
+    _shelf_glyph: TextSurface,
+    timer: ContainerVisual,
+    _timer_glyph: TextSurface,
+}
+
+struct ActivityView {
+    root: ContainerVisual,
+    icon: TextSurface,
+    text: TextSurface,
+    track: ContainerVisual,
+    track_clip: CompositionRoundedRectangleGeometry,
+    fill: SpriteVisual,
+    fill_brush: CompositionColorBrush,
+}
+
+struct BubbleView {
+    root: ContainerVisual,
+    _rim: ShapeVisual,
+    art: Artwork,
+}
+
+struct DotsView {
+    root: ContainerVisual,
+    cam: SpriteVisual,
+    mic: SpriteVisual,
+}
+
+struct Views {
+    idle: IdleView,
+    compact: CompactView,
+    expanded: ExpandedView,
+    activity: ActivityView,
+    bubble: BubbleView,
+    dots: DotsView,
+}
+
+impl Views {
+    fn build(r: &Renderer, glass: &Glass) -> Result<Views> {
+        let c = r.compositor();
+        let content = &glass.content;
+        let text = |style: TextStyle, parent: &ContainerVisual| -> Result<TextSurface> {
+            let t = TextSurface::new(r, style)?;
+            add(parent, t.visual())?;
+            Ok(t)
+        };
+        let icon = |symbol: &str, size: f32, tint: Rgba, parent: &ContainerVisual| -> Result<TextSurface> {
+            let t = text(TextStyle::icon(size, tint), parent)?;
+            t.set_text(&glyph_str(symbol))?;
+            Ok(t)
+        };
+
+        let idle = {
+            let root = container(c, content)?;
+            let clock = text(IDLE_CLOCK, &root)?;
+            IdleView { root, clock }
+        };
+
+        let compact = {
+            let root = container(c, content)?;
+            let art = Artwork::new(r, &root, 12.0, 0.8, WHITE(0.08))?;
+            let eq = Equalizer::new(c, &root)?;
+            let text_s = text(COMPACT_TEXT, &root)?;
+            let wing = text(COMPACT_WING, &root)?;
+            CompactView { root, art, eq, text: text_s, wing }
+        };
+
+        let expanded = {
+            let root = container(c, content)?;
+            let tabbar = container(c, &root)?;
+            let tabs = [
+                icon("music.note", TAB_GLYPH, WHITE(0.95), &tabbar)?,
+                icon("tray.full.fill", TAB_GLYPH, WHITE(0.38), &tabbar)?,
+                icon("timer", TAB_GLYPH, WHITE(0.38), &tabbar)?,
+            ];
+            for (n, t) in tabs.iter().enumerate() {
+                t.set_frame(layout::tab_rect(n))?;
+            }
+            let gear = icon("gearshape.fill", TAB_GLYPH, WHITE(0.45), &tabbar)?;
+            gear.set_frame(layout::gear_rect())?;
+
+            let media_root = container(c, &root)?;
+            media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
+            let art = Artwork::new(r, &media_root, 26.0, 0.7, WHITE(0.08))?;
+            let title = text(TITLE, &media_root)?;
+            let artist = text(ARTIST, &media_root)?;
+            let source = text(SOURCE, &media_root)?;
+            let elapsed = text(ELAPSED, &media_root)?;
+            let remaining = text(REMAINING, &media_root)?;
+            let progress = Progress::new(c, &media_root)?;
+            let prev = icon("backward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
+            let toggle = icon("play.fill", BUTTON_BIG, WHITE(0.95), &media_root)?;
+            let next = icon("forward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
+            let lyric = text(LYRIC, &media_root)?;
+
+            let page = |symbol: &str| -> Result<(ContainerVisual, TextSurface)> {
+                let p = container(c, &root)?;
+                p.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
+                p.SetOpacity(0.0)?;
+                let g = icon(symbol, 30.0, WHITE(0.25), &p)?;
+                g.set_frame(Rect::new(0.0, 0.0, layout::EXPANDED.0, layout::EXPANDED.1))?;
+                Ok((p, g))
+            };
+            let (shelf, shelf_glyph) = page("tray.full.fill")?;
+            let (timer, timer_glyph) = page("timer")?;
+            ExpandedView {
+                root,
+                _tabbar: tabbar,
+                tabs,
+                _gear: gear,
+                media: media_root,
+                art,
+                title,
+                artist,
+                source,
+                elapsed,
+                remaining,
+                progress,
+                prev,
+                toggle,
+                next,
+                lyric,
+                shelf,
+                _shelf_glyph: shelf_glyph,
+                timer,
+                _timer_glyph: timer_glyph,
+            }
+        };
+
+        let activity = {
+            let root = container(c, content)?;
+            let icon_s = icon("speaker.wave.2.fill", ACTIVITY_GLYPH, WHITE(0.95), &root)?;
+            let text_s = text(ACTIVITY_TEXT, &root)?;
+            let track = container(c, &root)?;
+            let track_clip = round_clip(c, &track, (1.0, 5.0), 2.5)?;
+            let (bg, _) = solid(c, &track, WHITE(0.18))?;
+            bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            let (fill, fill_brush) = solid(c, &track, WHITE(1.0))?;
+            fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
+            ActivityView { root, icon: icon_s, text: text_s, track, track_clip, fill, fill_brush }
+        };
+
+        let bubble = {
+            let root = container(c, &glass.overlay)?;
+            root.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
+            root.SetOpacity(0.0)?;
+            round_clip(c, &root, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
+            let (bg, _) = solid(c, &root, (0.0, 0.0, 0.0, 0.92))?;
+            bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            let art = Artwork::new(r, &root, 11.0, 0.85, (0.0, 0.0, 0.0, 0.0))?;
+            let inner = BUBBLE - 10.0;
+            art.set_frame(Rect::new(5.0, 5.0, inner, inner), inner / 2.0, 1.0)?;
+            // 1 DIP border (white 0.16), like the macOS layer border.
+            let rim = c.CreateShapeVisual()?;
+            rim.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
+            let circle = c.CreateEllipseGeometry()?;
+            circle.SetCenter(Vector2 { X: BUBBLE / 2.0, Y: BUBBLE / 2.0 })?;
+            circle.SetRadius(Vector2 { X: BUBBLE / 2.0 - 0.5, Y: BUBBLE / 2.0 - 0.5 })?;
+            let stroke = c.CreateSpriteShapeWithGeometry(&circle)?;
+            stroke.SetStrokeBrush(&c.CreateColorBrushWithColor(color(WHITE(0.16)))?)?;
+            stroke.SetStrokeThickness(1.0)?;
+            rim.Shapes()?.Append(&stroke)?;
+            add(&root, &rim)?;
+            BubbleView { root, _rim: rim, art }
+        };
+
+        let dots = {
+            let root = container(c, &glass.overlay)?;
+            root.SetOpacity(0.0)?;
+            let dot = |fill: Rgba| -> Result<SpriteVisual> {
+                let (d, _) = solid(c, &root, fill)?;
+                d.SetSize(Vector2 { X: 6.0, Y: 6.0 })?;
+                round_clip(c, &d, (6.0, 6.0), 3.0)?;
+                Ok(d)
+            };
+            let cam = dot((0.2, 0.84, 0.35, 1.0))?;
+            let mic = dot((1.0, 0.62, 0.04, 1.0))?;
+            DotsView { root, cam, mic }
+        };
+
+        Ok(Views { idle, compact, expanded, activity, bubble, dots })
+    }
+
+    fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
+        [
+            (&self.idle.root, Mode::Idle),
+            (&self.compact.root, Mode::Compact),
+            (&self.expanded.root, Mode::Expanded),
+            (&self.activity.root, Mode::Activity),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------- island
+
+/// Field order is drop order: content surfaces, then the renderer, then the
+/// visual tree (and its window target), then the windows it renders into.
 pub struct Island {
+    views: Views,
+    renderer: Renderer,
     glass: Glass,
     panel: Panel,
     mode: Cell<Mode>,
+    page: Cell<Page>,
+    display: RefCell<Display>,
+    /// Settings (defaults until the settings store is wired up).
+    cfg: RefCell<Config>,
+    /// Current artwork bytes (shared by the compact, expanded and bubble art).
+    artwork: RefCell<Option<Rc<[u8]>>>,
+    /// Pointer over the island (set by the input handling).
+    hover_inside: Cell<bool>,
+    shown_playing: Cell<Option<bool>>,
 }
 
 impl Island {
     pub fn new(panel: Panel, glass: Glass) -> Result<Island> {
-        let island = Island { glass, panel, mode: Cell::new(Mode::Idle) };
-        island.layout()?;
+        let renderer = Renderer::new(glass.compositor(), panel.hwnd())?;
+        renderer.set_scale(panel.scale())?;
+        glass.set_scale(panel.scale())?;
+        let views = Views::build(&renderer, &glass)?;
+        for (v, m) in views.roots() {
+            v.SetOpacity(if m == Mode::Idle { 1.0 } else { 0.0 })?;
+        }
+        let island = Island {
+            views,
+            renderer,
+            glass,
+            panel,
+            mode: Cell::new(Mode::Idle),
+            page: Cell::new(Page::Media),
+            display: RefCell::new(Display::default()),
+            cfg: RefCell::new(Config::default()),
+            artwork: RefCell::new(None),
+            hover_inside: Cell::new(false),
+            shown_playing: Cell::new(None),
+        };
+        island.render_content()?;
+        island.apply(Mode::Idle, false)?;
         Ok(island)
     }
 
@@ -90,34 +682,223 @@ impl Island {
         &self.panel
     }
 
+    pub fn renderer(&self) -> &Renderer {
+        &self.renderer
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode.get()
     }
 
-    /// Move to `mode`, springing the shape.
-    pub fn apply(&self, mode: Mode) -> Result<()> {
-        self.mode.set(mode);
-        self.glass.shape.set(mode.size(), mode.radius(), mode.offset(), mode.spring())?;
-        self.update_hit_rect();
-        Ok(())
+    pub fn display_snapshot(&self) -> Display {
+        self.display.borrow().clone()
     }
 
-    /// After a DPI / display / work-area change: re-anchor the panel and, if
-    /// that moved or resized it, lay the island out again.
-    pub fn relayout(&self) -> Result<()> {
-        if self.panel.anchor() {
-            self.layout()?;
+    fn compositor(&self) -> &Compositor {
+        self.renderer.compositor()
+    }
+
+    fn scale(&self) -> f32 {
+        self.panel.scale()
+    }
+
+    // ------------------------------------------------------------ sizes
+
+    /// Lines of the compact text: the lyric (plus the next lines) or the title.
+    fn compact_text(&self) -> String {
+        let d = self.display.borrow();
+        match d.lyric.as_deref().filter(|l| !l.is_empty()) {
+            Some(l) if !d.lyric_next.is_empty() => {
+                std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n")
+            }
+            Some(l) => l.to_string(),
+            None => d.title.clone(),
+        }
+    }
+
+    fn idle_text(&self) -> String {
+        let d = self.display.borrow();
+        layout::idle_text(&d.clock, &d.status, self.cfg.borrow().island.show_clock)
+    }
+
+    /// A lyric line is showing in the floating compact pill.
+    fn lyric_pill(&self) -> bool {
+        if !self.cfg.borrow().lyrics.enabled {
+            return false;
+        }
+        let d = self.display.borrow();
+        d.has_media && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
+    }
+
+    fn pill(&self) -> Result<Option<LyricPill>> {
+        if !self.lyric_pill() {
+            return Ok(None);
+        }
+        let l = self.cfg.borrow().lyrics.clone();
+        let text_w = self.renderer.measure(&self.compact_text(), &COMPACT_TEXT)?;
+        Ok(Some(LyricPill { text_w, lines: l.pill_lines.clamp(1, 3), width: l.pill_width, icon: l.show_icon }))
+    }
+
+    fn size_for(&self, mode: Mode) -> Result<(f32, f32)> {
+        let input = SizeInput {
+            idle_text_w: if mode == Mode::Idle { self.renderer.measure(&self.idle_text(), &IDLE_CLOCK)? } else { 0.0 },
+            lyric_pill: if mode == Mode::Compact { self.pill()? } else { None },
+            has_lyrics: self.display.borrow().has_lyrics,
+            page: self.page.get(),
+        };
+        Ok(layout::size_for(mode, &input))
+    }
+
+    /// The mode the island rests in when not hovered (macOS `resting_mode`).
+    pub fn resting_mode(&self) -> Mode {
+        let d = self.display.borrow();
+        if d.activity.is_some() {
+            Mode::Activity
+        } else if d.has_media || d.timer.is_some() {
+            Mode::Compact
+        } else {
+            Mode::Idle
+        }
+    }
+
+    // ------------------------------------------------------------ state
+
+    /// New content (macOS `set_display`): redraw what changed and move to
+    /// the mode it calls for.
+    pub fn set_display(&self, d: Display) -> Result<()> {
+        let (old_activity, old_lyrics, old_privacy, old_idle) = {
+            let o = self.display.borrow();
+            (o.activity.clone(), o.has_lyrics, o.privacy, self.idle_text())
+        };
+        let old_compact = self.size_for(Mode::Compact)?;
+        let old_idle_w = self.size_for(Mode::Idle)?.0;
+        let privacy_changed = old_privacy != d.privacy;
+        let activity_changed = old_activity != d.activity;
+        let lyrics_changed = old_lyrics != d.has_lyrics;
+        *self.display.borrow_mut() = d;
+        let idle_changed = old_idle != self.idle_text();
+        self.render_content()?;
+        let mode = self.mode();
+        let rearm = self.views.expanded.progress.observe(&self.display.borrow());
+        if rearm && mode == Mode::Expanded {
+            self.views.expanded.progress.arm(self.compositor())?;
+        }
+        self.update_eq()?;
+        // Text changed but the pill keeps its width: the label update is enough.
+        let idle_changed = idle_changed && self.size_for(Mode::Idle)?.0 != old_idle_w;
+        if privacy_changed {
+            let rect = layout::island_rect(self.size_for(mode)?);
+            self.layout_dots(mode, rect, Some(Spring::SMOOTH))?;
+        }
+        let resting = self.resting_mode();
+        if idle_changed && mode == Mode::Idle && resting == Mode::Idle {
+            // The idle pill resizes to its text (clock, battery, CPU/RAM).
+            return self.apply(Mode::Idle, true);
+        }
+        if mode == Mode::Compact && resting == Mode::Compact && self.size_for(Mode::Compact)? != old_compact {
+            // The lyric pill stretches to each line.
+            return self.apply(Mode::Compact, true);
+        }
+        let new_activity = activity_changed && self.display.borrow().activity.is_some();
+        if mode == Mode::Expanded && new_activity {
+            // An activity must be visible even while expanded; it settles back after.
+            self.apply(Mode::Activity, true)
+        } else if mode == Mode::Expanded {
+            if lyrics_changed {
+                self.apply(Mode::Expanded, true)?;
+            }
+            Ok(())
+        } else if mode == Mode::Activity
+            && resting != Mode::Activity
+            && self.hover_inside.get()
+            && self.cfg.borrow().island.hover_open
+        {
+            // Activity ended with the pointer still over the island: reopen.
+            self.apply(Mode::Expanded, true)
+        } else if resting != mode {
+            self.apply(resting, true)
+        } else if mode == Mode::Activity && activity_changed {
+            // Same mode, new activity: a small bounce re-asserts it.
+            self.apply(Mode::Activity, true)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// New artwork (encoded image bytes, e.g. from GSMTC), or none.
+    pub fn set_artwork(&self, bytes: Option<&[u8]>) -> Result<()> {
+        *self.artwork.borrow_mut() = bytes.map(Rc::from);
+        self.render_artwork()
+    }
+
+    /// Switch the expanded page (tab row).
+    pub fn set_page(&self, page: Page) -> Result<()> {
+        let prev = self.page.replace(page);
+        let e = &self.views.expanded;
+        let c = self.compositor();
+        for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer)] {
+            let on = p == page;
+            fade(c, v, if on { 1.0 } else { 0.0 }, if on { 0.22 } else { 0.08 }, if on && prev != page { 0.06 } else { 0.0 }, true)?;
+        }
+        if self.mode() == Mode::Expanded {
+            self.apply(Mode::Expanded, true)?;
         }
         Ok(())
     }
 
-    /// Rescale the visual tree and put the shape (without animating) where
-    /// the mode wants it.
-    fn layout(&self) -> Result<()> {
-        self.glass.set_scale(self.panel.scale())?;
-        let m = self.mode();
-        self.glass.shape.jump(m.size(), m.radius(), m.offset())?;
-        self.update_hit_rect();
+    /// Move to `mode`, springing the shape and cross-fading content
+    /// (macOS `apply`).
+    pub fn apply(&self, mode: Mode, animate: bool) -> Result<()> {
+        let prev = self.mode.replace(mode);
+        let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
+        let size = self.size_for(mode)?;
+        let rect = layout::island_rect(size);
+        let k = self.scale();
+        let offset = Vector2 { X: snap(rect.x, k), Y: snap(rect.y, k) };
+        let radius = layout::radius_for(mode, size);
+        let sz = Vector2 { X: size.0, Y: size.1 };
+        let spring = animate.then(|| mode.spring());
+        match spring {
+            Some(s) => self.glass.shape.set(sz, radius, offset, s)?,
+            None => self.glass.shape.jump(sz, radius, offset)?,
+        }
+        if expanding && animate && self.glass.rim_on() && self.cfg.borrow().glass.glint {
+            self.glass.sweep(size.0)?;
+        }
+
+        // Content cross-fade. Incoming content waits for the shape to open.
+        self.layout_content(mode, size)?;
+        let c = self.compositor();
+        for (v, m) in self.views.roots() {
+            let on = m == mode;
+            fade(c, v, if on { 1.0 } else { 0.0 }, if on { 0.28 } else { 0.10 }, if on && animate { 0.10 } else { 0.0 }, animate)?;
+        }
+        self.update_eq()?;
+        let progress = &self.views.expanded.progress;
+        if mode == Mode::Expanded && self.page.get() == Page::Media {
+            progress.arm(c)?;
+        } else {
+            progress.disarm()?;
+        }
+
+        let anim = match spring {
+            Some(s) => Some(motion::natural_motion(c, s)?),
+            None => None,
+        };
+        self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
+        self.layout_dots(mode, rect, spring)?;
+        self.update_hit_rect(rect);
+        Ok(())
+    }
+
+    /// After a DPI / display / work-area change: re-anchor the panel and, if
+    /// that moved or resized it, lay everything out again at the new scale.
+    pub fn relayout(&self) -> Result<()> {
+        if self.panel.anchor() {
+            self.glass.set_scale(self.scale())?;
+            self.renderer.set_scale(self.scale())?;
+            self.apply(self.mode(), false)?;
+        }
         Ok(())
     }
 
@@ -126,17 +907,197 @@ impl Island {
         self.glass.set_translucent(compose::translucency_allowed())
     }
 
-    /// Only the island's target rect takes clicks; the rest of the panel is
+    /// The rendering device was replaced: redraw every surface.
+    pub fn redraw(&self) -> Result<()> {
+        self.renderer.redraw_all()
+    }
+
+    /// Only the island's rect takes clicks; the rest of the panel is
     /// click-through.
-    fn update_hit_rect(&self) {
-        let m = self.mode();
-        let (o, s, k) = (m.offset(), m.size(), self.panel.scale());
+    fn update_hit_rect(&self, r: Rect) {
+        let k = self.scale();
         self.panel.set_hit_rect(RECT {
-            left: (o.X * k).floor() as i32,
-            top: (o.Y * k).floor() as i32,
-            right: ((o.X + s.X) * k).ceil() as i32,
-            bottom: ((o.Y + s.Y) * k).ceil() as i32,
+            left: (r.x * k).floor() as i32,
+            top: (r.y * k).floor() as i32,
+            right: (r.right() * k).ceil() as i32,
+            bottom: (r.bottom() * k).ceil() as i32,
         });
+    }
+
+    // ------------------------------------------------------------ layout
+
+    fn update_eq(&self) -> Result<()> {
+        let d = self.display.borrow();
+        let timer_only = !d.has_media && d.timer.is_some();
+        let on = self.mode() == Mode::Compact && d.playing && d.has_media && !timer_only;
+        self.views.compact.eq.set_running(self.compositor(), on)
+    }
+
+    fn layout_content(&self, mode: Mode, size: (f32, f32)) -> Result<()> {
+        let k = self.scale();
+        let v = &self.views;
+        match mode {
+            Mode::Idle => v.idle.clock.set_frame(layout::idle_clock(size))?,
+            Mode::Compact => {
+                let pill = self.pill()?;
+                let r = layout::compact_rects(size, pill);
+                let c = &v.compact;
+                c.art.set_frame(r.art, 6.0, k)?;
+                c.art.root.SetIsVisible(r.show_art)?;
+                frame(&c.eq.root, r.eq, k)?;
+                c.wing.set_frame(r.wing)?;
+                let align = match (pill.is_some(), self.cfg.borrow().lyrics.align) {
+                    (false, _) => HAlign::Left,
+                    (true, dyn_settings::Align::Left) => HAlign::Left,
+                    (true, dyn_settings::Align::Center) => HAlign::Center,
+                    (true, dyn_settings::Align::Right) => HAlign::Right,
+                };
+                let mut style = COMPACT_TEXT.align(align);
+                style.lines = r.lines;
+                c.text.set_style(style)?;
+                c.text.set_frame(r.text)?;
+            }
+            Mode::Expanded => {
+                let page = self.page.get();
+                let lyric_row = self.display.borrow().has_lyrics && page == Page::Media;
+                let e = &v.expanded;
+                frame(&e.root, layout::pages_rect(size, lyric_row), k)?;
+                e.art.set_frame(media::ART, media::ART_RADIUS, k)?;
+                e.title.set_frame(media::TITLE)?;
+                e.artist.set_frame(media::ARTIST)?;
+                e.source.set_frame(media::SOURCE)?;
+                e.elapsed.set_frame(media::ELAPSED)?;
+                e.remaining.set_frame(media::REMAINING)?;
+                frame(&e.progress.track, media::TRACK, k)?;
+                e.prev.set_frame(media::PREV)?;
+                e.toggle.set_frame(media::TOGGLE)?;
+                e.next.set_frame(media::NEXT)?;
+                e.lyric.set_frame(media::LYRIC)?;
+                e.lyric.visual().SetIsVisible(lyric_row)?;
+                // Page visibility is faded by `set_page`.
+                for (n, t) in e.tabs.iter().enumerate() {
+                    t.set_color(WHITE(if n == page as usize { 0.95 } else { 0.38 }))?;
+                }
+            }
+            Mode::Activity => {
+                let r = layout::activity_rects(size);
+                let a = &v.activity;
+                a.icon.set_frame(r.icon)?;
+                a.text.set_frame(r.text)?;
+                frame(&a.track, r.track, k)?;
+                set_round(&a.track_clip, (r.track.w, r.track.h), 2.5)?;
+                self.render_activity()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Split the media activity into a bubble beside the island while a
+    /// transient activity owns the island; merge it back afterwards.
+    fn layout_bubble(
+        &self,
+        mode: Mode,
+        island: Rect,
+        spring: Option<&windows::UI::Composition::SpringScalarNaturalMotionAnimation>,
+        animate: bool,
+    ) -> Result<()> {
+        let show = mode == Mode::Activity && self.display.borrow().has_media;
+        let r = layout::bubble_rect(island, show);
+        let b = &self.views.bubble;
+        move_to(&b.root, r.x, r.y, self.scale(), spring)?;
+        let (dur, delay) = if show { (0.25, 0.06) } else { (0.18, 0.0) };
+        fade(self.compositor(), &b.root, if show { 1.0 } else { 0.0 }, dur, delay, animate)
+    }
+
+    /// Privacy dots just right of the island (after the bubble if shown).
+    fn layout_dots(&self, mode: Mode, island: Rect, spring: Option<Spring>) -> Result<()> {
+        let (cam, mic) = self.display.borrow().privacy;
+        let enabled = self.cfg.borrow().island.privacy_dots;
+        let show = enabled && (cam || mic) && mode != Mode::Expanded;
+        let bubble = mode == Mode::Activity && self.display.borrow().has_media;
+        let r = layout::dots_rect(island, bubble, cam && mic);
+        let d = &self.views.dots;
+        let c = self.compositor();
+        let anim = match spring {
+            Some(s) => Some(motion::natural_motion(c, s)?),
+            None => None,
+        };
+        move_to(&d.root, r.x, r.y, self.scale(), anim.as_ref())?;
+        d.cam.SetIsVisible(cam)?;
+        d.mic.SetOffset(Vector3 { X: if cam { 10.0 } else { 0.0 }, Y: 0.0, Z: 0.0 })?;
+        d.mic.SetIsVisible(mic)?;
+        fade(c, &d.root, if show { 1.0 } else { 0.0 }, 0.2, 0.0, spring.is_some())
+    }
+
+    // ------------------------------------------------------------ content
+
+    fn render_artwork(&self) -> Result<()> {
+        let bytes = self.artwork.borrow().clone();
+        let timer_only = {
+            let d = self.display.borrow();
+            !d.has_media && d.timer.is_some()
+        };
+        let v = &self.views;
+        v.compact.art.set_image(bytes.clone(), !timer_only)?;
+        v.expanded.art.set_image(bytes.clone(), true)?;
+        v.bubble.art.set_image(bytes, true)
+    }
+
+    /// Push the display into the labels (each redraws only if it changed).
+    fn render_content(&self) -> Result<()> {
+        let v = &self.views;
+        v.idle.clock.set_text(&self.idle_text())?;
+        v.compact.text.set_text(&self.compact_text())?;
+
+        let d = self.display.borrow().clone();
+        // Timer-only compact: timer icon on the left, countdown on the right wing.
+        let timer_only = !d.has_media && d.timer.is_some();
+        let c = &v.compact;
+        c.eq.root.SetIsVisible(!timer_only)?;
+        c.wing.visual().SetIsVisible(timer_only)?;
+        c.wing.set_text(d.timer.as_deref().unwrap_or(""))?;
+        if timer_only {
+            c.art.set_glyph("timer", TIMER_ORANGE)?;
+        } else {
+            c.art.set_glyph("music.note", WHITE(0.8))?;
+        }
+        self.render_artwork()?;
+
+        let e = &v.expanded;
+        let lang = self.cfg.borrow().system.language;
+        e.title.set_text(if d.has_media { &d.title } else { dyn_settings::i18n::t_in(lang, "island.not_playing") })?;
+        e.artist.set_text(&d.artist)?;
+        e.source.set_text(&d.source)?;
+        e.elapsed.set_text(&layout::fmt_time(d.position))?;
+        e.remaining.set_text(&format!("-{}", layout::fmt_time((d.duration - d.position).max(0.0))))?;
+        if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
+            e.toggle.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
+        }
+        e.lyric.set_text(d.lyric.as_deref().unwrap_or(""))?;
+        let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
+        e.progress.fill_brush.SetColor(color(rgb_a((r, g, b), 0.95)))?;
+        let mix = |x: f64| (x * 0.35 + 0.65) as f32;
+        e.lyric.set_color((mix(r), mix(g), mix(b), 0.95))?;
+        self.render_activity()
+    }
+
+    fn render_activity(&self) -> Result<()> {
+        let d = self.display.borrow();
+        let Some(act) = d.activity.as_ref() else { return Ok(()) };
+        let a = &self.views.activity;
+        let tint = rgb_a(act.tint, 1.0);
+        a.icon.set_text(&glyph_str(&act.icon))?;
+        a.icon.set_color(tint)?;
+        a.text.set_text(&act.text)?;
+        let has_level = act.level.is_some();
+        a.track.SetIsVisible(has_level)?;
+        a.text.visual().SetIsVisible(!has_level)?;
+        if let Some(level) = act.level {
+            a.fill_brush.SetColor(color(tint))?;
+            let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
+            motion::spring_to(&a.fill, "Scale.X", level.clamp(0.0, 1.0), &anim)?;
+        }
+        Ok(())
     }
 }
 
@@ -145,40 +1106,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sizes_match_macos_floating() {
-        assert_eq!(Mode::Idle.size(), Vector2 { X: 110.0, Y: 30.0 });
-        assert_eq!(Mode::Compact.size(), Vector2 { X: 250.0, Y: 34.0 });
-        assert_eq!(Mode::Activity.size(), Vector2 { X: 290.0, Y: 36.0 });
-        assert_eq!(Mode::Expanded.size(), Vector2 { X: 420.0, Y: 206.0 });
-        assert_eq!(Mode::Idle.radius(), 15.0);
-        assert_eq!(Mode::Compact.radius(), 17.0);
-        assert_eq!(Mode::Activity.radius(), 18.0);
-        assert_eq!(Mode::Expanded.radius(), 36.0);
+    fn track_identity_ignores_position() {
+        let a = Display { title: "T".into(), artist: "A".into(), source: "S".into(), position: 1.0, ..Default::default() };
+        let b = Display { position: 99.0, ..a.clone() };
+        assert_eq!(track_identity(&a), track_identity(&b));
+        let c = Display { title: "U".into(), ..a.clone() };
+        assert_ne!(track_identity(&a), track_identity(&c));
     }
 
     #[test]
-    fn springs_match_macos() {
-        assert_eq!(Mode::Expanded.spring(), Spring::SNAPPY);
-        assert_eq!(Mode::Activity.spring(), Spring::BOUNCY);
-        assert_eq!(Mode::Idle.spring(), Spring::SMOOTH);
-        assert_eq!(Mode::Compact.spring(), Spring::SMOOTH);
+    fn colors_round_to_bytes() {
+        assert_eq!(color((1.0, 0.5, 0.0, 0.16)), Color { A: 41, R: 255, G: 128, B: 0 });
+        assert_eq!(color((2.0, -1.0, 0.0, 1.0)), Color { A: 255, R: 255, G: 0, B: 0 });
     }
 
     #[test]
-    fn demo_cycle() {
-        let mut m = Mode::Idle;
-        let mut seen = vec![];
-        for _ in 0..4 {
-            m = m.next_demo();
-            seen.push(m);
-        }
-        assert_eq!(seen, [Mode::Compact, Mode::Expanded, Mode::Activity, Mode::Idle]);
-    }
-
-    #[test]
-    fn largest_state_fits_panel_at_max_scale() {
-        let s = Mode::Expanded.size();
-        assert!((s.X + 0.0) * 1.25 <= PANEL.0 + 0.1);
-        assert!((s.Y + FLOAT_GAP) * 1.25 <= PANEL.1);
+    fn timespan_from_seconds() {
+        assert_eq!(secs(0.28).Duration, 2_800_000);
+        assert_eq!(secs(-1.0).Duration, 0);
     }
 }
