@@ -108,6 +108,8 @@ pub struct Island {
     geo: Cell<Geometry>,
     panel: Retained<NSPanel>,
     host: Retained<HostView>,
+    /// Unclipped parent of `body` that carries the drop shadow.
+    lift: Retained<NSView>,
     body: Retained<NSView>,
     black: Retained<NSView>,
     rim: Rim,
@@ -492,6 +494,12 @@ impl Island {
             g.setTintColor(Some(&color(r, gr, b, a)));
         }
         self.rim.set_intensity(cfg.glass.rim_intensity as f32);
+        // Ghost mode: hidden from screenshots and screen sharing.
+        self.panel.setSharingType(if cfg.island.ghost_mode {
+            objc2_app_kit::NSWindowSharingType::None
+        } else {
+            objc2_app_kit::NSWindowSharingType::ReadOnly
+        });
         self.render_content();
         self.apply(self.mode(), false);
     }
@@ -532,11 +540,21 @@ impl Island {
         panel.setContentView(Some(&host));
 
         // Body ------------------------------------------------------------
+        // `lift` wraps the body only to cast its drop shadow: the body clips to
+        // its shape, so the shadow (derived from the body's alpha) has to live on
+        // an unclipped parent. It then follows every spring for free.
+        let lift = layer_view(mtm, NSRect::new(NSPoint::ZERO, PANEL));
+        let ll = layer(&lift);
+        ll.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+        ll.setShadowRadius(12.0);
+        ll.setShadowOffset(CGSize::new(0.0, -3.0));
+        ll.setShadowOpacity(0.0);
+        host.addSubview(&lift);
         let body = layer_view(mtm, NSRect::ZERO);
         let bl = layer(&body);
         bl.setMasksToBounds(true);
         bl.setCornerCurve(unsafe { kCACornerCurveContinuous });
-        host.addSubview(&body);
+        lift.addSubview(&body);
 
         let full = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
 
@@ -743,6 +761,7 @@ impl Island {
             geo: Cell::new(geo),
             panel,
             host,
+            lift,
             body,
             black,
             rim,
@@ -967,7 +986,9 @@ impl Island {
         // everything else = glass.
         let black = self.geo.get().has_notch() && mode != Mode::Expanded;
         motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, 0.22, if black { 0.12 } else { 0.0 });
-        let (rim_on, glint_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint));
+        let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
+        // Shadow only under glass (the notch-black island merges with the bezel).
+        layer(&self.lift).setShadowOpacity(if shadow_on && !black { 0.35 } else { 0.0 });
         self.rim.set_visible(!black && rim_on);
         if expanding && rim_on && glint_on {
             self.rim.sweep(bounds);
