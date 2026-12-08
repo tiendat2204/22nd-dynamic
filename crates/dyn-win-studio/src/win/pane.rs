@@ -1,0 +1,922 @@
+//! The scrolling right-hand pane: builds one native control per model element,
+//! lays them out in DIPs × DPI, paints cards, and carries values both ways.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::rc::Rc;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_RIGHT};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::gfx::Gfx;
+use super::swatch;
+use super::util::{argb, pal, scale, send, wide, RectI};
+use super::Studio;
+use crate::model::{self, Control, Desc, Page, GITHUB_URL};
+
+pub const CLASS: PCWSTR = w!("DynStudioPane");
+
+const MARGIN: i32 = 28;
+const MAX_CARD_W: i32 = 720;
+const PAD: i32 = 16;
+const TOP: i32 = 20;
+const PREVIEW_H: i32 = 150;
+const TBM_GETPOS: u32 = 0x0400;
+
+// ------------------------------------------------------------------ state
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtlKind {
+    Header,
+    Subtitle,
+    Heading,
+    Title,
+    Desc,
+    Value,
+    HeroName,
+    HeroLine,
+    Toggle,
+    Slider,
+    Combo,
+    Swatch,
+    Button,
+}
+
+impl CtlKind {
+    fn on_card(self) -> bool {
+        matches!(self, Self::Title | Self::Desc | Self::Value | Self::Toggle | Self::Slider | Self::Combo | Self::Swatch | Self::Button)
+    }
+}
+
+pub struct Ctl {
+    pub hwnd: HWND,
+    pub kind: CtlKind,
+    /// Position in content coordinates (pixels, scroll not applied).
+    pub rc: Cell<RectI>,
+    /// Dimmed label (its row's `enable_when` is false).
+    pub enabled: Cell<bool>,
+}
+
+/// One model row and the controls that realise it (indices into `PaneUi::ctls`).
+pub struct RowUi {
+    pub group: usize,
+    pub row: usize,
+    pub title: usize,
+    pub desc: Option<usize>,
+    pub value: Option<usize>,
+    pub control: Option<usize>,
+    /// Last text of a live description (to skip no-op updates).
+    pub desc_text: RefCell<String>,
+}
+
+pub struct HeroUi {
+    pub name: usize,
+    pub version: usize,
+    pub tagline: usize,
+    pub button: usize,
+}
+
+#[derive(Default)]
+pub struct PaneUi {
+    pub page: Option<Rc<Page>>,
+    pub ctls: Vec<Ctl>,
+    pub rows: Vec<RowUi>,
+    pub header: Option<(usize, usize)>,
+    pub headings: Vec<Option<usize>>,
+    pub hero: Option<HeroUi>,
+    pub cards: Vec<RectI>,
+    pub seps: Vec<RectI>,
+    pub preview: Option<RectI>,
+    pub hero_icon: Option<RectI>,
+    pub scroll: i32,
+    pub content_h: i32,
+}
+
+fn hinstance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default() }
+}
+
+fn p(s: &Studio, v: i32) -> i32 {
+    scale(v, s.dpi.get())
+}
+
+// ------------------------------------------------------------------ build
+
+fn ws(v: u32) -> WINDOW_STYLE {
+    WINDOW_STYLE(v | WS_CHILD.0 | WS_VISIBLE.0)
+}
+
+fn make(parent: HWND, class: PCWSTR, text: &str, style: u32, font: HFONT) -> HWND {
+    let t = wide(text);
+    let h = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(t.as_ptr()),
+            ws(style),
+            0,
+            0,
+            10,
+            10,
+            Some(parent),
+            None,
+            Some(hinstance()),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if !h.0.is_null() {
+        send(h, WM_SETFONT, font.0 as usize, 1);
+    }
+    h
+}
+
+fn dark(h: HWND, theme: PCWSTR) {
+    unsafe {
+        let _ = SetWindowTheme(h, theme, PCWSTR::null());
+    }
+}
+
+fn make_static(parent: HWND, text: &str, font: HFONT, align: u32) -> HWND {
+    make(parent, w!("STATIC"), text, align | SS_NOPREFIX.0, font)
+}
+
+/// Destroy the old controls and create the ones for the current section / language.
+pub fn build(s: &Studio) {
+    let pane = s.pane.get();
+    if pane.0.is_null() {
+        return;
+    }
+    // New children must share the window's per-monitor-v2 awareness.
+    let _dpi = super::util::pmv2_scope();
+    let old: Vec<HWND> = {
+        let mut ui = s.ui.borrow_mut();
+        ui.rows.clear();
+        ui.headings.clear();
+        ui.header = None;
+        ui.hero = None;
+        ui.ctls.drain(..).map(|c| c.hwnd).collect()
+    };
+    send(pane, WM_SETREDRAW, 0, 0);
+    for h in old {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+    let page = Rc::new(model::page(s.section.get(), s.lang.get()));
+    let fonts = s.fonts.borrow().clone();
+    let cfg = s.cfg.borrow().clone();
+
+    let mut ctls: Vec<Ctl> = Vec::new();
+    let mut rows: Vec<RowUi> = Vec::new();
+    let mut headings: Vec<Option<usize>> = Vec::new();
+    let mut header = None;
+    let mut hero = None;
+
+    let mut add = |hwnd: HWND, kind: CtlKind| -> usize {
+        ctls.push(Ctl { hwnd, kind, rc: Cell::new(RectI::default()), enabled: Cell::new(true) });
+        ctls.len() - 1
+    };
+
+    if let Some(h) = &page.hero {
+        let name = add(make_static(pane, h.name, fonts.hero, SS_CENTER.0), CtlKind::HeroName);
+        let version = add(make_static(pane, &h.version, fonts.small, SS_CENTER.0), CtlKind::HeroLine);
+        let tagline = add(make_static(pane, h.tagline, fonts.body, SS_CENTER.0), CtlKind::HeroLine);
+        let b = make(pane, w!("BUTTON"), h.github_label, BS_PUSHBUTTON as u32 | WS_TABSTOP.0, fonts.body);
+        dark(b, w!("DarkMode_Explorer"));
+        let button = add(b, CtlKind::Button);
+        hero = Some(HeroUi { name, version, tagline, button });
+    } else {
+        let t = add(make_static(pane, page.title, fonts.header, SS_LEFT.0 | SS_ENDELLIPSIS.0), CtlKind::Header);
+        let sub = add(make_static(pane, page.subtitle, fonts.body, SS_LEFT.0), CtlKind::Subtitle);
+        header = Some((t, sub));
+    }
+
+    for (gi, group) in page.groups.iter().enumerate() {
+        headings.push(group.heading.map(|h| add(make_static(pane, h, fonts.semibold, SS_LEFT.0 | SS_ENDELLIPSIS.0), CtlKind::Heading)));
+        for (ri, row) in group.rows.iter().enumerate() {
+            let title = add(make_static(pane, row.title, fonts.body, SS_LEFT.0 | SS_ENDELLIPSIS.0), CtlKind::Title);
+            let mut desc_text = String::new();
+            let desc = match &row.desc {
+                Desc::None => None,
+                Desc::Text(t) => {
+                    desc_text = (*t).to_string();
+                    Some(add(make_static(pane, t, fonts.small, SS_LEFT.0), CtlKind::Desc))
+                }
+                Desc::Live(f) => {
+                    desc_text = f(&cfg, s.lang.get());
+                    Some(add(make_static(pane, &desc_text, fonts.small, SS_LEFT.0), CtlKind::Desc))
+                }
+            };
+            let tab = WS_TABSTOP.0;
+            let (control, value) = match &row.control {
+                Control::None => (None, None),
+                Control::Toggle { .. } => {
+                    // The title doubles as the accessible name; the control is too narrow to show it.
+                    let h = make(pane, w!("BUTTON"), row.title, BS_AUTOCHECKBOX as u32 | tab, fonts.body);
+                    dark(h, w!("DarkMode_Explorer"));
+                    (Some(add(h, CtlKind::Toggle)), None)
+                }
+                Control::Number { spec, .. } => {
+                    let h = make(pane, w!("msctls_trackbar32"), row.title, TBS_HORZ | TBS_NOTICKS | tab, fonts.body);
+                    send(h, TBM_SETRANGE, 1, super::util::make_lparam(0, spec.steps()).0);
+                    send(h, TBM_SETPAGESIZE, 0, (spec.steps() / 10).max(1) as isize);
+                    send(h, TBM_SETLINESIZE, 0, 1);
+                    dark(h, w!("DarkMode_Explorer"));
+                    let v = add(make_static(pane, "", fonts.body, SS_RIGHT.0), CtlKind::Value);
+                    (Some(add(h, CtlKind::Slider)), Some(v))
+                }
+                Control::Choice { items, .. } => {
+                    let h = make(pane, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32 | WS_VSCROLL.0 | tab, fonts.body);
+                    for item in items {
+                        let t = wide(item);
+                        send(h, CB_ADDSTRING, 0, t.as_ptr() as isize);
+                    }
+                    send(h, CB_SETMINVISIBLE, items.len().min(8), 0);
+                    unsafe {
+                        let _ = SetWindowTheme(h, w!("DarkMode_CFD"), w!("Combobox"));
+                    }
+                    // The drop-down list is a separate window.
+                    let mut info = COMBOBOXINFO { cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
+                    unsafe {
+                        if GetComboBoxInfo(h, &mut info).is_ok() && !info.hwndList.0.is_null() {
+                            let _ = SetWindowTheme(info.hwndList, w!("DarkMode_Explorer"), PCWSTR::null());
+                        }
+                    }
+                    (Some(add(h, CtlKind::Combo)), None)
+                }
+                Control::Accent => {
+                    let h = swatch::create(pane, row.title);
+                    (Some(add(h, CtlKind::Swatch)), None)
+                }
+                Control::ClearOffsets { label } => {
+                    let h = make(pane, w!("BUTTON"), label, BS_PUSHBUTTON as u32 | tab, fonts.body);
+                    dark(h, w!("DarkMode_Explorer"));
+                    (Some(add(h, CtlKind::Button)), None)
+                }
+            };
+            rows.push(RowUi { group: gi, row: ri, title, desc, value, control, desc_text: RefCell::new(desc_text) });
+        }
+    }
+
+    {
+        let mut ui = s.ui.borrow_mut();
+        ui.page = Some(page);
+        ui.ctls = ctls;
+        ui.rows = rows;
+        ui.headings = headings;
+        ui.header = header;
+        ui.hero = hero;
+    }
+    send(pane, WM_SETREDRAW, 1, 0);
+}
+
+// ------------------------------------------------------------------ layout
+
+/// Compute every rectangle from the pane width, DPI and fonts; move the controls.
+pub fn layout(s: &Studio) {
+    let pane = s.pane.get();
+    if pane.0.is_null() {
+        return;
+    }
+    // Moving controls and the scroll bar can resize the pane again: run once more if so.
+    if s.laying_out.replace(true) {
+        s.layout_again.set(true);
+        return;
+    }
+    loop {
+        s.layout_again.set(false);
+        layout_once(s);
+        if !s.layout_again.get() {
+            break;
+        }
+    }
+    s.laying_out.set(false);
+}
+
+fn layout_once(s: &Studio) {
+    let pane = s.pane.get();
+    let dpi = s.dpi.get();
+    let fonts = s.fonts.borrow().clone();
+    let page = match s.ui.borrow().page.clone() {
+        Some(p) => p,
+        None => return,
+    };
+    let cfg = s.cfg.borrow().clone();
+    // Lay out as if the scroll bar were always visible (window width minus its width),
+    // so showing or hiding it never reflows the cards.
+    let mut outer = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(pane, &mut outer);
+    }
+    let sb_w = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
+    let layout_w = outer.right - outer.left - sb_w;
+
+    let q = |v: i32| scale(v, dpi);
+    let card_x = q(MARGIN);
+    let card_w = (layout_w - 2 * card_x).clamp(q(300), q(MAX_CARD_W));
+    let pad = q(PAD);
+    let gap_cards = q(20);
+
+    type RowIdx = (usize, usize, usize, Option<usize>, Option<usize>, Option<usize>);
+    let (ui_rows, header, headings, hero, n_ctls): (Vec<RowIdx>, _, Vec<Option<usize>>, _, usize) = {
+        let ui = s.ui.borrow();
+        (
+            ui.rows.iter().map(|r| (r.group, r.row, r.title, r.desc, r.value, r.control)).collect(),
+            ui.header,
+            ui.headings.clone(),
+            ui.hero.as_ref().map(|h| (h.name, h.version, h.tagline, h.button)),
+            ui.ctls.len(),
+        )
+    };
+    let mut rcs: Vec<RectI> = vec![RectI::default(); n_ctls];
+    let mut cards: Vec<RectI> = Vec::new();
+    let mut seps: Vec<RectI> = Vec::new();
+    let mut preview = None;
+    let mut hero_icon = None;
+
+    let lh_body = fonts.line_height(fonts.body);
+    let lh_small = fonts.line_height(fonts.small);
+    let lh_semibold = fonts.line_height(fonts.semibold);
+    let hairline = q(1).max(1);
+
+    let mut y = q(TOP);
+    if let Some((t, sub)) = header {
+        let h = fonts.line_height(fonts.header);
+        rcs[t] = RectI::new(card_x, y, card_w, h);
+        y += h + q(2);
+        let (_, sh) = fonts.measure(fonts.body, page.subtitle, Some(card_w));
+        rcs[sub] = RectI::new(card_x, y, card_w, sh);
+        y += sh + q(22);
+    }
+    if let Some((name, version, tagline, button)) = hero {
+        y = q(32);
+        let icon = q(80);
+        hero_icon = Some(RectI::new(card_x + (card_w - icon) / 2, y, icon, icon));
+        y += icon + q(16);
+        let nh = fonts.line_height(fonts.hero);
+        rcs[name] = RectI::new(card_x, y, card_w, nh);
+        y += nh + q(2);
+        rcs[version] = RectI::new(card_x, y, card_w, lh_small);
+        y += lh_small + q(6);
+        let (_, th) = fonts.measure(fonts.body, page.hero.as_ref().map_or("", |h| h.tagline), Some(card_w));
+        rcs[tagline] = RectI::new(card_x, y, card_w, th);
+        y += th + q(14);
+        let label = page.hero.as_ref().map_or("", |h| h.github_label);
+        let (tw, _) = fonts.measure(fonts.body, label, None);
+        let bw = (tw + q(40)).max(q(140));
+        let bh = q(32);
+        rcs[button] = RectI::new(card_x + (card_w - bw) / 2, y, bw, bh);
+        y += bh + q(30);
+    }
+    if page.section == crate::spec::Section::Glass {
+        preview = Some(RectI::new(card_x, y, card_w, q(PREVIEW_H)));
+        y += q(PREVIEW_H) + q(22);
+    }
+
+    for (gi, group) in page.groups.iter().enumerate() {
+        if let Some(Some(hd)) = headings.get(gi) {
+            rcs[*hd] = RectI::new(card_x + q(4), y, card_w, lh_semibold);
+            y += lh_semibold + q(8);
+        }
+        let card_top = y;
+        let mut first = true;
+        for &(_, r, title, desc, value, control) in ui_rows.iter().filter(|r| r.0 == gi) {
+            let row = &group.rows[r];
+            // Control cluster size.
+            let (cw, ch, slider_w, value_w) = match &row.control {
+                Control::None => (0, 0, 0, 0),
+                Control::Toggle { .. } => (q(14), q(24), 0, 0),
+                Control::Number { .. } => {
+                    let (sw, vw) = (q(150), q(76));
+                    (sw + q(8) + vw, q(32), sw, vw)
+                }
+                Control::Choice { items, .. } => {
+                    let widest = items.iter().map(|i| fonts.measure(fonts.body, i, None).0).max().unwrap_or(0);
+                    ((widest + q(52)).max(q(136)), q(32), 0, 0)
+                }
+                Control::Accent => (swatch::width(dpi), q(32), 0, 0),
+                Control::ClearOffsets { label } => ((fonts.measure(fonts.body, label, None).0 + q(36)).max(q(84)), q(32), 0, 0),
+            };
+            let text_w = (card_w - 2 * pad - if cw > 0 { cw + q(20) } else { 0 }).max(q(40));
+            let title_h = lh_body;
+            let desc_text = desc.map(|_| match &row.desc {
+                Desc::Text(t) => (*t).to_string(),
+                Desc::Live(f) => f(&cfg, s.lang.get()),
+                Desc::None => String::new(),
+            });
+            let desc_h = desc_text.as_deref().map_or(0, |t| fonts.measure(fonts.small, t, Some(text_w)).1.clamp(lh_small, lh_small * 2));
+            let row_h = if desc.is_some() {
+                (title_h + q(2) + desc_h + 2 * q(14)).max(q(64))
+            } else {
+                (title_h + 2 * q(16)).max(q(56))
+            };
+            let row_top = y;
+            if !first {
+                seps.push(RectI::new(card_x, row_top, card_w, hairline));
+            }
+            first = false;
+            let block_h = title_h + if desc.is_some() { q(2) + desc_h } else { 0 };
+            let ty = row_top + (row_h - block_h) / 2;
+            rcs[title] = RectI::new(card_x + pad, ty, text_w, title_h);
+            if let Some(d) = desc {
+                rcs[d] = RectI::new(card_x + pad, ty + title_h + q(2), text_w, desc_h);
+            }
+            let right = card_x + card_w - pad;
+            if let Some(c) = control {
+                rcs[c] = RectI::new(right - cw, row_top + (row_h - ch) / 2, cw, ch);
+                if let Some(v) = value {
+                    rcs[v] = RectI::new(right - value_w, row_top + (row_h - lh_body) / 2, value_w, lh_body);
+                    rcs[c] = RectI::new(right - cw, row_top + (row_h - ch) / 2, slider_w, ch);
+                }
+            }
+            y += row_h;
+        }
+        cards.push(RectI::new(card_x, card_top, card_w, y - card_top));
+        y += gap_cards;
+    }
+    let content_h = y + q(8);
+
+    let old_scroll = {
+        let mut ui = s.ui.borrow_mut();
+        for (c, rc) in ui.ctls.iter().zip(&rcs) {
+            c.rc.set(*rc);
+        }
+        ui.cards = cards;
+        ui.seps = seps;
+        ui.preview = preview;
+        ui.hero_icon = hero_icon;
+        ui.content_h = content_h;
+        ui.scroll
+    };
+    clamp_scroll(s, old_scroll);
+    place_all(s);
+    update_scrollbar(s);
+    unsafe {
+        let _ = InvalidateRect(Some(pane), None, true);
+    }
+}
+
+fn clamp_scroll(s: &Studio, want: i32) {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(s.pane.get(), &mut rc);
+    }
+    let mut ui = s.ui.borrow_mut();
+    let max = (ui.content_h - rc.bottom).max(0);
+    ui.scroll = want.clamp(0, max);
+}
+
+/// Put every control at its content position minus the scroll offset.
+fn place_all(s: &Studio) {
+    let pane = s.pane.get();
+    let ui = s.ui.borrow();
+    send(pane, WM_SETREDRAW, 0, 0);
+    for c in &ui.ctls {
+        let rc = c.rc.get();
+        unsafe {
+            let _ = SetWindowPos(c.hwnd, None, rc.x, rc.y - ui.scroll, rc.w.max(1), rc.h.max(1), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    send(pane, WM_SETREDRAW, 1, 0);
+    unsafe {
+        let _ = RedrawWindow(Some(pane), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
+    }
+}
+
+fn update_scrollbar(s: &Studio) {
+    let pane = s.pane.get();
+    let (content_h, scroll) = {
+        let ui = s.ui.borrow();
+        (ui.content_h, ui.scroll)
+    };
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(pane, &mut rc);
+    }
+    let si = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: content_h.max(1) - 1,
+        nPage: rc.bottom.max(0) as u32,
+        nPos: scroll,
+        nTrackPos: 0,
+    };
+    unsafe {
+        SetScrollInfo(pane, SB_VERT, &si, true);
+    }
+}
+
+/// Scroll so the content offset is `to` (clamped).
+pub fn scroll_to(s: &Studio, to: i32) {
+    let pane = s.pane.get();
+    let old = s.ui.borrow().scroll;
+    clamp_scroll(s, to);
+    let new = s.ui.borrow().scroll;
+    if new == old {
+        return;
+    }
+    update_scrollbar(s);
+    unsafe {
+        let _ = ScrollWindowEx(pane, 0, old - new, None, None, None, None, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+        let _ = UpdateWindow(pane);
+    }
+}
+
+pub fn scroll_by(s: &Studio, dy: i32) {
+    let cur = s.ui.borrow().scroll;
+    scroll_to(s, cur + dy);
+}
+
+/// Scroll the pane so `hwnd` (a child) is fully visible.
+pub fn ensure_visible(s: &Studio, hwnd: HWND) {
+    let (rc, scroll) = {
+        let ui = s.ui.borrow();
+        let Some(c) = ui.ctls.iter().find(|c| c.hwnd == hwnd) else { return };
+        // Show the whole row when it is a row control.
+        let rc = c.rc.get();
+        (rc, ui.scroll)
+    };
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(s.pane.get(), &mut client);
+    }
+    let margin = p(s, 24);
+    let top = rc.y - scroll;
+    let bottom = rc.bottom() - scroll;
+    if top < margin {
+        scroll_to(s, scroll + top - margin);
+    } else if bottom > client.bottom - margin {
+        scroll_to(s, scroll + bottom - (client.bottom - margin));
+    }
+}
+
+// ------------------------------------------------------------------ sync
+
+/// Push the current settings into every control.
+pub fn sync(s: &Studio) {
+    if s.syncing.replace(true) {
+        return;
+    }
+    let cfg = s.cfg.borrow().clone();
+    let lang = s.lang.get();
+    let (page, preview) = {
+        let ui = s.ui.borrow();
+        (ui.page.clone(), ui.preview)
+    };
+    if let Some(page) = page {
+        let ui = s.ui.borrow();
+        for ru in &ui.rows {
+            let row = &page.groups[ru.group].rows[ru.row];
+            let enabled = row.enabled.is_none_or(|f| f(&cfg));
+            let title = &ui.ctls[ru.title];
+            if title.enabled.replace(enabled) != enabled {
+                unsafe {
+                    let _ = InvalidateRect(Some(title.hwnd), None, true);
+                }
+            }
+            if let Some(c) = ru.control.map(|i| &ui.ctls[i]) {
+                match &row.control {
+                    Control::Toggle { get, .. } => {
+                        send(c.hwnd, BM_SETCHECK, usize::from(get(&cfg)), 0);
+                    }
+                    Control::Number { spec, get, .. } => {
+                        let v = get(&cfg);
+                        let pos = spec.pos_of(v);
+                        if send(c.hwnd, TBM_GETPOS, 0, 0).0 as i32 != pos {
+                            send(c.hwnd, TBM_SETPOS, 1, pos as isize);
+                        }
+                        if let Some(vc) = ru.value.map(|i| &ui.ctls[i]) {
+                            let text = wide(&spec.format_with_unit(v, lang));
+                            unsafe {
+                                let _ = SetWindowTextW(vc.hwnd, PCWSTR(text.as_ptr()));
+                            }
+                            if vc.enabled.replace(enabled) != enabled {
+                                unsafe {
+                                    let _ = InvalidateRect(Some(vc.hwnd), None, true);
+                                }
+                            }
+                        }
+                    }
+                    Control::Choice { get, .. } => {
+                        let i = get(&cfg);
+                        if send(c.hwnd, CB_GETCURSEL, 0, 0).0 as usize != i {
+                            send(c.hwnd, CB_SETCURSEL, i, 0);
+                        }
+                    }
+                    Control::Accent => swatch::set_selected(c.hwnd, cfg.accent),
+                    Control::ClearOffsets { .. } | Control::None => {}
+                }
+                unsafe {
+                    let now = IsWindowEnabled_(c.hwnd);
+                    if now != enabled {
+                        let _ = EnableWindow(c.hwnd, enabled);
+                    }
+                }
+            }
+            if let (Some(di), Desc::Live(f)) = (ru.desc, &row.desc) {
+                let text = f(&cfg, lang);
+                if *ru.desc_text.borrow() != text {
+                    let t = wide(&text);
+                    unsafe {
+                        let _ = SetWindowTextW(ui.ctls[di].hwnd, PCWSTR(t.as_ptr()));
+                    }
+                    *ru.desc_text.borrow_mut() = text;
+                }
+            }
+        }
+    }
+    if let Some(rc) = preview {
+        let scroll = s.ui.borrow().scroll;
+        let r = rc.offset(0, -scroll).to_rect();
+        unsafe {
+            let _ = InvalidateRect(Some(s.pane.get()), Some(&r), false);
+        }
+    }
+    s.syncing.set(false);
+}
+
+#[allow(non_snake_case)]
+unsafe fn IsWindowEnabled_(h: HWND) -> bool {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(h).as_bool() }
+}
+
+// ------------------------------------------------------------------ input
+
+/// A control reported a change. Write it through `host.update`, then re-read.
+fn on_command(s: &Rc<Studio>, ctl: HWND, code: u32) {
+    if s.syncing.get() {
+        return;
+    }
+    let found = {
+        let ui = s.ui.borrow();
+        ui.rows.iter().find(|r| r.control.is_some_and(|i| ui.ctls[i].hwnd == ctl)).map(|r| (r.group, r.row)).zip(ui.page.clone())
+    };
+    let Some(((g, r), page)) = found else { return };
+    match &page.groups[g].rows[r].control {
+        Control::Toggle { set, .. } if code == BN_CLICKED => {
+            let on = send(ctl, BM_GETCHECK, 0, 0).0 == 1;
+            let set = *set;
+            commit(s, move |c| set(c, on));
+        }
+        Control::Choice { set, .. } if code == CBN_SELCHANGE => {
+            let i = send(ctl, CB_GETCURSEL, 0, 0).0;
+            if i >= 0 {
+                let set = *set;
+                commit(s, move |c| set(c, i as usize));
+            }
+        }
+        Control::Accent if code == swatch::SWN_CHANGED => {
+            let accent = swatch::selected(ctl);
+            commit(s, move |c| c.accent = accent);
+        }
+        Control::ClearOffsets { .. } if code == BN_CLICKED => {
+            commit(s, |c| c.lyrics.per_track_offsets.clear());
+        }
+        _ => {}
+    }
+}
+
+fn on_slider(s: &Rc<Studio>, ctl: HWND) {
+    if s.syncing.get() {
+        return;
+    }
+    let found = {
+        let ui = s.ui.borrow();
+        ui.rows.iter().find(|r| r.control.is_some_and(|i| ui.ctls[i].hwnd == ctl)).map(|r| (r.group, r.row)).zip(ui.page.clone())
+    };
+    let Some(((g, r), page)) = found else { return };
+    if let Control::Number { spec, get, set } = &page.groups[g].rows[r].control {
+        let pos = send(ctl, TBM_GETPOS, 0, 0).0 as i32;
+        if spec.pos_of(get(&s.cfg.borrow())) == pos {
+            return;
+        }
+        let (spec, set) = (*spec, *set);
+        commit(s, move |c| set(c, spec.value_at(pos)));
+    }
+}
+
+fn on_hero_button(s: &Rc<Studio>, ctl: HWND) {
+    let is_github = s.ui.borrow().hero.as_ref().is_some_and(|h| s.ui.borrow().ctls[h.button].hwnd == ctl);
+    if is_github {
+        let url = wide(GITHUB_URL);
+        unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    }
+}
+
+/// Apply `f` through the host immediately, then refresh every control.
+fn commit(s: &Rc<Studio>, f: impl FnOnce(&mut dyn_settings::config::Config) + 'static) {
+    let host = s.host.borrow().clone();
+    (host.update)(Box::new(f));
+    super::window::sync(s);
+}
+
+// ------------------------------------------------------------------ painting
+
+fn paint_scene(s: &Studio, hdc: HDC, clip: &RECT) {
+    unsafe {
+        FillRect(hdc, clip, s.brushes.pane);
+    }
+    let Ok(ui) = s.ui.try_borrow() else { return };
+    let dpi = s.dpi.get();
+    let Some(g) = Gfx::new(hdc) else { return };
+    let scroll = ui.scroll;
+    let q = |v: i32| scale(v, dpi) as f32;
+    let radius = q(8);
+    let card_fill = argb(255, 0x2B, 0x2B, 0x2B);
+    let border = argb(255, 0x3A, 0x3A, 0x3A);
+    for card in &ui.cards {
+        let r = card.offset(0, -scroll);
+        if r.bottom() < clip.top || r.y > clip.bottom {
+            continue;
+        }
+        g.fill_round_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, radius, card_fill);
+        g.stroke_round_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, radius, 1.0, border);
+    }
+    for sep in &ui.seps {
+        let r = sep.offset(0, -scroll);
+        if r.bottom() < clip.top || r.y > clip.bottom {
+            continue;
+        }
+        g.fill_rect((r.x + 1) as f32, r.y as f32, (r.w - 2) as f32, r.h as f32, border);
+    }
+    let visible = |r: RectI| r.bottom() > clip.top && r.y < clip.bottom && r.right() > clip.left && r.x < clip.right;
+    if let Some(rc) = ui.preview.map(|r| r.offset(0, -scroll)).filter(|r| visible(*r)) {
+        let cfg = s.cfg.borrow();
+        super::preview::draw(&g, hdc, &s.fonts.borrow(), &cfg, rc, dpi);
+    }
+    if let Some(rc) = ui.hero_icon.map(|r| r.offset(0, -scroll)).filter(|r| visible(*r)) {
+        super::preview::draw_icon(&g, rc, dpi);
+    }
+}
+
+fn on_paint(s: &Studio, hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let rc = ps.rcPaint;
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        if w > 0 && h > 0 {
+            let mem = CreateCompatibleDC(Some(hdc));
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old = SelectObject(mem, bmp.into());
+            let _ = SetViewportOrgEx(mem, -rc.left, -rc.top, None);
+            paint_scene(s, mem, &rc);
+            let _ = SetViewportOrgEx(mem, 0, 0, None);
+            let _ = BitBlt(hdc, rc.left, rc.top, w, h, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem);
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+fn text_colors(s: &Studio, ctl: HWND) -> Option<(windows::Win32::Foundation::COLORREF, bool)> {
+    let ui = s.ui.try_borrow().ok()?;
+    let c = ui.ctls.iter().find(|c| c.hwnd == ctl)?;
+    let enabled = c.enabled.get();
+    let color = match c.kind {
+        CtlKind::Header | CtlKind::HeroName | CtlKind::Heading => pal::TEXT,
+        CtlKind::Subtitle | CtlKind::HeroLine | CtlKind::Desc => pal::TEXT_SECONDARY,
+        CtlKind::Title => {
+            if enabled {
+                pal::TEXT
+            } else {
+                pal::TEXT_DISABLED
+            }
+        }
+        CtlKind::Value => {
+            if enabled {
+                pal::TEXT_SECONDARY
+            } else {
+                pal::TEXT_DISABLED
+            }
+        }
+        _ => pal::TEXT,
+    };
+    Some((color, c.kind.on_card()))
+}
+
+// ------------------------------------------------------------------ window procedure
+
+pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(s) = super::studio() else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    match msg {
+        WM_SIZE => {
+            layout(&s);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            // Our own erase: WM_PAINT repaints everything. A child asking for its
+            // parent's background (themed controls) gets the scene.
+            if unsafe { WindowFromDC(hdc) } == hwnd {
+                return LRESULT(1);
+            }
+            let mut clip = RECT::default();
+            unsafe {
+                GetClipBox(hdc, &mut clip);
+            }
+            paint_scene(&s, hdc, &clip);
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            on_paint(&s, hwnd);
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+            unsafe {
+                let _ = GetScrollInfo(hwnd, SB_VERT, &mut si);
+            }
+            let line = p(&s, 40);
+            let page = si.nPage as i32 - line;
+            let cur = s.ui.borrow().scroll;
+            let target = match SCROLLBAR_COMMAND((wparam.0 & 0xFFFF) as i32) {
+                SB_LINEUP => cur - line,
+                SB_LINEDOWN => cur + line,
+                SB_PAGEUP => cur - page,
+                SB_PAGEDOWN => cur + page,
+                SB_THUMBTRACK | SB_THUMBPOSITION => si.nTrackPos,
+                SB_TOP => 0,
+                SB_BOTTOM => i32::MAX / 2,
+                _ => cur,
+            };
+            scroll_to(&s, target);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let step = p(&s, 64) * delta / 120;
+            scroll_by(&s, -step);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let ctl = HWND(lparam.0 as *mut c_void);
+            if ctl.0.is_null() {
+                return LRESULT(0);
+            }
+            on_hero_button(&s, ctl);
+            on_command(&s, ctl, code);
+            LRESULT(0)
+        }
+        WM_HSCROLL => {
+            on_slider(&s, HWND(lparam.0 as *mut c_void));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let ctl = HWND(lparam.0 as *mut c_void);
+            let (color, on_card) = text_colors(&s, ctl).unwrap_or((pal::TEXT, true));
+            unsafe {
+                SetTextColor(hdc, color);
+                SetBkColor(hdc, if on_card { pal::CARD } else { pal::PANE_BG });
+                SetBkMode(hdc, OPAQUE);
+            }
+            LRESULT(if on_card { s.brushes.card.0 } else { s.brushes.pane.0 } as isize)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Focus the control for `(group, row)`, if it exists.
+pub fn focus_row(s: &Studio, key: (usize, usize)) {
+    let target = {
+        let ui = s.ui.borrow();
+        ui.rows.iter().find(|r| (r.group, r.row) == key).and_then(|r| r.control).map(|i| ui.ctls[i].hwnd)
+    };
+    if let Some(h) = target {
+        unsafe {
+            let _ = SetFocus(Some(h));
+        }
+    }
+}
+
+/// `(group, row)` of the control holding focus.
+pub fn focused_row(s: &Studio) -> Option<(usize, usize)> {
+    let f = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+    let ui = s.ui.borrow();
+    ui.rows.iter().find(|r| r.control.is_some_and(|i| ui.ctls[i].hwnd == f)).map(|r| (r.group, r.row))
+}
+

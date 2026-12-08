@@ -1,0 +1,522 @@
+//! The Studio's top-level window: creation, DWM styling (dark title bar, Mica),
+//! DPI, the glass navigation strip, and the public entry points.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::Once;
+
+use dyn_settings::config::Language;
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::gfx::GdiPlus;
+use super::util::{self, pal, scale, send, wide, Fonts};
+use super::{keys, pane, set_studio, studio, Brushes, Studio};
+use crate::spec::Section;
+use crate::StudioHost;
+
+const CLASS: PCWSTR = w!("DynStudioWindow");
+/// Posted to re-label / rebuild outside the handler that caused it.
+const WM_REBUILD: u32 = WM_APP + 1;
+
+const WIN_W: i32 = 760;
+const WIN_H: i32 = 560;
+const MIN_W: i32 = 620;
+const MIN_H: i32 = 440;
+const SIDEBAR_W: i32 = 208;
+const NAV_ITEM_H: i32 = 40;
+
+// ------------------------------------------------------------------ public API
+
+/// Show the Studio (create it on first use, otherwise bring it forward).
+pub fn open(host: Rc<StudioHost>, section: Option<&str>) {
+    let section = section.and_then(Section::parse);
+    if let Some(s) = studio() {
+        *s.host.borrow_mut() = host;
+        if let Some(sec) = section {
+            select(&s, sec);
+        }
+        sync(&s);
+        show(&s);
+        return;
+    }
+    create(host, section.unwrap_or(Section::Glass));
+}
+
+/// Re-read every control from the host's settings.
+pub fn refresh() {
+    if let Some(s) = studio() {
+        sync(&s);
+    }
+}
+
+pub fn is_open() -> bool {
+    studio().is_some_and(|s| !s.hwnd.get().0.is_null())
+}
+
+/// The window handle (for hosts that want to position or close it).
+pub fn hwnd() -> Option<isize> {
+    studio().map(|s| s.hwnd.get()).filter(|h| !h.0.is_null()).map(|h| h.0 as isize)
+}
+
+// ------------------------------------------------------------------ creation
+
+fn hinstance() -> HINSTANCE {
+    unsafe { GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default() }
+}
+
+fn register_class() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+        let hinst = hinstance();
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let icon = LoadIconW(Some(hinst), PCWSTR(std::ptr::without_provenance::<u16>(1))).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(main_proc),
+            hInstance: hinst,
+            hCursor: arrow,
+            hIcon: icon,
+            hIconSm: icon,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let pc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(pane::proc),
+            hInstance: hinst,
+            hCursor: arrow,
+            lpszClassName: pane::CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&pc);
+    });
+}
+
+/// DPI of the monitor under the pointer (where the user just clicked the tray).
+fn pointer_monitor() -> (HMONITOR, u32) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        (mon, dx.max(96))
+    }
+}
+
+fn create(host: Rc<StudioHost>, section: Section) {
+    // Make the window per-monitor aware even if the host process is not.
+    let _dpi_guard = util::pmv2_scope();
+    register_class();
+    let (mon, dpi) = pointer_monitor();
+    let cfg = (host.current)();
+    let studio = Rc::new(Studio {
+        host: RefCell::new(host),
+        hwnd: Cell::new(HWND::default()),
+        nav: Cell::new(HWND::default()),
+        pane: Cell::new(HWND::default()),
+        section: Cell::new(section),
+        lang: Cell::new(cfg.system.language),
+        dpi: Cell::new(dpi),
+        cfg: RefCell::new(cfg),
+        fonts: RefCell::new(Rc::new(Fonts::new(dpi))),
+        brushes: Brushes::new(),
+        ui: RefCell::new(pane::PaneUi::default()),
+        _gdiplus: GdiPlus::start(),
+        hook: Cell::new(HHOOK::default()),
+        syncing: Cell::new(false),
+        rebuild_pending: Cell::new(false),
+        laying_out: Cell::new(false),
+        layout_again: Cell::new(false),
+    });
+    set_studio(Some(studio.clone()));
+
+    // Outer size for a WIN_W × WIN_H client area, centred on the work area.
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+    let mut outer = RECT { left: 0, top: 0, right: scale(WIN_W, dpi), bottom: scale(WIN_H, dpi) };
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut outer, style, false, WS_EX_APPWINDOW, dpi);
+    }
+    let (ow, oh) = (outer.right - outer.left, outer.bottom - outer.top);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let work = unsafe {
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT { left: 0, top: 0, right: 1280, bottom: 800 }
+        }
+    };
+    let x = work.left + ((work.right - work.left - ow) / 2).max(0);
+    let y = work.top + ((work.bottom - work.top - oh) / 2).max(0);
+
+    let title = wide(&window_title(studio.lang.get()));
+    let hwnd = unsafe {
+        CreateWindowExW(WS_EX_APPWINDOW, CLASS, PCWSTR(title.as_ptr()), style, x, y, ow, oh, None, None, Some(hinstance()), None)
+    };
+    let Ok(hwnd) = hwnd else {
+        set_studio(None);
+        return;
+    };
+    studio.hwnd.set(hwnd);
+    style_window(hwnd);
+
+    // Navigation list on the glass strip.
+    let nav = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("LISTBOX"),
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | LBS_OWNERDRAWFIXED as u32 | LBS_NOTIFY as u32 | LBS_HASSTRINGS as u32 | LBS_NOINTEGRALHEIGHT as u32),
+            0,
+            0,
+            10,
+            10,
+            Some(hwnd),
+            None,
+            Some(hinstance()),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    studio.nav.set(nav);
+    let pane_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            pane::CLASS,
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0 | WS_VSCROLL.0),
+            0,
+            0,
+            10,
+            10,
+            Some(hwnd),
+            None,
+            Some(hinstance()),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    studio.pane.set(pane_hwnd);
+    unsafe {
+        let _ = SetWindowTheme(pane_hwnd, w!("DarkMode_Explorer"), PCWSTR::null());
+        let _ = SetWindowTheme(nav, w!("DarkMode_Explorer"), PCWSTR::null());
+    }
+    fill_nav(&studio);
+    apply_layout(&studio);
+    pane::build(&studio);
+    pane::layout(&studio);
+    sync(&studio);
+
+    keys::install(&studio);
+    show(&studio);
+}
+
+fn window_title(lang: Language) -> String {
+    format!("{} {}", dyn_settings::i18n::t_in(lang, "app.name"), dyn_settings::i18n::t_in(lang, "studio.title"))
+}
+
+/// Dark title bar and the Mica backdrop.
+fn style_window(hwnd: HWND) {
+    unsafe {
+        let dark = BOOL(1);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let backdrop = DWMSBT_MAINWINDOW;
+        if DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop as *const _ as *const c_void, 4).is_err() {
+            // Windows 11 21H2 (22000): the undocumented Mica switch.
+            let on = BOOL(1);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(1029), &on as *const _ as *const c_void, 4);
+        }
+    }
+}
+
+fn show(s: &Studio) {
+    let hwnd = s.hwnd.get();
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let nav = s.nav.get();
+        if !nav.0.is_null() {
+            let _ = SetFocus(Some(nav));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ state
+
+/// Read the settings and push them into the controls (re-labelling on a language change).
+pub(super) fn sync(s: &Rc<Studio>) {
+    let host = s.host.borrow().clone();
+    let cfg = (host.current)();
+    let lang = cfg.system.language;
+    *s.cfg.borrow_mut() = cfg;
+    if lang != s.lang.get() {
+        if !s.rebuild_pending.replace(true) {
+            unsafe {
+                let _ = PostMessageW(Some(s.hwnd.get()), WM_REBUILD, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
+    pane::sync(s);
+}
+
+fn select(s: &Rc<Studio>, section: Section) {
+    if s.section.get() == section {
+        return;
+    }
+    s.section.set(section);
+    send(s.nav.get(), LB_SETCURSEL, section.index(), 0);
+    s.ui.borrow_mut().scroll = 0;
+    pane::build(s);
+    pane::layout(s);
+    pane::sync(s);
+}
+
+fn fill_nav(s: &Studio) {
+    let nav = s.nav.get();
+    send(nav, LB_RESETCONTENT, 0, 0);
+    for sec in Section::ALL {
+        let t = wide(sec.title(s.lang.get()));
+        send(nav, LB_ADDSTRING, 0, t.as_ptr() as isize);
+    }
+    send(nav, LB_SETCURSEL, s.section.get().index(), 0);
+    let fonts = s.fonts.borrow().clone();
+    send(nav, WM_SETFONT, fonts.nav.0 as usize, 1);
+    send(nav, LB_SETITEMHEIGHT, 0, scale(NAV_ITEM_H, s.dpi.get()) as isize);
+}
+
+/// Position the nav and the pane; extend the glass under the nav strip.
+fn apply_layout(s: &Studio) {
+    let hwnd = s.hwnd.get();
+    let (nav, pane_h) = (s.nav.get(), s.pane.get());
+    if hwnd.0.is_null() || nav.0.is_null() || pane_h.0.is_null() {
+        return;
+    }
+    let dpi = s.dpi.get();
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let sb = scale(SIDEBAR_W, dpi);
+    let pad = scale(8, dpi);
+    let footer = scale(36, dpi);
+    unsafe {
+        let _ = SetWindowPos(nav, None, pad, pad, sb - 2 * pad, (rc.bottom - pad - footer).max(scale(NAV_ITEM_H, dpi)), SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(pane_h, None, sb, 0, (rc.right - sb).max(1), rc.bottom.max(1), SWP_NOZORDER | SWP_NOACTIVATE);
+        let margins = MARGINS { cxLeftWidth: sb, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+/// Language / DPI change: new strings, fonts and controls.
+fn rebuild(s: &Rc<Studio>) {
+    let cfg = s.cfg.borrow().clone();
+    s.lang.set(cfg.system.language);
+    let focus = pane::focused_row(s);
+    let title = wide(&window_title(s.lang.get()));
+    unsafe {
+        let _ = SetWindowTextW(s.hwnd.get(), PCWSTR(title.as_ptr()));
+    }
+    fill_nav(s);
+    apply_layout(s);
+    pane::build(s);
+    pane::layout(s);
+    pane::sync(s);
+    if let Some(key) = focus {
+        pane::focus_row(s, key);
+    }
+}
+
+// ------------------------------------------------------------------ navigation drawing
+
+fn draw_nav_item(s: &Studio, dis: &DRAWITEMSTRUCT) {
+    if dis.itemID == u32::MAX {
+        return;
+    }
+    let dpi = s.dpi.get();
+    let q = |v: i32| scale(v, dpi);
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
+    let Some(section) = Section::ALL.get(dis.itemID as usize).copied() else { return };
+    unsafe {
+        // Black is transparent on the glass strip.
+        FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+        let pill = RECT { left: rc.left + q(2), top: rc.top + q(2), right: rc.right - q(2), bottom: rc.bottom - q(2) };
+        if selected {
+            let brush = CreateSolidBrush(pal::NAV_SELECTED);
+            let old_b = SelectObject(hdc, brush.into());
+            let old_p = SelectObject(hdc, GetStockObject(NULL_PEN));
+            let _ = RoundRect(hdc, pill.left, pill.top, pill.right, pill.bottom, q(10), q(10));
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(brush.into());
+            // Accent bar.
+            let bar = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00FF_C24C));
+            let r = RECT { left: pill.left, top: rc.top + (rc.bottom - rc.top - q(16)) / 2, right: pill.left + q(3), bottom: rc.top + (rc.bottom - rc.top + q(16)) / 2 };
+            FillRect(hdc, &r, bar);
+            let _ = DeleteObject(bar.into());
+        }
+        if focused {
+            let pen = CreatePen(PS_SOLID, 1, pal::NAV_TEXT_DIM);
+            let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let old_p = SelectObject(hdc, pen.into());
+            let _ = RoundRect(hdc, pill.left, pill.top, pill.right, pill.bottom, q(10), q(10));
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(pen.into());
+        }
+        let fonts = s.fonts.borrow().clone();
+        let old_font = SelectObject(hdc, fonts.nav.into());
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, if selected { pal::NAV_TEXT } else { pal::NAV_TEXT_DIM });
+        let mut text: Vec<u16> = section.title(s.lang.get()).encode_utf16().collect();
+        let mut r = RECT { left: pill.left + q(16), top: rc.top, right: pill.right - q(8), bottom: rc.bottom };
+        DrawTextW(hdc, &mut text, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(hdc, old_font);
+    }
+}
+
+fn paint_main(s: &Studio, hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let dpi = s.dpi.get();
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let fonts = s.fonts.borrow().clone();
+        let old_font = SelectObject(hdc, fonts.nav_small.into());
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, pal::NAV_TEXT_DIM);
+        let mut text: Vec<u16> = format!("v{}", env!("CARGO_PKG_VERSION")).encode_utf16().collect();
+        let sb = scale(SIDEBAR_W, dpi);
+        let mut r = RECT { left: scale(22, dpi), top: rc.bottom - scale(32, dpi), right: sb - scale(8, dpi), bottom: rc.bottom - scale(10, dpi) };
+        DrawTextW(hdc, &mut text, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, old_font);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+// ------------------------------------------------------------------ window procedure
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(s) = studio() else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    match msg {
+        WM_NCCREATE => {
+            s.hwnd.set(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZE => {
+            apply_layout(&s);
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            let dpi = s.dpi.get();
+            let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32);
+            let mut r = RECT { left: 0, top: 0, right: scale(MIN_W, dpi), bottom: scale(MIN_H, dpi) };
+            unsafe {
+                let _ = AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_APPWINDOW, dpi);
+            }
+            info.ptMinTrackSize = POINT { x: r.right - r.left, y: r.bottom - r.top };
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            s.dpi.set(dpi);
+            *s.fonts.borrow_mut() = Rc::new(Fonts::new(dpi));
+            let r = unsafe { &*(lparam.0 as *const RECT) };
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            rebuild(&s);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => {
+            // Black = transparent glass under the nav strip; the pane covers the rest.
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+                FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            }
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            paint_main(&s, hwnd);
+            LRESULT(0)
+        }
+        WM_CTLCOLORLISTBOX => LRESULT(unsafe { GetStockObject(BLACK_BRUSH) }.0 as isize),
+        WM_MEASUREITEM => {
+            let m = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
+            m.itemHeight = scale(NAV_ITEM_H, s.dpi.get()) as u32;
+            LRESULT(1)
+        }
+        WM_DRAWITEM => {
+            let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            draw_nav_item(&s, dis);
+            LRESULT(1)
+        }
+        WM_COMMAND => {
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let id = wparam.0 & 0xFFFF;
+            if HWND(lparam.0 as *mut c_void) == s.nav.get() && code == LBN_SELCHANGE {
+                let i = send(s.nav.get(), LB_GETCURSEL, 0, 0).0;
+                if let Some(sec) = usize::try_from(i).ok().and_then(|i| Section::ALL.get(i)) {
+                    select(&s, *sec);
+                }
+            } else if id == IDCANCEL.0 as usize && lparam.0 == 0 {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_REBUILD => {
+            s.rebuild_pending.set(false);
+            rebuild(&s);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            keys::remove(&s);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            s.hwnd.set(HWND::default());
+            let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            // Dropped once the last handler clone returns: fonts, brushes, GDI+.
+            set_studio(None);
+            r
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
