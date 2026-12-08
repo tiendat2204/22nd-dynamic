@@ -57,8 +57,15 @@ fn head_lower(aumid: &str) -> String {
     head.strip_suffix(".exe").unwrap_or(head).to_owned()
 }
 
+/// Some apps report an exe path instead of an AUMID: keep only the file name
+/// (a directory like `...\Spotify\...` must not name the app).
+fn file_name_part(id: &str) -> &str {
+    id.rsplit(['\\', '/']).next().unwrap_or_default()
+}
+
 /// Human-readable name of the app behind an AUMID, for the "playing in ..." badge.
 pub fn app_name(aumid: &str) -> String {
+    let aumid = file_name_part(aumid);
     let lower = aumid.to_lowercase();
     let head = head_lower(aumid);
 
@@ -91,13 +98,17 @@ pub fn app_name(aumid: &str) -> String {
     generic_name(aumid)
 }
 
+/// Removes a trailing `.exe` (any case). Char-boundary safe for non-ASCII input.
+pub(crate) fn strip_exe(s: &str) -> &str {
+    match s.len().checked_sub(4).and_then(|i| s.get(i..)) {
+        Some(ext) if ext.eq_ignore_ascii_case(".exe") => &s[..s.len() - 4],
+        _ => s,
+    }
+}
+
 /// `Contoso.CoolPlayer_abc123!App` -> `CoolPlayer`, `Foo.exe` -> `Foo`.
 fn generic_name(aumid: &str) -> String {
-    let head = aumid.split('!').next().unwrap_or_default();
-    let head = match head.len().checked_sub(4).and_then(|i| head.get(i..)) {
-        Some(ext) if ext.eq_ignore_ascii_case(".exe") => &head[..head.len() - 4],
-        _ => head,
-    };
+    let head = strip_exe(aumid.split('!').next().unwrap_or_default());
     let head = head.split('_').next().unwrap_or_default(); // package family suffix
     let name = head.rsplit('.').next().unwrap_or_default().trim();
     if name.is_empty() {
@@ -139,6 +150,10 @@ mod tests {
             ("TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc", "Arc"),
             ("Arc", "Arc"),
             ("CocCoc", "Cốc Cốc"),
+            ("browser.exe", "Cốc Cốc"),
+            (r"C:\Users\Admin\AppData\Local\CocCoc\Browser\Application\browser.exe", "Cốc Cốc"),
+            (r"C:\Program Files\Google\Chrome\Application\chrome.exe", "Chrome"),
+            (r"C:\Users\spotify\AppData\Local\Google\Chrome\Application\chrome.exe", "Chrome"),
             ("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", "Apple Music"),
             ("AppleInc.iTunes_nzyj5cx40ttqa!iTunes", "Apple Music"),
             ("iTunes.exe", "Apple Music"),
@@ -167,6 +182,11 @@ mod tests {
         assert_eq!(app_name("Plain"), "Plain");
         assert_eq!(app_name(""), "Media");
         assert_eq!(app_name("!App"), "Media");
+        assert_eq!(app_name(r"C:\Tools\MyPlayer.exe"), "MyPlayer");
+        // multi-byte names must not trip the `.exe` suffix handling
+        assert_eq!(app_name("日本語"), "日本語");
+        assert_eq!(app_name("Nhạc.Sĩ_x!Ứng"), "Sĩ");
+        assert_eq!(app_name("é"), "é");
     }
 
     #[test]
@@ -191,6 +211,8 @@ mod tests {
             "Vivaldi.W3Q5EK6RZ7CLEJLQA2OHDG5MBY",
             "TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc",
             "CocCoc",
+            "browser.exe",
+            r"C:\Users\Admin\AppData\Local\CocCoc\Browser\Application\browser.exe",
         ] {
             assert!(is_browser_aumid(id), "{id}");
         }

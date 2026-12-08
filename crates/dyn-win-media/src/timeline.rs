@@ -1,5 +1,9 @@
 //! Conversions between GSMTC's timeline / playback values and `NowPlaying`
 //! fields. Pure, so they can be unit-tested without a media session.
+//!
+// Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/media.rs, modified 2026-12-08
+// (`split_artist_album`, `is_stale_timeline`, the playback-rate clamp and the
+// "extrapolate from LastUpdatedTime" rule come from its timeline handling).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -97,6 +101,7 @@ pub(crate) fn resolve_position(tl: Option<RawTimeline>, now: SystemTime, stale: 
     Position { duration, elapsed, timestamp }
 }
 
+// Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/media.rs, modified 2026-12-08
 /// Apple Music for Windows packs "Artist - Album" into the artist field and
 /// often leaves the album empty. Splits on an em / en dash.
 pub(crate) fn split_artist_album(artist: &str, album: &str) -> (String, String) {
@@ -112,6 +117,7 @@ pub(crate) fn split_artist_album(artist: &str, album: &str) -> (String, String) 
     (artist.to_owned(), album.to_owned())
 }
 
+// Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/media.rs, modified 2026-12-08
 /// Right after a track change some players keep reporting the previous track's
 /// position / end for a moment. True when `(pos, end)` equals that previous
 /// signature and is clearly mid-track (> 2 s).

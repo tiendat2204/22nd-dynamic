@@ -122,6 +122,15 @@ mod tests {
     }
 
     #[test]
+    fn coc_coc_is_treated_as_a_browser() {
+        let s = [c("browser.exe", true, true), c("Spotify.exe", true, false)];
+        assert_eq!(select_best(&s, None), Some(1));
+        assert_eq!(select_best(&s, Some("browser.exe")), Some(1));
+        let only = [c("browser.exe", true, true), c("Spotify.exe", false, false)];
+        assert_eq!(select_best(&only, Some("Spotify.exe")), Some(0));
+    }
+
+    #[test]
     fn playing_browser_beats_paused_music_app() {
         let s = [c("Spotify.exe", false, false), c("Chrome", true, false)];
         assert_eq!(select_best(&s, Some("Spotify.exe")), Some(1));

@@ -9,6 +9,7 @@
 //!
 //! Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/notifications.rs, modified 2026-12-08
 
+use crate::names::strip_exe;
 use crate::winrt::init_mta;
 use windows::core::{BOOL, GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, PROPERTYKEY};
@@ -37,15 +38,14 @@ pub(crate) struct WinInfo {
 
 /// Lowercase exe-name stems an AUMID plausibly corresponds to.
 pub(crate) fn exe_candidates(aumid: &str) -> Vec<String> {
+    // Some apps report an exe path instead of an AUMID: use the file name.
+    let aumid = aumid.rsplit(['\\', '/']).next().unwrap_or_default();
     let (package, app) = match aumid.split_once('!') {
         Some((p, a)) => (p, Some(a)),
         None => (aumid, None),
     };
-    let strip = |s: &str| {
-        let s = s.trim();
-        let s = if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") { &s[..s.len() - 4] } else { s };
-        s.to_ascii_lowercase()
-    };
+    // ASCII-lowercase, like `window_exe`, so both sides compare the same way.
+    let strip = |s: &str| strip_exe(s.trim()).to_ascii_lowercase();
     // `Contoso.CoolPlayer_8wekyb3d8bbwe` -> `coolplayer`;
     // `MSEdge.edgeprofile.Default` -> `msedge`
     let package_name = strip(package.split('_').next().unwrap_or_default());
@@ -222,6 +222,19 @@ mod tests {
         assert!(exe_candidates("MSEdge.edgeprofile.Default").contains(&"msedge".to_string()));
         assert!(exe_candidates("Chrome.Canary").contains(&"chrome".to_string()));
         assert!(exe_candidates("").is_empty());
+        // an exe path names the exe
+        assert_eq!(exe_candidates(r"C:\Users\Admin\AppData\Local\CocCoc\Browser\Application\browser.exe"), ["browser"]);
+    }
+
+    #[test]
+    fn exe_candidates_survive_non_ascii_input() {
+        // 3-byte chars put byte offsets len-4 mid-character; must not panic.
+        assert_eq!(exe_candidates("日本語"), ["日本語"]);
+        assert_eq!(exe_candidates("é"), ["é"]);
+        assert_eq!(exe_candidates("Nhạc.Sĩ_x!Ứng"), ["sĩ", "nhạc", "nhạc.sĩ", "Ứng"]);
+        assert_eq!(exe_candidates("Ünï.EXE"), ["Ünï"]);
+        assert_eq!(strip_exe("日本.exe"), "日本");
+        assert_eq!(strip_exe("exe"), "exe");
     }
 
     #[test]

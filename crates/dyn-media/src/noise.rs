@@ -43,8 +43,9 @@ const WINDOWS_BROWSER_PREFIXES: &[&str] = &[
     "zenbrowser",
 ];
 
-/// Windows AUMIDs that are exactly a (short) browser name.
-const WINDOWS_BROWSER_EXACT: &[&str] = &["arc", "zen"];
+/// Windows AUMIDs that are exactly a (short) browser name. `browser` is Cốc
+/// Cốc's executable (`browser.exe`).
+const WINDOWS_BROWSER_EXACT: &[&str] = &["arc", "zen", "browser"];
 
 fn is_windows_browser(aumid: &str) -> bool {
     let lower = aumid.to_ascii_lowercase();
@@ -54,6 +55,8 @@ fn is_windows_browser(aumid: &str) -> bool {
         return false;
     }
     let head = lower.split('!').next().unwrap_or_default();
+    // Some apps report an exe path instead of an AUMID: use the file name.
+    let head = head.rsplit(['\\', '/']).next().unwrap_or_default();
     let head = head.strip_suffix(".exe").unwrap_or(head);
     WINDOWS_BROWSER_EXACT.contains(&head) || WINDOWS_BROWSER_PREFIXES.iter().any(|p| head.starts_with(p))
 }
@@ -167,9 +170,20 @@ mod tests {
             "Arc",
             "CocCoc",
             "Chromium",
+            // Cốc Cốc's executable, bare or as an exe path.
+            "browser.exe",
+            "Browser",
+            r"C:\Users\Admin\AppData\Local\CocCoc\Browser\Application\browser.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         ] {
             assert!(is_browser(id), "{id} should be a browser");
         }
+    }
+
+    #[test]
+    fn coc_coc_exe_clips_are_noise() {
+        assert!(is_noise(&np("browser.exe", "Funny cat", "Chan", 30.0)));
+        assert!(!is_noise(&np("browser.exe", "Bohemian Rhapsody", "Queen Official", 355.0)));
     }
 
     #[test]
@@ -184,6 +198,8 @@ mod tests {
             "foobar2000.exe",
             "Arcade.Player",
             "Zenith.Music",
+            "Browser.Player",
+            r"C:\Program Files\VideoLAN\VLC\vlc.exe",
             "",
             // Installed web apps (PWAs) are dedicated apps, not browser tabs.
             "Chrome._crx_cinhimbnkkaeohfgghhklpknlkffjgod",

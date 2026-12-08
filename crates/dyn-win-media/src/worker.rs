@@ -135,7 +135,10 @@ struct ManagerEvents {
 }
 
 impl ManagerEvents {
-    fn attach(mgr: Manager, wake: &Sender<Msg>) -> Self {
+    /// `None` when `SessionsChanged` can't be registered: without it a session
+    /// appearing would never wake the worker, so the manager is unusable and the
+    /// caller falls back to its retry path.
+    fn attach(mgr: Manager, wake: &Sender<Msg>) -> Option<Self> {
         let (a, b) = (wake.clone(), wake.clone());
         let sessions = mgr
             .SessionsChanged(&TypedEventHandler::<Manager, SessionsChangedEventArgs>::new(move |_, _| {
@@ -151,7 +154,9 @@ impl ManagerEvents {
                 },
             ))
             .ok();
-        ManagerEvents { mgr, tokens: [sessions, current] }
+        // Built before the check so Drop unregisters `CurrentSessionChanged`.
+        let events = ManagerEvents { mgr, tokens: [sessions, current] };
+        sessions.map(|_| events)
     }
 }
 
@@ -215,7 +220,9 @@ impl Worker {
     fn manager(&mut self) -> Option<Manager> {
         if self.manager.is_none() {
             let mgr = request_manager()?;
-            self.manager = Some(ManagerEvents::attach(mgr, &self.shared.wake));
+            // No SessionsChanged subscription: treat the manager as unavailable
+            // (the caller then retries after MANAGER_RETRY).
+            self.manager = Some(ManagerEvents::attach(mgr, &self.shared.wake)?);
         }
         self.manager.as_ref().map(|m| m.mgr.clone())
     }
