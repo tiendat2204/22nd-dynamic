@@ -87,6 +87,14 @@ define_class!(
                     });
                 }
             }
+            if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--page=")) {
+                let page = match p {
+                    "shelf" => island::Page::Shelf,
+                    "timer" => island::Page::Timer,
+                    _ => island::Page::Media,
+                };
+                island.set_page(page);
+            }
             if args.iter().any(|a| a == "--expanded") {
                 let i = island.clone();
                 island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));

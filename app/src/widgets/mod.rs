@@ -1,3 +1,4 @@
+#![allow(dead_code)] // Part of the widget API is reserved for the Studio and AppleScript hooks.
 //! Island widgets that live in the expanded island (420 × 178 points).
 //!
 //! - [`shelf`]: file drop shelf + AirDrop, and the [`shelf::DropCatcherView`]
@@ -9,7 +10,6 @@
 //! has to add the view to its expanded content and forward a few callbacks.
 
 // Public API for the island integrator; not every item is wired yet.
-#![allow(dead_code)]
 
 pub mod shelf;
 pub mod timer;

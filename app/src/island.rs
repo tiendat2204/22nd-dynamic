@@ -47,6 +47,14 @@ pub enum Mode {
     Activity,
 }
 
+/// Pages of the expanded island (tab row at the top).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Media,
+    Shelf,
+    Timer,
+}
+
 /// A transient live activity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Activity {
@@ -62,6 +70,8 @@ pub struct Activity {
 
 /// Panel big enough for the expanded island; the transparent rest lets clicks through.
 const PANEL: NSSize = NSSize { width: 640.0, height: 260.0 };
+/// Height of the tab row on top of the expanded island.
+const TAB_ROW: CGFloat = 28.0;
 /// Extra height of the expanded island when a lyric row is shown.
 const LYRIC_ROW: CGFloat = 28.0;
 /// Diameter of the minimal bubble.
@@ -86,6 +96,8 @@ pub struct Display {
     pub activity: Option<Activity>,
     /// Accent for the progress bar and lyric highlight (album-art tint).
     pub accent: Option<(f64, f64, f64)>,
+    /// Focus timer countdown ("24:59") while a timer is active.
+    pub timer: Option<String>,
 }
 
 pub struct Island {
@@ -99,6 +111,13 @@ pub struct Island {
     compact: CompactView,
     expanded: ExpandedView,
     activity: ActivityView,
+    /// Expanded container: tab row + pages.
+    pages: Retained<NSView>,
+    tabbar: Retained<NSView>,
+    tabs: [Retained<NSButton>; 3],
+    shelf: Retained<crate::widgets::shelf::ShelfView>,
+    timer: Retained<crate::widgets::timer::TimerView>,
+    page: Cell<Page>,
     bubble: Retained<NSView>,
     bubble_art: Retained<NSImageView>,
     shown_lyric: RefCell<String>,
@@ -167,6 +186,12 @@ define_class!(
         fn action_toggle(&self, _s: Option<&AnyObject>) { self.fire("toggle"); }
         #[unsafe(method(actionNext:))]
         fn action_next(&self, _s: Option<&AnyObject>) { self.fire("next"); }
+        #[unsafe(method(actionTabMedia:))]
+        fn action_tab_media(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Media)); }
+        #[unsafe(method(actionTabShelf:))]
+        fn action_tab_shelf(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Shelf)); }
+        #[unsafe(method(actionTabTimer:))]
+        fn action_tab_timer(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Timer)); }
         #[unsafe(method(actionSettings:))]
         fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
 
@@ -363,6 +388,8 @@ struct CompactView {
     art: Retained<NSImageView>,
     eq: Retained<NSView>,
     text: Retained<NSTextField>,
+    /// Right-wing text (timer countdown).
+    wing: Retained<NSTextField>,
 }
 
 struct ExpandedView {
@@ -481,8 +508,13 @@ impl Island {
             root.addSubview(&eq);
             let text = label(mtm, 12.0, unsafe { NSFontWeightMedium }, 0.9);
             root.addSubview(&text);
+            let wing = mono_label(mtm, 11.0, 0.95);
+            wing.setTextColor(Some(&color(1.0, 0.7, 0.25, 1.0)));
+            wing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            wing.setHidden(true);
+            root.addSubview(&wing);
             body.addSubview(&root);
-            CompactView { root, art, eq, text }
+            CompactView { root, art, eq, text, wing }
         };
 
         let expanded = {
@@ -518,20 +550,17 @@ impl Island {
             let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
             let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
             let next = symbol_button(mtm, "forward.fill", 18.0, &host, sel!(actionNext:));
-            let gear = symbol_button(mtm, "gearshape.fill", 13.0, &host, sel!(actionSettings:));
-            gear.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.45)));
 
-            for v in [&*title as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &prev, &toggle, &next, &gear] {
+            for v in [&*title as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &prev, &toggle, &next] {
                 root.addSubview(v);
             }
 
             // Fixed layout inside the expanded island (420 × 178, origin bottom-left).
             let r = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
             art.setFrame(r(22.0, 92.0, 64.0, 64.0));
-            title.setFrame(r(100.0, 130.0, 250.0, 20.0));
-            artist.setFrame(r(100.0, 110.0, 250.0, 18.0));
-            source.setFrame(r(300.0, 152.0, 98.0, 14.0));
-            gear.setFrame(r(380.0, 128.0, 22.0, 22.0));
+            title.setFrame(r(100.0, 118.0, 290.0, 20.0));
+            artist.setFrame(r(100.0, 98.0, 290.0, 18.0));
+            source.setFrame(r(250.0, 136.0, 148.0, 14.0));
             elapsed.setFrame(r(22.0, 62.0, 50.0, 14.0));
             track.setFrame(r(70.0, 67.0, 280.0, 4.0));
             remaining.setFrame(r(352.0, 62.0, 46.0, 14.0));
@@ -546,6 +575,36 @@ impl Island {
             body.addSubview(&root);
             ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, toggle, lyric }
         };
+
+        // Expanded container: tab row + media / shelf / timer pages.
+        let pages = layer_view(mtm, NSRect::ZERO);
+        expanded.root.removeFromSuperview();
+        pages.addSubview(&expanded.root);
+        let page_frame = NSRect::new(NSPoint::ZERO, crate::widgets::EXPANDED);
+        let shelf = crate::widgets::shelf::ShelfView::new(mtm, page_frame, crate::widgets::shelf::shared());
+        shelf.setWantsLayer(true);
+        shelf.setHidden(true);
+        pages.addSubview(&shelf);
+        let timer = crate::widgets::timer::TimerView::new(mtm, page_frame);
+        timer.setWantsLayer(true);
+        timer.setHidden(true);
+        pages.addSubview(&timer);
+        let tabbar = layer_view(mtm, NSRect::ZERO);
+        let tabs = [
+            symbol_button(mtm, "music.note", 13.0, &host, sel!(actionTabMedia:)),
+            symbol_button(mtm, "tray.full.fill", 13.0, &host, sel!(actionTabShelf:)),
+            symbol_button(mtm, "timer", 13.0, &host, sel!(actionTabTimer:)),
+        ];
+        for (n, t) in tabs.iter().enumerate() {
+            t.setFrame(NSRect::new(NSPoint::new(18.0 + n as f64 * 30.0, 2.0), NSSize::new(26.0, 22.0)));
+            tabbar.addSubview(t);
+        }
+        let gear = symbol_button(mtm, "gearshape.fill", 13.0, &host, sel!(actionSettings:));
+        gear.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.45)));
+        gear.setFrame(NSRect::new(NSPoint::new(420.0 - 18.0 - 26.0, 2.0), NSSize::new(26.0, 22.0)));
+        tabbar.addSubview(&gear);
+        pages.addSubview(&tabbar);
+        body.addSubview(&pages);
 
         let activity = {
             let root = layer_view(mtm, NSRect::ZERO);
@@ -584,6 +643,17 @@ impl Island {
         bubble.addSubview(&bubble_art);
         host.addSubview(&bubble);
 
+        // Transparent drop target on top: catches file drags only, never clicks.
+        let catcher = crate::widgets::shelf::DropCatcherView::new(mtm, NSRect::new(NSPoint::ZERO, PANEL));
+        catcher.setAutoresizingMask(full);
+        catcher.set_on_drag_hover(|on| {
+            with(|i| i.drag_hover(on));
+        });
+        catcher.set_on_drop(|paths| {
+            with(|i| i.drop_files(paths));
+        });
+        host.addSubview(&catcher);
+
         let rim = Rim::new();
         bl.addSublayer(&rim.container);
 
@@ -598,6 +668,12 @@ impl Island {
             compact,
             expanded,
             activity,
+            pages,
+            tabbar,
+            tabs,
+            shelf,
+            timer,
+            page: Cell::new(Page::Media),
             bubble,
             bubble_art,
             shown_lyric: RefCell::new(String::new()),
@@ -619,16 +695,16 @@ impl Island {
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
-        let lyric_row = if self.display.borrow().has_lyrics { LYRIC_ROW } else { 0.0 };
+        let lyric_row = if self.display.borrow().has_lyrics && self.page.get() == Page::Media { LYRIC_ROW } else { 0.0 };
         match (self.geo.notch, mode) {
             (Some(n), Mode::Idle) => n,
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
-            (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + lyric_row),
+            (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + TAB_ROW + lyric_row),
             (None, Mode::Idle) => NSSize::new(110.0, 30.0),
             (None, Mode::Compact) => NSSize::new(250.0, 34.0),
             (None, Mode::Activity) => NSSize::new(290.0, 36.0),
-            (None, Mode::Expanded) => NSSize::new(420.0, 178.0 + lyric_row),
+            (None, Mode::Expanded) => NSSize::new(420.0, 178.0 + TAB_ROW + lyric_row),
         }
     }
 
@@ -664,7 +740,7 @@ impl Island {
         let d = self.display.borrow();
         if d.activity.is_some() {
             Mode::Activity
-        } else if d.has_media {
+        } else if d.has_media || d.timer.is_some() {
             Mode::Compact
         } else {
             Mode::Idle
@@ -672,6 +748,9 @@ impl Island {
     }
 
     fn hover(&self, inside: bool) {
+        if std::env::var_os("DYN_DEBUG").is_some() {
+            eprintln!("hover inside={inside} mode={:?}", self.mode());
+        }
         match (inside, self.mode()) {
             (true, Mode::Idle | Mode::Compact | Mode::Activity) => self.apply(Mode::Expanded, true),
             (false, Mode::Expanded) => self.apply(self.resting_mode(), true),
@@ -707,6 +786,9 @@ impl Island {
 
     /// Move to `mode`, springing the shape and cross-fading content.
     pub fn apply(&self, mode: Mode, animate: bool) {
+        if std::env::var_os("DYN_DEBUG").is_some() {
+            eprintln!("apply {mode:?} (from {:?})", self.mode());
+        }
         let prev = self.mode.replace(mode);
         let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
         let spring = if !animate {
@@ -746,7 +828,7 @@ impl Island {
         let views: [(&NSView, Mode); 4] = [
             (&self.idle, Mode::Idle),
             (&self.compact.root, Mode::Compact),
-            (&self.expanded.root, Mode::Expanded),
+            (&self.pages, Mode::Expanded),
             (&self.activity.root, Mode::Activity),
         ];
         for (v, m) in views {
@@ -762,7 +844,7 @@ impl Island {
                     for (v, m) in [
                         (&*i.idle, Mode::Idle),
                         (&*i.compact.root, Mode::Compact),
-                        (&*i.expanded.root, Mode::Expanded),
+                        (&*i.pages, Mode::Expanded),
                         (&*i.activity.root, Mode::Activity),
                     ] {
                         v.setHidden(m != token);
@@ -808,6 +890,7 @@ impl Island {
                 let art = (h - 12.0).min(22.0);
                 self.compact.art.setFrame(NSRect::new(NSPoint::new(10.0, (h - art) / 2.0), NSSize::new(art, art)));
                 self.compact.eq.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 20.0, (h - 14.0) / 2.0), NSSize::new(20.0, 14.0)));
+                self.compact.wing.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 42.0, (h - 14.0) / 2.0), NSSize::new(42.0, 14.0)));
                 // Text only fits on floating pills (the notch hides the centre).
                 let show_text = !self.geo.has_notch();
                 self.compact.text.setHidden(!show_text);
@@ -816,13 +899,25 @@ impl Island {
             Mode::Expanded => {
                 // Center the fixed 420×178 layout inside the island; a lyric row
                 // extends it downward (negative bounds origin keeps the rest fixed).
-                let extra = if self.display.borrow().has_lyrics { LYRIC_ROW } else { 0.0 };
+                let page = self.page.get();
+                let extra = if self.display.borrow().has_lyrics && page == Page::Media { LYRIC_ROW } else { 0.0 };
                 let w = 420.0;
                 let h = 178.0 + extra;
-                let top_pad = if self.geo.has_notch() { 8.0 } else { 0.0 };
-                self.expanded.root.setFrame(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - top_pad), NSSize::new(w, h)));
+                let top_pad = if self.geo.has_notch() { 8.0 } else { 4.0 };
+                self.pages.setFrame(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW)));
+                self.tabbar.setFrame(NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW)));
+                self.expanded.root.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w, h)));
                 self.expanded.root.setBoundsOrigin(NSPoint::new(0.0, -extra));
                 self.expanded.lyric.setHidden(extra == 0.0);
+                let shelf_view: &NSView = &self.shelf;
+                let timer_view: &NSView = &self.timer;
+                for v in [shelf_view, timer_view] {
+                    v.setFrame(NSRect::new(NSPoint::new(0.0, h - 178.0), crate::widgets::EXPANDED));
+                }
+                for (n, t) in self.tabs.iter().enumerate() {
+                    let on = n == page as usize;
+                    t.setContentTintColor(Some(&color(1.0, 1.0, 1.0, if on { 0.95 } else { 0.38 })));
+                }
             }
             Mode::Activity => {
                 let a = &self.activity;
@@ -891,6 +986,21 @@ impl Island {
             self.compact.text.setStringValue(&ns(compact_text));
         }
         set_eq_running(&self.compact.eq, d.playing);
+        // Timer-only compact: timer icon on the left, countdown on the right wing.
+        let timer_only = !d.has_media && d.timer.is_some();
+        self.compact.eq.setHidden(timer_only);
+        self.compact.wing.setHidden(!timer_only);
+        if let Some(t) = &d.timer {
+            self.compact.wing.setStringValue(&ns(t));
+        }
+        if timer_only {
+            if let Some(img) = symbol("timer", 12.0) {
+                self.compact.art.setImage(Some(&img));
+            }
+            self.compact.art.setContentTintColor(Some(&color(1.0, 0.7, 0.25, 1.0)));
+        } else {
+            self.compact.art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.8)));
+        }
 
         let e = &self.expanded;
         e.title.setStringValue(&ns(if d.has_media { &d.title } else { "Not Playing" }));
@@ -935,6 +1045,73 @@ impl Island {
             fl.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
             motion::spring_change(&fl, Spring::SNAPPY, || {
                 a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
+            });
+        }
+    }
+
+    pub fn set_page(&self, page: Page) {
+        let prev = self.page.replace(page);
+        let views: [(&NSView, Page); 3] = [(&self.expanded.root, Page::Media), (&self.shelf, Page::Shelf), (&self.timer, Page::Timer)];
+        for (v, p) in views {
+            let on = p == page;
+            if on {
+                v.setHidden(false);
+            }
+            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { 0.22 } else { 0.08 }, if on && prev != page { 0.06 } else { 0.0 });
+        }
+        let token = page;
+        dispatch_after(0.12, move || {
+            with(|i| {
+                if i.page.get() == token {
+                    let views: [(&NSView, Page); 3] = [(&i.expanded.root, Page::Media), (&i.shelf, Page::Shelf), (&i.timer, Page::Timer)];
+                    for (v, p) in views {
+                        v.setHidden(p != token);
+                    }
+                }
+            });
+        });
+        if self.mode() == Mode::Expanded {
+            self.apply(Mode::Expanded, true);
+        }
+    }
+
+    /// Files dragged over the island: open the shelf page.
+    pub fn drag_hover(&self, on: bool) {
+        self.shelf.set_drop_highlight(on);
+        if on {
+            if self.page.get() != Page::Shelf {
+                self.set_page(Page::Shelf);
+            }
+            if self.mode() != Mode::Expanded {
+                self.apply(Mode::Expanded, true);
+            }
+        } else {
+            self.collapse_when_mouse_leaves();
+        }
+    }
+
+    pub fn drop_files(&self, paths: Vec<std::path::PathBuf>) {
+        self.shelf.set_drop_highlight(false);
+        self.shelf.add_paths(paths);
+        self.collapse_when_mouse_leaves();
+    }
+
+    /// Tracking areas get no enter/exit during a drag; watch the pointer until
+    /// it leaves the island, then settle back.
+    fn collapse_when_mouse_leaves(&self) {
+        let p = NSEvent::mouseLocation();
+        let frame = self.panel.frame();
+        let r = self.rect_for(Mode::Expanded);
+        let inside = p.x >= frame.origin.x + r.origin.x
+            && p.x <= frame.origin.x + r.origin.x + r.size.width
+            && p.y >= frame.origin.y + r.origin.y - 4.0;
+        if !inside {
+            if self.mode() == Mode::Expanded {
+                self.apply(self.resting_mode(), true);
+            }
+        } else {
+            dispatch_after(0.3, || {
+                with(|i| i.collapse_when_mouse_leaves());
             });
         }
     }

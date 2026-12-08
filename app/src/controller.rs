@@ -78,6 +78,14 @@ pub fn start() {
         .map_err(|e| eprintln!("22nd Dynamic: HUD disabled: {e}"))
         .ok();
     let observers = observe_fullscreen();
+    crate::widgets::timer::set_on_update(refresh);
+    crate::widgets::timer::set_on_finish(|| {
+        crate::widgets::timer::play_finish_sound();
+        show_activity(
+            Activity { icon: "checkmark.circle.fill".into(), text: "Focus done".into(), level: None, tint: (1.0, 0.7, 0.25) },
+            3.0,
+        );
+    });
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.media = Some(media);
@@ -338,6 +346,7 @@ pub fn refresh() {
         d.accent = accent;
         d.has_lyrics = has_lyrics;
         d.lyric = lyric;
+        d.timer = crate::widgets::timer::is_active().then(crate::widgets::timer::compact_text);
         match &now {
             Some(n) => {
                 d.has_media = true;
