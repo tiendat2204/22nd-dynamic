@@ -899,6 +899,8 @@ impl Island {
         }
         let gen = self.suppress_gen.get() + 1;
         self.suppress_gen.set(gen);
+        // Nothing to reveal while hidden: no Raw Input wake-up per mouse move.
+        crate::input::set_suppressed(&self.panel, hide);
         let root = self.glass.root();
         if hide {
             fade(self.compositor(), root, 0.0, 0.2, 0.0, true)?;

@@ -31,7 +31,7 @@
 //! island, so a pointer held at the very top edge never falls into a dead strip
 //! between the two and flickers tuck / reveal.
 
-use crate::layout::{Mode, Rect, FLOAT_GAP, PANEL};
+use crate::layout::{radius_for, Mode, Rect, FLOAT_GAP, PANEL};
 
 /// How much of a tucked pill stays on screen (macOS `rect_for`).
 pub const TUCK_SLIVER: f32 = 4.0;
@@ -147,6 +147,8 @@ pub struct Placement {
     pub hit: Rect,
     /// Auto-hide's hover zone ([`reveal_zone`]).
     pub reveal: Option<Rect>,
+    /// The island's corner radius (design DIPs): the hit window is cut to match.
+    pub radius: f32,
     pub tucked: bool,
 }
 
@@ -154,7 +156,19 @@ pub struct Placement {
 pub fn place(size: (f32, f32), mode: Mode, pointer_inside: bool, auto_hide: bool, user: f32) -> Placement {
     let tucked = is_tucked(mode, pointer_inside, auto_hide);
     let island = island_rect(size, user, tucked);
-    Placement { island, hit: hit_rect(island, tucked), reveal: reveal_zone(island, tucked, auto_hide, user), tucked }
+    Placement {
+        island,
+        hit: hit_rect(island, tucked),
+        reveal: reveal_zone(island, tucked, auto_hide, user),
+        radius: radius_for(mode, size),
+        tucked,
+    }
+}
+
+/// A corner radius in design DIPs as device pixels: at most half the shorter side
+/// (a capsule), never negative.
+pub fn corner_px(radius: f32, size: (f32, f32), k: f32) -> i32 {
+    (radius.min(size.0 / 2.0).min(size.1 / 2.0).max(0.0) * k).round() as i32
 }
 
 /// Design DIPs -> device pixels: left / top round down, right / bottom up, so a
@@ -177,13 +191,21 @@ pub struct Zone {
     pub reveal: Option<PxRect>,
     /// The island's rect; may reach above the panel while tucked.
     pub island: PxRect,
+    /// Corner radius of the island (and so of the hit window's shape), pixels.
+    pub corner: i32,
     /// Device pixels per design DIP.
     pub k: f32,
 }
 
 impl Placement {
     pub fn zone(&self, k: f32) -> Zone {
-        Zone { hit: to_px(self.hit, k), reveal: self.reveal.map(|r| to_px(r, k)), island: to_px(self.island, k), k }
+        Zone {
+            hit: to_px(self.hit, k),
+            reveal: self.reveal.map(|r| to_px(r, k)),
+            island: to_px(self.island, k),
+            corner: corner_px(self.radius, (self.island.w, self.island.h), k),
+            k,
+        }
     }
 }
 
@@ -362,6 +384,28 @@ mod tests {
         let px = to_px(r, 1.5);
         assert!(px.left as f32 <= r.x * 1.5 && px.top as f32 <= r.y * 1.5);
         assert!(px.right as f32 >= r.right() * 1.5 && px.bottom as f32 >= r.bottom() * 1.5);
+    }
+
+    #[test]
+    fn hit_corners_follow_the_island_shape() {
+        // The expanded card has 36 DIP corners; the pills are capsules.
+        let p = place(EXPANDED, Mode::Expanded, true, false, 1.0);
+        assert_eq!(p.zone(1.0).corner, 36);
+        assert_eq!(p.zone(1.5).corner, 54, "DPI scales the radius");
+        let p = place(COMPACT, Mode::Compact, true, false, 1.0);
+        assert_eq!(p.zone(1.0).corner, 17);
+        assert_eq!(p.zone(2.0).corner, 34);
+        // Size (user scale) is part of k.
+        let k = pixel_scale(1.25, 1.1);
+        assert_eq!(place(EXPANDED, Mode::Expanded, true, false, 1.1).zone(k).corner, (36.0 * k).round() as i32);
+    }
+
+    #[test]
+    fn corner_is_never_more_than_a_capsule() {
+        assert_eq!(corner_px(36.0, (100.0, 30.0), 1.0), 15);
+        assert_eq!(corner_px(36.0, (30.0, 100.0), 1.0), 15);
+        assert_eq!(corner_px(-4.0, (100.0, 30.0), 1.0), 0);
+        assert_eq!(corner_px(36.0, (0.0, 0.0), 1.0), 0);
     }
 
     #[test]

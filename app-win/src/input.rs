@@ -22,7 +22,8 @@
 //! one one-shot timer on the hit window. With auto-hide on, the top-edge band is
 //! watched with Raw Input (`WM_INPUT`, `RIDEV_INPUTSINK`) instead of being covered
 //! by a window: a window there would swallow the clicks meant for the app below
-//! (see [`crate::placement`]). Raw Input is registered only while auto-hide is on.
+//! (see [`crate::placement`]). Raw Input is registered only while auto-hide is on and
+//! the island is on screen (not hidden for a fullscreen app).
 //!
 //! Scroll-to-volume needs the Windows setting "Scroll inactive windows when I
 //! hover over them" (on by default): otherwise the wheel goes to the focused
@@ -225,6 +226,15 @@ pub fn login_action(prev: Option<bool>, want: bool, registered: bool) -> Option<
     }
 }
 
+// ================================================================== raw input
+
+/// Whether the reveal band is watched with Raw Input: auto-hide is on (`reveal`
+/// zone) and the island is not hidden for a fullscreen app (`suppressed`; nothing
+/// to reveal, so no wake-up per mouse move).
+pub fn raw_input_wanted(reveal: bool, suppressed: bool) -> bool {
+    reveal && !suppressed
+}
+
 // ================================================================== settings
 
 /// The settings this module and [`crate::placement`] act on.
@@ -418,8 +428,10 @@ mod win {
         zone: Option<Zone>,
         /// The panel window (pointer positions for auto-hide are in its client pixels).
         panel: Option<HWND>,
-        /// Raw Input is registered on this hit window (auto-hide on).
+        /// Raw Input is registered on this hit window (auto-hide on, island visible).
         raw: Option<HWND>,
+        /// The island is hidden for a fullscreen app ([`set_suppressed`]).
+        suppressed: bool,
         /// Auto-hide: the pointer is in the reveal zone (what the sink was last told).
         in_zone: bool,
         /// `TrackMouseEvent(TME_LEAVE)` is armed on the hit window.
@@ -466,26 +478,55 @@ mod win {
     /// coordinates. Call from the island's `apply` after every placement. With
     /// auto-hide on, the reveal zone is watched through Raw Input.
     pub fn apply_zone(panel: &Panel, zone: Zone) {
-        panel.set_hit_rect(windows::Win32::Foundation::RECT {
-            left: zone.hit.left,
-            top: zone.hit.top,
-            right: zone.hit.right,
-            bottom: zone.hit.bottom,
-        });
-        let want_raw = zone.reveal.is_some().then(|| panel.hit_hwnd());
-        let (had_raw, was_in_zone) = INPUT.with(|i| {
+        panel.set_hit_rect(
+            windows::Win32::Foundation::RECT {
+                left: zone.hit.left,
+                top: zone.hit.top,
+                right: zone.hit.right,
+                bottom: zone.hit.bottom,
+            },
+            zone.corner,
+        );
+        INPUT.with(|i| {
             let mut i = i.borrow_mut();
             i.zone = Some(zone);
             i.panel = Some(panel.hwnd());
-            (i.raw, i.in_zone)
         });
+        sync_raw_input(panel);
+    }
+
+    /// The island is hidden for a fullscreen app (or shown again): stop watching the
+    /// pointer while there is nothing to reveal, and pick it up again on return.
+    pub fn set_suppressed(panel: &Panel, suppressed: bool) {
+        if INPUT.with(|i| std::mem::replace(&mut i.borrow_mut().suppressed, suppressed)) == suppressed {
+            return;
+        }
+        sync_raw_input(panel);
+        if !suppressed && auto_hide_on() {
+            // The pointer may have crossed the zone while nobody was watching.
+            crate::ui::post(|| {
+                if let Some(sink) = sink() {
+                    raw_moved(&*sink);
+                }
+            });
+        }
+    }
+
+    /// Make the Raw Input registration match [`raw_input_wanted`].
+    fn sync_raw_input(panel: &Panel) {
+        let (had_raw, reveal, suppressed) = INPUT.with(|i| {
+            let i = i.borrow();
+            (i.raw, i.zone.is_some_and(|z| z.reveal.is_some()), i.suppressed)
+        });
+        let want_raw = raw_input_wanted(reveal, suppressed).then(|| panel.hit_hwnd());
         if had_raw != want_raw {
             set_raw_input(want_raw);
             INPUT.with(|i| i.borrow_mut().raw = want_raw);
-            if want_raw.is_none() && was_in_zone {
-                // Auto-hide turned off: hover follows the hit window again.
-                INPUT.with(|i| i.borrow_mut().in_zone = false);
-            }
+        }
+        if !reveal {
+            // Auto-hide is off: hover follows the hit window again. (While merely
+            // suppressed, the last zone state is kept for the catch-up on return.)
+            INPUT.with(|i| i.borrow_mut().in_zone = false);
         }
     }
 
@@ -807,6 +848,16 @@ mod tests {
     use super::*;
 
     // ------------------------------------------------------------- scroll
+
+    // ---------------------------------------------------------- raw input
+
+    #[test]
+    fn raw_input_is_watched_only_for_auto_hide_on_a_visible_island() {
+        assert!(raw_input_wanted(true, false));
+        assert!(!raw_input_wanted(true, true), "hidden for a fullscreen app");
+        assert!(!raw_input_wanted(false, false), "auto-hide off");
+        assert!(!raw_input_wanted(false, true));
+    }
 
     #[test]
     fn wheel_multiples_of_120_are_notches() {

@@ -3,9 +3,9 @@
 //!
 //! Event-driven: it sleeps in `recv` until a session / media / playback /
 //! timeline event arrives. The only timers are one-shot and short-lived:
-//! a 5 s safety-net resync while a session exists, a 1 s artwork re-read for a
-//! few seconds after a track change, and the 2.2 s "hold the previous track"
-//! grace while a browser swaps sessions.
+//! a 5 s safety-net resync while the selected session is playing, a 1 s artwork
+//! re-read for a few seconds after a track change, and the 2.2 s "hold the
+//! previous track" grace while a browser swaps sessions.
 //!
 //! Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/media.rs, modified 2026-12-08
 
@@ -29,7 +29,8 @@ use windows::Media::Control::{
     SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 
-/// Resync interval while a session exists, in case an event was missed.
+/// Resync interval while the selected session is playing, in case an event was
+/// missed. A paused or stopped session sleeps until its next event.
 const SAFETY_NET: Duration = Duration::from_secs(5);
 /// Retry interval while the media service can't be reached.
 const MANAGER_RETRY: Duration = Duration::from_secs(5);
@@ -307,7 +308,7 @@ impl Worker {
         None
     }
 
-    fn on_empty_title(&mut self, now: Instant) -> Option<Duration> {
+    fn on_empty_title(&mut self, now: Instant, playing: bool) -> Option<Duration> {
         if !self.track_key.is_empty() {
             let since = *self.empty_since.get_or_insert(now);
             let waited = now.saturating_duration_since(since);
@@ -321,7 +322,7 @@ impl Worker {
         self.active = active.clone();
         self.shared.set_active_aumid(active);
         self.publish(None);
-        Some(SAFETY_NET)
+        next_wake(playing, None, None)
     }
 
     fn on_session(
@@ -372,7 +373,7 @@ impl Worker {
             title.clear();
         }
         if title.trim().is_empty() {
-            return self.on_empty_title(now);
+            return self.on_empty_title(now, is_playing(session));
         }
         self.empty_since = None;
 
@@ -424,13 +425,55 @@ impl Worker {
         };
         self.publish(Some(np));
 
-        let mut wait = SAFETY_NET;
-        if let Some(d) = self.thumbs.next_retry_in(now) {
-            wait = wait.min(d);
-        }
-        if let Some(u) = self.stale_until {
-            wait = wait.min(u.saturating_duration_since(now));
-        }
-        Some(wait.max(MIN_WAIT))
+        let retry = self.thumbs.next_retry_in(now);
+        let stale = self.stale_until.map(|u| u.saturating_duration_since(now));
+        next_wake(is_playing, retry, stale)
+    }
+}
+
+/// Time until the next timed wake-up (`None` = sleep until an event): the
+/// soonest of the safety-net resync, armed only while the selected session is
+/// `playing`, the artwork retry and the stale-timeline window, never below
+/// [`MIN_WAIT`].
+fn next_wake(playing: bool, art_retry: Option<Duration>, stale_window: Option<Duration>) -> Option<Duration> {
+    let safety_net = playing.then_some(SAFETY_NET);
+    [safety_net, art_retry, stale_window]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|wait| wait.max(MIN_WAIT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safety_net_runs_only_while_playing() {
+        assert_eq!(next_wake(true, None, None), Some(SAFETY_NET));
+        assert_eq!(next_wake(false, None, None), None);
+    }
+
+    #[test]
+    fn short_timers_still_run_when_not_playing() {
+        let retry = Duration::from_secs(1);
+        assert_eq!(next_wake(false, Some(retry), None), Some(retry));
+        let window = Duration::from_millis(1500);
+        assert_eq!(next_wake(false, None, Some(window)), Some(window));
+        assert_eq!(next_wake(false, Some(retry), Some(window)), Some(retry));
+    }
+
+    #[test]
+    fn the_soonest_timer_wins_while_playing() {
+        let retry = Duration::from_secs(1);
+        assert_eq!(next_wake(true, Some(retry), None), Some(retry));
+        // A timer further out than the safety net does not delay it.
+        assert_eq!(next_wake(true, Some(Duration::from_secs(60)), None), Some(SAFETY_NET));
+    }
+
+    #[test]
+    fn a_due_timer_never_busy_loops() {
+        assert_eq!(next_wake(true, Some(Duration::ZERO), None), Some(MIN_WAIT));
+        assert_eq!(next_wake(false, None, Some(Duration::from_millis(5))), Some(MIN_WAIT));
     }
 }
