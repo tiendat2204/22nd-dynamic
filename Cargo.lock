@@ -109,8 +109,6 @@ name = "dyn-system"
 version = "0.1.0"
 dependencies = [
  "dyn-core",
- "objc2",
- "objc2-foundation",
 ]
 
 [[package]]
@@ -740,6 +738,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-quartz-core",
+ "serde_json",
 ]
 
 [[package]]
