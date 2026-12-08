@@ -13,8 +13,9 @@
 //! expanded page; `--simulate-device-lost` replaces the
 //! rendering device after 3 s (device-lost recovery check).
 //! `--action=<name>` hands an action to the running instance and exits
-//! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`,
-//! `mode:<name>`, `page:<name>`; see `controller::action`).
+//! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`, `volume-up`,
+//! `volume-down`, `quit`; debug builds add `mode:<name>`, `page:<name>`,
+//! `settings:<json>`, `studio[:<section>]`; see `controller::action`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -32,11 +33,13 @@ mod icons;
 #[cfg(windows)]
 mod island;
 #[cfg(windows)]
-mod input; // hook: input
+mod input;
 #[cfg(all(windows, test))]
 mod key_lint;
 #[cfg(windows)]
 mod layout;
+#[cfg(windows)]
+mod menu;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
@@ -231,9 +234,6 @@ fn run() -> windows::core::Result<()> {
         }
     };
     island.panel().on_event(handler);
-    // hook: tray (the controller swaps the in-memory settings for its settings store)
-    let _tray = tray::Tray::new(island.panel().hwnd(), Rc::new(tray::MemorySettings::new(dyn_settings::Config::default())))?;
-    pages::wire(&island)?; // hook: pages (input, file drops and timer events; the controller takes this over)
 
     let (clock, next_ms) = clock_now();
     if demo {

@@ -23,10 +23,9 @@
 //! pages.on_event(|e| match e { … });          // see [`PagesEvent`]
 //! ```
 //!
-//! [`wire`] is the ready-made glue for the demo build (and the model for the
-//! controller): it expands the island to the Shelf while a file drag hovers,
-//! feeds the compact island's countdown from [`Pages::timer_compact_text`], and
-//! shows the "Focus complete" activity.
+//! The controller handles the events: it expands the island to the Shelf while
+//! a file drag hovers, feeds the compact island's countdown from
+//! [`Pages::timer_compact_text`], and shows the "Focus complete" activity.
 //!
 //! Input needs no calls from the controller: [`Pages::attach`] subclasses the
 //! hit window, so clicks, hover, the wheel and the cursor on the two pages are
@@ -46,7 +45,11 @@ mod shelf;
 mod strings;
 mod timer;
 mod vis;
-mod wire;
+
+#[cfg(debug_assertions)]
+mod dev;
+#[cfg(debug_assertions)]
+pub use self::dev::dev_flags;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -56,26 +59,25 @@ use std::time::{Duration, Instant};
 use dyn_settings::Language;
 use dyn_widgets::timer::{CUSTOM_CHOICES, PRESETS};
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowRect, KillTimer, LoadCursorW, SetCursor, SetCursorPos, SetTimer, WindowFromPoint, HTCLIENT,
-    IDC_HAND, MB_OK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
+    KillTimer, LoadCursorW, SetCoalescableTimer, SetCursor, HTCLIENT, IDC_HAND, MB_OK, TIMERV_NO_COALESCING,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
 };
 
 use self::dnd::DropSink;
 use self::layout::{shelf as shelf_lay, timer as timer_lay};
 use self::shelf::{ShelfPage, ShelfStore};
 use self::timer::{TimerEngine, TimerPage};
-pub use self::wire::wire;
 use crate::island::Activity;
 use crate::layout::Page;
 use crate::render::Renderer;
-use crate::tray::{popup_menu, Item, Place};
+use crate::menu::{popup_menu, Item, Place};
 use windows::UI::Composition::ContainerVisual;
 
 /// Glyphs of Segoe Fluent Icons (Segoe MDL2 Assets has the same code points)
@@ -115,11 +117,8 @@ pub enum PagesEvent {
     /// `Display.timer` from [`Pages::timer_compact_text`].
     TimerChanged,
     /// A run reached zero. The sound has already played; show the
-    /// "Focus complete" activity ([`focus_done_activity`]).
+    /// "Focus complete" activity ([`focus_done_activity`]) for 3 s.
     TimerFinished,
-    /// 3 s after `TimerFinished`: the activity can go (the controller may
-    /// ignore this and use its own activity timing).
-    FinishedExpired,
 }
 
 /// The "Focus complete" activity (macOS: check circle, orange, 3 s). `id` is
@@ -140,12 +139,10 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// One-shot timers on the hit window (`SetTimer` ids).
 const TIMER_TICK: usize = 0x2201;
-const TIMER_DONE: usize = 0x2202;
 /// Dev (`--selftest-drop`): run a real OLE file drag onto the island.
+#[cfg(debug_assertions)]
 const TIMER_SELFTEST: usize = 0x2203;
 const SUBCLASS_ID: usize = 0x2201;
-/// How long the "Focus complete" activity stays.
-const DONE_MS: u32 = 3000;
 /// Pointer travel (device pixels) before a pressed tile becomes a drag.
 const DRAG_START_PX: f32 = 4.0;
 /// Scroll per wheel notch, DIPs.
@@ -192,6 +189,7 @@ struct Inner {
     /// A tile is being dragged out (our own drop target ignores it).
     drag_out: Cell<bool>,
     /// The file `--selftest-drop` drags onto the island.
+    #[cfg(debug_assertions)]
     selftest: RefCell<Option<PathBuf>>,
     attached: Cell<Option<Attached>>,
     /// When the pending one-shot wake was armed, and for how many ms: a wake
@@ -208,9 +206,6 @@ impl Pages {
     /// Build both pages' visuals inside the island's page containers and open
     /// the shelf (`%APPDATA%\22nd Dynamic\shelf.json`).
     pub fn new(r: &Renderer, shelf: &ContainerVisual, timer: &ContainerVisual) -> Result<Pages> {
-        // The island's placeholder glyphs (Task 3) give way to the real pages.
-        shelf.Children()?.RemoveAll()?;
-        timer.Children()?.RemoveAll()?;
         let inner = Rc::new(Inner {
             r: r.clone(),
             shelf: ShelfPage::new(r, shelf)?,
@@ -222,6 +217,7 @@ impl Pages {
             handler: RefCell::new(None),
             input: RefCell::new(Input::default()),
             drag_out: Cell::new(false),
+            #[cfg(debug_assertions)]
             selftest: RefCell::new(None),
             attached: Cell::new(None),
             armed: Cell::new(None),
@@ -262,7 +258,6 @@ impl Pages {
     }
 
     /// The Studio's language changed: re-label whatever is on screen.
-    #[allow(dead_code)] // for the controller's settings listener
     pub fn set_language(&self, lang: Language) -> Result<()> {
         if self.inner.lang.replace(lang) == lang {
             return Ok(());
@@ -276,49 +271,40 @@ impl Pages {
         self.inner.engine.borrow().compact_text(Instant::now())
     }
 
-    /// The timer is running or paused.
-    #[allow(dead_code)] // for the controller
-    pub fn timer_active(&self) -> bool {
-        self.inner.engine.borrow().timer().is_active()
-    }
-
-    /// Activate the control under `p` (island-local DIPs) as a click would:
-    /// for a controller that does its own hit-testing. Returns whether a
-    /// control was there.
-    #[allow(dead_code)] // for a controller that does its own hit-testing
-    pub fn on_click(&self, p: (f32, f32)) -> bool {
-        self.inner.click_dips(p)
-    }
-
     /// Use `path` as the shelf file (`None`: keep the shelf in memory only).
     /// Dev flags and tests; the app uses the default location.
+    #[cfg(debug_assertions)]
     pub fn set_store_path(&self, path: Option<PathBuf>) -> Result<()> {
         *self.inner.store.borrow_mut() = ShelfStore::open(path);
         self.inner.refresh_visible()
     }
 
     /// Dev: show the "a file drag is over the island" highlight.
+    #[cfg(debug_assertions)]
     pub fn set_drag_hot(&self, hot: bool) -> Result<()> {
         self.inner.shelf.set_hot(hot)
     }
 
     /// Dev: put files on the shelf (as if dropped).
+    #[cfg(debug_assertions)]
     pub fn add_files(&self, paths: Vec<PathBuf>) -> Result<()> {
         self.inner.dropped(paths);
         Ok(())
     }
 
     /// Dev: `ms` from now, drag `path` onto the island through real OLE (see
-    /// [`Inner::selftest`]). `wire` runs it for `--selftest-drop=<file>`.
+    /// [`Inner::selftest`]), for `--selftest-drop=<file>`.
+    #[cfg(debug_assertions)]
     pub fn selftest_drop(&self, path: PathBuf, ms: u32) {
         let Some(h) = self.inner.hwnd() else { return };
         *self.inner.selftest.borrow_mut() = Some(path);
         unsafe {
-            SetTimer(Some(h), TIMER_SELFTEST, ms, None);
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(h), TIMER_SELFTEST, ms, None);
         }
     }
 
     /// Dev: start a `minutes` run and move it `skip` forward (a part-used ring).
+    #[cfg(debug_assertions)]
     pub fn demo_timer(&self, minutes: u32, skip: Duration) -> Result<()> {
         let now = Instant::now();
         {
@@ -337,7 +323,6 @@ impl Drop for Pages {
             dnd::revoke(a.hwnd);
             unsafe {
                 let _ = KillTimer(Some(a.hwnd), TIMER_TICK);
-                let _ = KillTimer(Some(a.hwnd), TIMER_DONE);
                 let _ = RemoveWindowSubclass(a.hwnd, Some(subclass_proc), SUBCLASS_ID);
                 drop(Box::from_raw(a.data));
             }
@@ -434,11 +419,6 @@ impl Inner {
     /// A run reached zero: sound, then the activity.
     fn finish(&self) {
         play_finish_sound();
-        if let Some(h) = self.hwnd() {
-            unsafe {
-                SetTimer(Some(h), TIMER_DONE, DONE_MS, None);
-            }
-        }
         self.emit(PagesEvent::TimerFinished);
     }
 
@@ -452,7 +432,8 @@ impl Inner {
         unsafe {
             let _ = KillTimer(Some(h), TIMER_TICK);
             if let Some(ms) = ms {
-                SetTimer(Some(h), TIMER_TICK, ms, None);
+                // Not coalesced: the countdown flips on the second.
+                SetCoalescableTimer(Some(h), TIMER_TICK, ms, None, TIMERV_NO_COALESCING);
             }
         }
     }
@@ -487,15 +468,6 @@ impl Inner {
         self.emit(PagesEvent::TimerChanged);
     }
 
-    fn on_done_expired(&self) {
-        if let Some(h) = self.hwnd() {
-            unsafe {
-                let _ = KillTimer(Some(h), TIMER_DONE);
-            }
-        }
-        self.emit(PagesEvent::FinishedExpired);
-    }
-
     // ---------------------------------------------------------------- input
 
     fn scale(&self) -> f32 {
@@ -503,8 +475,11 @@ impl Inner {
     }
 
     /// Client pixels of the hit window → page DIPs (`None` outside the page).
+    /// The input layer knows where the island sits in the hit window (Size,
+    /// auto-hide); before the first placement the window is the island.
     fn page_point(&self, px: (i32, i32)) -> Option<(f32, f32)> {
-        let p = layout::to_page(layout::px_to_dips(px, self.scale()));
+        let island = crate::input::island_point(px.0, px.1).unwrap_or_else(|| layout::px_to_dips(px, self.scale()));
+        let p = layout::to_page(island);
         layout::inside_page(p).then_some(p)
     }
 
@@ -620,14 +595,6 @@ impl Inner {
         self.input.borrow().hover.is_some()
     }
 
-    #[allow(dead_code)] // behind `Pages::on_click`
-    fn click_dips(&self, p: (f32, f32)) -> bool {
-        let Some(hwnd) = self.hwnd() else { return false };
-        let Some(target) = self.target_at(layout::to_page(p)) else { return false };
-        self.activate(hwnd, target);
-        true
-    }
-
     fn activate(&self, hwnd: HWND, target: Target) {
         match target {
             Target::Shelf(hit) => self.activate_shelf(hit),
@@ -720,14 +687,16 @@ impl Inner {
 
     // ---------------------------------------------------------------- drops
 
+    #[cfg(debug_assertions)]
     /// Dev self-test of the whole drop path with no mouse button and no other
     /// app involved: park the pointer over the island, check it is really
     /// *our* window under it (a drop on anything else would hand that app the
     /// file), run a complete OLE drag (the released button ends it at once),
     /// put the pointer back.
     fn selftest(&self, hit: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, SetCursorPos, WindowFromPoint};
         let Some(path) = self.selftest.borrow_mut().take() else { return };
-        let mut rect = RECT::default();
+        let mut rect = windows::Win32::Foundation::RECT::default();
         let mut before = POINT::default();
         unsafe {
             if GetWindowRect(hit, &mut rect).is_err() || GetCursorPos(&mut before).is_err() {
@@ -843,10 +812,7 @@ unsafe extern "system" fn subclass_proc(
                 inner.on_tick();
                 return LRESULT(0);
             }
-            TIMER_DONE => {
-                inner.on_done_expired();
-                return LRESULT(0);
-            }
+            #[cfg(debug_assertions)]
             TIMER_SELFTEST => {
                 let _ = KillTimer(Some(hwnd), TIMER_SELFTEST);
                 inner.selftest(hwnd);

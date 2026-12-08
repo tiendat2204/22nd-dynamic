@@ -91,21 +91,24 @@ pub fn read<R>(f: impl FnOnce(&Config) -> R) -> R {
 }
 
 /// The current UI language.
-#[allow(dead_code)] // used by the Studio / tray (Task 8)
 pub fn language() -> Language {
     read(|c| c.system.language)
 }
 
-/// Look `key` up in the current settings language.
-#[allow(dead_code)] // used by the Studio / tray (Task 8)
-pub fn t(key: &'static str) -> &'static str {
-    dyn_settings::i18n::t_in(language(), key)
+/// Open the Studio on these settings (tray icon, tray menu, the island's gear).
+/// Its changes go through [`update`]; the controller keeps it in sync.
+pub fn open_studio(section: Option<&str>) {
+    thread_local! {
+        static HOST: Rc<dyn_win_studio::StudioHost> = Rc::new(dyn_win_studio::StudioHost {
+            current: Box::new(current),
+            update: Box::new(|f| update(f)),
+        });
+    }
+    dyn_win_studio::open(HOST.with(Rc::clone), section);
 }
 
 /// Change settings. The result is clamped; if anything changed, listeners are
 /// notified immediately and the file is saved after a short debounce.
-// Release builds have no writer until the Studio (Task 8) lands.
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub fn update(f: impl FnOnce(&mut Config)) {
     let changed = STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -166,7 +169,7 @@ pub fn subscribe(f: Box<dyn Fn(&Config)>) -> Subscription {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn unsubscribe(sub: Subscription) {
     STATE.with(|s| s.borrow_mut().listeners.retain(|(id, _)| *id != sub.0));
 }

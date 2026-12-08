@@ -8,7 +8,7 @@
 //! ├── pages     tab row (Media / Shelf / Timer, gear) + pages:
 //! │             media: art 64, title, artist, source, progress, times,
 //! │                    prev / play-pause / next, lyric row
-//! │             shelf, timer: placeholders (Task 9)
+//! │             shelf, timer: [`crate::pages`]
 //! └── activity  icon + level bar or text
 //! Glass.overlay
 //! ├── bubble    minimal bubble (artwork) beside the island while an activity
@@ -31,7 +31,6 @@ use std::time::Instant;
 use dyn_settings::{Config, Transition};
 use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
-use windows::Win32::Foundation::RECT;
 use windows::UI::Color;
 use windows::UI::Composition::{
     AnimationDirection, AnimationIterationBehavior, CompositionColorBrush,
@@ -45,6 +44,7 @@ use crate::icons::glyph_str;
 use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
 use crate::motion::{self, Spring};
+use crate::placement;
 use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
 use crate::transition::{self, Leg, OpacityCurve};
 use crate::window::Panel;
@@ -572,11 +572,9 @@ struct ExpandedView {
     toggle: TextSurface,
     next: TextSurface,
     lyric: CrossText,
-    /// Placeholders until Task 9 builds the Shelf and Timer pages.
+    /// Page containers of the Shelf and Timer ([`crate::pages`] fills them).
     shelf: ContainerVisual,
-    _shelf_glyph: TextSurface,
     timer: ContainerVisual,
-    _timer_glyph: TextSurface,
 }
 
 struct ActivityView {
@@ -610,7 +608,8 @@ struct Views {
     activity: ActivityView,
     bubble: BubbleView,
     dots: DotsView,
-    pages: crate::pages::Pages, // hook: pages (Shelf and Timer visuals, inside expanded.shelf / .timer)
+    /// Shelf and Timer visuals, inside `expanded.shelf` / `.timer`.
+    pages: crate::pages::Pages,
 }
 
 impl Views {
@@ -671,16 +670,14 @@ impl Views {
             let next = icon("forward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
             let lyric = CrossText::new(r, &media_root, LYRIC)?;
 
-            let page = |symbol: &str| -> Result<(ContainerVisual, TextSurface)> {
+            let page = || -> Result<ContainerVisual> {
                 let p = container(c, &root)?;
                 p.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
                 p.SetOpacity(0.0)?;
-                let g = icon(symbol, 30.0, WHITE(0.25), &p)?;
-                g.set_frame(Rect::new(0.0, 0.0, layout::EXPANDED.0, layout::EXPANDED.1))?;
-                Ok((p, g))
+                Ok(p)
             };
-            let (shelf, shelf_glyph) = page("tray.full.fill")?;
-            let (timer, timer_glyph) = page("timer")?;
+            let shelf = page()?;
+            let timer = page()?;
             ExpandedView {
                 root,
                 _tabbar: tabbar,
@@ -699,13 +696,11 @@ impl Views {
                 next,
                 lyric,
                 shelf,
-                _shelf_glyph: shelf_glyph,
                 timer,
-                _timer_glyph: timer_glyph,
             }
         };
 
-        let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer)?; // hook: pages
+        let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer)?;
 
         let activity = {
             let root = container(c, content)?;
@@ -758,7 +753,7 @@ impl Views {
             DotsView { root, cam, mic }
         };
 
-        Ok(Views { idle, compact, expanded, activity, bubble, dots, pages }) // hook: pages
+        Ok(Views { idle, compact, expanded, activity, bubble, dots, pages })
     }
 
     fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
@@ -787,8 +782,15 @@ pub struct Island {
     cfg: RefCell<Config>,
     /// Current artwork bytes (shared by the compact, expanded and bubble art).
     artwork: RefCell<Option<Rc<[u8]>>>,
-    /// Pointer over the island (set by the input handling).
+    /// Pointer over the island's hit zone (set by the input handling).
     hover_inside: Cell<bool>,
+    /// Window behaviour as last applied (Size, auto-hide, ghost, login); `None` before
+    /// the first [`Island::apply_settings`].
+    behaviour: Cell<Option<crate::input::Behaviour>>,
+    /// Hidden for a fullscreen app ([`Island::set_suppressed`]); the generation
+    /// lets a later show cancel a pending hide.
+    suppressed: Cell<bool>,
+    suppress_gen: Cell<u64>,
     shown_playing: Cell<Option<bool>>,
     /// Told when the mode or the expanded page changed ([`Island::on_mode_change`]).
     mode_listener: RefCell<Option<Box<dyn Fn()>>>,
@@ -796,9 +798,11 @@ pub struct Island {
 
 impl Island {
     pub fn new(panel: Panel, glass: Glass) -> Result<Island> {
+        let cfg = Config::default();
+        let k = placement::pixel_scale(panel.scale(), placement::clamp_scale(cfg.island.scale));
         let renderer = Renderer::new(glass.compositor(), panel.hwnd())?;
-        renderer.set_scale(panel.scale())?;
-        glass.set_scale(panel.scale())?;
+        renderer.set_scale(k)?;
+        glass.set_scale(k)?;
         let views = Views::build(&renderer, &glass)?;
         for (v, m) in views.roots() {
             v.SetOpacity(if m == Mode::Idle { 1.0 } else { 0.0 })?;
@@ -811,9 +815,12 @@ impl Island {
             mode: Cell::new(Mode::Idle),
             page: Cell::new(Page::Media),
             display: RefCell::new(Display::default()),
-            cfg: RefCell::new(Config::default()),
+            cfg: RefCell::new(cfg),
             artwork: RefCell::new(None),
             hover_inside: Cell::new(false),
+            behaviour: Cell::new(None),
+            suppressed: Cell::new(false),
+            suppress_gen: Cell::new(0),
             shown_playing: Cell::new(None),
             mode_listener: RefCell::new(None),
         };
@@ -845,8 +852,9 @@ impl Island {
         self.page.get()
     }
 
-    /// New settings (glass look, lyric pill, clock, transitions…): restyle
-    /// and re-lay out what they touch.
+    /// New settings (glass look, lyric pill, clock, transitions, Size, auto-hide,
+    /// ghost mode, launch at login, language…): restyle and re-lay out what they
+    /// touch. The first call is the launch: window behaviour is applied in full.
     pub fn apply_settings(&self, cfg: &Config) -> Result<()> {
         let mode = self.mode();
         let old_size = self.size_for(mode)?;
@@ -854,11 +862,68 @@ impl Island {
         if old.glass != cfg.glass {
             self.glass.set_look(&GlassLook::from_settings(&cfg.glass))?;
         }
+        let behaviour = crate::input::Behaviour::from_config(cfg);
+        let prev = self.behaviour.replace(Some(behaviour));
+        let applied = crate::input::apply_settings(&self.panel, prev.as_ref(), &behaviour);
+        if applied.relayout || prev.is_none() {
+            // Size changed: the whole island is drawn at the new pixel scale.
+            self.rescale()?;
+        }
+        if let Some(actual) = applied.login_failed {
+            // The Run key could not be changed: show the real state in the Studio.
+            crate::ui::post(move || crate::settings::update(|c| c.system.launch_at_login = actual));
+        }
+        if prev.is_none() || old.system.language != cfg.system.language {
+            self.views.pages.set_language(cfg.system.language)?;
+        }
         self.render_content()?;
         if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
             self.apply(mode, true)?;
         }
         Ok(())
+    }
+
+    /// Re-apply the pixel scale (DPI x Size) to the visual tree and every surface.
+    fn rescale(&self) -> Result<()> {
+        self.glass.set_scale(self.scale())?;
+        self.renderer.set_scale(self.scale())?;
+        self.layout_bubble_art()
+    }
+
+    /// Hide the island while a fullscreen app is frontmost (or show it again):
+    /// fade, then take both windows off screen so nothing is hit-tested or drawn
+    /// (macOS `set_suppressed`).
+    pub fn set_suppressed(self: &Rc<Self>, hide: bool) -> Result<()> {
+        if self.suppressed.replace(hide) == hide {
+            return Ok(());
+        }
+        let gen = self.suppress_gen.get() + 1;
+        self.suppress_gen.set(gen);
+        let root = self.glass.root();
+        if hide {
+            fade(self.compositor(), root, 0.0, 0.2, 0.0, true)?;
+            let weak = Rc::downgrade(self);
+            crate::ui::dispatch_after(0.22, move || {
+                if let Some(island) = weak.upgrade() {
+                    if island.suppress_gen.get() == gen {
+                        island.panel.hide();
+                    }
+                }
+            });
+        } else {
+            self.panel.show();
+            fade(self.compositor(), root, 1.0, 0.2, 0.0, true)?;
+        }
+        Ok(())
+    }
+
+    /// The idle pill (clock, battery, CPU/RAM) is what the island rests on and it
+    /// is on screen: not hidden, not tucked away (macOS `shows_idle_status`).
+    pub fn shows_idle_status(&self) -> bool {
+        let resting = self.resting_mode();
+        resting == Mode::Idle
+            && !self.suppressed.get()
+            && !placement::is_tucked(resting, self.hover_inside.get(), self.cfg.borrow().island.auto_hide_top_edge)
     }
 
     /// The configured text transition for a label, or `None` (swap) while
@@ -886,7 +951,7 @@ impl Island {
     }
 
     /// The Shelf and Timer pages.
-    pub fn pages(&self) -> &crate::pages::Pages { // hook: pages
+    pub fn pages(&self) -> &crate::pages::Pages {
         &self.views.pages
     }
 
@@ -902,8 +967,50 @@ impl Island {
         self.renderer.compositor()
     }
 
+    /// Device pixels per design DIP: the monitor's DPI factor times Size.
     fn scale(&self) -> f32 {
-        self.panel.scale()
+        placement::pixel_scale(self.panel.scale(), placement::clamp_scale(self.cfg.borrow().island.scale))
+    }
+
+    /// Where the island and its hit zone sit for `mode` at `size`.
+    fn placement(&self, mode: Mode, size: (f32, f32)) -> placement::Placement {
+        let c = self.cfg.borrow();
+        placement::place(
+            size,
+            mode,
+            self.hover_inside.get(),
+            c.island.auto_hide_top_edge,
+            placement::clamp_scale(c.island.scale),
+        )
+    }
+
+    /// The mode and hover settings, for the input layer.
+    pub fn input_state(&self) -> crate::input::InputState {
+        let c = self.cfg.borrow();
+        crate::input::InputState { mode: self.mode(), hover_open: c.island.hover_open, hover_delay_ms: c.island.hover_delay_ms }
+    }
+
+    /// The pointer entered / left the hit zone: auto-hide reveals or tucks.
+    pub fn set_hover_inside(&self, inside: bool) -> Result<()> {
+        let size = self.size_for(self.mode())?;
+        let before = self.placement(self.mode(), size).tucked;
+        self.hover_inside.set(inside);
+        if before != self.placement(self.mode(), size).tucked {
+            self.apply(self.mode(), true)?;
+        }
+        Ok(())
+    }
+
+    /// The control under `p` (island DIPs, origin at its top-left), if the
+    /// island is expanded: tabs, gear and - on the media page - the buttons
+    /// and the progress bar.
+    pub fn control_at(&self, p: (f32, f32)) -> Option<layout::Control> {
+        if self.mode() != Mode::Expanded {
+            return None;
+        }
+        let size = self.size_for(Mode::Expanded).ok()?;
+        let lyric_row = self.display.borrow().has_lyrics && self.page.get() == Page::Media;
+        layout::control_at(p, layout::pages_rect(size, lyric_row), self.page.get())
     }
 
     // ------------------------------------------------------------ sizes
@@ -991,8 +1098,8 @@ impl Island {
         // Text changed but the pill keeps its width: the label update is enough.
         let idle_changed = idle_changed && self.size_for(Mode::Idle)?.0 != old_idle_w;
         if privacy_changed {
-            let rect = layout::island_rect(self.size_for(mode)?);
-            self.layout_dots(mode, rect, Some(Spring::SMOOTH))?;
+            let place = self.placement(mode, self.size_for(mode)?);
+            self.layout_dots(mode, place, Some(Spring::SMOOTH))?;
         }
         let resting = self.resting_mode();
         if idle_changed && mode == Mode::Idle && resting == Mode::Idle {
@@ -1068,7 +1175,8 @@ impl Island {
         let prev = self.mode.replace(mode);
         let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
         let size = self.size_for(mode)?;
-        let rect = layout::island_rect(size);
+        let place = self.placement(mode, size);
+        let rect = place.island;
         let k = self.scale();
         let offset = Vector2 { X: snap(rect.x, k), Y: snap(rect.y, k) };
         let radius = layout::radius_for(mode, size);
@@ -1090,7 +1198,7 @@ impl Island {
             fade(c, v, if on { 1.0 } else { 0.0 }, if on { 0.28 } else { 0.10 }, if on && animate { 0.10 } else { 0.0 }, animate)?;
         }
         self.update_eq()?;
-        self.views.pages.show(self.page.get(), mode == Mode::Expanded)?; // hook: pages
+        self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
         let progress = &self.views.expanded.progress;
         if mode == Mode::Expanded && self.page.get() == Page::Media {
             progress.arm(c)?;
@@ -1103,8 +1211,8 @@ impl Island {
             None => None,
         };
         self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
-        self.layout_dots(mode, rect, spring)?;
-        self.update_hit_rect(rect);
+        self.layout_dots(mode, place, spring)?;
+        crate::input::apply_zone(&self.panel, place.zone(k));
         if prev != mode {
             self.mode_changed();
         }
@@ -1115,9 +1223,7 @@ impl Island {
     /// that moved or resized it, lay everything out again at the new scale.
     pub fn relayout(&self) -> Result<()> {
         if self.panel.anchor() {
-            self.glass.set_scale(self.scale())?;
-            self.renderer.set_scale(self.scale())?;
-            self.layout_bubble_art()?;
+            self.rescale()?;
             self.apply(self.mode(), false)?;
         }
         Ok(())
@@ -1131,18 +1237,6 @@ impl Island {
     /// The rendering device was replaced: redraw every surface.
     pub fn redraw(&self) -> Result<()> {
         self.renderer.redraw_all()
-    }
-
-    /// Only the island's rect takes clicks; the rest of the panel is
-    /// click-through.
-    fn update_hit_rect(&self, r: Rect) {
-        let k = self.scale();
-        self.panel.set_hit_rect(RECT {
-            left: (r.x * k).floor() as i32,
-            top: (r.y * k).floor() as i32,
-            right: (r.right() * k).ceil() as i32,
-            bottom: (r.bottom() * k).ceil() as i32,
-        });
     }
 
     // ------------------------------------------------------------ layout
@@ -1230,11 +1324,13 @@ impl Island {
         fade(self.compositor(), &b.root, if show { 1.0 } else { 0.0 }, dur, delay, animate)
     }
 
-    /// Privacy dots just right of the island (after the bubble if shown).
-    fn layout_dots(&self, mode: Mode, island: Rect, spring: Option<Spring>) -> Result<()> {
+    /// Privacy dots just right of the island (after the bubble if shown);
+    /// hidden while expanded or tucked away.
+    fn layout_dots(&self, mode: Mode, place: placement::Placement, spring: Option<Spring>) -> Result<()> {
+        let island = place.island;
         let (cam, mic) = self.display.borrow().privacy;
         let enabled = self.cfg.borrow().island.privacy_dots;
-        let show = enabled && (cam || mic) && mode != Mode::Expanded;
+        let show = enabled && (cam || mic) && mode != Mode::Expanded && !place.tucked;
         let bubble = mode == Mode::Activity && self.display.borrow().has_media;
         let r = layout::dots_rect(island, bubble, cam && mic);
         let d = &self.views.dots;

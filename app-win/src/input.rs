@@ -19,11 +19,14 @@
 //! and the click gating here.
 //!
 //! No polling: hover is `WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)`; the delay is
-//! one one-shot timer on the hit window.
+//! one one-shot timer on the hit window. With auto-hide on, the top-edge band is
+//! watched with Raw Input (`WM_INPUT`, `RIDEV_INPUTSINK`) instead of being covered
+//! by a window: a window there would swallow the clicks meant for the app below
+//! (see [`crate::placement`]). Raw Input is registered only while auto-hide is on.
 //!
-// Integration is by the island / controller (see the Task 7 report); until then
-// parts of this module are only reached from its tests.
-#![allow(dead_code)]
+//! Scroll-to-volume needs the Windows setting "Scroll inactive windows when I
+//! hover over them" (on by default): otherwise the wheel goes to the focused
+//! window, never to the island's non-activating hit window.
 
 use dyn_core::input::{ScrollAccumulator, SCROLL_STEP_PT};
 use dyn_settings::Config;
@@ -44,6 +47,12 @@ pub const POINTS_PER_DELTA: f64 = SCROLL_STEP_PT / WHEEL_DELTA as f64;
 /// A pause longer than this ends a scroll gesture: the partial step is dropped
 /// (macOS resets on the `Began` phase; Windows has no phases).
 pub const GESTURE_GAP_MS: u32 = 300;
+
+/// Precise scrolling takes at most [`BURST_STEPS`] volume steps per
+/// [`BURST_MS`]: a touchpad's inertia keeps sending deltas after the finger
+/// lifts, and Windows (unlike macOS) does not mark them as momentum.
+pub const BURST_MS: u32 = 100;
+pub const BURST_STEPS: i32 = 2;
 
 /// How one `WM_MOUSEWHEEL` delta is read.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +80,8 @@ pub fn classify_wheel(delta: i16) -> Wheel {
 pub struct Scroll {
     acc: ScrollAccumulator,
     last_ms: Option<u32>,
+    /// Start of the current precise burst window and the steps taken in it.
+    burst: Option<(u32, i32)>,
 }
 
 impl Scroll {
@@ -86,8 +97,26 @@ impl Scroll {
                 let dir = f64::from(n.signum());
                 (0..n.unsigned_abs()).map(|_| self.acc.feed(dir, false, false)).sum()
             }
-            Wheel::Precise(points) => self.acc.feed(points, true, false),
+            Wheel::Precise(points) => {
+                let steps = self.acc.feed(points, true, false);
+                self.cap_burst(steps, now_ms)
+            }
         }
+    }
+
+    /// At most [`BURST_STEPS`] precise steps per [`BURST_MS`].
+    fn cap_burst(&mut self, steps: i32, now_ms: u32) -> i32 {
+        if steps == 0 {
+            return 0;
+        }
+        let (start, taken) = match self.burst {
+            Some((start, taken)) if now_ms.wrapping_sub(start) < BURST_MS => (start, taken),
+            _ => (now_ms, 0),
+        };
+        let allowed = (BURST_STEPS - taken).max(0);
+        let steps = steps.clamp(-allowed, allowed);
+        self.burst = Some((start, taken + steps.abs()));
+        steps
     }
 }
 
@@ -180,19 +209,6 @@ impl Hover {
     }
 }
 
-// ====================================================================== clicks
-
-/// What a mouse-button message means for the island.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Press {
-    /// Left button, first click: opens the island (unless a control takes it).
-    Click,
-    /// Left button, second click of a double-click: activate the source app.
-    Double,
-    /// Middle button: play / pause.
-    Middle,
-}
-
 // ===================================================================== login
 
 /// What to do with the Run-key entry: `Some(on)` = call `set_start_with_windows(on)`.
@@ -260,17 +276,18 @@ pub use win::*;
 
 #[cfg(windows)]
 mod win {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::rc::Rc;
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+    use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetMessageTime, KillTimer, SetTimer, SetWindowDisplayAffinity, WindowFromPoint,
         WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_TIMER,
+        WM_INPUT, WM_MOUSEWHEEL, WM_TIMER,
     };
 
     use super::*;
@@ -280,11 +297,14 @@ mod win {
     /// Pointer position in the island's own design DIPs (origin at its top-left).
     pub type Point = (f32, f32);
 
-    /// Hover-open timer, on the hit window.
-    pub const HOVER_TIMER: usize = 0x2201;
+    /// Hover-open timer, on the hit window (`crate::pages` owns 0x2201..0x2203).
+    pub const HOVER_TIMER: usize = 0x2101;
 
     /// `WM_MOUSELEAVE` (`TrackMouseEvent`); `windows` keeps it in `Win32_UI_Controls`.
     const WM_MOUSELEAVE: u32 = 0x02A3;
+    /// HID usage of a mouse (generic desktop page 1, usage 2) for Raw Input.
+    const HID_PAGE_GENERIC: u16 = 1;
+    const HID_USAGE_MOUSE: u16 = 2;
 
     /// What the input layer drives. The island / controller implements it.
     ///
@@ -323,10 +343,13 @@ mod win {
         }
         fn pointer_drag(&self, _p: Point) {}
         fn pointer_up(&self, _p: Point) {}
+        /// The press ended without a release on the island (capture lost).
+        fn pointer_cancel(&self) {}
     }
 
     /// `input: ...` on stderr, stamped with the time (Unix ms modulo 10^6) so the
     /// hover delay can be read off the log.
+    #[cfg(debug_assertions)]
     macro_rules! log {
         ($($arg:tt)*) => {{
             let ms = std::time::SystemTime::now()
@@ -338,18 +361,21 @@ mod win {
 
     /// Logs every event to stderr and keeps a mode of its own, so the whole
     /// message path (hover delay included) can be watched without an island.
-    /// Used when `DYN_DEBUG` is set and nothing else is installed.
+    /// Used in debug builds when `DYN_DEBUG` is set and nothing else is installed.
+    #[cfg(debug_assertions)]
     #[derive(Default)]
     pub struct DebugSink {
-        mode: Cell<Option<Mode>>,
+        mode: std::cell::Cell<Option<Mode>>,
     }
 
+    #[cfg(debug_assertions)]
     impl DebugSink {
         fn mode(&self) -> Mode {
             self.mode.get().unwrap_or(Mode::Idle)
         }
     }
 
+    #[cfg(debug_assertions)]
     impl InputSink for DebugSink {
         fn state(&self) -> InputState {
             let d = Config::default().island;
@@ -390,6 +416,12 @@ mod win {
         hover: Hover,
         scroll: Scroll,
         zone: Option<Zone>,
+        /// The panel window (pointer positions for auto-hide are in its client pixels).
+        panel: Option<HWND>,
+        /// Raw Input is registered on this hit window (auto-hide on).
+        raw: Option<HWND>,
+        /// Auto-hide: the pointer is in the reveal zone (what the sink was last told).
+        in_zone: bool,
         /// `TrackMouseEvent(TME_LEAVE)` is armed on the hit window.
         tracking: bool,
         /// A control took the left button: moves and the release go to it.
@@ -411,23 +443,28 @@ mod win {
     pub fn clear() {
         let old = SINK.with(|s| s.borrow_mut().take());
         drop(old);
-        INPUT.with(|i| *i.borrow_mut() = Input::default());
+        let raw = INPUT.with(|i| std::mem::take(&mut *i.borrow_mut()).raw);
+        if raw.is_some() {
+            set_raw_input(None);
+        }
     }
 
-    /// The sink: the installed one, or - with `DYN_DEBUG` set and none installed -
-    /// a [`DebugSink`], so the message path can be exercised standalone.
+    /// The installed sink (debug builds: with `DYN_DEBUG` set and none installed, a
+    /// [`DebugSink`], so the message path can be exercised standalone).
     fn sink() -> Option<Rc<dyn InputSink>> {
+        #[cfg(debug_assertions)]
         SINK.with(|s| {
             let mut s = s.borrow_mut();
             if s.is_none() && std::env::var_os("DYN_DEBUG").is_some() {
                 *s = Some(Rc::new(DebugSink::default()));
             }
-            s.clone()
-        })
+        });
+        SINK.with(|s| s.borrow().clone())
     }
 
     /// Place the hit window and remember the zone for click gating / pointer
-    /// coordinates. Call from the island's `apply` after every placement.
+    /// coordinates. Call from the island's `apply` after every placement. With
+    /// auto-hide on, the reveal zone is watched through Raw Input.
     pub fn apply_zone(panel: &Panel, zone: Zone) {
         panel.set_hit_rect(windows::Win32::Foundation::RECT {
             left: zone.hit.left,
@@ -435,7 +472,70 @@ mod win {
             right: zone.hit.right,
             bottom: zone.hit.bottom,
         });
-        INPUT.with(|i| i.borrow_mut().zone = Some(zone));
+        let want_raw = zone.reveal.is_some().then(|| panel.hit_hwnd());
+        let (had_raw, was_in_zone) = INPUT.with(|i| {
+            let mut i = i.borrow_mut();
+            i.zone = Some(zone);
+            i.panel = Some(panel.hwnd());
+            (i.raw, i.in_zone)
+        });
+        if had_raw != want_raw {
+            set_raw_input(want_raw);
+            INPUT.with(|i| i.borrow_mut().raw = want_raw);
+            if want_raw.is_none() && was_in_zone {
+                // Auto-hide turned off: hover follows the hit window again.
+                INPUT.with(|i| i.borrow_mut().in_zone = false);
+            }
+        }
+    }
+
+    /// Register (`Some(hit)`) or remove Raw Input mouse events for the hit window.
+    fn set_raw_input(target: Option<HWND>) {
+        let device = RAWINPUTDEVICE {
+            usUsagePage: HID_PAGE_GENERIC,
+            usUsage: HID_USAGE_MOUSE,
+            dwFlags: if target.is_some() { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+            hwndTarget: target.unwrap_or_default(),
+        };
+        // SAFETY: one valid, fully initialised device record.
+        let ok = unsafe { RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
+        if ok.is_err() {
+            eprintln!("22nd Dynamic: auto-hide: Raw Input unavailable ({ok:?})");
+        }
+    }
+
+    /// Auto-hide: the pointer moved somewhere on screen. Tell the sink when it
+    /// enters or leaves the reveal zone (the band / band + island).
+    fn raw_moved(sink: &dyn InputSink) {
+        let Some((zone, panel, was)) = INPUT.with(|i| {
+            let i = i.borrow();
+            Some((i.zone?, i.panel?, i.in_zone))
+        }) else {
+            return;
+        };
+        let mut at = POINT::default();
+        // SAFETY: plain out-parameter queries on our own window.
+        let ok = unsafe { GetCursorPos(&mut at).is_ok() && ScreenToClient(panel, &mut at).as_bool() };
+        if !ok {
+            return;
+        }
+        // Over the hit window (the island) counts too, e.g. a tall expanded island.
+        let inside = zone.in_reveal(at.x, at.y) || INPUT.with(|i| i.borrow().hover.inside());
+        if inside != was {
+            INPUT.with(|i| i.borrow_mut().in_zone = inside);
+            sink.hover(inside);
+        }
+    }
+
+    /// Hover in the auto-hide sense follows Raw Input while auto-hide is on.
+    fn auto_hide_on() -> bool {
+        INPUT.with(|i| i.borrow().raw.is_some())
+    }
+
+    /// A point in hit-window client pixels in the island's design DIPs (origin
+    /// at its top-left), once the island has been placed.
+    pub fn island_point(x: i32, y: i32) -> Option<Point> {
+        INPUT.with(|i| i.borrow().zone.map(|z| z.island_point(z.hit.left + x, z.hit.top + y)))
     }
 
     /// The signed low word of a mouse message's `lParam` (GET_X_LPARAM).
@@ -461,23 +561,21 @@ mod win {
         })
     }
 
-    fn state_of(sink: &dyn InputSink) -> InputState {
-        sink.state()
-    }
-
     fn enter(hwnd: HWND, sink: &dyn InputSink) {
         // Every mouse move lands here: the common case must stay a flag check.
         if INPUT.with(|i| i.borrow().hover.inside()) {
             return;
         }
-        let s = state_of(sink);
+        let s = sink.state();
         let action = INPUT.with(|i| i.borrow_mut().hover.enter(s));
-        sink.hover(true);
+        if !auto_hide_on() {
+            sink.hover(true);
+        }
         run(hwnd, sink, action);
     }
 
     fn leave(hwnd: HWND, sink: &dyn InputSink) {
-        let s = state_of(sink);
+        let s = sink.state();
         let (was_inside, action) = INPUT.with(|i| {
             let mut i = i.borrow_mut();
             (i.hover.inside(), i.hover.leave(s))
@@ -488,7 +586,9 @@ mod win {
         unsafe {
             let _ = KillTimer(Some(hwnd), HOVER_TIMER);
         }
-        sink.hover(false);
+        if !auto_hide_on() {
+            sink.hover(false);
+        }
         run(hwnd, sink, action);
     }
 
@@ -521,28 +621,31 @@ mod win {
         }
     }
 
-    fn press(msg: u32) -> Option<Press> {
-        match msg {
-            WM_LBUTTONDOWN => Some(Press::Click),
-            WM_LBUTTONDBLCLK => Some(Press::Double),
-            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => Some(Press::Middle),
-            _ => None,
-        }
+    /// The pointer is outside the hit window (after a capture ended).
+    fn pointer_outside(hwnd: HWND) -> bool {
+        let mut at = POINT::default();
+        // SAFETY: plain out-parameter queries.
+        unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) != hwnd }
     }
 
     /// The hit window's mouse handling. `None` = not ours, use the default.
     pub fn hit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN
-            | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED => {}
+            | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED | WM_INPUT => {}
             _ => return None,
         }
         if msg == WM_TIMER && wparam.0 != HOVER_TIMER {
             return None;
         }
-        let Some(sink) = sink() else { return Some(LRESULT(0)) };
+        let Some(sink) = sink() else { return (msg != WM_INPUT).then_some(LRESULT(0)) };
         let sink = &*sink;
         match msg {
+            WM_INPUT => {
+                raw_moved(sink);
+                // DefWindowProc releases the raw input data.
+                return None;
+            }
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
                 enter(hwnd, sink);
@@ -561,7 +664,7 @@ mod win {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), HOVER_TIMER);
                 }
-                let s = state_of(sink);
+                let s = sink.state();
                 if INPUT.with(|i| i.borrow_mut().hover.fire(s)) {
                     sink.expand();
                 }
@@ -577,7 +680,7 @@ mod win {
                         unsafe {
                             SetCapture(hwnd);
                         }
-                    } else if press(msg) == Some(Press::Double) {
+                    } else if msg == WM_LBUTTONDBLCLK {
                         sink.double_click();
                     } else {
                         INPUT.with(|i| i.borrow_mut().hover.cancel());
@@ -592,18 +695,19 @@ mod win {
                     }
                     sink.pointer_up(locate(x_of(lparam), y_of(lparam)).1);
                     // The pointer may have left while captured.
-                    let mut at = POINT::default();
-                    // SAFETY: plain out-parameter queries.
-                    let outside = unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) != hwnd };
-                    if outside {
+                    if pointer_outside(hwnd) {
                         leave(hwnd, sink);
                     }
                 }
             }
             WM_CAPTURECHANGED => {
-                // Capture was taken away (another window, Alt+Tab): end the drag.
+                // Capture was taken away (another window, Alt+Tab): end the drag
+                // where it is, and catch up with a pointer that left meanwhile.
                 if INPUT.with(|i| std::mem::replace(&mut i.borrow_mut().captured, false)) {
-                    sink.pointer_up((0.0, 0.0));
+                    sink.pointer_cancel();
+                    if pointer_outside(hwnd) {
+                        leave(hwnd, sink);
+                    }
                 }
             }
             WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
@@ -657,29 +761,44 @@ mod win {
 
     // -------------------------------------------------------- launch at login
 
-    /// Make the Run-key entry match `want` (see [`login_action`]).
-    pub fn sync_launch_at_login(prev: Option<bool>, want: bool) -> bool {
-        match login_action(prev, want, dyn_win_system::is_start_with_windows()) {
-            Some(on) => dyn_win_system::set_start_with_windows(on),
-            None => true,
+    /// Make the Run-key entry match `want` (see [`login_action`]). `Err(actual)`
+    /// when the registry could not be changed: the entry's real state.
+    pub fn sync_launch_at_login(prev: Option<bool>, want: bool) -> Result<(), bool> {
+        let registered = dyn_win_system::is_start_with_windows();
+        match login_action(prev, want, registered) {
+            Some(on) if !dyn_win_system::set_start_with_windows(on) => Err(dyn_win_system::is_start_with_windows()),
+            _ => Ok(()),
         }
     }
 
+    /// What [`apply_settings`] did.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Applied {
+        /// Size or auto-hide changed: the island has to re-apply its mode.
+        pub relayout: bool,
+        /// Launch at login could not be changed; the setting should settle to
+        /// this, the real state.
+        pub login_failed: Option<bool>,
+    }
+
     /// Apply a settings change to the windows and the OS: ghost mode, launch at
-    /// login. `old` is `None` at startup. Returns whether Size or auto-hide
-    /// changed, i.e. the island has to re-apply its mode.
-    pub fn apply_settings(panel: &Panel, old: Option<&Behaviour>, new: &Behaviour) -> bool {
+    /// login. `old` is `None` at startup.
+    pub fn apply_settings(panel: &Panel, old: Option<&Behaviour>, new: &Behaviour) -> Applied {
         let c = changes(old, new);
         if c.ghost {
             let ok = set_ghost(panel, new.ghost);
-            if std::env::var_os("DYN_DEBUG").is_some() {
-                log!("ghost mode {} -> {}", new.ghost, if ok { "applied" } else { "REFUSED" });
+            if !ok {
+                eprintln!("22nd Dynamic: ghost mode {} refused by the system", new.ghost);
             }
         }
+        let mut applied = Applied { relayout: c.relayout, login_failed: None };
         if c.login {
-            sync_launch_at_login(old.map(|o| o.launch_at_login), new.launch_at_login);
+            if let Err(actual) = sync_launch_at_login(old.map(|o| o.launch_at_login), new.launch_at_login) {
+                eprintln!("22nd Dynamic: launch at login could not be changed");
+                applied.login_failed = Some(actual);
+            }
         }
-        c.relayout
+        applied
     }
 }
 
@@ -766,6 +885,19 @@ mod tests {
         assert_eq!(s.feed(100, u32::MAX - 5), 0);
         // 10 ms later across the 32-bit wrap: same gesture.
         assert_eq!(s.feed(100, 4), 1);
+    }
+
+    #[test]
+    fn touchpad_inertia_is_capped_per_burst() {
+        let mut s = Scroll::default();
+        // A flick: 10 steps worth of travel within 50 ms gives 2 steps.
+        let steps: i32 = (0..10).map(|i| s.feed(120 + 1, i * 5)).sum();
+        assert_eq!(steps, BURST_STEPS);
+        // The next window allows more.
+        assert_eq!(s.feed(121, 120), 1);
+        // Wheel notches are never capped.
+        let mut w = Scroll::default();
+        assert_eq!(w.feed(600, 0), 5);
     }
 
     #[test]

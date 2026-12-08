@@ -85,9 +85,14 @@ struct DropTarget {
 }
 
 impl DropTarget {
+    /// Answer the drag's allowed effects (in `*out`): a copy when we take it and
+    /// the source allows copying, else none.
     fn effect(&self, out: *mut DROPEFFECT) {
         if !out.is_null() {
-            unsafe { *out = if self.accepting.get() { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
+            unsafe {
+                let copy_allowed = (*out).0 & DROPEFFECT_COPY.0 != 0;
+                *out = if self.accepting.get() && copy_allowed { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+            }
         }
     }
 }
@@ -101,7 +106,8 @@ impl IDropTarget_Impl for DropTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let files = data.as_ref().is_some_and(has_files);
-        let take = files && self.sink.upgrade().is_some_and(|s| s.enter());
+        let copy_allowed = !effect.is_null() && unsafe { (*effect).0 & DROPEFFECT_COPY.0 != 0 };
+        let take = files && copy_allowed && self.sink.upgrade().is_some_and(|s| s.enter());
         self.accepting.set(take);
         self.effect(effect);
         Ok(())
@@ -292,9 +298,13 @@ mod tests {
             let mut effect = DROPEFFECT_COPY;
             t.DragEnter(&data, MODIFIERKEYS_FLAGS(0), point(), &mut effect).unwrap();
             assert_eq!(effect, DROPEFFECT_COPY);
-            effect = DROPEFFECT_NONE;
+            effect = DROPEFFECT_COPY;
             t.DragOver(MODIFIERKEYS_FLAGS(0), point(), &mut effect).unwrap();
             assert_eq!(effect, DROPEFFECT_COPY);
+            // A source that does not allow copying gets no effect.
+            effect = DROPEFFECT_NONE;
+            t.DragOver(MODIFIERKEYS_FLAGS(0), point(), &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
             t.Drop(&data, MODIFIERKEYS_FLAGS(0), point(), &mut effect).unwrap();
             assert_eq!(effect, DROPEFFECT_COPY);
         }

@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, PM_REMOVE,
     QS_ALLINPUT, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SW_SHOWNOACTIVATE, CS_DBLCLKS, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
+    SW_HIDE, SW_SHOWNOACTIVATE, CS_DBLCLKS, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
     WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -109,8 +109,9 @@ impl Drop for SingleInstance {
 /// `None` when another instance already runs (in this session).
 pub fn single_instance() -> Option<SingleInstance> {
     unsafe {
-        // hook: dev - `DYN_INSTANCE=<tag>` runs a second instance next to a running one.
-        let name: Vec<u16> = format!("Local\\22ndDynamic.SingleInstance{}", std::env::var("DYN_INSTANCE").unwrap_or_default())
+        // Debug builds: `DYN_INSTANCE=<tag>` runs a second instance next to a running one.
+        let tag = if cfg!(debug_assertions) { std::env::var("DYN_INSTANCE").unwrap_or_default() } else { String::new() };
+        let name: Vec<u16> = format!("Local\\22ndDynamic.SingleInstance{tag}")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -128,7 +129,8 @@ pub fn single_instance() -> Option<SingleInstance> {
 pub fn clear_handler() {
     let old = HANDLER.with(|h| h.borrow_mut().take());
     drop(old);
-    crate::input::clear(); // hook: input (drops the input sink and its island reference)
+    // The input sink and whatever island reference it holds.
+    crate::input::clear();
 }
 
 /// Shut the thread's DispatcherQueue down: let it drain (pumping messages,
@@ -194,7 +196,8 @@ unsafe fn create(
     owner: Option<HWND>,
 ) -> Result<HWND> {
     RegisterClassW(&WNDCLASSW {
-        style: CS_DBLCLKS, // hook: input (WM_LBUTTONDBLCLK for double-click)
+        // WM_LBUTTONDBLCLK for double-click (activate the source app).
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(proc),
         hInstance: hinstance,
         lpszClassName: class,
@@ -264,6 +267,14 @@ impl Panel {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(self.hit, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// Take both windows off screen (fullscreen auto-hide); [`Panel::show`] brings them back.
+    pub fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hit, SW_HIDE);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
 
@@ -391,7 +402,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 /// The hit window: takes the island's clicks without activating. Mouse
 /// handling (hover, click, scroll) is in `input::hit_message`.
 extern "system" fn hit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if let Some(r) = crate::input::hit_message(hwnd, msg, wparam, lparam) { // hook: input
+    if let Some(r) = crate::input::hit_message(hwnd, msg, wparam, lparam) {
         return r;
     }
     match msg {

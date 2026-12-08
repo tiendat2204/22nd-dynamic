@@ -173,7 +173,9 @@ pub fn radius_for(mode: Mode, size: (f32, f32)) -> f32 {
     }
 }
 
-/// Island rect inside the panel: centred, `FLOAT_GAP` below the screen top.
+/// Island rect inside the panel: centred, `FLOAT_GAP` below the screen top
+/// (at Size 1; the app places it with `crate::placement`).
+#[cfg(test)]
 pub fn island_rect(size: (f32, f32)) -> Rect {
     Rect::new((PANEL.0 - size.0) / 2.0, FLOAT_GAP, size.0, size.1)
 }
@@ -258,6 +260,59 @@ pub mod media {
     pub const NEXT: Rect = Rect::new(234.0, 124.0, 36.0, 32.0);
     /// Lyric row, below the controls (only when the track has lyrics).
     pub const LYRIC: Rect = Rect::new(22.0, 180.0, 376.0, 20.0);
+}
+
+/// A control of the expanded island under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    /// A tab of the tab row.
+    Tab(Page),
+    /// The gear at the right of the tab row: opens the Studio.
+    Gear,
+    Prev,
+    Toggle,
+    Next,
+    /// The progress bar, at this fraction (0..=1) of the track.
+    Seek(f32),
+}
+
+/// How far around the thin progress track a press still seeks (DIPs).
+const SEEK_SLOP: (f32, f32) = (4.0, 8.0);
+
+fn inside(r: Rect, p: (f32, f32)) -> bool {
+    p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom()
+}
+
+/// The control at `p` (island DIPs) of an expanded island whose tab row + pages
+/// sit at `pages` ([`pages_rect`]), showing `page`. Shelf and Timer controls are
+/// [`crate::pages`]' own.
+pub fn control_at(p: (f32, f32), pages: Rect, page: Page) -> Option<Control> {
+    let local = (p.0 - pages.x, p.1 - pages.y);
+    for (n, tab) in [Page::Media, Page::Shelf, Page::Timer].into_iter().enumerate() {
+        if inside(tab_rect(n), local) {
+            return Some(Control::Tab(tab));
+        }
+    }
+    if inside(gear_rect(), local) {
+        return Some(Control::Gear);
+    }
+    if page != Page::Media {
+        return None;
+    }
+    let m = (local.0, local.1 - TAB_ROW);
+    for (r, c) in [(media::PREV, Control::Prev), (media::TOGGLE, Control::Toggle), (media::NEXT, Control::Next)] {
+        if inside(r, m) {
+            return Some(c);
+        }
+    }
+    let t = media::TRACK;
+    let grab = Rect::new(t.x - SEEK_SLOP.0, t.y - SEEK_SLOP.1, t.w + 2.0 * SEEK_SLOP.0, t.h + 2.0 * SEEK_SLOP.1);
+    inside(grab, m).then(|| Control::Seek(seek_fraction(m.0)))
+}
+
+/// Track fraction for a pointer at `x` (media-page DIPs), clamped.
+pub fn seek_fraction(x: f32) -> f32 {
+    ((x - media::TRACK.x) / media::TRACK.w).clamp(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -393,6 +448,37 @@ pub fn needs_rearm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_controls_hit_test() {
+        let size = size_for(Mode::Expanded, &SizeInput::default());
+        let pages = pages_rect(size, false);
+        let at = |x: f32, y: f32, page| control_at((pages.x + x, pages.y + y), pages, page);
+        // Tab row: the three tabs and the gear.
+        let tab = |n: usize| (tab_rect(n).x + 5.0, tab_rect(n).y + 5.0);
+        assert_eq!(at(tab(0).0, tab(0).1, Page::Media), Some(Control::Tab(Page::Media)));
+        assert_eq!(at(tab(1).0, tab(1).1, Page::Media), Some(Control::Tab(Page::Shelf)));
+        assert_eq!(at(tab(2).0, tab(2).1, Page::Timer), Some(Control::Tab(Page::Timer)));
+        assert_eq!(at(gear_rect().x + 3.0, gear_rect().y + 3.0, Page::Shelf), Some(Control::Gear));
+        // Media buttons, below the tab row.
+        let mid = |r: Rect| (r.x + r.w / 2.0, TAB_ROW + r.y + r.h / 2.0);
+        let (x, y) = mid(media::TOGGLE);
+        assert_eq!(at(x, y, Page::Media), Some(Control::Toggle));
+        let (x, y) = mid(media::PREV);
+        assert_eq!(at(x, y, Page::Media), Some(Control::Prev));
+        let (x, y) = mid(media::NEXT);
+        assert_eq!(at(x, y, Page::Media), Some(Control::Next));
+        // Only on the media page.
+        assert_eq!(at(x, y, Page::Timer), None);
+        // The progress bar takes a press a little above / below its 4 DIP track.
+        let t = media::TRACK;
+        assert_eq!(at(t.x + t.w / 2.0, TAB_ROW + t.y - 6.0, Page::Media), Some(Control::Seek(0.5)));
+        assert_eq!(at(t.x - 3.0, TAB_ROW + t.y + 2.0, Page::Media), Some(Control::Seek(0.0)));
+        assert_eq!(at(t.x + t.w / 2.0, TAB_ROW + t.y + 12.0, Page::Media), None);
+        // The artwork / title area is no control.
+        assert_eq!(at(media::ART.x + 5.0, TAB_ROW + media::ART.y + 5.0, Page::Media), None);
+        assert_eq!(seek_fraction(media::TRACK.right() + 50.0), 1.0);
+    }
 
     fn input() -> SizeInput {
         SizeInput::default()

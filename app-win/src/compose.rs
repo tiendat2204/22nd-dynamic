@@ -246,6 +246,11 @@ impl Glass {
         self.root.SetScale(Vector3 { X: scale, Y: scale, Z: 1.0 })
     }
 
+    /// The whole visual tree (island and overlay), e.g. to fade everything out.
+    pub fn root(&self) -> &ContainerVisual {
+        &self.root
+    }
+
     pub fn compositor(&self) -> &Compositor {
         &self._compositor
     }

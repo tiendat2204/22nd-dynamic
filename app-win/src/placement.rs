@@ -21,14 +21,15 @@
 //! [`TUCK_SLIVER`]-DIP lip stays on screen (the panel window clips the rest).
 //! The pointer reveals it through a [`reveal_band`] at the screen's top edge
 //! (at least 160 x 16 DIP). Activities and the expanded island always show.
-//! While tucked the hit window covers the band; while revealed it covers the
-//! band *and* the island ([`hit_rect`]), so a pointer held at the very top
-//! edge never falls into a dead strip between the two and flickers
-//! tuck / reveal.
 //!
-// Integration is by the island (see the Task 7 report); until then parts of this
-// module are only reached from its tests.
-#![allow(dead_code)]
+//! The band is watched, not covered: a window over it would swallow the clicks
+//! meant for the app below (a maximised browser's tab strip), because a
+//! cross-process click cannot fall through a window. So the hit window only
+//! ever covers the island itself ([`hit_rect`]; nothing while tucked), and
+//! [`crate::input`] follows the pointer through the [`reveal_zone`] with Raw
+//! Input while auto-hide is on. Revealed, that zone spans the band *and* the
+//! island, so a pointer held at the very top edge never falls into a dead strip
+//! between the two and flickers tuck / reveal.
 
 use crate::layout::{Mode, Rect, FLOAT_GAP, PANEL};
 
@@ -53,12 +54,10 @@ pub struct PxRect {
     pub bottom: i32,
 }
 
+#[cfg(test)]
 impl PxRect {
     pub fn width(&self) -> i32 {
         self.right - self.left
-    }
-    pub fn height(&self) -> i32 {
-        self.bottom - self.top
     }
 }
 
@@ -104,15 +103,24 @@ pub fn reveal_band(island: Rect) -> Rect {
     Rect::new(island.x + island.w / 2.0 - w / 2.0, 0.0, w, REVEAL_H)
 }
 
-/// Where the hit window sits, in design DIPs (macOS hot zone).
-///
-/// - Auto-hide off: the island itself (everything else stays click-through).
-/// - Tucked: the reveal band.
-/// - Auto-hide on, revealed: the bounding box of the band and the island, from
-///   the top edge down to the island's bottom.
-pub fn hit_rect(island: Rect, tucked: bool, auto_hide: bool, user: f32) -> Rect {
+/// Where the hit window sits, in design DIPs: the island itself, so everything
+/// else stays click-through; nothing (an empty rect) while tucked.
+pub fn hit_rect(island: Rect, tucked: bool) -> Rect {
+    if tucked {
+        Rect::new(island.x, 0.0, 0.0, 0.0)
+    } else {
+        island
+    }
+}
+
+/// Where the pointer counts as "over the island" for auto-hide, in design DIPs
+/// (hover only, nothing is captured there; `None` with auto-hide off):
+/// - tucked: the reveal band;
+/// - revealed: the bounding box of the band and the island, from the top edge
+///   down to the island's bottom.
+pub fn reveal_zone(island: Rect, tucked: bool, auto_hide: bool, user: f32) -> Option<Rect> {
     if !auto_hide {
-        return island;
+        return None;
     }
     let band = reveal_band(island);
     let zone = if tucked {
@@ -127,7 +135,7 @@ pub fn hit_rect(island: Rect, tucked: bool, auto_hide: bool, user: f32) -> Rect 
     let space = design_space(user);
     let left = zone.x.max(0.0);
     let right = zone.right().min(space.0);
-    Rect::new(left, zone.y.max(0.0), (right - left).max(0.0), zone.h)
+    Some(Rect::new(left, zone.y.max(0.0), (right - left).max(0.0), zone.h))
 }
 
 /// What the island's windows need after a placement.
@@ -137,6 +145,8 @@ pub struct Placement {
     pub island: Rect,
     /// Where the hit window sits (design DIPs).
     pub hit: Rect,
+    /// Auto-hide's hover zone ([`reveal_zone`]).
+    pub reveal: Option<Rect>,
     pub tucked: bool,
 }
 
@@ -144,7 +154,7 @@ pub struct Placement {
 pub fn place(size: (f32, f32), mode: Mode, pointer_inside: bool, auto_hide: bool, user: f32) -> Placement {
     let tucked = is_tucked(mode, pointer_inside, auto_hide);
     let island = island_rect(size, user, tucked);
-    Placement { island, hit: hit_rect(island, tucked, auto_hide, user), tucked }
+    Placement { island, hit: hit_rect(island, tucked), reveal: reveal_zone(island, tucked, auto_hide, user), tucked }
 }
 
 /// Design DIPs -> device pixels: left / top round down, right / bottom up, so a
@@ -163,6 +173,8 @@ pub fn to_px(r: Rect, k: f32) -> PxRect {
 pub struct Zone {
     /// The hit window's rect (feed `Panel::set_hit_rect`).
     pub hit: PxRect,
+    /// Auto-hide's hover zone, if auto-hide is on.
+    pub reveal: Option<PxRect>,
     /// The island's rect; may reach above the panel while tucked.
     pub island: PxRect,
     /// Device pixels per design DIP.
@@ -171,14 +183,17 @@ pub struct Zone {
 
 impl Placement {
     pub fn zone(&self, k: f32) -> Zone {
-        Zone { hit: to_px(self.hit, k), island: to_px(self.island, k), k }
+        Zone { hit: to_px(self.hit, k), reveal: self.reveal.map(|r| to_px(r, k)), island: to_px(self.island, k), k }
     }
 }
 
 impl Zone {
-    /// A point in panel-client pixels lies on the island (with [`SLACK`]), not
-    /// in the hover-only part of the hit zone (the tucked band, the strip above
-    /// the island).
+    /// A point in panel-client pixels lies in auto-hide's hover zone.
+    pub fn in_reveal(&self, x: i32, y: i32) -> bool {
+        self.reveal.is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    }
+
+    /// A point in panel-client pixels lies on the island (with [`SLACK`]).
     pub fn on_island(&self, x: i32, y: i32) -> bool {
         let slack = (SLACK * self.k).round() as i32;
         x >= self.island.left - slack
@@ -298,39 +313,47 @@ mod tests {
     }
 
     #[test]
-    fn hit_rect_without_auto_hide_is_the_island() {
+    fn hit_rect_is_the_island_or_nothing() {
         let island = island_rect(COMPACT, 1.0, false);
-        assert_eq!(hit_rect(island, false, false, 1.0), island);
+        assert_eq!(hit_rect(island, false), island);
+        // Tucked: no window over the band (it would swallow clicks below).
+        let tucked = hit_rect(island_rect(IDLE, 1.0, true), true);
+        assert_eq!((tucked.w, tucked.h), (0.0, 0.0));
+        // Auto-hide on, revealed: still only the island captures the pointer.
+        let shown = place(IDLE, Mode::Idle, true, true, 1.0);
+        assert_eq!(shown.hit, shown.island);
     }
 
     #[test]
-    fn tucked_hit_rect_is_the_band() {
+    fn reveal_zone_only_with_auto_hide() {
         let island = island_rect(IDLE, 1.0, true);
-        assert_eq!(hit_rect(island, true, true, 1.0), reveal_band(island));
+        assert_eq!(reveal_zone(island, true, false, 1.0), None);
+        assert_eq!(reveal_zone(island, true, true, 1.0), Some(reveal_band(island)));
     }
 
     #[test]
-    fn revealed_hit_rect_bridges_the_top_edge_gap() {
+    fn revealed_zone_bridges_the_top_edge_gap() {
         // The pointer that revealed the pill (anywhere in the band) must still be
-        // inside the hit zone once the pill has moved down: no flicker.
+        // inside the zone once the pill has moved down: no flicker.
         let tucked = place(IDLE, Mode::Idle, false, true, 1.0);
         let shown = place(IDLE, Mode::Idle, true, true, 1.0);
         assert!(tucked.tucked && !shown.tucked);
-        let band = tucked.hit;
-        assert!(shown.hit.x <= band.x && shown.hit.right() >= band.right());
-        assert!(shown.hit.y == 0.0 && shown.hit.bottom() >= band.bottom());
+        let band = tucked.reveal.unwrap();
+        let zone = shown.reveal.unwrap();
+        assert!(zone.x <= band.x && zone.right() >= band.right());
+        assert!(zone.y == 0.0 && zone.bottom() >= band.bottom());
         // ... and it reaches down to the island's bottom edge.
-        assert!(shown.hit.bottom() >= shown.island.bottom());
+        assert!(zone.bottom() >= shown.island.bottom());
         // But no further than needed.
-        assert!(shown.hit.bottom() <= shown.island.bottom().max(REVEAL_H));
+        assert!(zone.bottom() <= shown.island.bottom().max(REVEAL_H));
     }
 
     #[test]
-    fn hit_rect_stays_inside_the_panel() {
+    fn reveal_zone_stays_inside_the_panel() {
         let space = design_space(1.25);
         let island = island_rect((500.0, 34.0), 1.25, false);
-        let hit = hit_rect(island, false, true, 1.25);
-        assert!(hit.x >= 0.0 && hit.right() <= space.0 + 1e-3);
+        let zone = reveal_zone(island, false, true, 1.25).unwrap();
+        assert!(zone.x >= 0.0 && zone.right() <= space.0 + 1e-3);
     }
 
     #[test]
@@ -357,8 +380,11 @@ mod tests {
         // In the band but off the sliver: hover counts, a click does not.
         let p = place(IDLE, Mode::Idle, false, true, 1.0);
         let z = p.zone(1.0);
-        let in_band = ((z.hit.left + z.hit.right) / 2, 12);
+        let band = z.reveal.unwrap();
+        let in_band = ((band.left + band.right) / 2, 12);
+        assert!(z.in_reveal(in_band.0, in_band.1));
         assert!(!z.on_island(in_band.0, in_band.1));
+        assert!(!z.in_reveal(in_band.0, 40));
         // The lip itself is on the island.
         assert!(z.on_island((z.island.left + z.island.right) / 2, 2));
     }

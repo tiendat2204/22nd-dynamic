@@ -14,7 +14,7 @@
 //! second, armed from `FocusTimer::next_wake`).
 
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dyn_settings::Language;
 use dyn_widgets::timer::{FocusTimer, Phase, PRESETS};
@@ -78,7 +78,8 @@ impl TimerEngine {
     }
 
     /// Move a running countdown forward by `by` (dev previews).
-    pub fn skip(&mut self, by: Duration, now: Instant) {
+    #[cfg(any(debug_assertions, test))]
+    pub fn skip(&mut self, by: std::time::Duration, now: Instant) {
         self.timer.skip(by, now);
     }
 
@@ -390,6 +391,7 @@ impl TimerPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn secs_after(base: Instant, s: u64) -> Instant {
         base + Duration::from_secs(s)
