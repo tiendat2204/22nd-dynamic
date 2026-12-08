@@ -7,6 +7,7 @@ mod screen;
 mod tint;
 mod widgets;
 mod settings;
+mod single;
 
 use std::cell::OnceCell;
 
@@ -57,6 +58,7 @@ define_class!(
                 other => controller::action(other),
             }));
             self.install_status_item(mtm);
+            observe_screen_changes(args.iter().any(|a| a == "--fake-notch"));
 
             tick_clock();
             if !demo {
@@ -221,7 +223,54 @@ fn tick_clock() {
     island::dispatch_after(wait, tick_clock);
 }
 
+thread_local! {
+    static SCREEN_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Re-detect the island's display when displays are added, removed or rearranged.
+fn observe_screen_changes(fake_notch_arg: bool) {
+    let block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
+        // Displays change in bursts: settle first, then re-detect once.
+        let gen = SCREEN_GEN.with(|g| {
+            g.set(g.get() + 1);
+            g.get()
+        });
+        island::dispatch_after(0.3, move || {
+            if SCREEN_GEN.with(|g| g.get()) != gen {
+                return;
+            }
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let fake = fake_notch_arg || settings::read(|c| c.island.fake_notch);
+            let geo = screen::detect(mtm, fake);
+            island::with(|i| i.set_geometry(geo));
+        });
+    });
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    // Lives as long as the app.
+    std::mem::forget(token);
+}
+
 fn main() {
+    // One island per session: a second launch just exits.
+    let _instance = match single::acquire() {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            eprintln!("22nd Dynamic is already running");
+            return;
+        }
+        Err(e) => {
+            eprintln!("22nd Dynamic: instance lock unavailable ({e}); continuing");
+            None
+        }
+    };
     let mtm = MainThreadMarker::new().expect("must run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);

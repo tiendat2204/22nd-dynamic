@@ -105,7 +105,7 @@ pub struct Display {
 }
 
 pub struct Island {
-    geo: Geometry,
+    geo: Cell<Geometry>,
     panel: Retained<NSPanel>,
     host: Retained<HostView>,
     body: Retained<NSView>,
@@ -453,6 +453,15 @@ struct ExpandedView {
 
 // ---------------------------------------------------------------- island
 
+/// Panel frame: centred at the top of the island's screen.
+fn panel_frame(geo: &Geometry) -> NSRect {
+    let sf = geo.frame;
+    NSRect::new(
+        NSPoint::new(sf.origin.x + (sf.size.width - PANEL.width) / 2.0, sf.origin.y + sf.size.height - PANEL.height),
+        PANEL,
+    )
+}
+
 impl Island {
     pub fn install(mtm: MainThreadMarker, geo: Geometry) -> std::rc::Rc<Island> {
         let island = std::rc::Rc::new(Self::build(mtm, geo));
@@ -466,15 +475,17 @@ impl Island {
         &self.host
     }
 
+    /// Move to another display (or the same one with a new resolution).
+    pub fn set_geometry(&self, geo: Geometry) {
+        self.geo.set(geo);
+        self.panel.setFrame_display(panel_frame(&geo), true);
+        self.apply(self.mode(), false);
+    }
+
     fn build(mtm: MainThreadMarker, geo: Geometry) -> Island {
-        let sf = geo.frame;
-        let panel_frame = NSRect::new(
-            NSPoint::new(sf.origin.x + (sf.size.width - PANEL.width) / 2.0, sf.origin.y + sf.size.height - PANEL.height),
-            PANEL,
-        );
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
-            panel_frame,
+            panel_frame(&geo),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::Buffered,
             false,
@@ -706,7 +717,7 @@ impl Island {
         bl.addSublayer(&rim.container);
 
         Island {
-            geo,
+            geo: Cell::new(geo),
             panel,
             host,
             body,
@@ -741,13 +752,13 @@ impl Island {
     /// Island rect in panel coordinates for a mode.
     fn rect_for(&self, mode: Mode) -> NSRect {
         let size = self.size_for(mode);
-        let top = if self.geo.has_notch() { PANEL.height } else { PANEL.height - FLOAT_GAP };
+        let top = if self.geo.get().has_notch() { PANEL.height } else { PANEL.height - FLOAT_GAP };
         NSRect::new(NSPoint::new((PANEL.width - size.width) / 2.0, top - size.height), size)
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
         let lyric_row = if self.display.borrow().has_lyrics && self.page.get() == Page::Media { LYRIC_ROW } else { 0.0 };
-        match (self.geo.notch, mode) {
+        match (self.geo.get().notch, mode) {
             (Some(n), Mode::Idle) => n,
             (Some(n), Mode::Compact) if self.compact_lyric_visible() => {
                 NSSize::new(n.width + 2.0 * 46.0, n.height + COMPACT_LYRIC_ROW)
@@ -763,7 +774,7 @@ impl Island {
     }
 
     fn radius_for(&self, mode: Mode, size: NSSize) -> CGFloat {
-        match (self.geo.has_notch(), mode) {
+        match (self.geo.get().has_notch(), mode) {
             (true, Mode::Expanded) => 32.0,
             (true, Mode::Compact) if self.compact_lyric_visible() => 14.0,
             (true, _) => 10.0,
@@ -774,7 +785,7 @@ impl Island {
 
     /// Notch mode attaches to the screen top: only the bottom corners are round.
     fn corners_for(&self) -> CACornerMask {
-        if self.geo.has_notch() {
+        if self.geo.get().has_notch() {
             CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner
         } else {
             CACornerMask::LayerMinXMinYCorner
@@ -787,7 +798,7 @@ impl Island {
     /// Notch displays can't show text in the compact pill (the notch hides the
     /// centre), so the lyric goes in a row below the notch.
     fn compact_lyric_visible(&self) -> bool {
-        if !self.geo.has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
+        if !self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
             return false;
         }
         let d = self.display.borrow();
@@ -924,7 +935,7 @@ impl Island {
 
         // Material: notch compact/idle = pure black (merges with the hardware notch);
         // everything else = glass.
-        let black = self.geo.has_notch() && mode != Mode::Expanded;
+        let black = self.geo.get().has_notch() && mode != Mode::Expanded;
         motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, 0.22, if black { 0.12 } else { 0.0 });
         self.rim.set_visible(!black);
         if expanding {
@@ -971,7 +982,7 @@ impl Island {
     /// transient activity owns the island; merge it back afterwards.
     fn layout_bubble(&self, mode: Mode, island: NSRect, spring: Spring) {
         let show = mode == Mode::Activity && self.display.borrow().has_media;
-        let y = island.origin.y + island.size.height - BUBBLE - if self.geo.has_notch() { 0.0 } else { (island.size.height - BUBBLE) / 2.0 };
+        let y = island.origin.y + island.size.height - BUBBLE - if self.geo.get().has_notch() { 0.0 } else { (island.size.height - BUBBLE) / 2.0 };
         let docked = NSRect::new(NSPoint::new(island.origin.x + island.size.width - BUBBLE, y), NSSize::new(BUBBLE, BUBBLE));
         let out = NSRect::new(NSPoint::new(island.origin.x + island.size.width + 8.0, y), NSSize::new(BUBBLE, BUBBLE));
         let bl = layer(&self.bubble);
@@ -997,7 +1008,7 @@ impl Island {
                 self.compact.root.setFrame(full);
                 // With the lyric row, the wings keep the notch-height top row.
                 let lyric_row = self.compact_lyric_visible();
-                let (y0, h) = match self.geo.notch {
+                let (y0, h) = match self.geo.get().notch {
                     Some(n) if lyric_row => (size.height - n.height, n.height),
                     _ => (0.0, size.height),
                 };
@@ -1013,7 +1024,7 @@ impl Island {
                     crate::settings::Align::Right => objc2_app_kit::NSTextAlignment::Right,
                 }));
                 // Text only fits on floating pills (the notch hides the centre).
-                let show_text = !self.geo.has_notch();
+                let show_text = !self.geo.get().has_notch();
                 self.compact.text.setHidden(!show_text);
                 self.compact.text.setFrame(NSRect::new(NSPoint::new(16.0 + art, (h - 16.0) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + art) - 18.0, 16.0)));
             }
@@ -1024,7 +1035,7 @@ impl Island {
                 let extra = if self.display.borrow().has_lyrics && page == Page::Media { LYRIC_ROW } else { 0.0 };
                 let w = 420.0;
                 let h = 178.0 + extra;
-                let top_pad = if self.geo.has_notch() { 8.0 } else { 4.0 };
+                let top_pad = if self.geo.get().has_notch() { 8.0 } else { 4.0 };
                 self.pages.setFrame(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW)));
                 self.tabbar.setFrame(NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW)));
                 self.expanded.root.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w, h)));
@@ -1044,7 +1055,7 @@ impl Island {
                 let a = &self.activity;
                 a.root.setFrame(full);
                 let h = size.height;
-                let wing = if let Some(n) = self.geo.notch { (size.width - n.width) / 2.0 } else { size.width / 2.0 };
+                let wing = if let Some(n) = self.geo.get().notch { (size.width - n.width) / 2.0 } else { size.width / 2.0 };
                 a.icon.setFrame(NSRect::new(NSPoint::new(12.0, (h - 18.0) / 2.0), NSSize::new(22.0, 18.0)));
                 let has_level = self.display.borrow().activity.as_ref().is_some_and(|x| x.level.is_some());
                 let right_x = size.width - wing + 6.0;
@@ -1059,7 +1070,7 @@ impl Island {
                     a.text.setFrame(NSRect::new(NSPoint::new(right_x - 20.0, (h - 16.0) / 2.0), NSSize::new(right_w + 20.0, 16.0)));
                 }
                 // Floating pill has room for text even with a level bar: show both.
-                if self.geo.notch.is_none() && has_level {
+                if self.geo.get().notch.is_none() && has_level {
                     a.track.setFrame(NSRect::new(NSPoint::new(size.width / 2.0 - 10.0, (h - 5.0) / 2.0), NSSize::new(size.width / 2.0 - 4.0, 5.0)));
                 }
                 self.render_activity();
