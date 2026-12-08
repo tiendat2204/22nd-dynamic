@@ -1,0 +1,95 @@
+# macOS gap fill (HANDOFF items 1–10 + Studio wiring) — Design
+
+Date: 2026-12-08
+Status: approved by owner ("bạn làm hết task cho mac đi, mai lên chỉ test trên mac")
+Size: small change per item, done as one batch.
+
+## Intent
+
+Finish every macOS task listed in `docs/HANDOFF.md` while the owner is on a Windows
+machine, so the next Mac session is test-only. Behaviour follows DynamicRust
+(GPL-3.0, same licence as this repo) as reference; code is written for this
+codebase's structure.
+
+## Constraints
+
+- No Mac available: the app cannot be linked or run. Verification on Windows is:
+  - `cargo test -p dyn-core -p dyn-lyrics` (and any other crate that builds on Windows),
+  - `cargo zigbuild`/`cargo check --target aarch64-apple-darwin` + clippy for the
+    whole workspace (type-check only), with `DYN_MEDIA_SKIP_HELPER_BUILD=1`.
+- Therefore: every piece of decision logic lives in a platform-neutral crate
+  (`dyn-core`, `dyn-lyrics`, or a pure module) with unit tests. AppKit code is
+  thin wiring only.
+- Idle CPU stays ~0%: no new polling timers.
+
+## Approaches
+
+| | Approach | Trade-off | Picked |
+|---|---|---|---|
+| A | Pure logic in `dyn-core`/`dyn-lyrics` + thin AppKit wiring | Testable on Windows now; small extra API surface in core | **Yes** |
+| B | Implement directly in `app` (AppKit files) | Fewer files; nothing testable until Mac | No |
+
+Picked A because the Mac is unavailable until tomorrow and only tests catch logic bugs.
+
+## Items
+
+1. **Trackpad scroll → volume.** `dyn_core::input::ScrollAccumulator`: precise
+   (trackpad) deltas accumulate, one volume step per 26 pt; momentum-phase events
+   ignored; non-precise wheel = one step per notch; direction reversal resets the
+   remainder. `island.rs` `scrollWheel:` feeds it and fires `volume-up/down` per step.
+2. **Playing-music guard.** Pure guard (in `dyn-media` noise module if it builds on
+   Windows, else `dyn-core`): remembers the last *playing, non-noise* track. When web
+   browsing mode is on and the system now-playing switches to a browser clip that is
+   noise (incl. any unattributed browser video while guarded music plays, and the
+   60 s short-clip limit when guarded vs 45/60 s otherwise), the controller keeps
+   showing the guarded track with an extrapolated position. Guard expires at track
+   end (duration ≥ 15 s), after 10 min for unknown duration, or when the real source
+   pauses / changes track.
+3. **Lyrics in compact mode on notch Macs.** Compact notch island shows the current
+   lyric line beside the notch (trailing side, truncated), honoring
+   `lyrics.enabled`, `pill_width`, `align`.
+4. **Lyric offset.** New `lyrics.bluetooth_offset_s` (default 0.22, range 0..1) added
+   when the default output is Bluetooth/AirPods, plus global and per-track offsets
+   (fields exist). **Sign is unified**: today `config.rs` says "positive = earlier"
+   but `dyn_core::active_line` says "positive = later". Settle on: user-facing offset
+   positive = lyrics later (audio delay); one function `effective_offset(..)` in
+   core, tested.
+5. **Monotonic lyric clock.** `dyn_core::lyrics::LyricClock`: position never goes
+   backwards for backward jitter < 0.35 s; a backward jump ≥ 0.35 s (or a seek
+   from the island) resets it. Used by `schedule_lyrics` and the progress bar.
+6. **Stale-artwork guard.** On track change, artwork whose id equals the previous
+   track's is treated as stale: hidden immediately, the new one accepted when it
+   arrives; if none arrives within 2.2 s keep placeholder, and after 4.5 s accept
+   whatever the source reports (some tracks really share an album cover). Pure
+   state machine in core, timing driven by `dispatch_after` (no polling).
+7. **Hover-open delay.** Default `island.hover_delay_ms` → 90. Expand only if the
+   pointer is still inside after the delay (generation-cancelled `dispatch_after`).
+   `hover_open = false` disables hover expansion (click still opens).
+8. **Middle-click** on the island = play/pause (`otherMouseDown:` button 2).
+9. **Lyric cleanup** in `dyn-lyrics`: drop "♪"-only lines, drop credit lines
+   (作词/作曲/编曲/Lyrics by/Composed by … ) for every provider not just one,
+   insert empty gap lines from word timings where a long instrumental pause exists,
+   cache key includes rounded duration.
+10. **Display changes + single instance.** Re-run `screen::detect` and relayout on
+    `NSApplicationDidChangeScreenParametersNotification`. Single instance via an
+    exclusive `flock` on a lock file in Application Support; second launch exits
+    (and asks the first to open Studio is out of scope).
+
+**Studio wiring.** `settings::subscribe` in `main.rs` pushes config into island and
+controller: glass preset/dim/rim/glint, accent (named or album art), hover on/delay,
+scale, clock, lyrics enabled/offsets/transition, web browsing mode, HUD replacement,
+charging & Bluetooth activity toggles, fullscreen autohide; island strings via
+`settings::t`.
+
+## Non-goals
+
+- New features beyond HANDOFF. Windows port (separate design).
+
+## Left to the builder
+
+Exact file split inside each crate, test names, i18n keys for new strings.
+
+## Done when
+
+Unit tests pass on Windows, macOS-target check + clippy (`-D warnings`) clean, and
+`docs/HANDOFF.md` has a per-item manual test checklist for the Mac session.
