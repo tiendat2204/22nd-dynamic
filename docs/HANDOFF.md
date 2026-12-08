@@ -15,7 +15,7 @@ Done and seen running:
 Built, not yet hand-tested: Studio window, shelf drag-drop + AirDrop,
 charging / AirPods activities, HUD key replacement, fullscreen auto-hide, seek bar.
 
-## Done on Windows 2026-12-08 — needs a Mac test (branch `mac-gap-fill`)
+## macOS gap fill — merged to `main` 2026-12-08, needs a Mac test
 
 Plan: `docs/superpowers/plans/2026-12-08-mac-gap-fill.md`. Verified on Windows only:
 `cargo test -p dyn-core -p dyn-media -p dyn-lyrics` → 16 + 39 + 65 (+1 doc) pass;
@@ -97,12 +97,36 @@ Also wired (2026-12-08, following DynamicRust):
 
 Everything in Studio is now wired.
 
+## Windows build — branch `windows`, merged to `main` 2026-12-09
+
+Plan: `docs/superpowers/plans/2026-12-08-windows.md`, spec `docs/superpowers/specs/2026-12-08-windows-design.md`.
+Windows 11 22000+. Run: `cargo run -p app-win --release` (bin `22nd-dynamic-win`); package:
+`powershell -ExecutionPolicy Bypass -File scriptsuild-windows.ps1` → `dist\`.
+Measured on the dev laptop (release): idle 0.026 % of one core, working set 13 MB (private 12 MB);
+compact lyric pill 0.04 %, expanded + playing 0.10 %. Exe 0.4 MB.
+
+Verified live on Windows: now playing + artwork + accent, synced lyrics + transitions, controls,
+music guard, volume HUD (external change + scroll), hover open, tab switching, Focus timer to
+"Focus complete", Shelf drop (debug), Studio from the tray with live-apply, tray menu, clean quit.
+Still to check by hand on Windows:
+1. Tray icon tooltip (pin the icon out of the overflow flyout first).
+2. Auto-hide at top edge with a real mouse: move to the top centre → pill slides down; clicks beside it reach the app below.
+3. Double-click the island → source app comes to front; prev / next / seek; gear → Studio.
+4. Fullscreen video (F11 in a browser, a game) → island hides; leaving fullscreen → back.
+5. Ghost mode on → island absent from a screenshot (Win+Shift+S).
+6. Studio: Size 0.85 / 1.25, Launch at login (check Task Manager › Startup apps), language switch.
+7. Drag a file from Explorer onto the island → Shelf; drag it back out to the desktop.
+8. Unplug / plug the charger → charging activity; connect a Bluetooth headset → activity.
+
 ## Next
 
-- Test the checklist above on the Mac; fix what breaks; merge `mac-gap-fill` → `main`.
-- Windows version: research done 2026-12-08 (Windows.UI.Composition springs on DWM,
-  D2D/DirectWrite (WARP) only on content change; backends adapted from DynamicRust).
-  Full design not written yet.
+1. **Mac (tomorrow):** `git pull`, `cargo test --workspace`, then the macOS checklist above.
+   The macOS app only gained shared crates (`dyn-settings`, `dyn_core::tint`) and moved
+   `app/src/main.rs` → `app/src/app.rs`; behaviour should be unchanged from the gap-fill checklist.
+2. **Windows hand checks** above.
+3. **Then: UI/UX + animation polish modelled on Rex** (owner roadmap: DynamicRust parity first,
+   Rex polish second) — design it as its own project once both builds pass their checklists.
+4. Owner: add the DynamicRust entry to `THIRD_PARTY_NOTICES.md`.
 
 ## Notes
 
