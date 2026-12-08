@@ -158,6 +158,8 @@ impl Shared {
 /// Supervises the now-playing source and executes media commands.
 pub struct MediaController {
     shared: Arc<Shared>,
+    /// Commands run one at a time, in order, on a dedicated thread.
+    commands: std::sync::mpsc::Sender<MediaCommand>,
 }
 
 impl MediaController {
@@ -182,35 +184,20 @@ impl MediaController {
             .name("dyn-media".into())
             .spawn(move || worker(s))
             .expect("spawn dyn-media worker");
-        MediaController { shared }
+        let (tx, rx) = std::sync::mpsc::channel::<MediaCommand>();
+        let s = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("dyn-media-cmd".into())
+            .spawn(move || command_worker(s, rx))
+            .expect("spawn dyn-media command worker");
+        MediaController { shared, commands: tx }
     }
 
     /// Sends a playback command to the current source (non-blocking).
+    /// Commands execute sequentially in send order; queued seeks collapse to
+    /// the latest one, so an older seek can never land after a newer one.
     pub fn send(&self, cmd: MediaCommand) {
-        let mode = *self.shared.mode.lock().unwrap();
-        let current = self.shared.current.lock().unwrap().clone();
-        let helper = self.shared.helper.clone();
-        thread::spawn(move || match (mode, helper) {
-            (Mode::Adapter, Some(h)) => {
-                let args: Vec<String> = match (cmd, mr_command_id(cmd)) {
-                    (MediaCommand::Seek(s), _) => {
-                        vec!["seek".into(), ((s.max(0.0) * 1_000_000.0) as u64).to_string()]
-                    }
-                    (_, Some(id)) => vec!["send".into(), id.to_string()],
-                    _ => return,
-                };
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _ = h.command(&args).stdout(Stdio::null()).status();
-            }
-            _ => {
-                let app = match current.as_ref().map(|n| n.bundle_id.as_str()) {
-                    Some(applescript::SPOTIFY) => "Spotify",
-                    Some(applescript::MUSIC) => "Music",
-                    _ => return,
-                };
-                let _ = applescript::osascript(&applescript::command_script(app, cmd), &[]);
-            }
-        });
+        let _ = self.commands.send(cmd);
     }
 
     /// Brings the source app to the front; for browsers, best-effort selects the
@@ -375,6 +362,54 @@ fn run_applescript(s: &Arc<Shared>) {
         s.publish(&mut dedup, np);
         if s.wait(interval) {
             return;
+        }
+    }
+}
+
+/// Executes media commands one at a time, in order. Consecutive queued seeks
+/// collapse into the newest, so a drag/re-seek never lands on a stale spot.
+fn command_worker(shared: Arc<Shared>, rx: std::sync::mpsc::Receiver<MediaCommand>) {
+    while let Ok(mut cmd) = rx.recv() {
+        if matches!(cmd, MediaCommand::Seek(_)) {
+            let mut later = Vec::new();
+            while let Ok(next) = rx.try_recv() {
+                match next {
+                    MediaCommand::Seek(_) if later.is_empty() => cmd = next,
+                    other => later.push(other),
+                }
+            }
+            run_command(&shared, cmd);
+            for c in later {
+                run_command(&shared, c);
+            }
+        } else {
+            run_command(&shared, cmd);
+        }
+    }
+}
+
+fn run_command(shared: &Shared, cmd: MediaCommand) {
+    let mode = *shared.mode.lock().unwrap();
+    let current = shared.current.lock().unwrap().clone();
+    match (mode, shared.helper.clone()) {
+        (Mode::Adapter, Some(h)) => {
+            let args: Vec<String> = match (cmd, mr_command_id(cmd)) {
+                (MediaCommand::Seek(s), _) => {
+                    vec!["seek".into(), ((s.max(0.0) * 1_000_000.0) as u64).to_string()]
+                }
+                (_, Some(id)) => vec!["send".into(), id.to_string()],
+                _ => return,
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = h.command(&args).stdout(Stdio::null()).status();
+        }
+        _ => {
+            let app = match current.as_ref().map(|n| n.bundle_id.as_str()) {
+                Some(applescript::SPOTIFY) => "Spotify",
+                Some(applescript::MUSIC) => "Music",
+                _ => return,
+            };
+            let _ = applescript::osascript(&applescript::command_script(app, cmd), &[]);
         }
     }
 }

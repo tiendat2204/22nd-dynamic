@@ -120,8 +120,8 @@ pub struct Island {
     shelf: Retained<crate::widgets::shelf::ShelfView>,
     timer: Retained<crate::widgets::timer::TimerView>,
     page: Cell<Page>,
-    /// Progress-bar drag in flight: position to seek to on mouse-up.
-    pending_seek: Cell<Option<f64>>,
+    /// Progress-bar drag in flight: (track identity, position) to seek to on mouse-up.
+    pending_seek: RefCell<Option<(String, f64)>>,
     bubble: Retained<NSView>,
     bubble_art: Retained<NSImageView>,
     shown_lyric: RefCell<String>,
@@ -691,7 +691,7 @@ impl Island {
             shelf,
             timer,
             page: Cell::new(Page::Media),
-            pending_seek: Cell::new(None),
+            pending_seek: RefCell::new(None),
             bubble,
             bubble_art,
             shown_lyric: RefCell::new(String::new()),
@@ -1154,21 +1154,28 @@ impl Island {
         }
         let frac = (p.x / size.width).clamp(0.0, 1.0);
         let secs = frac * duration;
-        {
+        let track = {
             let mut d = self.display.borrow_mut();
             d.position = secs;
-        }
+            track_identity(&d)
+        };
         self.render_content();
         // Only the final position is sent (on mouse-up): one Seek per gesture,
         // so out-of-order delivery can't land the player on a stale spot.
-        self.pending_seek.set(Some(secs));
+        // Keep the identity from when the drag started.
+        let mut pending = self.pending_seek.borrow_mut();
+        let started_on = pending.as_ref().map_or(track, |(t, _)| t.clone());
+        *pending = Some((started_on, secs));
         true
     }
 
     fn commit_seek(&self) {
-        if let Some(secs) = self.pending_seek.take() {
-            self.host.fire(&format!("seek:{secs:.3}"));
+        let Some((track, secs)) = self.pending_seek.borrow_mut().take() else { return };
+        // The track changed mid-drag: that position belongs to the old track.
+        if track != track_identity(&self.display.borrow()) {
+            return;
         }
+        self.host.fire(&format!("seek:{secs:.3}"));
     }
 
     fn collapse_when_mouse_leaves(&self) {
@@ -1198,6 +1205,11 @@ impl Island {
         self.bubble_art.setImage(image.or(fallback_small.as_deref()));
         self.expanded.art.setImage(image.or(fallback_big.as_deref()));
     }
+}
+
+/// Identity of the playing track for seek bookkeeping.
+fn track_identity(d: &Display) -> String {
+    format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", d.source, d.artist, d.title, d.duration)
 }
 
 /// Slide the next text in from below (lyrics / titles).
