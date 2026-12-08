@@ -8,14 +8,16 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
+use dyn_core::clock::LyricClock;
 use dyn_core::{
     active_line, AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LyricLine,
     MediaCommand, NowPlaying, PowerState,
 };
 use dyn_hud::HudInterceptor;
 use dyn_lyrics::LyricsService;
-use dyn_media::MediaController;
+use dyn_media::{ArtDecision, ArtworkGate, MediaController, MusicGuard};
 use dyn_system::SystemMonitor;
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
@@ -36,8 +38,18 @@ struct State {
     hud: Option<HudInterceptor>,
     _observers: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
     now: Option<NowPlaying>,
+    /// Last track seen (survives `None` gaps) — the artwork gate compares against it.
+    last_track: Option<NowPlaying>,
+    /// Id of the artwork currently shown.
     artwork_id: Option<String>,
     artwork: Option<Retained<NSImage>>,
+    /// Artwork hidden by the stale gate, kept in case it is accepted again.
+    stale_art: Option<(String, Retained<NSImage>)>,
+    art_gate: ArtworkGate,
+    /// Keeps real music on screen while browser clips grab "now playing".
+    guard: MusicGuard,
+    /// Monotonic playback position for lyrics and the progress bar.
+    clock: LyricClock,
     accent: Option<(f64, f64, f64)>,
     /// Lyrics for `lyrics_key` (a `NowPlaying::track_key`).
     lyrics_key: String,
@@ -48,7 +60,6 @@ struct State {
     activity: Option<Activity>,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
-    lyrics_offset: f64,
 }
 
 thread_local! {
@@ -57,6 +68,7 @@ thread_local! {
     static LYRIC_GEN: Cell<u64> = const { Cell::new(0) };
     static ACTIVITY_GEN: Cell<u64> = const { Cell::new(0) };
     static ACTIVITY_SEQ: Cell<u64> = const { Cell::new(0) };
+    static ART_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Sink that hops every event onto the main queue.
@@ -144,36 +156,36 @@ fn handle(ev: Event) {
 // ---------------------------------------------------------------- media
 
 fn on_now_playing(np: Option<NowPlaying>) {
-    let np = np.filter(|n| !STATE.with(|s| s.borrow().web_filter) || !dyn_media::is_noise(n));
-    let track_changed = STATE.with(|s| {
+    let now = Instant::now();
+    let (np, track_changed, recheck) = STATE.with(|s| {
         let mut s = s.borrow_mut();
+        let np = if s.web_filter { s.guard.filter(np) } else { np };
         let old_key = s.now.as_ref().map(|n| n.track_key());
-        if let Some(n) = &np {
-            if n.artwork_id != s.artwork_id {
-                s.artwork_id = n.artwork_id.clone();
-                if let Some(bytes) = &n.artwork {
-                    s.artwork = decode_image(bytes);
-                    s.accent = s.artwork.as_deref().and_then(crate::tint::accent_for);
-                } else if n.artwork_id.is_none() {
-                    s.artwork = None;
-                    s.accent = None;
-                }
-            }
-        } else {
-            s.artwork_id = None;
-            s.artwork = None;
-            s.accent = None;
-        }
         let new_key = np.as_ref().map(|n| n.track_key());
+        match &np {
+            Some(n) => {
+                let last = s.last_track.take();
+                let changed_for_art = last.as_ref().map(|l| l.track_key()) != Some(n.track_key());
+                let d = s.art_gate.observe(last.as_ref(), n, changed_for_art, now);
+                apply_art(&mut s, d, n);
+                s.clock.observe(&n.track_key(), n.position_now(), n.playback_rate, n.is_playing, n.duration, now);
+                s.last_track = Some(n.clone());
+            }
+            None => {
+                if let (Some(id), Some(img)) = (s.artwork_id.take(), s.artwork.take()) {
+                    s.stale_art = Some((id, img));
+                }
+                s.accent = None;
+            }
+        }
         s.now = np.clone();
-        if old_key != new_key {
+        let changed = old_key != new_key;
+        if changed {
             s.lines = Arc::new(Vec::new());
             s.lyric = None;
             s.lyrics_key.clear();
-            true
-        } else {
-            false
         }
+        (np, changed, s.art_gate.recheck_at())
     });
     if track_changed {
         if let Some(n) = &np {
@@ -184,10 +196,62 @@ fn on_now_playing(np: Option<NowPlaying>) {
             });
         }
     }
-    let art = STATE.with(|s| s.borrow().artwork.clone());
-    island::with(|i| i.set_artwork(art.as_deref()));
+    if let Some(at) = recheck {
+        schedule_art_recheck(at);
+    }
+    push_artwork();
     schedule_lyrics();
     refresh();
+}
+
+/// Apply an artwork-gate decision to the shown artwork.
+fn apply_art(s: &mut State, d: ArtDecision, n: &NowPlaying) {
+    match d {
+        ArtDecision::Keep => {}
+        ArtDecision::Clear => {
+            if let (Some(id), Some(img)) = (s.artwork_id.take(), s.artwork.take()) {
+                s.stale_art = Some((id, img));
+            }
+            s.artwork_id = None;
+            s.accent = None;
+        }
+        ArtDecision::Show(id) => {
+            let image = match &n.artwork {
+                Some(bytes) => decode_image(bytes),
+                None => s.stale_art.take().filter(|(sid, _)| *sid == id).map(|(_, img)| img),
+            };
+            s.accent = image.as_deref().and_then(crate::tint::accent_for);
+            s.artwork = image;
+            s.artwork_id = Some(id);
+        }
+    }
+}
+
+/// Re-run the artwork gate once a held-back shared cover becomes acceptable.
+fn schedule_art_recheck(at: Instant) {
+    let gen = ART_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    let secs = at.saturating_duration_since(Instant::now()).as_secs_f64() + 0.02;
+    island::dispatch_after(secs, move || {
+        if ART_GEN.with(|g| g.get()) != gen {
+            return;
+        }
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some(n) = s.now.clone() else { return };
+            let d = s.art_gate.observe(Some(&n), &n, false, Instant::now());
+            apply_art(&mut s, d, &n);
+        });
+        push_artwork();
+        refresh();
+    });
+}
+
+fn push_artwork() {
+    let art = STATE.with(|s| s.borrow().artwork.clone());
+    island::with(|i| i.set_artwork(art.as_deref()));
 }
 
 fn decode_image(bytes: &[u8]) -> Option<Retained<NSImage>> {
@@ -213,8 +277,10 @@ fn schedule_lyrics() {
             s.lyric = None;
             return None;
         }
-        let pos = now.position_now();
-        let idx = active_line(&s.lines, pos, s.lyrics_offset);
+        let pos = s.clock.position(Instant::now());
+        let on_bt = s.audio.as_ref().is_some_and(|a| a.default_is_bluetooth());
+        let offset = crate::settings::read(|c| c.lyrics.offset_for(&now.artist, &now.title, on_bt));
+        let idx = active_line(&s.lines, pos, offset);
         s.lyric = idx.map(|i| s.lines[i].text.clone()).filter(|t| !t.trim().is_empty());
         if !now.is_playing || now.playback_rate <= 0.0 {
             return None;
@@ -222,7 +288,7 @@ fn schedule_lyrics() {
         let next = idx.map_or(0, |i| i + 1);
         s.lines
             .get(next)
-            .map(|l| ((l.start + s.lyrics_offset - pos) / now.playback_rate).max(0.02))
+            .map(|l| ((l.start + offset - pos) / now.playback_rate).max(0.02))
     });
     refresh();
     if let Some(secs) = next_in {
@@ -346,10 +412,11 @@ fn nudge_volume(up: bool) {
 
 /// Push current state into the island.
 pub fn refresh() {
-    let (now, lyric, accent, activity, has_lyrics) = STATE.with(|s| {
+    let (now, lyric, accent, activity, has_lyrics, position) = STATE.with(|s| {
         let s = s.borrow();
         let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
-        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has)
+        let pos = s.clock.position(Instant::now());
+        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has, pos)
     });
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
@@ -365,7 +432,7 @@ pub fn refresh() {
                 d.artist = n.artist.clone();
                 d.source = app_name(&n.bundle_id);
                 d.playing = n.is_playing;
-                d.position = n.position_now();
+                d.position = position;
                 d.duration = n.duration;
             }
             None => {
@@ -409,6 +476,7 @@ pub fn action(name: &str) {
                 n.elapsed = secs;
                 n.timestamp = std::time::SystemTime::now();
             }
+            s.clock.seek(secs, Instant::now());
         });
         schedule_lyrics();
         return;

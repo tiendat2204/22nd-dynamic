@@ -93,7 +93,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("lyrics.transition.instant", "Instant", "Tức thì", "即时"),
     ("lyrics.transition_speed", "Transition speed", "Tốc độ chuyển", "过渡速度"),
     ("lyrics.global_offset", "Global offset", "Độ lệch chung", "全局偏移"),
-    ("lyrics.global_offset.desc", "Positive values show lines earlier.", "Giá trị dương hiện lời sớm hơn.", "正值会让歌词提前显示。"),
+    ("lyrics.global_offset.desc", "Positive values show lines later.", "Giá trị dương hiện lời muộn hơn.", "正值会让歌词延后显示。"),
     ("lyrics.per_track", "Per-track offsets", "Độ lệch theo bài", "单曲偏移"),
     ("lyrics.per_track.count", "{n} tracks adjusted", "Đã chỉnh {n} bài", "已调整 {n} 首"),
     ("lyrics.per_track.none", "None yet — adjust from the island.", "Chưa có — chỉnh ngay trên đảo.", "暂无，可在灵动岛中调整。"),

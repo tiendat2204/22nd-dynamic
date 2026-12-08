@@ -233,9 +233,12 @@ pub struct Lyrics {
     pub transition: Transition,
     /// Animation speed multiplier (1 = normal, higher = faster).
     pub transition_speed: f64,
-    /// Seconds added to the playback position when picking the current line.
-    /// Positive = lyrics appear earlier.
+    /// Lyric delay in seconds. Positive = lyrics appear later.
     pub global_offset_s: f64,
+    /// Used instead of `global_offset_s` while audio plays on a Bluetooth device
+    /// (and `auto_bluetooth_offset` is on): Bluetooth audio lags.
+    pub bluetooth_offset_s: f64,
+    pub auto_bluetooth_offset: bool,
     /// Extra offset per track, keyed by [`track_key`].
     pub per_track_offsets: BTreeMap<String, f64>,
 }
@@ -251,6 +254,8 @@ impl Default for Lyrics {
             transition: Transition::Fade,
             transition_speed: 1.0,
             global_offset_s: 0.0,
+            bluetooth_offset_s: Lyrics::DEFAULT_BLUETOOTH_OFFSET_S,
+            auto_bluetooth_offset: true,
             per_track_offsets: BTreeMap::new(),
         }
     }
@@ -258,10 +263,18 @@ impl Default for Lyrics {
 
 impl Lyrics {
     pub const OFFSET_RANGE: (f64, f64) = (-5.0, 5.0);
+    pub const DEFAULT_BLUETOOTH_OFFSET_S: f64 = 0.22;
 
-    /// Total offset (global + per-track) for a track.
-    pub fn offset_for(&self, track_key: &str) -> f64 {
-        self.global_offset_s + self.per_track_offsets.get(track_key).copied().unwrap_or(0.0)
+    /// Total lyric offset for a track (positive = later): the Bluetooth offset
+    /// replaces the global one while on Bluetooth; the per-track one is added.
+    pub fn offset_for(&self, artist: &str, title: &str, on_bluetooth: bool) -> f64 {
+        let per_track = self.per_track_offsets.get(&track_key(artist, title)).copied().unwrap_or(0.0);
+        dyn_core::clock::effective_lyric_offset(
+            self.global_offset_s,
+            self.bluetooth_offset_s,
+            on_bluetooth && self.auto_bluetooth_offset,
+            per_track,
+        )
     }
 }
 
@@ -406,6 +419,7 @@ impl Config {
         l.transition_speed = clampf(l.transition_speed, Self::SPEED_RANGE.0, Self::SPEED_RANGE.1, 1.0);
         let (lo, hi) = Lyrics::OFFSET_RANGE;
         l.global_offset_s = clampf(l.global_offset_s, lo, hi, 0.0);
+        l.bluetooth_offset_s = clampf(l.bluetooth_offset_s, lo, hi, Lyrics::DEFAULT_BLUETOOTH_OFFSET_S);
         l.per_track_offsets.retain(|k, v| !k.is_empty() && v.is_finite());
         for v in l.per_track_offsets.values_mut() {
             *v = v.clamp(lo, hi);
@@ -675,8 +689,24 @@ mod tests {
         assert_eq!(track_key("  M83 ", "Midnight   City"), "m83 — midnight city");
         let mut l = Lyrics { global_offset_s: 0.5, ..Default::default() };
         l.per_track_offsets.insert(track_key("M83", "Midnight City"), -0.2);
-        assert!((l.offset_for(&track_key("m83", "MIDNIGHT CITY")) - 0.3).abs() < 1e-9);
-        assert_eq!(l.offset_for("other"), 0.5);
+        assert!((l.offset_for("m83", "MIDNIGHT CITY", false) - 0.3).abs() < 1e-9);
+        assert_eq!(l.offset_for("other", "song", false), 0.5);
+        // Bluetooth replaces the global base; per-track still adds.
+        assert!((l.offset_for("M83", "Midnight City", true) - 0.02).abs() < 1e-9);
+        l.auto_bluetooth_offset = false;
+        assert_eq!(l.offset_for("other", "song", true), 0.5);
+    }
+
+    #[test]
+    fn bluetooth_offset_default_and_clamp() {
+        assert_eq!(Lyrics::default().bluetooth_offset_s, 0.22);
+        let mut c = Config::default();
+        c.lyrics.bluetooth_offset_s = 9.0;
+        c.clamp();
+        assert_eq!(c.lyrics.bluetooth_offset_s, 5.0);
+        c.lyrics.bluetooth_offset_s = f64::NAN;
+        c.clamp();
+        assert_eq!(c.lyrics.bluetooth_offset_s, 0.22);
     }
 
     #[test]
