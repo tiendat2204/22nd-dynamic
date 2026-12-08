@@ -33,6 +33,8 @@ mod icons;
 mod island;
 #[cfg(windows)]
 mod input; // hook: input
+#[cfg(all(windows, test))]
+mod key_lint;
 #[cfg(windows)]
 mod layout;
 #[cfg(windows)]

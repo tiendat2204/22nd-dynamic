@@ -75,33 +75,9 @@ pub struct Page {
 
 // ------------------------------------------------------------------ strings
 
-/// Strings that the shared table words for macOS only; the Windows build says it right.
-/// Same keys as the shared table (so a future shared edit can drop these).
-const WINDOWS_STRINGS: &[(&str, &str, &str, &str)] = &[
-    (
-        "about.tagline",
-        "A native Dynamic Island for Windows.",
-        "Dynamic Island thuần Windows.",
-        "原生 Windows 灵动岛。",
-    ),
-    (
-        "system.replace_hud.desc",
-        "Volume changes appear as an island activity.",
-        "Thay đổi âm lượng hiện thành hoạt động trên đảo.",
-        "音量变化将作为灵动岛活动显示。",
-    ),
-];
-
-/// Look `key` up for the Windows build.
+/// Look `key` up (`dyn_settings` picks the Windows wording of the few keys that have one).
 fn tr(lang: Language, key: &'static str) -> &'static str {
-    match WINDOWS_STRINGS.iter().find(|r| r.0 == key) {
-        Some(&(_, en, vi, zh)) => match lang {
-            Language::En => en,
-            Language::Vi => vi,
-            Language::Zh => zh,
-        },
-        None => t_in(lang, key),
-    }
+    t_in(lang, key)
 }
 
 // ------------------------------------------------------------------ builders
@@ -276,15 +252,7 @@ fn island(lang: Language) -> Vec<Group> {
                 ),
             ],
         ),
-        group(
-            Some(t("island.group.developer")),
-            vec![toggle(
-                t("island.fake_notch"),
-                text(t("island.fake_notch.desc")),
-                |c| c.island.fake_notch,
-                |c, v| c.island.fake_notch = v,
-            )],
-        ),
+        // No "Developer › Fake notch" group: Windows has no notch to simulate.
     ]
 }
 
@@ -424,12 +392,8 @@ fn system(lang: Language) -> Vec<Group> {
         group(
             Some(t("system.group.activities")),
             vec![
-                toggle(
-                    t("system.replace_hud"),
-                    text(t("system.replace_hud.desc")),
-                    |c| c.system.replace_system_hud,
-                    |c, v| c.system.replace_system_hud = v,
-                ),
+                // No "Replace system HUD" row: Windows cannot hide its own volume flyout, so the
+                // island always mirrors volume changes (the setting is kept for macOS).
                 toggle(
                     t("system.charging"),
                     text(t("system.charging.desc")),
@@ -540,12 +504,13 @@ mod tests {
 
     #[test]
     fn sections_have_the_same_rows_as_the_macos_studio() {
+        // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
-        assert_eq!(shape(Section::Island), [3, 4, 3, 1]);
+        assert_eq!(shape(Section::Island), [3, 4, 3]);
         assert_eq!(shape(Section::Lyrics), [1, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
-        assert_eq!(shape(Section::System), [3, 2]);
+        assert_eq!(shape(Section::System), [2, 2]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -567,7 +532,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 20);
+        assert_eq!(n, 18);
     }
 
     #[test]

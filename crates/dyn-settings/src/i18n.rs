@@ -126,6 +126,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("login.error", "Could not change: {n}", "Không thể thay đổi: {n}", "无法更改：{n}"),
     // ---- about
     ("about.tagline", "A native Dynamic Island for macOS.", "Dynamic Island thuần macOS.", "原生 macOS 灵动岛。"),
+    ("about.tagline.win", "A native Dynamic Island for Windows.", "Dynamic Island thuần Windows.", "原生 Windows 灵动岛。"),
     ("about.version", "Version {n}", "Phiên bản {n}", "版本 {n}"),
     ("about.github", "View on GitHub", "Xem trên GitHub", "在 GitHub 上查看"),
     ("about.group.credits", "Acknowledgements", "Ghi nhận", "致谢"),
@@ -152,6 +153,13 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.shelf", "Shelf", "Kệ tệp", "文件架"),
     ("island.drop_files", "Drop files here", "Thả tệp vào đây", "将文件拖到这里"),
     ("island.shelf.empty", "Shelf is empty", "Kệ đang trống", "文件架为空"),
+    ("shelf.clear", "Clear", "Xóa", "清空"),
+    ("shelf.item", "1 item", "1 mục", "1 项"),
+    ("shelf.items", "{n} items", "{n} mục", "{n} 项"),
+    ("timer.focusing", "Focusing", "Đang tập trung", "专注中"),
+    ("timer.paused", "Paused", "Tạm dừng", "已暂停"),
+    ("timer.done", "Done", "Xong", "完成"),
+    ("timer.min", "min", "phút", "分钟"),
     ("island.airdrop", "AirDrop", "AirDrop", "隔空投送"),
     ("island.volume", "Volume", "Âm lượng", "音量"),
     ("island.brightness", "Brightness", "Độ sáng", "亮度"),
@@ -164,9 +172,20 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.microphone", "Microphone in use", "Micro đang bật", "麦克风使用中"),
 ];
 
+/// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the
+/// `"about.tagline.win"` row when there is one (strings that say "macOS" in the shared
+/// wording). Callers always use the base key.
+const PLATFORM_SUFFIX: Option<&str> = if cfg!(windows) { Some(".win") } else { None };
+
+/// The row for `key`: its platform variant first, then the key itself.
+fn row(key: &str) -> Option<&'static (&'static str, &'static str, &'static str, &'static str)> {
+    let variant = PLATFORM_SUFFIX.and_then(|sfx| STRINGS.iter().find(|r| r.0.strip_suffix(sfx) == Some(key)));
+    variant.or_else(|| STRINGS.iter().find(|r| r.0 == key))
+}
+
 /// Look `key` up in `lang`. Unknown keys return the key itself (and assert in debug).
 pub fn t_in(lang: Language, key: &'static str) -> &'static str {
-    match STRINGS.iter().find(|row| row.0 == key) {
+    match row(key) {
         Some(&(_, en, vi, zh)) => match lang {
             Language::En => en,
             Language::Vi => vi,
@@ -242,6 +261,28 @@ mod tests {
         assert_eq!(key_literals(src), ["section.glass", "section.nope"]);
         assert!(has_key("section.glass"));
         assert!(!has_key("section.nope"));
+    }
+
+    /// Every platform variant overrides a real key (callers use the base key).
+    #[test]
+    fn platform_variants_have_a_base_key() {
+        for &(key, ..) in STRINGS {
+            if let Some(base) = key.strip_suffix(".win") {
+                assert!(has_key(base), "{key}: no base key {base}");
+            }
+        }
+    }
+
+    #[test]
+    fn platform_variant_is_picked_on_its_platform() {
+        let tagline = t_in(Language::En, "about.tagline");
+        if cfg!(windows) {
+            assert_eq!(tagline, "A native Dynamic Island for Windows.");
+        } else {
+            assert_eq!(tagline, "A native Dynamic Island for macOS.");
+        }
+        // Keys without a variant are unaffected.
+        assert_eq!(t_in(Language::Vi, "shelf.clear"), "Xóa");
     }
 
     #[test]
