@@ -116,3 +116,8 @@ Everything in Studio is now wired.
 - The `rtk` shell hook filters cargo output; use `rtk proxy cargo …` to see raw output.
 - Dev flags: `--demo`, `--demo-activity`, `--expanded`, `--fake-notch`, `--page=media|shelf|timer`,
   `--studio [section]`, `--widget-preview=shelf|timer`, env `DYN_DEBUG=1`.
+- Windows: scroll-to-volume needs "Scroll inactive windows when I hover over them" (Settings ›
+  Bluetooth & devices › Mouse, on by default); otherwise the wheel goes to the focused window.
+- Windows: auto-hide at the top edge watches the reveal band with Raw Input (registered only
+  while the setting is on) instead of covering it with a window, so clicks there reach the app
+  below. The Studio hides the macOS-only rows (Replace system HUD, Fake notch).
