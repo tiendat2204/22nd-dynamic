@@ -6,6 +6,8 @@
 //! thread and push them through an [`EventSink`]. The app forwards each event
 //! to the main thread.
 
+pub mod input;
+
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
