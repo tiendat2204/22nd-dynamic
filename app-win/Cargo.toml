@@ -17,6 +17,7 @@ dyn-core = { path = "../crates/dyn-core" }
 # `cargo check --workspace` keeps working there.
 [target.'cfg(windows)'.dependencies]
 dyn-settings = { path = "../crates/dyn-settings" }
+dyn-win-system = { path = "../crates/dyn-win-system" } # hook: system
 windows-numerics = "0.3"
 
 [target.'cfg(windows)'.dependencies.windows]
@@ -50,6 +51,7 @@ features = [
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
+    "Win32_UI_Accessibility", # hook: system
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ]

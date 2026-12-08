@@ -30,6 +30,8 @@ mod motion;
 #[cfg(windows)]
 mod render;
 #[cfg(windows)]
+mod system; // hook: system
+#[cfg(windows)]
 mod window;
 
 #[cfg(not(windows))]
