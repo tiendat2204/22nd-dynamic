@@ -454,6 +454,19 @@ fn mono_label(mtm: MainThreadMarker, size: CGFloat, alpha: f64) -> Retained<NSTe
     t
 }
 
+/// Width a label needs to show its text untruncated: its widest line plus
+/// the field's insets. Measured from the text itself, so it does not depend
+/// on the label's current frame or line settings (`fittingSize` and
+/// `cellSizeForBounds` of a field that may wrap grow with its frame).
+fn label_width(t: &NSTextField) -> CGFloat {
+    use objc2_app_kit::NSAttributedStringNSStringDrawing;
+    (t.attributedStringValue().size().width + 2.0 * LABEL_INSET).ceil()
+}
+
+/// Horizontal room a truncating text field needs on each side of its text
+/// before it starts to clip (measured: 2 pt cell inset + 2 pt line padding).
+const LABEL_INSET: CGFloat = 4.0;
+
 /// Cache key of an SF Symbol image: name, point size and weight (as bits).
 type SymbolKey = (String, u64, u64);
 
@@ -913,7 +926,8 @@ impl Island {
             art.setImageScaling(NSImageScaling::ScaleNone);
             art.setContentTintColor(Some(&ramp(Label::Tertiary)));
             let al = layer(&art);
-            al.setCornerRadius(6.0);
+            al.setCornerRadius(CGFloat::from(tok_layout::COMPACT_ART_RADIUS));
+            al.setCornerCurve(unsafe { kCACornerCurveContinuous });
             al.setMasksToBounds(true);
             al.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
             root.addSubview(&art);
@@ -940,7 +954,7 @@ impl Island {
             art.setImageScaling(NSImageScaling::ScaleNone);
             art.setContentTintColor(Some(&ramp(Label::Tertiary)));
             let al = layer(&art);
-            al.setCornerRadius(14.0);
+            al.setCornerRadius(CGFloat::from(tok_layout::media::ART_RADIUS));
             al.setCornerCurve(unsafe { kCACornerCurveContinuous });
             al.setMasksToBounds(true);
             al.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
@@ -954,12 +968,12 @@ impl Island {
             remaining.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let track = layer_view(mtm, NSRect::ZERO);
             layer(&track).setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
-            layer(&track).setCornerRadius(2.0);
+            layer(&track).setCornerRadius(CGFloat::from(tok_layout::track_radius(false)));
             let fill = CALayer::new();
             fill.setAnchorPoint(CGPoint::ZERO);
             fill.setPosition(CGPoint::ZERO);
             fill.setBackgroundColor(Some(&ramp(Label::Primary).CGColor()));
-            fill.setCornerRadius(2.0);
+            fill.setCornerRadius(CGFloat::from(tok_layout::track_radius(false)));
             layer(&track).addSublayer(&fill);
             let lyric = role_label(mtm, TextRole::Lyric);
             lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
@@ -1256,14 +1270,43 @@ impl Island {
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
             (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + TAB_ROW + lyric_row),
-            (None, Mode::Idle) => NSSize::new(self.idle_width(), 30.0),
             (None, Mode::Compact) => self.floating_compact_size(),
-            (None, Mode::Activity) => NSSize::new(290.0, 36.0),
-            (None, Mode::Expanded) => {
-                let e = crate::widgets::EXPANDED;
-                NSSize::new(e.width, e.height + TAB_ROW + lyric_row)
+            (None, mode) => {
+                let (w, h) = tok_layout::size_for(tok_mode(mode), &self.size_input());
+                NSSize::new(CGFloat::from(w), CGFloat::from(h))
             }
         }
+    }
+
+    /// What the floating sizes depend on besides the mode (`dyn_style::layout`).
+    fn size_input(&self) -> tok_layout::SizeInput {
+        tok_layout::SizeInput {
+            idle_text_w: self.idle_text_w(),
+            lyric_pill: self.lyric_pill_spec(),
+            has_lyrics: self.display.borrow().has_lyrics,
+            page: tok_page(self.page.get()),
+        }
+    }
+
+    /// Floating idle pill width: fits clock + battery + CPU/RAM text.
+    fn idle_width(&self) -> CGFloat {
+        CGFloat::from(tok_layout::idle_width(self.idle_text_w()))
+    }
+
+    /// Measured width of the idle clock / status text.
+    fn idle_text_w(&self) -> f32 {
+        self.idle.viewWithTag(1).map_or(0.0, |v| v.fittingSize().width) as f32
+    }
+
+    /// The floating lyric pill as `dyn_style::layout` sees it: measured line
+    /// width and the lyric settings. `None` when no lyric pill shows.
+    fn lyric_pill_spec(&self) -> Option<tok_layout::LyricPill> {
+        if !self.lyric_pill() {
+            return None;
+        }
+        let (lines, width, icon) = crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon));
+        let text_w = label_width(&self.compact.text) as f32;
+        Some(tok_layout::LyricPill { text_w, lines, width, icon })
     }
 
     fn radius_for(&self, mode: Mode, size: NSSize) -> CGFloat {
@@ -1611,38 +1654,20 @@ impl Island {
         d.has_media && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
     }
 
-    /// Floating compact pill: 250×34 for a title; as a lyric pill it follows the
-    /// lyric settings (width Auto = stretch to the line, lines 1–3, icon).
+    /// Floating compact pill (`dyn_style::layout::compact_size`): 250×34 for a
+    /// title; as a lyric pill it follows the lyric settings (width Auto =
+    /// art + gap + measured line + gap + equalizer, lines 1–3, icon).
     fn floating_compact_size(&self) -> NSSize {
         use crate::settings::config::PillWidth;
-        if !self.lyric_pill() {
-            return NSSize::new(250.0, 34.0);
-        }
-        let (lines, width, icon) = crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon));
-        let h = 34.0 + 15.0 * f64::from(lines.saturating_sub(1));
-        let art = if icon { 22.0 } else { 0.0 };
-        let w = match width {
-            PillWidth::Fixed(px) => px,
-            PillWidth::Auto => self.compact.text.fittingSize().width + 2.0 * (16.0 + art) + 18.0,
-        };
-        // Keep room for the shadow and privacy dots inside the (scaled) panel.
-        let max = PillWidth::MAX.min(self.space().width - 80.0);
-        NSSize::new(w.clamp(PillWidth::MIN, max), h)
+        let (w, h) = tok_layout::compact_size(self.lyric_pill_spec());
+        // Keep room for the shadow and privacy dots inside the *scaled* panel too.
+        let max = (self.space().width - 80.0).max(PillWidth::MIN);
+        NSSize::new(CGFloat::from(w).min(max), CGFloat::from(h))
     }
 
     /// The floating idle pill (which shows battery / CPU & RAM) is what rests on screen.
     pub fn shows_idle_status(&self) -> bool {
         !self.geo.get().has_notch() && self.resting_mode() == Mode::Idle
-    }
-
-    /// Floating idle pill width: fits clock + battery + CPU/RAM text.
-    fn idle_width(&self) -> CGFloat {
-        let text = self
-            .idle
-            .viewWithTag(1)
-            .map(|v| v.fittingSize().width)
-            .unwrap_or(0.0);
-        (text + 28.0).max(110.0)
     }
 
     /// Privacy dots just right of the island (after the minimal bubble if shown).
@@ -1708,16 +1733,13 @@ impl Island {
                 // Text only fits on floating pills (the notch hides the centre).
                 let show_text = !self.geo.get().has_notch();
                 let lyric_pill = self.lyric_pill();
-                let (lines, icon, align) =
-                    crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.show_icon, c.lyrics.align));
+                let align = crate::settings::read(|c| c.lyrics.align);
                 // Laid out in the top band (`h` high); flipping in the full
                 // height puts the band at the top.
-                let pill = lyric_pill.then_some(tok_layout::LyricPill {
-                    text_w: 0.0,
-                    lines,
-                    width: crate::settings::config::PillWidth::Auto,
-                    icon,
-                });
+                // The same spec `floating_compact_size` sized the pill from
+                // (real line width and settings), so rects and size agree.
+                let pill = self.lyric_pill_spec();
+                debug_assert_eq!(pill.is_some(), lyric_pill);
                 let rects = tok_layout::compact_rects((size.width as f32, h as f32), pill);
                 let r = |rect| self.align(flip(rect, size.height));
                 self.compact.art.setFrame(r(rects.art));
@@ -2205,6 +2227,25 @@ fn set_art(v: &NSImageView, image: Option<&NSImage>, tile: f32) {
             v.setImageScaling(NSImageScaling::ScaleNone);
             v.setImage(placeholder(tile).as_deref());
         }
+    }
+}
+
+/// The shared layout's mode for an island mode.
+fn tok_mode(mode: Mode) -> tok_layout::Mode {
+    match mode {
+        Mode::Idle => tok_layout::Mode::Idle,
+        Mode::Compact => tok_layout::Mode::Compact,
+        Mode::Expanded => tok_layout::Mode::Expanded,
+        Mode::Activity => tok_layout::Mode::Activity,
+    }
+}
+
+/// The shared layout's page for an island page.
+fn tok_page(page: Page) -> tok_layout::Page {
+    match page {
+        Page::Media => tok_layout::Page::Media,
+        Page::Shelf => tok_layout::Page::Shelf,
+        Page::Timer => tok_layout::Page::Timer,
     }
 }
 
