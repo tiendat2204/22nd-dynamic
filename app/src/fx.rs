@@ -35,13 +35,24 @@ thread_local! {
     /// Per button (by address). Buttons live as long as the island, so the
     /// table only ever holds the island's fixed set.
     static BEHIND: RefCell<HashMap<usize, Behind>> = RefCell::new(HashMap::new());
+    /// Per image view (by address): bumped by [`stop_effects`], so a delayed
+    /// native effect scheduled before it never starts.
+    static EFFECT_GEN: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
+}
+
+fn effect_gen(view: &NSImageView) -> u64 {
+    EFFECT_GEN.with(|g| g.borrow().get(&(view as *const NSImageView as usize)).copied().unwrap_or(0))
 }
 
 fn white(alpha: f64) -> Retained<objc2_core_graphics::CGColor> {
     objc2_app_kit::NSColor::colorWithWhite_alpha(1.0, alpha).CGColor()
 }
 
-fn behind(button: &NSView, superlayer: &CALayer, own: &CALayer) -> (Retained<CALayer>, Retained<CAGradientLayer>) {
+/// The platter and glow under `own`, in `own`'s superlayer — the layer it
+/// really sits in (AppKit may host a view's layer in a layer that is not
+/// the superview's backing layer); `None` when it has none yet.
+fn behind(button: &NSView, own: &CALayer) -> Option<(Retained<CALayer>, Retained<CAGradientLayer>)> {
+    let superlayer = own.superlayer()?;
     BEHIND.with(|map| {
         let mut map = map.borrow_mut();
         let b = map.entry(button as *const NSView as usize).or_insert_with(|| {
@@ -69,7 +80,7 @@ fn behind(button: &NSView, superlayer: &CALayer, own: &CALayer) -> (Retained<CAL
         for l in [&*b.platter as &CALayer, &b.glow] {
             superlayer.insertSublayer_below(l, Some(own));
         }
-        (b.platter.clone(), b.glow.clone())
+        Some((b.platter.clone(), b.glow.clone()))
     })
 }
 
@@ -81,10 +92,9 @@ fn behind(button: &NSView, superlayer: &CALayer, own: &CALayer) -> (Retained<CAL
 /// `motion::press`.
 pub fn glyph_press(button: &NSView, down: bool, pointer: Option<NSPoint>) {
     let (Some(own), Some(superview)) = (button.layer(), unsafe { button.superview() }) else { return };
-    let Some(superlayer) = superview.layer() else { return };
+    let Some((platter, glow)) = behind(button, &own) else { return };
     let s = motion::springs();
     let look = crate::polish::glyph_look(down, s.fade, crate::accessibility::increase_contrast());
-    let (platter, glow) = behind(button, &superlayer, &own);
     let frame = button.frame();
     let control = dyn_style::layout::Rect::new(0.0, 0.0, frame.size.width as f32, frame.size.height as f32);
     let glyph_pt = glyph_points(button, frame.size);
@@ -207,9 +217,16 @@ pub fn symbol_effect(view: &NSImageView, effect: SymbolEffect, delay: f64) {
     let can = view.respondsToSelector(sel!(addSymbolEffect:options:animated:));
     match native {
         Some((e, o)) if can => {
+            let gen = effect_gen(view);
             let view = view.retain();
-            let run = move || unsafe {
-                let _: () = msg_send![&*view, addSymbolEffect: &*e, options: &*o, animated: true];
+            let run = move || {
+                // Stopped (card gone, a HUD took over) while waiting.
+                if effect_gen(&view) != gen {
+                    return;
+                }
+                unsafe {
+                    let _: () = msg_send![&*view, addSymbolEffect: &*e, options: &*o, animated: true];
+                }
             };
             if delay > 0.0 {
                 crate::island::dispatch_after(secs(delay), run);
@@ -231,6 +248,7 @@ pub fn symbol_effect(view: &NSImageView, effect: SymbolEffect, delay: f64) {
 
 /// Stop any running effect (a pulse) on `view`.
 pub fn stop_effects(view: &NSImageView) {
+    EFFECT_GEN.with(|g| *g.borrow_mut().entry(view as *const NSImageView as usize).or_insert(0) += 1);
     if view.respondsToSelector(sel!(removeAllSymbolEffects)) {
         unsafe {
             let _: () = msg_send![view, removeAllSymbolEffects];

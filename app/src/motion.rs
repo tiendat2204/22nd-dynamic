@@ -895,14 +895,24 @@ thread_local! {
 /// and no offscreen pass remains.
 pub fn content_in(layer: &CALayer, t: &ContentTransition) {
     let reduced = fades();
-    content(layer, &content_transition(t, reduced), true, reduced, CENTRE);
+    content(layer, &content_transition(t, reduced), true, reduced, CENTRE, false);
+}
+
+/// [`content_in`] from fully hidden, even when the layer is already shown:
+/// new content replacing what is on screen (an alert card replacing a
+/// visible one) materializes again instead of settling where it is. No
+/// delay: the shape is already open.
+pub fn content_replay(layer: &CALayer, t: &ContentTransition) {
+    let reduced = fades();
+    let t = ContentTransition { in_delay: 0.0, ..*t };
+    content(layer, &content_transition(&t, reduced), true, reduced, CENTRE, true);
 }
 
 /// Send content out: fade, shrink to `t.scale` and blur to `t.blur` over
 /// `t.out_duration`.
 pub fn content_out(layer: &CALayer, t: &ContentTransition) {
     let reduced = fades();
-    content(layer, &content_transition(t, reduced), false, reduced, CENTRE);
+    content(layer, &content_transition(t, reduced), false, reduced, CENTRE, false);
 }
 
 /// [`content_in`] / [`content_out`] scaling about the unit point `about`
@@ -910,7 +920,7 @@ pub fn content_out(layer: &CALayer, t: &ContentTransition) {
 /// of the island grows from the edge that faces it (`timing::Materialize`).
 pub fn content_about(layer: &CALayer, t: &ContentTransition, on: bool, about: (f64, f64)) {
     let reduced = fades();
-    content(layer, &content_transition(t, reduced), on, reduced, about);
+    content(layer, &content_transition(t, reduced), on, reduced, about, false);
 }
 
 /// `t`, or with Reduce Motion a plain [`REDUCED_FADE`](dyn_style::timing::REDUCED_FADE)
@@ -923,12 +933,13 @@ fn content_transition(t: &ContentTransition, reduced: bool) -> ContentTransition
     ContentTransition { out_duration: fade, in_duration: fade, in_delay: 0.0, scale: 1.0, blur: 0.0 }
 }
 
-/// One content transition; `reduced` (Reduce Motion) fades only.
-fn content(layer: &CALayer, t: &ContentTransition, on: bool, reduced: bool, about: (f64, f64)) {
+/// One content transition; `reduced` (Reduce Motion) fades only; `replay`
+/// starts from [`Look::hidden`] whatever is on screen.
+fn content(layer: &CALayer, t: &ContentTransition, on: bool, reduced: bool, about: (f64, f64), replay: bool) {
     let id = layer_id(layer);
     let key = NSString::from_str(CONTENT_KEY);
     let running = unsafe { layer.animationForKey(&key) }.is_some();
-    if running && CONTENT.with(|c| c.borrow().get(&id).is_some_and(|&(_, was)| was == on)) {
+    if !replay && running && CONTENT.with(|c| c.borrow().get(&id).is_some_and(|&(_, was)| was == on)) {
         return; // Already heading there: don't restart (or re-delay) it.
     }
     // In flight: read every value off the presentation layer. At rest (or not
@@ -939,6 +950,7 @@ fn content(layer: &CALayer, t: &ContentTransition, on: bool, reduced: bool, abou
     let opacity = f64::from(p.opacity());
     let at = Look::at(opacity, t, reduced);
     let from = match shown {
+        _ if replay => Look::hidden(t, reduced),
         Some(p) if running => Look { opacity, scale: p.transform().m11, blur: presented_blur(&p).unwrap_or(at.blur) },
         _ => at,
     };

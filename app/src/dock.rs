@@ -57,6 +57,12 @@ pub fn begin(island: NSRect, origin: NSPoint) -> bool {
     true
 }
 
+/// Disarm a press (it opened the island instead): the rest of the gesture
+/// neither moves the panel nor counts as a click.
+pub fn cancel() {
+    DRAG.set(None);
+}
+
 /// The screen under `r`'s centre, and `r` in its area DIPs (top-left origin),
 /// snapped unless `free`; the preset the snap caught.
 fn on_screen(r: NSRect, free: bool) -> Option<(NSRect, Rect, Option<dyn_settings::Dock>)> {
