@@ -158,6 +158,16 @@ enum Target {
 struct Press {
     target: Target,
     at: (i32, i32),
+    /// False for the second press of a double click: it arms a drag but its
+    /// release is not a click (the first press of the pair already acted).
+    click: bool,
+}
+
+impl Press {
+    /// Whether releasing over `now` is a click on the pressed control.
+    fn clicks_on(&self, now: Option<Target>) -> bool {
+        self.click && now == Some(self.target)
+    }
 }
 
 #[derive(Default)]
@@ -562,10 +572,11 @@ impl Inner {
         self.set_hover(None);
     }
 
-    /// Left button down on a control: remember it (the click happens on release).
-    fn on_down(&self, px: (i32, i32)) -> bool {
+    /// Left button down on a control: remember it (the click happens on release,
+    /// when `click`).
+    fn on_down(&self, px: (i32, i32), click: bool) -> bool {
         let Some(target) = self.page_point(px).and_then(|p| self.target_at(p)) else { return false };
-        self.input.borrow_mut().press = Some(Press { target, at: px });
+        self.input.borrow_mut().press = Some(Press { target, at: px, click });
         true
     }
 
@@ -574,7 +585,7 @@ impl Inner {
         let page = self.page_point(px);
         let on_control = page.and_then(|p| self.target_at(p)).is_some();
         match double_click_route(self.visible.get().is_some(), page.is_some(), on_control) {
-            DoubleClick::Press => self.on_down(px),
+            DoubleClick::DragOnly => self.on_down(px, false),
             DoubleClick::Swallow => true,
             DoubleClick::Pass => false,
         }
@@ -584,7 +595,7 @@ impl Inner {
     fn on_up(&self, hwnd: HWND, px: (i32, i32)) -> bool {
         let Some(press) = self.input.borrow_mut().press.take() else { return false };
         let now = self.page_point(px).and_then(|p| self.target_at(p));
-        if now == Some(press.target) {
+        if press.clicks_on(now) {
             self.activate(hwnd, press.target);
         }
         true
@@ -778,8 +789,9 @@ fn point_of(lparam: LPARAM) -> (i32, i32) {
 /// What the pages do with `WM_LBUTTONDBLCLK`, the second press of a quick pair.
 #[derive(Debug, PartialEq, Eq)]
 enum DoubleClick {
-    /// On a control: the same as `WM_LBUTTONDOWN` (the click happens on release).
-    Press,
+    /// On a control: the first press of the pair already clicked, so this one is
+    /// not a second click (the release does nothing). It still arms a tile drag.
+    DragOnly,
     /// On the page, off any control: swallowed. Left to the input layer it would be
     /// the island's double click, "activate the source app".
     Swallow,
@@ -792,7 +804,7 @@ enum DoubleClick {
 fn double_click_route(page_shown: bool, on_page: bool, on_control: bool) -> DoubleClick {
     match (page_shown, on_page, on_control) {
         (false, ..) | (_, false, _) => DoubleClick::Pass,
-        (true, true, true) => DoubleClick::Press,
+        (true, true, true) => DoubleClick::DragOnly,
         (true, true, false) => DoubleClick::Swallow,
     }
 }
@@ -815,12 +827,13 @@ unsafe extern "system" fn subclass_proc(
         }
         WM_MOUSELEAVE => inner.on_leave(),
         WM_LBUTTONDOWN => {
-            if inner.on_down(point_of(lparam)) {
+            if inner.on_down(point_of(lparam), true) {
                 return LRESULT(0);
             }
         }
-        // A fast second click on a control is one more press; anywhere else on the page
-        // it must not fall through to the island's double click (activate source).
+        // The second press of a fast pair on a control is not a second click (it would
+        // open a tile / press a button twice); anywhere else on the page it must not
+        // fall through to the island's double click (activate source).
         WM_LBUTTONDBLCLK => {
             if inner.on_double_down(point_of(lparam)) {
                 return LRESULT(0);
@@ -880,8 +893,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn double_click_on_a_control_is_a_press() {
-        assert_eq!(double_click_route(true, true, true), DoubleClick::Press);
+    fn double_click_on_a_control_is_not_a_second_click() {
+        // One double click acts once: the first press of the pair already did.
+        assert_eq!(double_click_route(true, true, true), DoubleClick::DragOnly);
+    }
+
+    #[test]
+    fn only_a_release_over_the_pressed_control_of_a_real_click_clicks() {
+        let toggle = Target::Timer(timer_lay::Hit::Toggle);
+        let reset = Target::Timer(timer_lay::Hit::Reset);
+        let click = Press { target: toggle, at: (0, 0), click: true };
+        assert!(click.clicks_on(Some(toggle)));
+        assert!(!click.clicks_on(Some(reset)));
+        assert!(!click.clicks_on(None));
+        // The second press of a double click never clicks, even released in place.
+        let second = Press { click: false, ..click };
+        assert!(!second.clicks_on(Some(toggle)));
     }
 
     #[test]
