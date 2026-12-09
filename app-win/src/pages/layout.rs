@@ -38,7 +38,7 @@ pub fn contains(r: Rect, p: (f32, f32)) -> bool {
 /// Height of the Shelf / Timer page (without the tab row) holding
 /// `shelf_count` items: the island's expanded height follows it.
 pub fn page_h(page: Page, shelf_count: usize) -> f32 {
-    page_height(page, PageState { has_media: true, lyrics: false, shelf_count })
+    page_height(page, PageState { has_media: true, lyrics: false, shelf_count, translation: false })
 }
 
 /// The page area is 420 wide and `page_h` high.
@@ -316,7 +316,7 @@ mod tests {
     /// below the island's edge, so this is `page_h - 4`, not `page_h`.
     fn shown_h(page: Page) -> f32 {
         use crate::layout::{size_for, Mode, SizeInput};
-        let state = PageState { has_media: true, lyrics: false, shelf_count: 0 };
+        let state = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false };
         let island = size_for(Mode::Expanded, &SizeInput { page, page_state: Some(state), ..SizeInput::default() });
         island.1 - ORIGIN.1
     }

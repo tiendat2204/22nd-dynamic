@@ -102,6 +102,10 @@ define_class!(
                     duration: 243.0,
                     lyric: Some("We're in the city, it's the dark city".into()),
                     has_lyrics: true,
+                    track_offset: settings::read(|c| c.lyrics.track_offset("M83", "Midnight City")),
+                    // With "Show translation" on, the demo line is bilingual.
+                    translation: settings::read(|c| c.lyrics.show_translation).then(|| "我们在城市里，这是黑暗之城".into()),
+                    has_translation: settings::read(|c| c.lyrics.show_translation),
                     clock: clock_string(),
                     accent: Some((0.98, 0.45, 0.62)),
                     ..Default::default()

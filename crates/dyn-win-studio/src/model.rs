@@ -281,7 +281,16 @@ fn lyrics(lang: Language) -> Vec<Group> {
     vec![
         group(
             None,
-            vec![toggle(t("lyrics.enabled"), Desc::None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v)],
+            vec![
+                toggle(t("lyrics.enabled"), Desc::None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v),
+                toggle(
+                    t("lyrics.show_translation"),
+                    text(t("lyrics.show_translation.desc")),
+                    |c| c.lyrics.show_translation,
+                    |c, v| c.lyrics.show_translation = v,
+                )
+                .when(|c| c.lyrics.enabled),
+            ],
         ),
         group(
             Some(t("lyrics.group.pill")),
@@ -533,7 +542,7 @@ mod tests {
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
         assert_eq!(shape(Section::Island), [3, 5, 3]);
-        assert_eq!(shape(Section::Lyrics), [1, 5, 2, 4]);
+        assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
         assert_eq!(shape(Section::System), [2, 3]);
         assert_eq!(shape(Section::About), [2]);
@@ -557,7 +566,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 19);
+        assert_eq!(n, 20);
     }
 
     #[test]
@@ -710,6 +719,10 @@ mod tests {
         c.lyrics.auto_bluetooth_offset = false;
         assert!(!enabled(&lyrics, "Bluetooth offset", &c));
         assert!(!enabled(&lyrics, "Per-track offsets", &c));
+        assert!(enabled(&lyrics, "Show translation", &c));
+        c.lyrics.enabled = false;
+        assert!(!enabled(&lyrics, "Show translation", &c));
+        c.lyrics.enabled = true;
         c.lyrics.per_track_offsets.insert("a — b".into(), 0.5);
         assert!(enabled(&lyrics, "Per-track offsets", &c));
     }

@@ -14,6 +14,9 @@ pub const PANEL: (f32, f32) = (640.0, 330.0);
 pub const TAB_ROW: f32 = 28.0;
 /// Extra height of the expanded island when a lyric row is shown.
 pub const LYRIC_ROW: f32 = 28.0;
+/// Extra height under the lyric row for its translation line
+/// (`lyrics.show_translation`, bilingual lyrics).
+pub const TRANSLATION_ROW: f32 = 18.0;
 /// Diameter of the minimal bubble.
 pub const BUBBLE: f32 = 30.0;
 /// Gap between the screen top and the floating island.
@@ -147,6 +150,9 @@ pub struct PageState {
     pub lyrics: bool,
     /// Items on the shelf (0 = the empty drop zone).
     pub shelf_count: usize,
+    /// The lyric row carries a translation line (the setting is on and the
+    /// track's lyrics are bilingual): one more row under it.
+    pub translation: bool,
 }
 
 /// Natural page heights, points, without the tab row (the macOS round-3
@@ -157,6 +163,8 @@ pub mod page_heights {
     pub const MEDIA: f32 = super::EXPANDED.1;
     /// Media page with the lyric row under the transport.
     pub const MEDIA_LYRICS: f32 = MEDIA + super::LYRIC_ROW;
+    /// Media page with the lyric row and its translation line.
+    pub const MEDIA_TRANSLATION: f32 = MEDIA_LYRICS + super::TRANSLATION_ROW;
     /// "Not playing": placeholder art + one line, no progress or transport.
     pub const NOT_PLAYING: f32 = 120.0;
     /// Shelf header + the drop zone.
@@ -172,6 +180,7 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
     use page_heights::*;
     match page {
         Page::Media if !state.has_media => NOT_PLAYING,
+        Page::Media if state.lyrics && state.translation => MEDIA_TRANSLATION,
         Page::Media if state.lyrics => MEDIA_LYRICS,
         Page::Media => MEDIA,
         Page::Shelf if state.shelf_count == 0 => SHELF_EMPTY,
@@ -402,6 +411,15 @@ pub mod media {
     pub const NEXT: Rect = Rect::new(234.0, 124.0, 36.0, 32.0);
     /// Lyric row, below the controls (only when the track has lyrics).
     pub const LYRIC: Rect = Rect::new(22.0, 180.0, 376.0, 20.0);
+    /// The current line's translation, right under the lyric (in the
+    /// `TRANSLATION_ROW` the page grows by).
+    pub const TRANSLATION: Rect = Rect::new(22.0, 200.0, 376.0, 16.0);
+    /// Per-track lyric offset nudge [− value +], right of the transport and
+    /// centred on it (only when the track has lyrics): earlier, the readout
+    /// (a press resets it), later.
+    pub const NUDGE_EARLIER: Rect = Rect::new(322.0, 128.0, 22.0, 24.0);
+    pub const NUDGE_VALUE: Rect = Rect::new(344.0, 128.0, 32.0, 24.0);
+    pub const NUDGE_LATER: Rect = Rect::new(376.0, 128.0, 22.0, 24.0);
 
     /// A time label rect (`ELAPSED` / `REMAINING`) widened to `needed_w`
     /// (the text's measured width, each app's measuring slack included) when
@@ -427,6 +445,11 @@ pub enum Control {
     Next,
     /// The progress bar, at this fraction (0..=1) of the track.
     Seek(f32),
+    /// The per-track lyric offset nudge: lyrics earlier (−), later (+), and
+    /// its readout (back to 0). Callers hide them without lyrics.
+    NudgeEarlier,
+    NudgeReset,
+    NudgeLater,
 }
 
 /// How far around the thin progress track a press still seeks (DIPs).
@@ -453,7 +476,14 @@ pub fn control_at(p: (f32, f32), pages: Rect, page: Page) -> Option<Control> {
         return None;
     }
     let m = (local.0, local.1 - TAB_ROW);
-    for (r, c) in [(media::PREV, Control::Prev), (media::TOGGLE, Control::Toggle), (media::NEXT, Control::Next)] {
+    for (r, c) in [
+        (media::PREV, Control::Prev),
+        (media::TOGGLE, Control::Toggle),
+        (media::NEXT, Control::Next),
+        (media::NUDGE_EARLIER, Control::NudgeEarlier),
+        (media::NUDGE_VALUE, Control::NudgeReset),
+        (media::NUDGE_LATER, Control::NudgeLater),
+    ] {
         if inside(r, m) {
             return Some(c);
         }
@@ -668,7 +698,7 @@ mod tests {
 
     #[test]
     fn page_heights_follow_content() {
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false };
         // Media unchanged: 178, +28 with the lyric row.
         assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
         assert_eq!(page_height(Page::Media, st(true, true, 0)), 206.0);
@@ -694,7 +724,7 @@ mod tests {
     #[test]
     fn size_for_uses_the_page_height_when_given() {
         let with = |page, s| SizeInput { page, page_state: Some(s), ..input() };
-        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0 };
+        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false };
         let lyrics = PageState { lyrics: true, ..playing };
         // Media heights are today's.
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
@@ -802,6 +832,45 @@ mod tests {
             let size = compact_size(Some(p));
             assert_eq!(compact_rects(size, Some(p)).text.w, 220.0, "lines={lines} icon={icon}");
         }
+    }
+
+    #[test]
+    fn translation_row_adds_height_under_the_lyric() {
+        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true };
+        assert_eq!(page_height(Page::Media, st), page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
+        assert_eq!(page_heights::MEDIA_TRANSLATION, page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
+        // Only with the lyric row, only on the media page.
+        assert_eq!(page_height(Page::Media, PageState { lyrics: false, ..st }), page_heights::MEDIA);
+        assert_eq!(page_height(Page::Shelf, st), page_height(Page::Shelf, PageState { translation: false, ..st }));
+        // The line sits right under the lyric and fits the extra row.
+        let t = media::TRANSLATION;
+        assert_eq!((t.x, t.w), (media::LYRIC.x, media::LYRIC.w));
+        assert!(t.y >= media::LYRIC.bottom());
+        assert!(t.bottom() <= page_heights::MEDIA_TRANSLATION);
+        assert!(t.y < page_heights::MEDIA_LYRICS, "starts inside the lyric row: no gap");
+    }
+
+    #[test]
+    fn nudge_sits_right_of_the_transport() {
+        let (e, v, l) = (media::NUDGE_EARLIER, media::NUDGE_VALUE, media::NUDGE_LATER);
+        // One row: [−][value][+], ending at the content inset.
+        assert_eq!(e.right(), v.x);
+        assert_eq!(v.right(), l.x);
+        assert_eq!(l.right(), EXPANDED.0 - CONTENT_INSET);
+        for r in [e, v, l] {
+            // Centred on the prev / next buttons, clear of them and of the lyric row.
+            assert_eq!(r.y + r.h / 2.0, media::NEXT.y + media::NEXT.h / 2.0);
+            assert!(r.x >= media::NEXT.right() + 40.0, "room for a button beside next");
+            assert!(r.bottom() <= media::LYRIC.y);
+            assert!(r.h >= 24.0);
+        }
+        let mid = |r: Rect| (r.x + r.w / 2.0, TAB_ROW + r.y + r.h / 2.0);
+        let pages = Rect::new(0.0, 0.0, 420.0, 260.0);
+        let at = |p| control_at(p, pages, Page::Media);
+        assert_eq!(at(mid(e)), Some(Control::NudgeEarlier));
+        assert_eq!(at(mid(v)), Some(Control::NudgeReset));
+        assert_eq!(at(mid(l)), Some(Control::NudgeLater));
+        assert_eq!(control_at(mid(l), pages, Page::Timer), None);
     }
 
     #[test]

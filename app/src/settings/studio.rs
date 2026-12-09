@@ -1056,6 +1056,13 @@ fn lyrics_page(p: &mut Page) {
 
     p.card(None);
     p.toggle(t("lyrics.enabled"), None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v);
+    let translation = p.toggle(
+        t("lyrics.show_translation"),
+        Some(t("lyrics.show_translation.desc")),
+        |c| c.lyrics.show_translation,
+        |c, v| c.lyrics.show_translation = v,
+    );
+    p.enable_when(|c| c.lyrics.enabled, vec![Retained::into_super(translation)]);
 
     p.card(Some(t("lyrics.group.pill")));
     p.segmented(t("lyrics.pill_lines"), None, &["1", "2", "3"], |c| (c.lyrics.pill_lines.max(1) - 1) as usize, |c, i| {

@@ -130,6 +130,7 @@ fn clock_now() -> (String, u32) {
 /// The macOS `--demo` content.
 #[cfg(windows)]
 fn demo_display(position: f64) -> island::Display {
+    let show_translation = settings::read(|c| c.lyrics.show_translation);
     island::Display {
         title: "Midnight City".into(),
         artist: "M83".into(),
@@ -141,6 +142,10 @@ fn demo_display(position: f64) -> island::Display {
         rate: 1.0,
         lyric: Some("We're in the city, it's the dark city".into()),
         has_lyrics: true,
+        track_offset: settings::read(|c| c.lyrics.track_offset("M83", "Midnight City")),
+        // With "Show translation" on, the demo line is bilingual.
+        translation: show_translation.then(|| "我们在城市里，这是黑暗之城".into()),
+        has_translation: show_translation,
         clock: clock_now().0,
         accent: Some((0.98, 0.45, 0.62)),
         ..Default::default()
