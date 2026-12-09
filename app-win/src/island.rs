@@ -48,7 +48,7 @@ use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput,
 pub use crate::layout::{Mode, Page};
 use crate::motion::{self, secs, Natural, Spring};
 use crate::placement;
-use crate::render::{label, HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface};
+use crate::render::{label, HAlign, ImageSurface, Overflow, Renderer, Rgba, TextStyle, TextSurface};
 use crate::transition::{self, Leg, OpacityCurve};
 use crate::window::Panel;
 
@@ -606,6 +606,13 @@ impl CrossText {
         self.set_style(s)
     }
 
+    fn set_overflow(&self, overflow: Overflow) -> Result<()> {
+        for l in &self.labels {
+            l.set_overflow(overflow)?;
+        }
+        Ok(())
+    }
+
     /// New text; `transition` = (kind, seconds), or `None` to swap at once
     /// (also used while the label isn't on screen).
     fn set_text(&self, c: &Compositor, text: &str, transition: Option<(Transition, f64)>) -> Result<()> {
@@ -946,6 +953,7 @@ impl Views {
             let art = Artwork::new(r, &root, label(Label::Quaternary))?;
             let eq = Equalizer::new(c, &root)?;
             let text_s = CrossText::new(r, &root, COMPACT_TEXT)?;
+            text_s.set_overflow(Overflow::Fade)?;
             let wing = text(COMPACT_WING, &root)?;
             CompactView { root, art, eq, text: text_s, wing }
         };
@@ -983,6 +991,7 @@ impl Views {
             media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
             let art = Artwork::new(r, &media_root, label(Label::Quaternary))?;
             let title = text(TITLE, &media_root)?;
+            title.set_overflow(Overflow::Marquee)?;
             let artist = text(ARTIST, &media_root)?;
             let source = text(SOURCE, &media_root)?;
             let elapsed = text(ELAPSED, &media_root)?;
@@ -1252,6 +1261,7 @@ impl Island {
         }
         let gen = self.suppress_gen.get() + 1;
         self.suppress_gen.set(gen);
+        self.update_marquee()?;
         // Nothing to reveal while hidden: no Raw Input wake-up per mouse move.
         crate::input::set_suppressed(&self.panel, hide);
         let root = self.glass.root();
@@ -1560,6 +1570,7 @@ impl Island {
         // Content already on screen (same mode, new size) springs to its new
         // rects with the shape; incoming content is placed at once (it is
         // hidden until it moves in).
+        self.update_marquee()?;
         self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate)?;
         // Outgoing content fades and shrinks, incoming grows in once the
         // shape has started to open, both about the island's centre. Within
@@ -1633,12 +1644,23 @@ impl Island {
     /// are on (reduce motion, used from the next transition on).
     pub fn refresh_material(&self) -> Result<()> {
         self.reduce_motion.set(!crate::accessibility::animations_enabled());
+        self.update_marquee()?;
         self.glass.set_translucent(compose::translucency_allowed())
     }
 
     /// The rendering device was replaced: redraw every surface.
     pub fn redraw(&self) -> Result<()> {
         self.renderer.redraw_all()
+    }
+
+    /// The expanded title scrolls (if it overflows) only while it is on
+    /// screen and animation effects are on; otherwise it rests with a fade.
+    fn update_marquee(&self) -> Result<()> {
+        let on = self.mode() == Mode::Expanded
+            && self.page.get() == Page::Media
+            && !self.suppressed.get()
+            && !self.reduce_motion.get();
+        self.views.expanded.title.set_scroll(on)
     }
 
     // ------------------------------------------------------------ layout

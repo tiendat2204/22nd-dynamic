@@ -28,13 +28,16 @@ use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 
-use windows::core::{w, Interface, Result, HRESULT, PCWSTR};
+use windows::core::{w, Interface, Result, HRESULT, HSTRING, PCWSTR};
 use windows::Foundation::{Size, TypedEventHandler};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
+use windows::UI::Color;
 use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionGraphicsDevice, CompositionRoundedRectangleGeometry, Compositor,
-    RenderingDeviceReplacedEventArgs, SpriteVisual,
+    AnimationIterationBehavior, CompositionDrawingSurface, CompositionGraphicsDevice,
+    CompositionLinearGradientBrush, CompositionMappingMode, CompositionMaskBrush,
+    CompositionRoundedRectangleGeometry, CompositionSurfaceBrush, Compositor, RenderingDeviceReplacedEventArgs,
+    SpriteVisual,
 };
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -78,6 +81,7 @@ use dyn_style::look::Label;
 use dyn_style::text as tokens;
 
 use crate::layout::{snap, Rect};
+use crate::marquee::{self, Look, Plan};
 
 /// sRGB + alpha, 0..1.
 pub type Rgba = (f32, f32, f32, f32);
@@ -202,6 +206,21 @@ pub fn display_text(text: &str, caps: bool) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(text)
     }
 }
+
+/// What a single-line [`TextSurface`] does when its text is wider than its
+/// box (round 2, #4; see [`crate::marquee`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overflow {
+    /// Tail ellipsis (the default).
+    Ellipsis,
+    /// Trailing `MARQUEE.fade` fade, no ellipsis (compact text, lyric pill).
+    Fade,
+    /// Scrolls while allowed ([`TextSurface::set_scroll`]), else [`Overflow::Fade`].
+    Marquee,
+}
+
+/// Widest surface (pixels) a marquee draws two copies into; wider titles fade.
+const MAX_SURFACE_PX: f32 = 16_384.0;
 
 /// A surface the renderer can redraw from its stored state.
 trait Redraw {
@@ -428,7 +447,8 @@ impl Renderer {
         }
     }
 
-    fn format(&self, style: &TextStyle) -> Result<IDWriteTextFormat> {
+    /// `trim`: tail ellipsis on overflow (off for fading / scrolling text).
+    fn format(&self, style: &TextStyle, trim: bool) -> Result<IDWriteTextFormat> {
         let f = &self.0.fonts;
         let family = match style.face {
             Face::Icons => f.icons,
@@ -457,6 +477,9 @@ impl Renderer {
             })?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             format.SetWordWrapping(if style.lines > 1 { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP })?;
+            if !trim {
+                return Ok(format);
+            }
             let sign = self.0.dwrite.CreateEllipsisTrimmingSign(&format)?;
             let trimming = DWRITE_TRIMMING {
                 granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -472,8 +495,12 @@ impl Renderer {
     /// box sized from a measurement fits what is drawn (caps, tracking,
     /// tabular digits included).
     fn layout(&self, text: &str, style: &TextStyle, w: f32, h: f32) -> Result<IDWriteTextLayout> {
+        self.layout_with(text, style, w, h, true)
+    }
+
+    fn layout_with(&self, text: &str, style: &TextStyle, w: f32, h: f32, trim: bool) -> Result<IDWriteTextLayout> {
         let wide: Vec<u16> = display_text(text, style.caps).encode_utf16().collect();
-        let format = self.format(style)?;
+        let format = self.format(style, trim)?;
         unsafe {
             let layout = self.0.dwrite.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0))?;
             if style.tracking != 0.0 {
@@ -549,6 +576,15 @@ struct TextState {
     text: String,
     style: TextStyle,
     frame: Rect,
+    overflow: Overflow,
+    /// A [`Overflow::Marquee`] may scroll (on screen, animation effects on).
+    scroll: bool,
+}
+
+/// Fade mask over the text: the surface brush seen through a gradient.
+struct Mask {
+    brush: CompositionMaskBrush,
+    gradient: CompositionLinearGradientBrush,
 }
 
 struct TextInner {
@@ -556,6 +592,10 @@ struct TextInner {
     sprite: SpriteVisual,
     surface: CompositionDrawingSurface,
     interop: ICompositionDrawingSurfaceInterop,
+    /// The sprite's own brush (the mask's source while fading).
+    brush: CompositionSurfaceBrush,
+    /// Created on the first overflow.
+    mask: RefCell<Option<Mask>>,
     pixels: Cell<(i32, i32)>,
     state: RefCell<TextState>,
     /// What is on the surface: state + scale (`None` = must draw).
@@ -576,21 +616,108 @@ impl Redraw for TextInner {
         place(&self.sprite, state.frame.x, state.frame.y, scale)?;
         let visible = !state.text.is_empty() && state.frame.w > 0.0 && state.frame.h > 0.0;
         self.sprite.SetIsVisible(visible)?;
+        let look = if visible { self.look(&state, scale)? } else { Look::Plain };
         if visible {
             let (w, h) = (state.frame.w, state.frame.h);
-            fit_surface(&self.surface, &self.sprite, w, h, scale, &self.pixels)?;
-            let layout = self.renderer.layout(&state.text, &state.style, w, h)?;
+            // Fading / scrolling text runs on, left-aligned, one row per line.
+            let mut style = state.style;
+            let (surface_w, copies, trim) = match look {
+                Look::Plain => (w, (0.0, None), true),
+                Look::Fade => (w, (0.0, None), false),
+                Look::Scroll(p) => (p.surface_w, (p.surface_w - p.distance, Some(p.distance)), false),
+            };
+            if !trim {
+                style.align = HAlign::Left;
+                style.lines = 1;
+            }
+            fit_surface(&self.surface, &self.sprite, surface_w, h, scale, &self.pixels)?;
+            let layout_w = if copies.0 > 0.0 { copies.0 } else { w };
+            let layout = self.renderer.layout_with(&state.text, &style, layout_w, h, trim)?;
             let color = color_f(state.style.color);
             self.renderer.draw(&self.interop, |ctx| unsafe {
                 ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let brush = ctx.CreateSolidColorBrush(&color, None)?;
-                ctx.DrawTextLayout(Vector2 { X: 0.0, Y: 0.0 }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                for x in std::iter::once(0.0).chain(copies.1) {
+                    ctx.DrawTextLayout(Vector2 { X: x, Y: 0.0 }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
                 Ok(())
             })?;
         }
+        self.apply_look(look, state.frame.w)?;
         *self.drawn.borrow_mut() = Some((state, scale));
         Ok(())
     }
+}
+
+impl TextInner {
+    /// How `state` is drawn: plain, faded or scrolling (measures only text
+    /// that may overflow).
+    fn look(&self, state: &TextState, scale: f32) -> Result<Look> {
+        if state.overflow == Overflow::Ellipsis {
+            return Ok(Look::Plain);
+        }
+        let text_w = self.renderer.measure(&state.text, &state.style)?;
+        let scroll = state.overflow == Overflow::Marquee && state.scroll;
+        Ok(marquee::look(text_w, state.frame.w, scroll, MAX_SURFACE_PX / scale.max(0.01)))
+    }
+
+    /// Brush and animation for `look` over a `box_w` box: the plain surface
+    /// brush, or the surface seen through a fade mask; a scroll is one
+    /// repeating keyframe animation of the surface brush's `Offset.X`.
+    fn apply_look(&self, look: Look, box_w: f32) -> Result<()> {
+        let offset_x = HSTRING::from("Offset.X");
+        self.brush.StopAnimation(&offset_x)?;
+        self.brush.SetOffset(Vector2 { X: 0.0, Y: 0.0 })?;
+        let leading = match look {
+            Look::Plain => {
+                if self.mask.borrow().is_some() {
+                    self.sprite.SetBrush(&self.brush)?;
+                }
+                return Ok(());
+            }
+            Look::Fade => false,
+            Look::Scroll(_) => true,
+        };
+        let c = self.renderer.compositor();
+        if self.mask.borrow().is_none() {
+            let gradient = c.CreateLinearGradientBrush()?;
+            gradient.SetMappingMode(CompositionMappingMode::Absolute)?;
+            let brush = c.CreateMaskBrush()?;
+            brush.SetSource(&self.brush)?;
+            brush.SetMask(&gradient)?;
+            *self.mask.borrow_mut() = Some(Mask { brush, gradient });
+        }
+        let mask = self.mask.borrow();
+        let Some(m) = mask.as_ref() else { return Ok(()) };
+        // In the sprite's DIPs: the box, whatever the (wider) surface.
+        m.gradient.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+        m.gradient.SetEndPoint(Vector2 { X: box_w.max(1.0), Y: 0.0 })?;
+        let stops = m.gradient.ColorStops()?;
+        stops.Clear()?;
+        for (offset, alpha) in marquee::mask_stops(box_w, leading) {
+            let color = Color { A: (alpha * 255.0).round() as u8, R: 255, G: 255, B: 255 };
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(offset, color)?)?;
+        }
+        self.sprite.SetBrush(&m.brush)?;
+        if let Look::Scroll(p) = look {
+            self.brush.StartAnimation(&offset_x, &scroll_animation(c, &p)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// The marquee loop: rest `delay` (`DelayTime`), scroll one copy left, rest
+/// at the end frame (identical to the start), repeat forever.
+fn scroll_animation(c: &Compositor, p: &Plan) -> Result<windows::UI::Composition::ScalarKeyFrameAnimation> {
+    let linear = c.CreateLinearEasingFunction()?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    a.InsertKeyFrameWithEasingFunction(0.0, 0.0, &linear)?;
+    a.InsertKeyFrameWithEasingFunction(p.scroll_end(), -p.distance, &linear)?;
+    a.InsertKeyFrameWithEasingFunction(1.0, -p.distance, &linear)?;
+    a.SetDuration(crate::motion::secs(p.period))?;
+    a.SetDelayTime(crate::motion::secs(p.delay))?;
+    a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    Ok(a)
 }
 
 /// A text label: a sprite showing a DirectWrite-rendered surface.
@@ -600,13 +727,22 @@ impl TextSurface {
     pub fn new(renderer: &Renderer, style: TextStyle) -> Result<TextSurface> {
         let (sprite, surface, interop) = renderer.new_surface()?;
         sprite.SetIsVisible(false)?;
+        let brush: CompositionSurfaceBrush = sprite.Brush()?.cast()?;
         let inner = Rc::new(TextInner {
             renderer: renderer.clone(),
             sprite,
             surface,
             interop,
+            brush,
+            mask: RefCell::new(None),
             pixels: Cell::new((1, 1)),
-            state: RefCell::new(TextState { text: String::new(), style, frame: Rect::default() }),
+            state: RefCell::new(TextState {
+                text: String::new(),
+                style,
+                frame: Rect::default(),
+                overflow: Overflow::Ellipsis,
+                scroll: false,
+            }),
             drawn: RefCell::new(None),
         });
         let weak: Weak<dyn Redraw> = Rc::downgrade(&inner) as Weak<dyn Redraw>;
@@ -656,6 +792,20 @@ impl TextSurface {
     /// Position (DIPs, in the parent; snapped to whole pixels) and box size.
     pub fn set_frame(&self, frame: Rect) -> Result<()> {
         self.0.state.borrow_mut().frame = frame;
+        self.0.sync()
+    }
+
+    /// What an overflowing text does (default [`Overflow::Ellipsis`]).
+    pub fn set_overflow(&self, overflow: Overflow) -> Result<()> {
+        self.0.state.borrow_mut().overflow = overflow;
+        self.0.sync()
+    }
+
+    /// Let a [`Overflow::Marquee`] scroll: on screen with animation effects
+    /// on. Off stops it (the trailing fade stays); on (re)starts it after
+    /// the dwell. A text change restarts it too.
+    pub fn set_scroll(&self, on: bool) -> Result<()> {
+        self.0.state.borrow_mut().scroll = on;
         self.0.sync()
     }
 }

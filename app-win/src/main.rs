@@ -41,6 +41,8 @@ pub use dyn_style::layout;
 #[cfg(windows)]
 mod log;
 #[cfg(windows)]
+mod marquee;
+#[cfg(windows)]
 mod menu;
 #[cfg(windows)]
 mod motion;
