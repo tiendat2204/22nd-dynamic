@@ -93,6 +93,12 @@ struct State {
     lyric_next: Vec<String>,
     /// The active line's translation (`lyrics.show_translation`).
     translation: Option<String>,
+    /// The expanded lyric area's previous / next lines and the active line's index.
+    lyric_prev: Option<String>,
+    lyric_after: Option<String>,
+    lyric_idx: Option<usize>,
+    /// The active line's karaoke fill (`Transition::Karaoke`).
+    karaoke: Option<dyn_core::karaoke::LineFill>,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
     lyrics_enabled: bool,
@@ -797,6 +803,10 @@ struct LyricView {
     idx: Option<usize>,
     lyric: Option<String>,
     next: Vec<String>,
+    /// The expanded lyric area: the last sung line before the active one and
+    /// the first one after it.
+    prev: Option<String>,
+    after: Option<String>,
     /// Seconds until the next line starts (None: last line, paused).
     next_in: Option<f64>,
 }
@@ -807,13 +817,15 @@ fn lyric_view(lines: &[LyricLine], pos: f64, offset: f64, extra: usize, playing:
     let idx = active_line(lines, pos, offset);
     let lyric = idx.map(|i| lines[i].text.clone()).filter(|t| !t.trim().is_empty());
     let next = dyn_core::status::upcoming_lines(lines, idx, extra);
+    let prev = dyn_core::status::previous_line(lines, idx);
+    let after = dyn_core::status::upcoming_lines(lines, idx, 1).pop();
     let next_in = if playing && rate > 0.0 {
         let n = idx.map_or(0, |i| i + 1);
         lines.get(n).map(|l| ((l.start + offset - pos) / rate).max(0.02))
     } else {
         None
     };
-    LyricView { idx, lyric, next, next_in }
+    LyricView { idx, lyric, next, prev, after, next_in }
 }
 
 /// Show the active lyric line and schedule a wake-up exactly at the next one.
@@ -821,6 +833,10 @@ fn schedule_lyrics() {
     let next_in = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.translation = None;
+        s.lyric_prev = None;
+        s.lyric_after = None;
+        s.lyric_idx = None;
+        s.karaoke = None;
         let Some(now) = s.now.clone() else {
             s.lyric = None;
             return None;
@@ -829,7 +845,8 @@ fn schedule_lyrics() {
             s.lyric = None;
             return None;
         }
-        let pos = s.clock.position(Instant::now());
+        let at = Instant::now();
+        let pos = s.clock.position(at);
         let on_bt = s.sys.audio().is_some_and(|a| a.default_is_bluetooth());
         let (offset, extra) = settings::read(|c| {
             (c.lyrics.offset_for(&now.artist, &now.title, on_bt), usize::from(c.lyrics.pill_lines).saturating_sub(1))
@@ -840,6 +857,14 @@ fn schedule_lyrics() {
         }
         s.lyric = view.lyric;
         s.lyric_next = view.next;
+        s.lyric_prev = view.prev;
+        s.lyric_after = view.after;
+        s.lyric_idx = view.idx;
+        let karaoke = settings::read(|c| c.lyrics.transition == dyn_settings::Transition::Karaoke);
+        s.karaoke = view
+            .idx
+            .filter(|_| karaoke)
+            .and_then(|i| dyn_core::karaoke::LineFill::new(&s.lines, i, pos, offset, now.is_playing, now.playback_rate, at));
         s.translation = settings::read(|c| c.lyrics.translation_of(view.idx.map(|i| &s.lines[i])));
         view.next_in
     });
@@ -863,6 +888,10 @@ pub fn refresh() {
         let bilingual = has && settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
         let tr = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
         (s.now.clone(), s.lyric.clone(), s.accent, has, pos, next, s.started, tr)
+    });
+    let (lyric_prev, lyric_after, lyric_idx, karaoke) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.lyric_prev.clone(), s.lyric_after.clone(), s.lyric_idx, s.karaoke.clone())
     });
     let named = settings::read(|c| c.accent.rgb());
     // Due activities are dropped first (see `system_share`): re-arm if any went.
@@ -898,6 +927,10 @@ pub fn refresh() {
         d.outputs = output_rows();
         d.lyric = lyric;
         d.lyric_next = lyric_next;
+        d.lyric_prev = if has_lyrics { lyric_prev } else { None };
+        d.lyric_after = if has_lyrics { lyric_after } else { None };
+        d.lyric_idx = if has_lyrics { lyric_idx } else { None };
+        d.karaoke = if has_lyrics { karaoke } else { None };
         d.translation = translation;
         d.has_translation = has_translation;
         d.track_offset = now.as_ref().map_or(0.0, |n| settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
@@ -1267,7 +1300,11 @@ mod tests {
         let v = lyric_view(&lines, 6.0, 0.0, 2, true, 1.0);
         assert_eq!(v.lyric.as_deref(), Some("two"));
         assert_eq!(v.next, vec!["four".to_string()]);
+        // The expanded area's neighbours.
+        assert_eq!((v.prev.as_deref(), v.after.as_deref()), (Some("one"), Some("four")));
         assert!((v.next_in.unwrap() - 3.0).abs() < 1e-9);
+        let v = lyric_view(&lines, 0.5, 0.0, 0, true, 1.0);
+        assert_eq!((v.prev, v.after.as_deref()), (None, Some("one")));
         // An instrumental break shows nothing.
         assert_eq!(lyric_view(&lines, 10.0, 0.0, 0, true, 1.0).lyric, None);
         // Offset: lyrics 2 s later.

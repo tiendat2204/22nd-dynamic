@@ -59,6 +59,9 @@ struct State {
     lyric_next: Vec<String>,
     /// The active line's translation (`lyrics.show_translation`).
     translation: Option<String>,
+    /// The expanded lyric area: previous / next lines, the active line's
+    /// index and its karaoke fill (`Transition::Karaoke`).
+    lyric_area: LyricArea,
     power: Option<PowerState>,
     load: Option<dyn_core::LoadSample>,
     privacy: dyn_core::PrivacyState,
@@ -397,6 +400,15 @@ fn decode_image(bytes: &[u8]) -> Option<Retained<NSImage>> {
 
 // ---------------------------------------------------------------- lyrics
 
+/// The expanded lyric area's share of the lyric state.
+#[derive(Default)]
+struct LyricArea {
+    prev: Option<String>,
+    after: Option<String>,
+    idx: Option<usize>,
+    karaoke: Option<dyn_core::karaoke::LineFill>,
+}
+
 /// Show the active lyric line and schedule a wake-up exactly at the next one.
 fn schedule_lyrics() {
     let gen = LYRIC_GEN.with(|g| {
@@ -406,6 +418,7 @@ fn schedule_lyrics() {
     let next_in = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.translation = None;
+        s.lyric_area = LyricArea::default();
         let Some(now) = s.now.clone() else {
             s.lyric = None;
             return None;
@@ -414,7 +427,8 @@ fn schedule_lyrics() {
             s.lyric = None;
             return None;
         }
-        let pos = s.clock.position(Instant::now());
+        let at = Instant::now();
+        let pos = s.clock.position(at);
         let on_bt = s.audio.as_ref().is_some_and(|a| a.default_is_bluetooth());
         let offset = crate::settings::read(|c| c.lyrics.offset_for(&now.artist, &now.title, on_bt));
         let idx = active_line(&s.lines, pos, offset);
@@ -422,6 +436,15 @@ fn schedule_lyrics() {
         let extra = usize::from(crate::settings::read(|c| c.lyrics.pill_lines)).saturating_sub(1);
         s.lyric_next = dyn_core::status::upcoming_lines(&s.lines, idx, extra);
         s.translation = crate::settings::read(|c| c.lyrics.translation_of(idx.map(|i| &s.lines[i])));
+        let karaoke = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Karaoke);
+        s.lyric_area = LyricArea {
+            prev: dyn_core::status::previous_line(&s.lines, idx),
+            after: dyn_core::status::upcoming_lines(&s.lines, idx, 1).pop(),
+            idx,
+            karaoke: idx
+                .filter(|_| karaoke)
+                .and_then(|i| dyn_core::karaoke::LineFill::new(&s.lines, i, pos, offset, now.is_playing, now.playback_rate, at)),
+        };
         if !now.is_playing || now.playback_rate <= 0.0 {
             return None;
         }
@@ -592,6 +615,7 @@ fn nudge_volume(up: bool) {
 pub fn refresh() {
     let timer_active = crate::widgets::timer::is_active();
     let mut translation = (None, false);
+    let mut area = (None, None, None, None);
     let (now, lyric, accent, view, has_lyrics, position, status, privacy, lyric_next) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let media = match &s.now {
@@ -624,6 +648,11 @@ pub fn refresh() {
         // The translation row stays for the whole track once any line has one.
         let bilingual = has && crate::settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
         translation = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
+        area = if has {
+            (s.lyric_area.prev.clone(), s.lyric_area.after.clone(), s.lyric_area.idx, s.lyric_area.karaoke.clone())
+        } else {
+            (None, None, None, None)
+        };
         (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs))
     });
     let (lyric_next, outputs) = lyric_next;
@@ -641,6 +670,7 @@ pub fn refresh() {
         d.lyric_next = lyric_next;
         d.outputs = outputs;
         (d.translation, d.has_translation) = translation;
+        (d.lyric_prev, d.lyric_after, d.lyric_idx, d.karaoke) = area;
         d.track_offset = now.as_ref().map_or(0.0, |n| crate::settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
         d.timer = timer_active.then(crate::widgets::timer::compact_text);
         match &now {
