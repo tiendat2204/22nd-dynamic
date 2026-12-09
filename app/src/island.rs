@@ -356,6 +356,16 @@ impl ClipView {
     }
 }
 
+/// A `dyn_style::layout` rect (top-left origin) as an AppKit frame inside a
+/// container `container_h` high (bottom-left origin).
+fn flip(rect: tok_layout::Rect, container_h: CGFloat) -> CGRect {
+    let h = CGFloat::from(rect.h);
+    CGRect::new(
+        CGPoint::new(CGFloat::from(rect.x), container_h - CGFloat::from(rect.y) - h),
+        CGSize::new(CGFloat::from(rect.w), h),
+    )
+}
+
 /// Bounds origin of the content clip for a body at `frame` (both in the same
 /// superview space, the clip's frame at the origin): a child at body-relative
 /// `p` then lands where it would inside the body.
@@ -934,21 +944,22 @@ impl Island {
                 root.addSubview(v);
             }
 
-            // Fixed layout inside the expanded island (420 × 178, origin bottom-left).
-            let r = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-            art.setFrame(r(22.0, 92.0, 64.0, 64.0));
-            title.setFrame(r(100.0, 118.0, 290.0, 20.0));
-            artist.setFrame(r(100.0, 98.0, 290.0, 18.0));
-            source.setFrame(r(250.0, 136.0, 148.0, 14.0));
-            elapsed.setFrame(r(22.0, 62.0, 50.0, 14.0));
-            track.setFrame(r(70.0, 67.0, 280.0, 4.0));
-            remaining.setFrame(r(352.0, 62.0, 46.0, 14.0));
-            prev.setFrame(r(150.0, 22.0, 36.0, 32.0));
-            toggle.setFrame(r(192.0, 18.0, 36.0, 40.0));
-            next.setFrame(r(234.0, 22.0, 36.0, 32.0));
-            // Lyric row lives below the controls; the root's bounds origin is
-            // shifted down when lyrics exist (see layout_content).
-            lyric.setFrame(r(22.0, -22.0, 376.0, 20.0));
+            // Fixed layout inside the expanded page (`EXPANDED`, origin bottom-left).
+            use tok_layout::media as m;
+            let r = |rect| flip(rect, crate::widgets::EXPANDED.height);
+            art.setFrame(r(m::ART));
+            title.setFrame(r(m::TITLE));
+            artist.setFrame(r(m::ARTIST));
+            source.setFrame(r(m::SOURCE));
+            elapsed.setFrame(r(m::ELAPSED));
+            track.setFrame(r(m::TRACK));
+            remaining.setFrame(r(m::REMAINING));
+            prev.setFrame(r(m::PREV));
+            toggle.setFrame(r(m::TOGGLE));
+            next.setFrame(r(m::NEXT));
+            // Lyric row lives below the controls (negative y); the root's bounds
+            // origin is shifted down when lyrics exist (see layout_content).
+            lyric.setFrame(r(m::LYRIC));
             lyric.setWantsLayer(true);
 
             body.addSubview(&root);
@@ -975,12 +986,12 @@ impl Island {
             symbol_button(mtm, "timer", 13.0, &host, sel!(actionTabTimer:)),
         ];
         for (n, t) in tabs.iter().enumerate() {
-            t.setFrame(NSRect::new(NSPoint::new(18.0 + n as f64 * 30.0, 2.0), NSSize::new(26.0, 22.0)));
+            t.setFrame(flip(tok_layout::tab_rect(n), TAB_ROW));
             tabbar.addSubview(t);
         }
         let gear = symbol_button(mtm, "gearshape.fill", 13.0, &host, sel!(actionSettings:));
         gear.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.45)));
-        gear.setFrame(NSRect::new(NSPoint::new(420.0 - 18.0 - 26.0, 2.0), NSSize::new(26.0, 22.0)));
+        gear.setFrame(flip(tok_layout::gear_rect(), TAB_ROW));
         tabbar.addSubview(&gear);
         pages.addSubview(&tabbar);
         clip.addSubview(&pages);
@@ -1204,7 +1215,10 @@ impl Island {
             (None, Mode::Idle) => NSSize::new(self.idle_width(), 30.0),
             (None, Mode::Compact) => self.floating_compact_size(),
             (None, Mode::Activity) => NSSize::new(290.0, 36.0),
-            (None, Mode::Expanded) => NSSize::new(420.0, 178.0 + TAB_ROW + lyric_row),
+            (None, Mode::Expanded) => {
+                let e = crate::widgets::EXPANDED;
+                NSSize::new(e.width, e.height + TAB_ROW + lyric_row)
+            }
         }
     }
 
@@ -1642,14 +1656,28 @@ impl Island {
                 self.compact.root.setFrame(full);
                 // With the lyric row, the wings keep the notch-height top row.
                 let lyric_row = self.compact_lyric_visible();
-                let (y0, h) = match self.geo.get().notch {
-                    Some(n) if lyric_row => (size.height - n.height, n.height),
-                    _ => (0.0, size.height),
+                let h = match self.geo.get().notch {
+                    Some(n) if lyric_row => n.height,
+                    _ => size.height,
                 };
-                let art = (h - 12.0).min(22.0);
-                self.compact.art.setFrame(self.align(NSRect::new(NSPoint::new(10.0, y0 + (h - art) / 2.0), NSSize::new(art, art))));
-                self.compact.eq.setFrame(self.align(NSRect::new(NSPoint::new(size.width - 10.0 - 20.0, y0 + (h - 14.0) / 2.0), NSSize::new(20.0, 14.0))));
-                self.compact.wing.setFrame(self.align(NSRect::new(NSPoint::new(size.width - 10.0 - 42.0, y0 + (h - 14.0) / 2.0), NSSize::new(42.0, 14.0))));
+                // Text only fits on floating pills (the notch hides the centre).
+                let show_text = !self.geo.get().has_notch();
+                let lyric_pill = self.lyric_pill();
+                let (lines, icon, align) =
+                    crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.show_icon, c.lyrics.align));
+                // Laid out in the top band (`h` high); flipping in the full
+                // height puts the band at the top.
+                let pill = lyric_pill.then_some(tok_layout::LyricPill {
+                    text_w: 0.0,
+                    lines,
+                    width: crate::settings::config::PillWidth::Auto,
+                    icon,
+                });
+                let rects = tok_layout::compact_rects((size.width as f32, h as f32), pill);
+                let r = |rect| self.align(flip(rect, size.height));
+                self.compact.art.setFrame(r(rects.art));
+                self.compact.eq.setFrame(r(rects.eq));
+                self.compact.wing.setFrame(r(rects.wing));
                 self.compact.lyric.setHidden(!lyric_row);
                 self.compact.lyric.setFrame(self.align(NSRect::new(NSPoint::new(12.0, 3.0), NSSize::new(size.width - 24.0, 16.0))));
                 self.compact.lyric.setAlignment(crate::settings::read(|c| match c.lyrics.align {
@@ -1657,19 +1685,10 @@ impl Island {
                     crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
                     crate::settings::Align::Right => objc2_app_kit::NSTextAlignment::Right,
                 }));
-                // Text only fits on floating pills (the notch hides the centre).
-                let show_text = !self.geo.get().has_notch();
                 self.compact.text.setHidden(!show_text);
-                let lyric_pill = self.lyric_pill();
-                let (lines, icon, align) =
-                    crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.show_icon, c.lyrics.align));
                 // Lyric pill without icon: artwork hidden, text uses the room.
-                let hide_art = lyric_pill && !icon;
-                self.compact.art.setHidden(hide_art);
-                let slot = if hide_art { 0.0 } else { art };
-                let rows = if lyric_pill { f64::from(lines.max(1)) } else { 1.0 };
-                let th = 16.0 * rows;
-                self.compact.text.setMaximumNumberOfLines(rows as isize);
+                self.compact.art.setHidden(!rects.show_art);
+                self.compact.text.setMaximumNumberOfLines(isize::from(rects.lines));
                 self.compact.text.setAlignment(if lyric_pill {
                     match align {
                         crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
@@ -1679,15 +1698,16 @@ impl Island {
                 } else {
                     objc2_app_kit::NSTextAlignment::Left
                 });
-                self.compact.text.setFrame(self.align(NSRect::new(NSPoint::new(16.0 + slot, y0 + (h - th) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + slot) - 18.0, th))));
+                self.compact.text.setFrame(r(rects.text));
             }
             Mode::Expanded => {
-                // Center the fixed 420×178 layout inside the island; a lyric row
+                // Center the fixed `EXPANDED` (420×178) layout inside the island; a lyric row
                 // extends it downward (negative bounds origin keeps the rest fixed).
                 let page = self.page.get();
                 let extra = if self.display.borrow().has_lyrics && page == Page::Media { LYRIC_ROW } else { 0.0 };
-                let w = 420.0;
-                let h = 178.0 + extra;
+                let page_size = crate::widgets::EXPANDED;
+                let w = page_size.width;
+                let h = page_size.height + extra;
                 let top_pad = if self.geo.get().has_notch() { 8.0 } else { 4.0 };
                 self.pages.setFrame(self.align(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW))));
                 self.tabbar.setFrame(self.align(NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW))));
@@ -1697,7 +1717,7 @@ impl Island {
                 let shelf_view: &NSView = &self.shelf;
                 let timer_view: &NSView = &self.timer;
                 for v in [shelf_view, timer_view] {
-                    v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, h - 178.0), crate::widgets::EXPANDED)));
+                    v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, extra), page_size)));
                 }
                 for (n, t) in self.tabs.iter().enumerate() {
                     let alpha = if n == page as usize { 0.95 } else { 0.38 };
@@ -2368,6 +2388,31 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn flip_turns_top_left_rects_into_bottom_left_frames() {
+        use tok_layout::Rect;
+        // 10 from the top of a 100-high container, 20 high: bottom edge at 70.
+        assert_eq!(flip(Rect::new(5.0, 10.0, 30.0, 20.0), 100.0), rect(5.0, 70.0, 30.0, 20.0));
+        // Flush with the top / the bottom.
+        assert_eq!(flip(Rect::new(0.0, 0.0, 8.0, 8.0), 28.0), rect(0.0, 20.0, 8.0, 8.0));
+        assert_eq!(flip(Rect::new(0.0, 20.0, 8.0, 8.0), 28.0), rect(0.0, 0.0, 8.0, 8.0));
+        // Below the container (the media lyric row): negative y.
+        assert_eq!(flip(Rect::new(22.0, 180.0, 376.0, 20.0), 178.0), rect(22.0, -22.0, 376.0, 20.0));
+        // Vertically centred rects stay centred.
+        let c = flip(Rect::new(0.0, 6.0, 22.0, 22.0), 34.0);
+        assert_eq!(c.origin.y, 6.0);
+    }
+
+    #[test]
+    fn flip_keeps_a_top_band_at_the_top() {
+        use tok_layout::Rect;
+        // A rect laid out in a 32-high top band of a 54-high view lands 22 up.
+        let band = tok_layout::compact_rects((200.0, 32.0), None);
+        let f = flip(band.art, 54.0);
+        assert_eq!(f.origin.y, 22.0 + f64::from(32.0 - band.art.bottom()));
+        assert_eq!(flip(Rect::new(0.0, 0.0, 4.0, 32.0), 54.0).origin.y, 22.0);
     }
 
     #[test]
