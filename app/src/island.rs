@@ -33,7 +33,7 @@ use objc2_quartz_core::{
     CACornerMask, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction,
 };
 
-use dyn_style::look::{Label, GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, TIMER_ORANGE};
+use dyn_style::look::{Label, GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, SYSTEM_GREEN, SYSTEM_ORANGE};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::layout::ProgressPlan;
 use dyn_style::{layout as tok_layout, timing};
@@ -918,7 +918,7 @@ impl Island {
             let text = role_label(mtm, TextRole::Compact);
             root.addSubview(&text);
             let wing = mono_label(mtm, 11.0, Label::Primary.alpha());
-            wing.setTextColor(Some(&color(TIMER_ORANGE.0, TIMER_ORANGE.1, TIMER_ORANGE.2, 1.0)));
+            wing.setTextColor(Some(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0)));
             wing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             wing.setHidden(true);
             root.addSubview(&wing);
@@ -1058,15 +1058,15 @@ impl Island {
         host.addSubview(&bubble);
 
         let dots = layer_view(mtm, NSRect::ZERO);
-        let make_dot = |r: f64, g: f64, b: f64| {
+        let make_dot = |(r, g, b): (f64, f64, f64)| {
             let d = CALayer::new();
             d.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
             d.setCornerRadius(3.0);
             layer(&dots).addSublayer(&d);
             d
         };
-        let dot_cam = make_dot(0.2, 0.84, 0.35);
-        let dot_mic = make_dot(1.0, 0.62, 0.04);
+        let dot_cam = make_dot(SYSTEM_GREEN);
+        let dot_mic = make_dot(SYSTEM_ORANGE);
         layer(&dots).setOpacity(0.0);
         host.addSubview(&dots);
 
@@ -1846,7 +1846,7 @@ impl Island {
             if let Some(img) = symbol("timer", 12.0) {
                 self.compact.art.setImage(Some(&img));
             }
-            self.compact.art.setContentTintColor(Some(&color(TIMER_ORANGE.0, TIMER_ORANGE.1, TIMER_ORANGE.2, 1.0)));
+            self.compact.art.setContentTintColor(Some(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0)));
         } else {
             self.compact.art.setContentTintColor(Some(&ramp(Label::Tertiary)));
         }
