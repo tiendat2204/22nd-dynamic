@@ -1,0 +1,12 @@
+[package]
+name = "dyn-weather"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Weather glance for 22nd Dynamic: Open-Meteo geocoding + forecast (no API key)"
+
+[dependencies]
+dyn-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }

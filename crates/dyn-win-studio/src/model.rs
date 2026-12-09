@@ -6,7 +6,8 @@
 //! tests below exercise every getter / setter against a [`Config`].
 
 use dyn_settings::config::{
-    Align, Config, Dock, GlassPreset, Language, Lyrics, MotionStyle, PillWidth, Position, Transition, VisualizerStyle,
+    Align, Config, Dock, GlassPreset, Language, Lyrics, MotionStyle, PillWidth, Position, TempUnit, Transition,
+    VisualizerStyle,
 };
 use dyn_settings::i18n::t_in;
 
@@ -294,6 +295,12 @@ fn island(lang: Language) -> Vec<Group> {
                     |c| c.island.keep_expanded,
                     |c, v| c.island.keep_expanded = v,
                 ),
+                toggle(
+                    t("island.hotkey"),
+                    text(t("island.hotkey.desc")),
+                    |c| c.island.hotkey().is_some(),
+                    |c, v| c.island.set_hotkey_enabled(v),
+                ),
                 number(
                     t("island.scale"),
                     Desc::None,
@@ -553,8 +560,14 @@ fn system(lang: Language) -> Vec<Group> {
         group(
             Some(t("system.group.activities")),
             vec![
-                // No "Replace system HUD" row: Windows cannot hide its own volume flyout, so the
-                // island always mirrors volume changes (the setting is kept for macOS).
+                // The island always mirrors volume changes; this hides Windows' own flyout too
+                // (`replace_system_hud` is kept for macOS).
+                toggle(
+                    t("system.replace_windows_osd"),
+                    text(t("system.replace_windows_osd.desc")),
+                    |c| c.system.replace_windows_osd,
+                    |c, v| c.system.replace_windows_osd = v,
+                ),
                 toggle(
                     t("system.charging"),
                     text(t("system.charging.desc")),
@@ -572,6 +585,12 @@ fn system(lang: Language) -> Vec<Group> {
                     text(t("system.system_huds.desc")),
                     |c| c.system.system_huds,
                     |c, v| c.system.system_huds = v,
+                ),
+                toggle(
+                    t("system.downloads"),
+                    text(t("system.downloads.desc")),
+                    |c| c.system.downloads,
+                    |c, v| c.system.downloads = v,
                 ),
             ],
         ),
@@ -592,12 +611,72 @@ fn system(lang: Language) -> Vec<Group> {
                     |c, v| c.notifications.duration_ms = (v * 1000.0).round() as u32,
                 )
                 .when(|c| c.notifications.enabled),
+                toggle(
+                    t("system.notifications.hide_system"),
+                    text(t("system.notifications.hide_system.desc")),
+                    |c| c.notifications.hide_system_banner,
+                    |c, v| c.notifications.hide_system_banner = v,
+                )
+                .when(|c| c.notifications.enabled),
                 Row::new(
                     t("system.notifications.access"),
                     Desc::Live(|_, lang| tr(lang, notification_access().key()).to_string()),
                     Control::Link { label: t("system.notifications.open_settings"), url: NOTIFICATION_PRIVACY_URL },
                 )
                 .when(|c| c.notifications.enabled),
+            ],
+        ),
+        group(
+            Some(t("system.group.alerts")),
+            vec![
+                toggle(
+                    t("system.notify_output"),
+                    text(t("system.notify_output.desc")),
+                    |c| c.system.notify_output,
+                    |c, v| c.system.notify_output = v,
+                ),
+                toggle(
+                    t("system.notify_mic"),
+                    text(t("system.notify_mic.desc")),
+                    |c| c.system.notify_mic,
+                    |c, v| c.system.notify_mic = v,
+                ),
+                toggle(
+                    t("system.notify_battery"),
+                    text(t("system.notify_battery.desc")),
+                    |c| c.system.notify_battery,
+                    |c, v| c.system.notify_battery = v,
+                ),
+                toggle(
+                    t("system.notify_network"),
+                    text(t("system.notify_network.desc")),
+                    |c| c.system.notify_network,
+                    |c, v| c.system.notify_network = v,
+                ),
+            ],
+        ),
+        group(
+            Some(t("system.group.weather")),
+            vec![
+                toggle(
+                    t("weather.enabled"),
+                    // The city comes from the settings file / `--action=settings:` until the
+                    // Studio has a text field.
+                    Desc::Live(|c, lang| match c.weather.city.trim() {
+                        "" => tr(lang, "weather.city.none").to_string(),
+                        city => format!("{} · {city}", tr(lang, "weather.enabled.desc")),
+                    }),
+                    |c| c.weather.enabled,
+                    |c, v| c.weather.enabled = v,
+                ),
+                choice(
+                    t("weather.units"),
+                    Desc::None,
+                    TempUnit::ALL.iter().map(|u| u.suffix()).collect(),
+                    |c| TempUnit::ALL.iter().position(|u| *u == c.weather.units).unwrap_or(0),
+                    |c, i| c.weather.units = TempUnit::ALL[i.min(TempUnit::ALL.len() - 1)],
+                )
+                .when(|c| c.weather.enabled),
             ],
         ),
         group(
@@ -705,13 +784,13 @@ mod tests {
     #[test]
     fn sections_have_the_same_rows_as_the_macos_studio() {
         // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD;
-        // plus the Windows-only System › Notifications group.
+        // plus the Windows-only System › Replace Windows volume flyout and Notifications group.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 4, 1]);
-        assert_eq!(shape(Section::Island), [5, 5, 3, 5]);
+        assert_eq!(shape(Section::Island), [6, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1, 1]);
-        assert_eq!(shape(Section::System), [3, 3, 3]);
+        assert_eq!(shape(Section::System), [5, 4, 4, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -733,7 +812,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 26);
+        assert_eq!(n, 35);
     }
 
     #[test]
@@ -776,7 +855,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 9);
+        assert_eq!(n, 10);
     }
 
     #[test]

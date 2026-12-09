@@ -1,0 +1,104 @@
+//! Backends whose events the island shows later (the UI wave): downloads, system alerts,
+//! Keep Awake, the global hotkey and the weather glance.
+//! Started with the controller, configured from the settings, reported through the
+//! controller's sink as `dyn_core::Event`s. Everything here is off (no thread) while its
+//! setting is off.
+//!
+//! Controller hooks: [`start`] wraps the controller's sink (every backend, the system monitor
+//! included, gets the wrapped one), [`apply`] on every settings change,
+//! [`action`] first in `controller::action` (the process exit stops the rest).
+
+use std::cell::RefCell;
+
+use dyn_core::awake::KeepAwakeRequest;
+use dyn_core::notice::{self, NoticeHandle};
+use dyn_core::EventSink;
+use crate::settings::Config;
+use dyn_core::hotkey::HotkeyAction;
+use dyn_weather::{WeatherConfig, WeatherService};
+use dyn_mac_system::{DownloadWatcher, GlobalHotkey, KeepAwake};
+
+struct Backends {
+    sink: EventSink,
+    /// `system.downloads`: the Downloads folder watcher.
+    downloads: Option<DownloadWatcher>,
+    /// `system.notify_*`: which system alerts pass (`Event::Notice`).
+    notices: NoticeHandle,
+    /// Keep Awake (actions `keep-awake`, `keep-awake:<minutes>`, `keep-awake:on|off`); not
+    /// persisted: it ends with the app.
+    awake: KeepAwake,
+    /// `island.hotkey`: the registered shortcut and the text it came from.
+    hotkey: Option<(String, GlobalHotkey)>,
+    /// `weather.*`: started the first time the glance is turned on (idle while off).
+    weather: Option<WeatherService>,
+}
+
+thread_local! {
+    static B: RefCell<Option<Backends>> = const { RefCell::new(None) };
+}
+
+/// Wrap `sink` with the system-alert gate ([`dyn_core::notice::gated`]: alerts derived from
+/// `Audio` / `Power`, groups filtered by the settings) and keep it for the backends; returns
+/// the wrapped sink for everyone else. [`apply`] starts what the settings want.
+pub fn start(sink: EventSink) -> EventSink {
+    let (sink, notices) = notice::gated(sink);
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None }));
+    sink
+}
+
+/// Start / stop each backend to match `cfg` (a no-op for those already right).
+pub fn apply(cfg: &Config) {
+    B.with(|b| {
+        let mut b = b.borrow_mut();
+        let Some(b) = b.as_mut() else { return };
+        b.notices.lock().unwrap_or_else(|e| e.into_inner()).set_kinds(cfg.system.notice_kinds());
+        if b.hotkey.as_ref().map(|h| h.0.as_str()) != Some(cfg.island.hotkey.as_str()) {
+            // Unregister first: the same combination may be registered again.
+            b.hotkey = None;
+            if let Some(hk) = cfg.island.hotkey() {
+                match GlobalHotkey::register(hk, HotkeyAction::ToggleIsland, b.sink.clone()) {
+                    Ok(g) => b.hotkey = Some((cfg.island.hotkey.clone(), g)),
+                    Err(e) => eprintln!("22nd Dynamic: shortcut {}: {e}", cfg.island.hotkey),
+                }
+            } else if !cfg.island.hotkey.is_empty() {
+                eprintln!("22nd Dynamic: shortcut {:?} is not valid", cfg.island.hotkey);
+            }
+        }
+        let want = cfg.weather.active_city().map(|city| WeatherConfig { city: city.to_string(), unit: cfg.weather.units });
+        if want.is_some() || b.weather.is_some() {
+            b.weather.get_or_insert_with(|| WeatherService::start(b.sink.clone())).set(want);
+        }
+        if cfg.system.downloads != b.downloads.is_some() {
+            b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
+        }
+    });
+}
+
+/// `--action=` names the backends handle; `true` when `name` was one of them:
+/// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
+/// `weather-refresh`.
+pub fn action(name: &str) -> bool {
+    if name == "weather-refresh" {
+        B.with(|b| {
+            if let Some(w) = b.borrow().as_ref().and_then(|b| b.weather.as_ref()) {
+                w.refresh();
+            }
+        });
+        return true;
+    }
+    if let Some(r) = KeepAwakeRequest::parse(name) {
+        B.with(|b| {
+            if let Some(b) = b.borrow_mut().as_mut() {
+                b.awake.request(r);
+            }
+        });
+        return true;
+    }
+    false
+}
+
+/// Keep Awake as it is now (for a menu check mark / the System page).
+#[allow(dead_code)]
+pub fn keep_awake() -> dyn_core::awake::KeepAwakeState {
+    B.with(|b| b.borrow().as_ref().map(|b| b.awake.state()).unwrap_or_default())
+}

@@ -179,7 +179,8 @@ pub fn attach(island: Rc<Island>) {
 /// Start the backends (after [`attach`]). Settings must be loaded.
 pub fn start() {
     ui::set_event_handler(handle);
-    let sink = ui::sink();
+    // System alerts are derived / gated on the way in (`backends`).
+    let sink = crate::backends::start(ui::sink());
     let media = MediaController::start(sink.clone());
     let lyrics = LyricsService::new(cache_dir(), sink.clone());
     // Fullscreen means a fullscreen app on the island's monitor.
@@ -226,6 +227,7 @@ pub fn shutdown() {
     for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T, &ACCESS_T] {
         t.with(|t| t.cancel());
     }
+    crate::backends::shutdown();
     let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
     drop(old); // backends stop their threads
     if let Some(island) = ISLAND.with(|i| i.borrow_mut().take()) {
@@ -259,6 +261,7 @@ fn apply_settings(cfg: &Config) {
 
 /// Apply Studio settings that live in the controller.
 fn on_settings(cfg: &Config) {
+    crate::backends::apply(cfg);
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
     // Lock keys / brightness / USB sources; the visualizer style.
@@ -271,6 +274,13 @@ fn on_settings(cfg: &Config) {
     let turned_on = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let on = cfg.notifications.enabled;
+        // Both ignore a repeat of the same value (this also runs at launch).
+        if let Some(m) = s.notify.as_ref() {
+            m.set_hide_system_banners(cfg.notifications.hide_system_banner);
+        }
+        if let Some(h) = s.hooks.as_ref() {
+            h.set_replace_windows_osd(cfg.system.replace_windows_osd);
+        }
         let changed = std::mem::replace(&mut s.notify_on, on) != on;
         if changed {
             if let Some(m) = s.notify.as_ref() {
@@ -409,6 +419,8 @@ fn handle(ev: Event) {
             apply_system(r);
         }
         Event::Spectrum(bands) => on_spectrum(bands),
+        // Wired by the UI wave (download activity, alerts, Keep Awake, hotkey, weather).
+        Event::Download(_) | Event::Notice(_) | Event::KeepAwake(_) | Event::Hotkey(_) | Event::Weather(_) => {}
     }
 }
 
@@ -1271,6 +1283,9 @@ fn set_default_output(id: u32) {
 /// `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
+    if crate::backends::action(name) {
+        return;
+    }
     match name {
         "quit" => {
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };

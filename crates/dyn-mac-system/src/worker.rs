@@ -9,6 +9,7 @@ use crate::audio;
 use crate::camera;
 use crate::ffi::*;
 use crate::load::LoadSampler;
+use dyn_core::notice::SysNotice;
 use dyn_core::{AudioState, Event, EventSink, PrivacyState};
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -24,6 +25,8 @@ pub(crate) enum Msg {
     /// HAL device list changed: re-register per-device listeners.
     AudioDevices,
     Mic,
+    /// The default input device or its mute changed.
+    MicMute,
     Camera,
     CameraDevices,
     SetLoad(bool),
@@ -60,6 +63,10 @@ extern "C" fn audio_listener(
             Msg::AudioDevices
         } else if a.selector == kAudioDevicePropertyDeviceIsRunningSomewhere {
             Msg::Mic
+        } else if a.selector == kAudioHardwarePropertyDefaultInputDevice
+            || (a.selector == kAudioDevicePropertyMute && a.scope == SCOPE_INPUT)
+        {
+            Msg::MicMute
         } else {
             Msg::Audio
         };
@@ -94,6 +101,7 @@ struct Dirty {
     audio_devices: bool,
     privacy: bool,
     camera_devices: bool,
+    mic_mute: bool,
 }
 
 struct Worker {
@@ -104,6 +112,8 @@ struct Worker {
     last_audio: Option<AudioState>,
     last_privacy: Option<PrivacyState>,
     sampler: LoadSampler,
+    /// Default input device and its mute state (the baseline; no alert for a device switch).
+    mic: Option<(u32, Option<bool>)>,
 }
 
 impl Worker {
@@ -123,6 +133,13 @@ impl Worker {
                     want.insert((d, a));
                 }
             }
+        }
+        want.insert((
+            kAudioObjectSystemObject,
+            PropertyAddress::new(kAudioHardwarePropertyDefaultInputDevice, SCOPE_GLOBAL),
+        ));
+        if let Some(d) = audio::default_input().filter(|&d| audio::has(d, audio::MIC_MUTE)) {
+            want.insert((d, audio::MIC_MUTE));
         }
         let running =
             PropertyAddress::new(kAudioDevicePropertyDeviceIsRunningSomewhere, SCOPE_GLOBAL);
@@ -200,9 +217,24 @@ impl Worker {
         }
     }
 
+    /// Alerts a mute toggle of the same default input; a new device is a new baseline.
+    fn check_mic_mute(&mut self) {
+        let now = audio::mic_mute_state();
+        let prev = std::mem::replace(&mut self.mic, now);
+        if let (Some((pd, Some(pm))), Some((d, Some(m)))) = (prev, now) {
+            if pd == d && pm != m {
+                (self.sink)(Event::Notice(SysNotice::MicMuted(m)));
+            }
+        }
+    }
+
     fn handle(&mut self, d: Dirty) {
-        if d.audio_devices {
+        // A new default input needs its mute listener: re-sync with the device list.
+        if d.audio_devices || d.mic_mute {
             self.sync_audio_listeners();
+        }
+        if d.mic_mute || d.audio_devices {
+            self.check_mic_mute();
         }
         if d.camera_devices {
             self.sync_cmio_listeners();
@@ -227,6 +259,7 @@ fn apply(
         Msg::Audio => dirty.audio = true,
         Msg::AudioDevices => dirty.audio_devices = true,
         Msg::Mic | Msg::Camera => dirty.privacy = true,
+        Msg::MicMute => dirty.mic_mute = true,
         Msg::CameraDevices => dirty.camera_devices = true,
         Msg::SetLoad(true) => {
             if load.is_none() {
@@ -249,6 +282,7 @@ pub(crate) fn run(rx: Receiver<Msg>, sink: EventSink, ctx: &'static ListenerCtx)
         last_audio: None,
         last_privacy: None,
         sampler: LoadSampler::new(),
+        mic: audio::mic_mute_state(),
     };
     w.sync_audio_listeners();
     w.sync_cmio_listeners();

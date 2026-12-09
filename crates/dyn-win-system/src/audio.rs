@@ -410,6 +410,8 @@ struct VolumeCallback {
     waker: Arc<Waker>,
     /// Which attachment this callback belongs to; stale ones are dropped by the worker.
     epoch: u64,
+    /// On the default microphone: only its mute is reported (`Msg::MicMute`).
+    capture: bool,
 }
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
@@ -419,6 +421,10 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
         }
         // SAFETY: Core Audio passes a valid notification struct for the call's duration.
         let d = unsafe { &*pnotify };
+        if self.capture {
+            self.waker.send(Msg::MicMute { epoch: self.epoch, muted: d.bMuted.as_bool() });
+            return Ok(());
+        }
         self.waker.send(Msg::Volume {
             epoch: self.epoch,
             level: d.fMasterVolume,
@@ -444,11 +450,35 @@ impl Attached {
             let id = endpoint_id(&dev);
             let ep: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
             let cb: IAudioEndpointVolumeCallback =
-                VolumeCallback { waker: waker.clone(), epoch }.into();
+                VolumeCallback { waker: waker.clone(), epoch, capture: false }.into();
             ep.RegisterControlChangeNotify(&cb).ok()?;
             Some(Self { ep, cb, id })
         }
     }
+
+    /// The default microphone (console role) with a mute-only callback, and whether it is
+    /// muted now (the baseline).
+    pub fn capture(enumerator: &IMMDeviceEnumerator, waker: &Arc<Waker>, epoch: u64) -> Option<(Self, bool)> {
+        // SAFETY: as in `new`.
+        unsafe {
+            let dev = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
+            let id = endpoint_id(&dev);
+            let ep: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
+            let muted = ep.GetMute().map(|m| m.as_bool()).unwrap_or(false);
+            let cb: IAudioEndpointVolumeCallback =
+                VolumeCallback { waker: waker.clone(), epoch, capture: true }.into();
+            ep.RegisterControlChangeNotify(&cb).ok()?;
+            Some((Self { ep, cb, id }, muted))
+        }
+    }
+}
+
+/// Id of the default microphone (console role), if any.
+pub(crate) fn default_capture_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    // SAFETY: plain COM call.
+    let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }.ok()?;
+    let id = endpoint_id(&dev);
+    (!id.is_empty()).then_some(id)
 }
 
 impl Drop for Attached {
@@ -490,7 +520,7 @@ impl IMMNotificationClient_Impl for DeviceClient_Impl {
         role: ERole,
         _id: &windows::core::PCWSTR,
     ) -> windows::core::Result<()> {
-        if flow == eRender && (role == eMultimedia || role == eConsole) {
+        if (flow == eRender && (role == eMultimedia || role == eConsole)) || (flow == eCapture && role == eConsole) {
             self.waker.send(Msg::Devices);
         }
         Ok(())

@@ -29,6 +29,8 @@ use dyn_core as _;
 #[cfg(windows)]
 mod accessibility;
 #[cfg(windows)]
+mod backends;
+#[cfg(windows)]
 mod banner;
 #[cfg(windows)]
 mod compose;
@@ -252,6 +254,10 @@ fn run() -> windows::core::Result<()> {
     use window::{Panel, PanelEvent};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The flyout guard (`system.replace_windows_osd`): before the single-instance check.
+    if let Some(pid) = args.iter().position(|a| a == dyn_win_system::OSD_GUARD_FLAG).and_then(|i| args.get(i + 1)) {
+        std::process::exit(dyn_win_system::osd_guard(pid));
+    }
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let hold = args.iter().find_map(|a| a.strip_prefix("--demo-mode=")).and_then(layout::Mode::from_name);
     let demo_activity = has("--demo-activity");

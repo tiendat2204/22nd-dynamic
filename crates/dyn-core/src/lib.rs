@@ -7,13 +7,18 @@
 //! to the main thread.
 
 pub mod activity;
+pub mod awake;
 pub mod clock;
+pub mod download;
+pub mod hotkey;
 pub mod input;
 pub mod karaoke;
+pub mod notice;
 pub mod paths;
 pub mod status;
 pub mod tint;
 pub mod visualizer;
+pub mod weather;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -53,6 +58,17 @@ pub enum Event {
     /// Another app posted a notification (a Windows toast, or a browser tab's
     /// unread count went up). Windows only for now.
     Notification(Banner),
+    /// A download in the Downloads folder started, grew, finished or was cancelled.
+    Download(download::DownloadEvent),
+    /// A short system alert: output device, mic mute, battery low / full, charger watts,
+    /// online / offline ([`notice::SysNotice`]).
+    Notice(notice::SysNotice),
+    /// Keep Awake turned on / off (or its time ran out).
+    KeepAwake(awake::KeepAwakeState),
+    /// The global hotkey was pressed.
+    Hotkey(hotkey::HotkeyAction),
+    /// Fresh weather for the chosen city (`weather.enabled`; about every 30 minutes).
+    Weather(weather::WeatherNow),
 }
 
 // ---------------------------------------------------------------- notifications
@@ -78,6 +94,8 @@ pub struct Banner {
     pub unread: u32,
     /// What clicking the banner should bring to the front.
     pub target: BannerTarget,
+    /// A one-time code found in the title / body (digits only), for a "Copy code" button.
+    pub otp: Option<String>,
 }
 
 /// Where a banner came from, for bringing it to the front on click.

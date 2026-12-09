@@ -17,11 +17,14 @@
 #![cfg(target_os = "macos")]
 
 mod audio;
+mod awake;
 mod bluetooth;
 mod camera;
 mod cf;
+mod downloads;
 mod ffi;
 mod fullscreen;
+mod hotkey;
 mod load;
 mod power;
 mod runloop;
@@ -29,9 +32,12 @@ mod worker;
 
 pub use audio::mic_in_use;
 pub use audio::{read_audio_state, set_default_output, set_muted, set_volume, AudioError};
+pub use awake::KeepAwake;
 pub use bluetooth::BluetoothStatus;
 pub use camera::camera_in_use;
+pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::{is_fullscreen_app_active, is_fullscreen_for_pid};
+pub use hotkey::GlobalHotkey;
 pub use power::read_power_state;
 
 use dyn_core::EventSink;
@@ -51,6 +57,12 @@ pub struct SystemMonitor {
 impl SystemMonitor {
     /// Starts all observers. Emits initial `Power`, `Audio` and `Privacy` events right
     /// away; `Bluetooth` only on later connect/disconnect; `Load` only while enabled.
+    ///
+    /// Raw system alerts (`Event::Notice`, after a first reading that is the baseline):
+    /// `MicMuted` when the default input's mute toggles (devices with a mute control),
+    /// `Network` when reachability of the default route changes, `ChargingWatts` (the
+    /// adapter's rating) when the charger is plugged in. Output-changed and low / full
+    /// battery alerts are derived from `Audio` / `Power` by `dyn_core::notice::gated`.
     pub fn start(sink: EventSink) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = worker::ListenerCtx::leak(tx.clone());
