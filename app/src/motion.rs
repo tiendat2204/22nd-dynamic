@@ -427,6 +427,56 @@ fn press_with(layer: &CALayer, down: bool, reduced: bool) {
     layer.addAnimation_forKey(&o, Some(&NSString::from_str("pressFade")));
 }
 
+/// Spring a layer's scale (about its centre) to `scale` with `spring`, from
+/// what is on screen, so a quick toggle reverses smoothly. Reduce Motion:
+/// the change cross-fades instead.
+pub fn spring_scale(layer: &CALayer, scale: f64, spring: Spring) {
+    let from = presentation(layer).transform();
+    let to = centred_scale(scale, layer.bounds().size, layer.anchorPoint());
+    no_actions(|| layer.setTransform(to));
+    let key = NSString::from_str("scale");
+    match motion_for(spring, crate::accessibility::reduce_motion()) {
+        Motion::Spring(spring) => {
+            let a = ca_spring(slowed(spring), "transform", 0.0);
+            unsafe {
+                a.setFromValue(Some(&NSValue::valueWithCATransform3D(from)));
+                a.setToValue(Some(&NSValue::valueWithCATransform3D(to)));
+            }
+            layer.addAnimation_forKey(&a, Some(&key));
+        }
+        Motion::Fade { duration } => {
+            layer.removeAnimationForKey(&key);
+            let fade = CATransition::new();
+            unsafe { fade.setType(kCATransitionFade) };
+            fade.setDuration(secs(duration));
+            layer.addAnimation_forKey(&fade, Some(&NSString::from_str("scaleFade")));
+        }
+    }
+}
+
+/// Ease a layer's `backgroundColor` to `to` over `duration` (from what is on
+/// screen); nothing happens when it is already `to`.
+pub fn fade_background(layer: &CALayer, to: &objc2_core_graphics::CGColor, duration: f64) {
+    let model = layer.backgroundColor();
+    if model.as_deref().is_some_and(|c| objc2_core_graphics::CGColor::equal_to_color(Some(c), Some(to))) {
+        return;
+    }
+    let from = presentation(layer).backgroundColor();
+    no_actions(|| layer.setBackgroundColor(Some(to)));
+    let Some(from) = from else { return };
+    let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("backgroundColor")));
+    // SAFETY: CGColor is a CF type, toll-free bridged to an Objective-C object.
+    unsafe {
+        let f = &*(&*from as *const objc2_core_graphics::CGColor as *const AnyObject);
+        let t = &*(to as *const objc2_core_graphics::CGColor as *const AnyObject);
+        anim.setFromValue(Some(f));
+        anim.setToValue(Some(t));
+        anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+    }
+    anim.setDuration(secs(duration));
+    layer.addAnimation_forKey(&anim, Some(&NSString::from_str("backgroundColor")));
+}
+
 /// Ease-in-out tween of the numeric `key` (duration and delay get [`secs`]).
 fn tween(layer: &CALayer, key: &str, from: f64, to: f64, duration: f64, delay: f64, anim_key: &str) {
     let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));

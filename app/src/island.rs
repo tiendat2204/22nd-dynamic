@@ -1854,7 +1854,10 @@ impl Island {
             push_transition(&self.compact.lyric);
             self.compact.lyric.setStringValue(&ns(notch_lyric));
         }
+        // Playing: bars dance in the legible accent. Paused: they rest low in Tertiary.
+        let accent = d.accent.map(dyn_style::look::accent_on_dark);
         set_eq_running(&self.compact.eq, d.playing);
+        set_eq_look(&self.compact.eq, &eq_color(d.playing, accent));
         // Timer-only compact: timer icon on the left, countdown on the right wing.
         let timer_only = !d.has_media && d.timer.is_some();
         self.compact.eq.setHidden(timer_only);
@@ -1882,6 +1885,9 @@ impl Island {
             if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
                 e.toggle.setImage(Some(&img));
             }
+            // Paused artwork settles back a little (Apple Music).
+            let scale = if d.playing { 1.0 } else { dyn_style::look::PAUSED.art_scale };
+            motion::spring_scale(&layer(&e.art), scale, Spring::SNAPPY);
         }
         let lyric = d.lyric.clone().unwrap_or_default();
         if *self.shown_lyric.borrow() != lyric {
@@ -1889,8 +1895,8 @@ impl Island {
             e.lyric.setStringValue(&ns(&lyric));
             *self.shown_lyric.borrow_mut() = lyric;
         }
-        let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
-        motion::no_actions(|| e.fill.setBackgroundColor(Some(&color(r, g, b, 0.95).CGColor())));
+        motion::fade_background(&e.fill, &fill_color(d.playing, accent).CGColor(), timing::RIM_FADE);
+        let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
         e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), Label::Primary.alpha())));
         drop(d);
@@ -2164,10 +2170,14 @@ const COMPACT_ART_TILE: f32 = 22.0;
 /// Artwork tile inside the minimal bubble.
 const BUBBLE_ART_TILE: f32 = 20.0;
 
-/// The no-artwork placeholder: `music.note` at about 44 % of a `tile`-sized tile.
+/// The no-artwork placeholder: `music.note` at about 44 % of a `tile`-sized
+/// tile, never below the 10 pt floor (the 20 pt bubble tile would give 9).
 fn placeholder(tile: f32) -> Option<Retained<NSImage>> {
-    symbol("music.note", CGFloat::from(tok_layout::placeholder_glyph(tile)))
+    symbol("music.note", CGFloat::from(tok_layout::placeholder_glyph(tile).max(MIN_GLYPH_PT)))
 }
+
+/// Nothing in the island is drawn smaller than this (text or glyph).
+const MIN_GLYPH_PT: f32 = 10.0;
 
 /// Show `image` in an artwork view (scaled to fill), or the placeholder glyph
 /// at its own size (never scaled up to the tile edge).
@@ -2406,10 +2416,39 @@ fn build_eq(mtm: MainThreadMarker) -> Retained<NSView> {
         bar.setCornerRadius(1.25);
         bar.setAnchorPoint(CGPoint::new(0.5, 0.0));
         bar.setFrame(CGRect::new(CGPoint::new(i as f64 * 5.5, 0.0), CGSize::new(2.5, 14.0)));
-        bar.setTransform(objc2_quartz_core::CATransform3D::new_scale(1.0, 0.3, 1.0));
+        bar.setTransform(objc2_quartz_core::CATransform3D::new_scale(1.0, eq_rest_scale(), 1.0));
         root.addSublayer(&bar);
     }
     v
+}
+
+/// Progress fill: the legible accent (white Primary without one) while
+/// playing; Secondary white while paused.
+fn fill_color(playing: bool, accent: Option<(f64, f64, f64)>) -> Retained<NSColor> {
+    match (playing, accent) {
+        (false, _) => ramp(Label::Secondary),
+        (true, Some((r, g, b))) => color(r, g, b, 1.0),
+        (true, None) => ramp(Label::Primary),
+    }
+}
+
+/// Equalizer bars: the legible accent (white Primary without one) while
+/// playing; Tertiary while paused.
+fn eq_color(playing: bool, accent: Option<(f64, f64, f64)>) -> Retained<NSColor> {
+    if playing { fill_color(true, accent) } else { ramp(Label::Tertiary) }
+}
+
+/// Bar scale (of its full height) at rest: `PAUSED.eq_rest_h` points.
+fn eq_rest_scale() -> f64 {
+    dyn_style::look::PAUSED.eq_rest_h / f64::from(tok_layout::eq_bar(0).h)
+}
+
+fn set_eq_look(v: &NSView, c: &NSColor) {
+    let Some(bars) = (unsafe { layer(v).sublayers() }) else { return };
+    let cg = c.CGColor();
+    for bar in bars.iter() {
+        motion::fade_background(&bar, &cg, timing::RIM_FADE);
+    }
 }
 
 fn set_eq_running(v: &NSView, on: bool) {
@@ -2431,8 +2470,18 @@ fn set_eq_running(v: &NSView, on: bool) {
             a.setAutoreverses(true);
             a.setRepeatCount(f32::INFINITY);
             bar.addAnimation_forKey(&a, Some(&key));
-        } else {
+        } else if unsafe { bar.animationForKey(&key) }.is_some() {
+            // Settle from wherever the bar is to its rest height (no jump).
+            let from = unsafe { bar.presentationLayer() }.map_or(eq_rest_scale(), |p| p.transform().m22);
             bar.removeAnimationForKey(&key);
+            let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform.scale.y")));
+            unsafe {
+                a.setFromValue(Some(&NSNumber::new_f64(from)));
+                a.setToValue(Some(&NSNumber::new_f64(eq_rest_scale())));
+                a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+            }
+            a.setDuration(motion::secs(timing::RIM_FADE));
+            bar.addAnimation_forKey(&a, Some(&NSString::from_str("eqRest")));
         }
     }
 }
