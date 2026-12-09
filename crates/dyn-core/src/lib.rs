@@ -140,6 +140,47 @@ pub struct NowPlaying {
     pub artwork: Option<Arc<Vec<u8>>>,
     /// Stable id for artwork content, so the UI can skip re-decoding.
     pub artwork_id: Option<String>,
+    /// Shuffle on / off; `None` = the player doesn't expose shuffle (the
+    /// island hides its button).
+    #[serde(default)]
+    pub shuffle: Option<bool>,
+    /// Repeat mode; `None` = the player doesn't expose repeat (button hidden).
+    #[serde(default)]
+    pub repeat: Option<RepeatMode>,
+}
+
+/// A player's repeat mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepeatMode {
+    Off,
+    /// Repeat the playlist / queue.
+    All,
+    /// Repeat the current track.
+    One,
+}
+
+impl RepeatMode {
+    /// The mode a tap on the repeat button moves to: Off → All → One → Off.
+    pub fn next(self) -> RepeatMode {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
+
+    /// The repeat button is drawn "on" (tinted).
+    pub fn is_on(self) -> bool {
+        self != RepeatMode::Off
+    }
+
+    /// SF Symbol for the repeat button (`repeat.1` while repeating one track).
+    pub fn symbol(self) -> &'static str {
+        match self {
+            RepeatMode::One => "repeat.1",
+            RepeatMode::Off | RepeatMode::All => "repeat",
+        }
+    }
 }
 
 impl NowPlaying {
@@ -173,6 +214,10 @@ pub enum MediaCommand {
     Previous,
     /// Seek to absolute position in seconds.
     Seek(f64),
+    /// Turn shuffle on / off.
+    SetShuffle(bool),
+    /// Set the repeat mode.
+    SetRepeat(RepeatMode),
 }
 
 // ---------------------------------------------------------------- lyrics
@@ -282,6 +327,54 @@ impl AudioState {
             .and_then(|id| self.outputs.iter().find(|d| d.id == id))
             .is_some_and(|d| d.kind == AudioDeviceKind::Bluetooth)
     }
+
+    /// Rows of the output picker: the default output first, then the others
+    /// by name (case-insensitive), so the current one is always in view.
+    pub fn picker_rows(&self) -> Vec<OutputRow> {
+        let mut rows: Vec<OutputRow> = self
+            .outputs
+            .iter()
+            .map(|d| OutputRow {
+                id: d.id,
+                name: d.name.trim().to_owned(),
+                symbol: d.kind.symbol(&d.name),
+                selected: self.default_output == Some(d.id),
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.selected
+                .cmp(&a.selected)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+}
+
+impl AudioDeviceKind {
+    /// SF Symbol for a device of this kind called `name` (picker rows, the
+    /// output button).
+    pub fn symbol(self, name: &str) -> &'static str {
+        match self {
+            AudioDeviceKind::Bluetooth if name.to_lowercase().contains("airpods") => "airpods",
+            AudioDeviceKind::Headphones | AudioDeviceKind::Bluetooth => "headphones",
+            AudioDeviceKind::Display => "tv",
+            AudioDeviceKind::AirPlay => "airplayaudio",
+            AudioDeviceKind::BuiltInSpeaker | AudioDeviceKind::Usb | AudioDeviceKind::Other => "hifispeaker.fill",
+        }
+    }
+}
+
+/// One row of the output picker ([`AudioState::picker_rows`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputRow {
+    /// [`AudioDevice::id`]: what selecting the row sets as the default output.
+    pub id: u32,
+    pub name: String,
+    /// SF Symbol for the device kind ([`AudioDeviceKind::symbol`]).
+    pub symbol: &'static str,
+    /// The current default output (checkmark).
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,5 +415,68 @@ mod tests {
         assert_eq!(active_line(&lines, 6.0, 0.0), Some(1));
         assert_eq!(active_line(&lines, 100.0, 0.0), Some(2));
         assert_eq!(active_line(&lines, 6.0, 2.0), Some(0));
+    }
+
+    #[test]
+    fn repeat_cycles_off_all_one() {
+        assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
+        assert_eq!(RepeatMode::All.next(), RepeatMode::One);
+        assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+        assert!(!RepeatMode::Off.is_on());
+        assert!(RepeatMode::All.is_on() && RepeatMode::One.is_on());
+        assert_eq!(RepeatMode::One.symbol(), "repeat.1");
+        assert_eq!(RepeatMode::All.symbol(), "repeat");
+    }
+
+    #[test]
+    fn now_playing_without_shuffle_fields_deserializes_as_unsupported() {
+        let json = r#"{"title":"t","artist":"a","album":"b","duration":1.0,"elapsed":0.0,
+            "playback_rate":1.0,"is_playing":true,"bundle_id":"x","artwork_id":null}"#;
+        let np: NowPlaying = serde_json::from_str(json).unwrap();
+        assert_eq!((np.shuffle, np.repeat), (None, None));
+    }
+
+    fn dev(id: u32, name: &str, kind: AudioDeviceKind) -> AudioDevice {
+        AudioDevice { id, name: name.into(), kind }
+    }
+
+    #[test]
+    fn picker_rows_put_the_default_first_then_sort_by_name() {
+        let a = AudioState {
+            default_output: Some(3),
+            outputs: vec![
+                dev(1, "speakers (Realtek)", AudioDeviceKind::BuiltInSpeaker),
+                dev(2, "AirPods Pro", AudioDeviceKind::Bluetooth),
+                dev(3, "LG Monitor", AudioDeviceKind::Display),
+                dev(4, " Headphones (USB) ", AudioDeviceKind::Headphones),
+            ],
+            volume: 0.5,
+            muted: false,
+        };
+        let rows = a.picker_rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["LG Monitor", "AirPods Pro", "Headphones (USB)", "speakers (Realtek)"]);
+        assert_eq!(rows.iter().filter(|r| r.selected).map(|r| r.id).collect::<Vec<_>>(), [3]);
+        let symbols: Vec<&str> = rows.iter().map(|r| r.symbol).collect();
+        assert_eq!(symbols, ["tv", "airpods", "headphones", "hifispeaker.fill"]);
+    }
+
+    #[test]
+    fn picker_rows_without_a_default_select_nothing() {
+        let a = AudioState {
+            default_output: None,
+            outputs: vec![dev(9, "B", AudioDeviceKind::Usb), dev(8, "a", AudioDeviceKind::Other)],
+            volume: 0.0,
+            muted: false,
+        };
+        let rows = a.picker_rows();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [8, 9]);
+        assert!(rows.iter().all(|r| !r.selected));
+    }
+
+    #[test]
+    fn bluetooth_speakers_read_as_headphones_like_dynamicrust() {
+        assert_eq!(AudioDeviceKind::Bluetooth.symbol("JBL Flip"), "headphones");
+        assert_eq!(AudioDeviceKind::AirPlay.symbol("Living room"), "airplayaudio");
     }
 }

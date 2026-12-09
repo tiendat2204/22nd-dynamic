@@ -242,6 +242,29 @@ pub fn progress_fill(accent: Option<(f64, f64, f64)>, playing: bool) -> (f64, f6
     }
 }
 
+/// Shuffle / repeat glyphs and the selected output row's glyph + checkmark:
+/// the legible accent (white without one) while on, Secondary white while off.
+pub fn toggle_tint(accent: Option<(f64, f64, f64)>, on: bool) -> (f64, f64, f64, f64) {
+    match (on, accent) {
+        (false, _) => white(Label::Secondary),
+        (true, Some(a)) => {
+            let (r, g, b) = accent_on_dark(a);
+            (r, g, b, 1.0)
+        }
+        (true, None) => white(Label::Primary),
+    }
+}
+
+/// Output picker sheet over the media page (which fades out under it): a
+/// raised dark card, black under High Contrast.
+pub fn picker_sheet(high_contrast: bool) -> (f64, f64, f64, f64) {
+    if high_contrast {
+        (0.0, 0.0, 0.0, 1.0)
+    } else {
+        (0.11, 0.11, 0.12, 1.0)
+    }
+}
+
 /// Equalizer bars: like the progress fill while playing, Tertiary at rest.
 pub fn eq_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> (f64, f64, f64, f64) {
     if playing {
@@ -364,6 +387,12 @@ mod tests {
         assert_eq!(SYSTEM_ORANGE, (1.0, 0.624, 0.039));
         assert_eq!(SYSTEM_GREEN, (0.188, 0.82, 0.345));
         assert_eq!(TAB_CAPSULE_WHITE, 0.12);
+        assert_eq!(toggle_tint(None, false), white(Label::Secondary));
+        assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), false), white(Label::Secondary));
+        assert_eq!(toggle_tint(None, true), white(Label::Primary));
+        let (r, g, b) = accent_on_dark((0.2, 0.4, 0.9));
+        assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), true), (r, g, b, 1.0));
+        assert_eq!(picker_sheet(true).3, 1.0);
     }
 
     fn close(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {

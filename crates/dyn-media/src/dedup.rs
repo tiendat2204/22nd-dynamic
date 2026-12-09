@@ -58,6 +58,8 @@ pub fn meaningful_change(a: &NowPlaying, b: &NowPlaying) -> bool {
         || a.bundle_id != b.bundle_id
         || a.is_playing != b.is_playing
         || a.artwork_id != b.artwork_id
+        || a.shuffle != b.shuffle
+        || a.repeat != b.repeat
         || (a.playback_rate - b.playback_rate).abs() > 1e-3
         || (a.duration - b.duration).abs() > 0.5
     {
@@ -96,6 +98,8 @@ mod tests {
             bundle_id: "com.spotify.client".into(),
             artwork: Some(Arc::new(vec![1, 2, 3])),
             artwork_id: Some("x".into()),
+            shuffle: None,
+            repeat: None,
         }
     }
 
@@ -111,6 +115,17 @@ mod tests {
         let mut d = Deduper::new();
         assert_eq!(d.filter(None), Some(None));
         assert_eq!(d.filter(None), None);
+    }
+
+    #[test]
+    fn shuffle_or_repeat_change_is_emitted() {
+        let mut d = Deduper::new();
+        d.filter(Some(np("t", 10.0, 100)));
+        let mut n = np("t", 10.0, 100);
+        n.shuffle = Some(true);
+        assert!(d.filter(Some(n.clone())).is_some());
+        n.repeat = Some(dyn_core::RepeatMode::One);
+        assert!(d.filter(Some(n)).is_some());
     }
 
     #[test]

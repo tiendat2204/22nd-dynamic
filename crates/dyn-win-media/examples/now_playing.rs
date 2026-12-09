@@ -18,7 +18,7 @@ fn main() {
         let t = started.elapsed().as_secs_f32();
         match ev {
             Event::NowPlaying(Some(np)) => println!(
-                "[{t:6.2}s] {} - {} ({}) | dur {:.1}s elapsed {:.1}s (now {:.1}s) rate {} playing {} | {} = {} | art {} bytes id {:?}",
+                "[{t:6.2}s] {} - {} ({}) | dur {:.1}s elapsed {:.1}s (now {:.1}s) rate {} playing {} | shuffle {:?} repeat {:?} | {} = {} | art {} bytes id {:?}",
                 np.artist,
                 np.title,
                 np.album,
@@ -27,6 +27,8 @@ fn main() {
                 np.position_now(),
                 np.playback_rate,
                 np.is_playing,
+                np.shuffle,
+                np.repeat,
                 np.bundle_id,
                 dyn_win_media::app_name(&np.bundle_id),
                 np.artwork.as_ref().map_or(0, |a| a.len()),

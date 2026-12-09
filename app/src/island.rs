@@ -48,6 +48,9 @@ use crate::screen::Geometry;
 /// (Idle, Compact, Expanded, Activity; Media, Shelf, Timer).
 pub use dyn_style::layout::{Mode, Page};
 
+#[path = "media_extras.rs"]
+mod extras;
+
 /// A transient live activity.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Activity {
@@ -137,6 +140,11 @@ pub struct Display {
     pub privacy: (bool, bool),
     /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
     pub lyric_next: Vec<String>,
+    /// Shuffle / repeat of the player (`None`: unsupported, button hidden).
+    pub shuffle: Option<bool>,
+    pub repeat: Option<dyn_core::RepeatMode>,
+    /// Audio outputs for the picker (`AudioState::picker_rows`).
+    pub outputs: Vec<dyn_core::OutputRow>,
 }
 
 pub struct Island {
@@ -171,6 +179,8 @@ pub struct Island {
     /// Expanded container: tab row + pages.
     pages: Retained<NSView>,
     tabbar: Retained<NSView>,
+    /// Shuffle / repeat, the output button and picker ([`extras`]).
+    extras: extras::MediaExtras,
     tabs: [Retained<NSButton>; 3],
     gear: Retained<NSButton>,
     /// Pointer in the secondary-control band (tab row, shelf header):
@@ -336,6 +346,10 @@ define_class!(
             let momentum = e.momentumPhase() != NSEventPhase::None;
             let steps = with(|i| i.scroll.borrow_mut().feed(e.scrollingDeltaY(), e.hasPreciseScrollingDeltas(), momentum))
                 .unwrap_or(0);
+            // Over the open output picker the wheel scrolls its rows.
+            if steps != 0 && with(|i| i.scroll_picker(-steps)).unwrap_or(false) {
+                return;
+            }
             let name = if steps > 0 { "volume-up" } else { "volume-down" };
             for _ in 0..steps.unsigned_abs() {
                 self.fire(name);
@@ -401,6 +415,20 @@ define_class!(
         fn action_tab_timer(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Timer)); }
         #[unsafe(method(actionSettings:))]
         fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
+        #[unsafe(method(actionShuffle:))]
+        fn action_shuffle(&self, _s: Option<&AnyObject>) { self.fire("shuffle"); }
+        #[unsafe(method(actionRepeat:))]
+        fn action_repeat(&self, _s: Option<&AnyObject>) { self.fire("repeat"); }
+        #[unsafe(method(actionOutput:))]
+        fn action_output(&self, _s: Option<&AnyObject>) { self.fire("picker"); }
+        /// An output picker row (its tag is the visible slot).
+        #[unsafe(method(actionDevice:))]
+        fn action_device(&self, s: Option<&AnyObject>) {
+            let Some(slot) = s.and_then(|s| s.downcast_ref::<NSButton>()).map(|b| b.tag()) else { return };
+            if let Some(id) = with(|i| i.picker_device(slot.max(0) as usize)).flatten() {
+                self.fire(&format!("output:{id}"));
+            }
+        }
         #[unsafe(method(actionLyricsEarlier:))]
         fn action_lyrics_earlier(&self, _s: Option<&AnyObject>) { self.fire("lyrics-earlier"); }
         #[unsafe(method(actionLyricsLater:))]
@@ -1354,6 +1382,7 @@ impl Island {
             crate::accessibility::set_label(t, name);
         }
         crate::accessibility::set_label(&gear, crate::accessibility::label::SETTINGS);
+        let extras = extras::MediaExtras::build(mtm, &host, &expanded.root, &tabbar);
         pages.addSubview(&tabbar);
         clip.addSubview(&pages);
 
@@ -1503,6 +1532,7 @@ impl Island {
             activity,
             pages,
             tabbar,
+            extras,
             tabs,
             gear,
             reveal: Cell::new(false),
@@ -1760,6 +1790,40 @@ impl Island {
     }
 
     /// Height of the shown expanded page, without the tab row.
+    /// Height of the media page under the tab row (the output picker's room).
+    fn media_page_h(&self) -> f32 {
+        tok_layout::page_height(Page::Media, self.page_state())
+    }
+
+    /// Open / close the output picker (the output button).
+    pub fn toggle_picker(&self) {
+        let open = !self.extras.is_open() && self.mode() == Mode::Expanded;
+        if open && self.page.get() != Page::Media {
+            self.set_page(Page::Media);
+        }
+        self.extras.set_open(open);
+        self.render_content();
+        self.style_secondary(0.0);
+    }
+
+    /// Device id behind the picker's visible row `slot`.
+    pub fn picker_device(&self, slot: usize) -> Option<u32> {
+        self.extras.device_at(slot)
+    }
+
+    /// Wheel over the open picker: scroll its rows (`steps` + = down).
+    /// Whether the picker took the wheel.
+    pub fn scroll_picker(&self, steps: i32) -> bool {
+        if !self.extras.is_open() {
+            return false;
+        }
+        let rows = self.display.borrow().outputs.len();
+        if self.extras.scroll(steps, rows, self.media_page_h()) {
+            self.render_content();
+        }
+        true
+    }
+
     fn page_h(&self) -> CGFloat {
         CGFloat::from(tok_layout::page_height(tok_page(self.page.get()), self.page_state()))
     }
@@ -2039,6 +2103,9 @@ impl Island {
 
     /// Move to `mode`, springing the shape and cross-fading content.
     pub fn apply(&self, mode: Mode, animate: bool) {
+        if mode != Mode::Expanded {
+            self.extras.set_open(false);
+        }
         if std::env::var_os("DYN_DEBUG").is_some() {
             eprintln!("apply {mode:?} (from {:?})", self.mode());
         }
@@ -2589,6 +2656,7 @@ impl Island {
                 for v in &self.expanded.playback_rows {
                     v.setHidden(!has_media);
                 }
+                self.extras.layout(self.media_page_h());
                 // The capsule springs to the selected tab (Reduce Motion:
                 // cross-fade) — only while the tab row is on screen. Coming
                 // in (first expand, page changed while collapsed) it is
@@ -2807,6 +2875,7 @@ impl Island {
             b.setContentTintColor(Some(&color(1.0, 1.0, 1.0, alpha)));
         }
         self.shelf.style_header(secondary, fade, false);
+        self.extras.style_output(secondary);
     }
 
     /// Increase Contrast switched (and once at launch): restyle everything
@@ -2906,6 +2975,7 @@ impl Island {
 
     pub fn render_content(&self) {
         let d = self.display.borrow();
+        self.extras.render(&d, self.media_page_h());
         if let Some(c) = self.idle.viewWithTag(1) {
             if let Ok(t) = c.downcast::<NSTextField>() {
                 t.setStringValue(&NSString::from_str(&idle_text(&d)));
@@ -3146,6 +3216,9 @@ impl Island {
     }
 
     pub fn set_page(&self, page: Page) {
+        if page != Page::Media {
+            self.extras.set_open(false);
+        }
         let prev = self.page.replace(page);
         let views: [(&NSView, Page); 3] = [(&self.expanded.root, Page::Media), (&self.shelf, Page::Shelf), (&self.timer, Page::Timer)];
         for (v, p) in views {
@@ -3213,7 +3286,7 @@ impl Island {
     /// Click / drag on the progress bar (expanded media page) → seek.
     /// Returns true when the event was consumed.
     fn seek_from_event(&self, e: &NSEvent) -> bool {
-        if self.mode() != Mode::Expanded || self.page.get() != Page::Media {
+        if self.mode() != Mode::Expanded || self.page.get() != Page::Media || self.extras.is_open() {
             return false;
         }
         let duration = self.display.borrow().duration;

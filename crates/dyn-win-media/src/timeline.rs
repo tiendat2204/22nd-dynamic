@@ -5,6 +5,7 @@
 // (`split_artist_album`, `is_stale_timeline`, the playback-rate clamp and the
 // "extrapolate from LastUpdatedTime" rule come from its timeline handling).
 
+use dyn_core::RepeatMode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// WinRT `TimeSpan` / `DateTime` unit: 100 ns.
@@ -123,6 +124,38 @@ pub(crate) fn split_artist_album(artist: &str, album: &str) -> (String, String) 
 /// signature and is clearly mid-track (> 2 s).
 pub(crate) fn is_stale_timeline(prev: Option<(i64, i64)>, pos_ticks: i64, end_ticks: i64) -> bool {
     prev.is_some_and(|(pp, pe)| pp == pos_ticks && pe == end_ticks && pos_ticks > 20_000_000)
+}
+
+/// `MediaPlaybackAutoRepeatMode` values (None, Track, List).
+pub(crate) const REPEAT_NONE: i32 = 0;
+pub(crate) const REPEAT_TRACK: i32 = 1;
+pub(crate) const REPEAT_LIST: i32 = 2;
+
+/// Shuffle / repeat for `NowPlaying` from a session's playback info: `None`
+/// when its controls can't change them (the island hides the button). A
+/// session that can but reports no state counts as off.
+pub(crate) fn modes(
+    can_shuffle: bool,
+    shuffle: Option<bool>,
+    can_repeat: bool,
+    repeat: Option<i32>,
+) -> (Option<bool>, Option<RepeatMode>) {
+    let shuffle = can_shuffle.then_some(shuffle.unwrap_or(false));
+    let repeat = can_repeat.then_some(match repeat {
+        Some(REPEAT_TRACK) => RepeatMode::One,
+        Some(REPEAT_LIST) => RepeatMode::All,
+        _ => RepeatMode::Off,
+    });
+    (shuffle, repeat)
+}
+
+/// The `MediaPlaybackAutoRepeatMode` value for `m`.
+pub(crate) fn repeat_raw(m: RepeatMode) -> i32 {
+    match m {
+        RepeatMode::Off => REPEAT_NONE,
+        RepeatMode::One => REPEAT_TRACK,
+        RepeatMode::All => REPEAT_LIST,
+    }
 }
 
 #[cfg(test)]
@@ -261,5 +294,20 @@ mod tests {
         // start-of-track positions are never "stale"
         assert!(!is_stale_timeline(Some((10_000_000, 2_000_000_000)), 10_000_000, 2_000_000_000));
         assert!(!is_stale_timeline(None, 100_000_000, 2_000_000_000));
+    }
+
+    #[test]
+    fn modes_hidden_unless_the_controls_allow_them() {
+        assert_eq!(modes(false, Some(true), false, Some(REPEAT_LIST)), (None, None));
+        assert_eq!(modes(true, Some(true), true, Some(REPEAT_TRACK)), (Some(true), Some(RepeatMode::One)));
+        assert_eq!(modes(true, None, true, None), (Some(false), Some(RepeatMode::Off)));
+        assert_eq!(modes(true, Some(false), true, Some(REPEAT_LIST)), (Some(false), Some(RepeatMode::All)));
+    }
+
+    #[test]
+    fn repeat_round_trips_through_the_winrt_value() {
+        for m in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+            assert_eq!(modes(false, None, true, Some(repeat_raw(m))).1, Some(m));
+        }
     }
 }

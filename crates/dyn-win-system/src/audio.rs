@@ -14,14 +14,14 @@ use dyn_core::{AudioDevice, AudioDeviceKind, AudioState};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::Arc;
-use windows::core::{implement, GUID};
+use windows::core::{implement, IUnknown, Interface, GUID};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator,
     IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATEMASK_ALL, DEVICE_STATE_ACTIVE,
 };
@@ -313,6 +313,95 @@ pub fn set_muted(m: bool) -> Result<(), String> {
     })
 }
 
+// ------------------------------------------------------------------ default output
+
+/// The undocumented `PolicyConfig` COM class every output switcher uses (the
+/// Settings app's own route): CLSID and the `IPolicyConfig` IID.
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870A_F99C_171D_4F9E_AF0D_E63D_F40C_2BC9);
+const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xF867_9F50_850A_41CF_9C72_430F_2902_90C8);
+
+/// `IPolicyConfig`'s vtable up to `SetDefaultEndpoint` (the only call used).
+#[repr(C)]
+struct PolicyConfigVtbl {
+    query_interface: *const c_void,
+    add_ref: *const c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_mix_format: *const c_void,
+    get_device_format: *const c_void,
+    reset_device_format: *const c_void,
+    set_device_format: *const c_void,
+    get_processing_period: *const c_void,
+    set_processing_period: *const c_void,
+    get_share_mode: *const c_void,
+    set_share_mode: *const c_void,
+    get_property_value: *const c_void,
+    set_property_value: *const c_void,
+    set_default_endpoint: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
+    set_endpoint_visibility: *const c_void,
+}
+
+#[repr(C)]
+struct RawPolicyConfig {
+    vtbl: *const PolicyConfigVtbl,
+}
+
+/// An owned `IPolicyConfig` pointer, released on drop.
+struct OwnedPolicyConfig(*mut RawPolicyConfig);
+
+impl Drop for OwnedPolicyConfig {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: a live interface pointer from QueryInterface, released once.
+            unsafe { ((*(*self.0).vtbl).release)(self.0.cast()) };
+        }
+    }
+}
+
+/// The active output endpoints, as `(AudioDevice id, endpoint id)`: what
+/// [`set_default_output`] picks from.
+fn output_endpoint_ids(enumerator: &IMMDeviceEnumerator) -> Vec<(u32, String)> {
+    scan(enumerator).render.into_iter().map(|e| (endpoint_id_hash(&e.id), e.id)).collect()
+}
+
+/// The output devices (as listed in [`AudioState::outputs`]).
+pub fn list_output_devices() -> Vec<AudioDevice> {
+    read_audio_state().outputs
+}
+
+/// Makes output `id` (an [`AudioDevice::id`] from [`AudioState::outputs`]) the
+/// default for every role (console, multimedia, communications), like
+/// choosing it in the Windows sound flyout. The monitor then reports the new
+/// default as `Event::Audio`.
+pub fn set_default_output(id: u32) -> Result<(), String> {
+    let _com = ComGuard::new();
+    let en = create_enumerator().ok_or_else(|| "MMDeviceEnumerator unavailable".to_string())?;
+    let endpoint = output_endpoint_ids(&en)
+        .into_iter()
+        .find(|(h, _)| *h == id)
+        .map(|(_, e)| e)
+        .ok_or_else(|| format!("no active output device {id}"))?;
+    let wide: Vec<u16> = endpoint.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: plain COM activation; the raw vtable call gets a NUL-terminated
+    // endpoint id that outlives it, and the interface is released by its guard.
+    unsafe {
+        let unk: IUnknown = CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+            .map_err(|e| format!("PolicyConfig unavailable: {e}"))?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let hr = unk.query(&IID_POLICY_CONFIG, &mut raw);
+        if hr.is_err() || raw.is_null() {
+            return Err(format!("IPolicyConfig unavailable: {hr:?}"));
+        }
+        let policy = OwnedPolicyConfig(raw.cast());
+        let set = (*(*policy.0).vtbl).set_default_endpoint;
+        let results = [eConsole, eMultimedia, eCommunications].map(|role| set(policy.0.cast(), wide.as_ptr(), role.0));
+        if results.iter().any(|&hr| hr >= 0) {
+            Ok(())
+        } else {
+            Err(format!("SetDefaultEndpoint failed: {:#x}", results[0]))
+        }
+    }
+}
+
 // ------------------------------------------------------------------ callbacks
 
 /// Volume / mute changes on the attached endpoint, from any process.
@@ -457,6 +546,20 @@ mod tests {
             s.bluetooth_names(),
             BTreeSet::from(["SRS-XB41".to_string(), "J201".to_string()])
         );
+    }
+
+    /// Read-only: every listed output resolves to an endpoint the switch can
+    /// address, and an unknown id is refused without touching anything.
+    #[test]
+    fn listed_outputs_resolve_to_endpoints() {
+        let _com = ComGuard::new();
+        let Some(en) = create_enumerator() else { return };
+        let ids = output_endpoint_ids(&en);
+        for d in list_output_devices() {
+            assert!(ids.iter().any(|(h, _)| *h == d.id), "{} has no endpoint", d.name);
+        }
+        let unknown = (0..u32::MAX).find(|i| !ids.iter().any(|(h, _)| h == i)).unwrap();
+        assert!(set_default_output(unknown).is_err());
     }
 
     #[test]
