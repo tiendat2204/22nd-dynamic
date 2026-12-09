@@ -147,7 +147,13 @@ pub fn hsl_to_rgb((h, s, l): (f64, f64, f64)) -> (f64, f64, f64) {
 /// An artwork accent made legible on the dark island: lightness lifted to
 /// [`ACCENT_MIN_L`], saturation capped at [`ACCENT_MAX_S`], hue kept. Used for
 /// the progress fill, EQ bars and lyric mix (fallback white stays white).
+/// Components are clamped to 0..=1 first; any non-finite one gives white.
 pub fn accent_on_dark(rgb: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (r, g, b) = rgb;
+    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+        return (1.0, 1.0, 1.0);
+    }
+    let rgb = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
     let (h, s, l) = rgb_to_hsl(rgb);
     let (s2, l2) = (s.min(ACCENT_MAX_S), l.max(ACCENT_MIN_L));
     if s2 == s && l2 == l {
@@ -212,10 +218,6 @@ mod tests {
         assert_eq!(TAB_CAPSULE_WHITE, 0.12);
     }
 
-    fn hsl_of(c: (f64, f64, f64)) -> (f64, f64, f64) {
-        rgb_to_hsl(c)
-    }
-
     fn close(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
         (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9 && (a.2 - b.2).abs() < 1e-9
     }
@@ -230,7 +232,7 @@ mod tests {
     #[test]
     fn accent_on_dark_lifts_black() {
         let c = accent_on_dark((0.0, 0.0, 0.0));
-        let (_, _, l) = hsl_of(c);
+        let (_, _, l) = rgb_to_hsl(c);
         assert!(l >= ACCENT_MIN_L - 1e-9, "{c:?}");
     }
 
@@ -243,20 +245,44 @@ mod tests {
     fn accent_on_dark_lifts_brown_keeps_hue() {
         let brown = (0.40, 0.26, 0.13);
         let c = accent_on_dark(brown);
-        let (h0, s0, l0) = hsl_of(brown);
-        let (h, s, l) = hsl_of(c);
+        let (h0, s0, l0) = rgb_to_hsl(brown);
+        let (h, s, l) = rgb_to_hsl(c);
         assert!(l0 < ACCENT_MIN_L && (l - ACCENT_MIN_L).abs() < 1e-9);
         assert!((h - h0).abs() < 1e-9 && (s - s0).abs() < 1e-9);
     }
 
     #[test]
     fn accent_on_dark_tames_neon() {
-        let (_, s, l) = hsl_of(accent_on_dark((1.0, 0.0, 0.0)));
+        let (_, s, l) = rgb_to_hsl(accent_on_dark((1.0, 0.0, 0.0)));
         assert!((s - ACCENT_MAX_S).abs() < 1e-9);
         assert!(l >= ACCENT_MIN_L - 1e-9);
         // Already within bounds: unchanged.
         let ok = hsl_to_rgb((0.6, 0.5, 0.7));
         assert!(close(accent_on_dark(ok), ok));
+    }
+
+    #[test]
+    fn accent_on_dark_non_finite_is_white() {
+        assert_eq!(accent_on_dark((f64::NAN, 0.5, 0.5)), (1.0, 1.0, 1.0));
+        assert_eq!(accent_on_dark((0.2, f64::INFINITY, 0.5)), (1.0, 1.0, 1.0));
+        assert_eq!(accent_on_dark((0.2, 0.3, f64::NEG_INFINITY)), (1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn accent_on_dark_lifts_grey_without_hue() {
+        let c = accent_on_dark((0.3, 0.3, 0.3));
+        assert!(close(c, (ACCENT_MIN_L, ACCENT_MIN_L, ACCENT_MIN_L)), "{c:?}");
+    }
+
+    #[test]
+    fn accent_on_dark_clamps_out_of_range() {
+        // > 1 and < 0 clamp to [0, 1] first: (2, 2, 2) is white.
+        assert!(close(accent_on_dark((2.0, 2.0, 2.0)), (1.0, 1.0, 1.0)));
+        let c = accent_on_dark((1.5, -0.5, 0.0));
+        assert!(close(c, accent_on_dark((1.0, 0.0, 0.0))), "{c:?}");
+        for v in [c.0, c.1, c.2] {
+            assert!((0.0..=1.0).contains(&v));
+        }
     }
 
     #[test]
