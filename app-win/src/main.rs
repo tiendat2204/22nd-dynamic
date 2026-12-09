@@ -141,6 +141,8 @@ fn demo_display(position: f64) -> island::Display {
         has_lyrics: true,
         clock: clock_now().0,
         accent: Some((0.98, 0.45, 0.62)),
+        shuffle: Some(true),
+        repeat: Some(dyn_core::RepeatMode::One),
         ..Default::default()
     }
 }

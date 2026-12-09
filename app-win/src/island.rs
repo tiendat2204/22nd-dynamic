@@ -74,6 +74,9 @@ use crate::render::{label, HAlign, ImageSurface, Overflow, Renderer, Rgba, TextS
 use crate::transition::{self, Leg, OpacityCurve};
 use crate::window::Panel;
 
+#[path = "media_extras.rs"]
+mod extras;
+
 /// A transient live activity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Activity {
@@ -129,6 +132,11 @@ pub struct Display {
     pub status: String,
     /// Camera, microphone in use (privacy dots).
     pub privacy: (bool, bool),
+    /// Shuffle / repeat of the player (`None`: unsupported, button hidden).
+    pub shuffle: Option<bool>,
+    pub repeat: Option<dyn_core::RepeatMode>,
+    /// Audio outputs for the picker (`AudioState::picker_rows`).
+    pub outputs: Vec<dyn_core::OutputRow>,
 }
 
 impl Display {
@@ -365,6 +373,7 @@ fn pages_rect(size: (f32, f32)) -> Rect {
 /// A control of the expanded island that works now: "Not playing" has no
 /// transport or progress bar (they are hidden and the page is shorter).
 fn live_control(c: layout::Control, has_media: bool) -> bool {
+    // (Shuffle, repeat and the output picker only exist with media.)
     use layout::Control;
     has_media || matches!(c, Control::Tab(_) | Control::Gear)
 }
@@ -1468,6 +1477,8 @@ struct Views {
     dots: DotsView,
     /// Shelf and Timer visuals, inside `expanded.shelf` / `.timer`.
     pages: crate::pages::Pages,
+    /// Shuffle / repeat, the output button and picker ([`extras`]).
+    extras: extras::MediaExtras,
 }
 
 impl Views {
@@ -1584,6 +1595,8 @@ impl Views {
             title_expanded.set_overflow(Overflow::Marquee)?;
             MorphView { root, art, art_compact, art_expanded, title, text: text_s, title_expanded }
         };
+        // The picker sheet: above the shared artwork / title, below the activity.
+        let extras = extras::MediaExtras::build(r, &expanded._tabbar, &expanded.media, content)?;
 
         let activity = {
             let root = container(c, content)?;
@@ -1668,7 +1681,7 @@ impl Views {
             DotsView { root, cam, mic }
         };
 
-        Ok(Views { idle, compact, expanded, morph, activity, bubble, neck, dots, pages })
+        Ok(Views { idle, compact, expanded, morph, activity, bubble, neck, dots, pages, extras })
     }
 
     fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
@@ -1966,7 +1979,8 @@ impl Island {
             return None;
         }
         let size = self.size_for(Mode::Expanded).ok()?;
-        let control = layout::control_at(p, pages_rect(size), self.page.get());
+        let chrome = self.views.extras.chrome(&self.display.borrow(), self.media_page_h());
+        let control = layout::control_at_with(p, pages_rect(size), self.page.get(), &chrome);
         control.filter(|&c| live_control(c, self.display.borrow().has_media))
     }
 
@@ -2011,6 +2025,36 @@ impl Island {
             page_state: Some(self.page_state()),
         };
         Ok(layout::size_for(mode, &input))
+    }
+
+    /// Height of the media page under the tab row (the output picker's room).
+    fn media_page_h(&self) -> f32 {
+        layout::page_height(Page::Media, self.page_state())
+    }
+
+    /// Open / close the output picker (the output button). Returns whether it is open.
+    pub fn toggle_picker(&self) -> Result<bool> {
+        let open = !self.views.extras.is_open() && self.mode() == Mode::Expanded;
+        if open && self.page.get() != Page::Media {
+            self.set_page(Page::Media)?;
+        }
+        self.views.extras.set_open(self.compositor(), open, !self.reduce_motion.get())?;
+        self.render_content()?;
+        Ok(open)
+    }
+
+    /// The output picker is open.
+    pub fn picker_open(&self) -> bool {
+        self.views.extras.is_open()
+    }
+
+    /// Wheel over the open picker: scroll its rows (`steps` + = down).
+    pub fn scroll_picker(&self, steps: i32) -> Result<()> {
+        let rows = self.display.borrow().outputs.len();
+        if self.views.extras.scroll(steps, rows, self.media_page_h()) {
+            self.render_content()?;
+        }
+        Ok(())
     }
 
     /// What the expanded page's height follows (`layout::page_height`).
@@ -2127,6 +2171,9 @@ impl Island {
 
     /// Switch the expanded page (tab row).
     pub fn set_page(&self, page: Page) -> Result<()> {
+        if page != Page::Media {
+            self.views.extras.set_open(self.compositor(), false, true)?;
+        }
         let prev = self.page.replace(page);
         let e = &self.views.expanded;
         let c = self.compositor();
@@ -2149,6 +2196,9 @@ impl Island {
     /// (macOS `apply`). Under reduce motion the shape jumps and the content
     /// cross-fades.
     pub fn apply(&self, mode: Mode, animate: bool) -> Result<()> {
+        if mode != Mode::Expanded {
+            self.views.extras.set_open(self.compositor(), false, false)?;
+        }
         let prev = self.mode.replace(mode);
         let size = self.size_for(mode)?;
         let place = self.placement(mode, size);
@@ -2254,6 +2304,10 @@ impl Island {
             Control::Toggle => &e.toggle,
             Control::Next => &e.next,
             Control::Seek(_) => return Ok(()),
+            other => match self.views.extras.button(other) {
+                Some(b) => b,
+                None => return Ok(()),
+            },
         };
         button.press(self.compositor(), down, self.reduce_motion.get())
     }
@@ -2357,6 +2411,7 @@ impl Island {
             fade(c, t.label.visual(), reveal::tab_opacity(n == page, b.tab_row, hc), d, 0.0, animate)?;
         }
         fade(c, e.gear.label.visual(), reveal::opacity(b.tab_row, hc), d, 0.0, animate)?;
+        self.views.extras.reveal(c, reveal::opacity(b.tab_row, hc), d, animate)?;
         self.views.pages.set_reveal(b.shelf_header, hc, animate)
     }
 
@@ -2469,6 +2524,7 @@ impl Island {
                 e.prev.set_frame(media::PREV)?;
                 e.toggle.set_frame(media::TOGGLE)?;
                 e.next.set_frame(media::NEXT)?;
+                v.extras.layout(pages_rect(size), self.media_page_h(), k, anim)?;
                 e.lyric.set_frame(media::LYRIC, k, anim)?;
                 // The row fades with the height change instead of popping:
                 // out before the shape has shrunk over it, in once it has
@@ -2768,6 +2824,7 @@ impl Island {
         for b in [&e.prev, &e.toggle, &e.next] {
             b.root.SetIsVisible(d.has_media)?;
         }
+        v.extras.render(comp, &d, lang, self.media_page_h(), self.high_contrast.get())?;
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             e.toggle.label.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
         }

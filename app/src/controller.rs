@@ -234,16 +234,21 @@ fn handle(ev: Event) {
         }
         Event::Power(p) => on_power(p),
         Event::Audio(a) => {
-            let bt_changed = STATE.with(|s| {
+            let (bt_changed, rows_changed) = STATE.with(|s| {
                 let mut s = s.borrow_mut();
                 let was = s.audio.as_ref().is_some_and(|a| a.default_is_bluetooth());
                 let now = a.default_is_bluetooth();
+                let rows = s.audio.as_ref().map(|a| a.picker_rows()) != Some(a.picker_rows());
                 s.audio = Some(a);
-                was != now
+                (was != now, rows)
             });
             // Switching to / from Bluetooth changes the lyric offset.
             if bt_changed {
                 schedule_lyrics();
+            }
+            // The output picker lists the devices: follow adds / removes / the default.
+            if rows_changed {
+                refresh();
             }
         }
         Event::Bluetooth(b) => on_bluetooth(b),
@@ -606,8 +611,10 @@ pub fn refresh() {
         }
         let privacy = if show_dots { (s.privacy.camera_in_use, s.privacy.mic_in_use) } else { (false, false) };
         let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
-        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, next)
+        let outputs = s.audio.as_ref().map(|a| a.picker_rows()).unwrap_or_default();
+        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs))
     });
+    let (lyric_next, outputs) = lyric_next;
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
         d.activity = view.activity;
@@ -620,6 +627,7 @@ pub fn refresh() {
         d.privacy = privacy;
         d.lyric = lyric;
         d.lyric_next = lyric_next;
+        d.outputs = outputs;
         d.timer = timer_active.then(crate::widgets::timer::compact_text);
         match &now {
             Some(n) => {
@@ -631,6 +639,8 @@ pub fn refresh() {
                 d.position = position;
                 d.duration = n.duration;
                 d.rate = n.playback_rate;
+                d.shuffle = n.shuffle;
+                d.repeat = n.repeat;
             }
             None => {
                 d.has_media = false;
@@ -640,6 +650,8 @@ pub fn refresh() {
                 d.source.clear();
                 d.position = 0.0;
                 d.duration = 0.0;
+                d.shuffle = None;
+                d.repeat = None;
             }
         }
         i.set_display(d);
@@ -751,7 +763,13 @@ pub fn action(name: &str) {
     match name {
         "volume-up" => return nudge_volume(true),
         "volume-down" => return nudge_volume(false),
+        "picker" => return island::with(|i| i.toggle_picker()).unwrap_or(()),
+        "shuffle" | "repeat" => return play_mode(name == "shuffle"),
         _ => {}
+    }
+    if let Some(id) = name.strip_prefix("output:").and_then(|v| v.parse::<u32>().ok()) {
+        set_default_output(id);
+        return;
     }
     if let Some(secs) = name.strip_prefix("seek:").and_then(|v| v.parse::<f64>().ok()) {
         STATE.with(|s| {
@@ -796,6 +814,55 @@ pub fn action(name: &str) {
             }
             (None, "activate-source", None) => media.activate_source_app(),
             _ => {}
+        }
+    });
+}
+
+/// Shuffle (`shuffle`) or repeat tapped: send the next state to the shown
+/// player and show it at once (the player confirms with its next update).
+fn play_mode(shuffle: bool) {
+    let sent = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let target = guarded_target(&s);
+        let n = s.now.as_mut()?;
+        let cmd = if shuffle {
+            let next = !n.shuffle?;
+            n.shuffle = Some(next);
+            MediaCommand::SetShuffle(next)
+        } else {
+            let next = n.repeat?.next();
+            n.repeat = Some(next);
+            MediaCommand::SetRepeat(next)
+        };
+        let m = s.media.as_ref()?;
+        match &target {
+            Some(bundle) => m.send_to(bundle, cmd),
+            None => m.send(cmd),
+        }
+        Some(())
+    });
+    if sent.is_some() {
+        refresh();
+    }
+}
+
+/// Make output `id` the default (a row of the output picker). The monitor
+/// reports the new default as `Event::Audio` (the picker and the Bluetooth
+/// lyric offset follow). `DYN_OUTPUT_DRY_RUN` set: only log it.
+fn set_default_output(id: u32) {
+    if std::env::var_os("DYN_OUTPUT_DRY_RUN").is_some() {
+        eprintln!("22nd Dynamic: output picker (dry run): would set the default output to {id}");
+        return;
+    }
+    STATE.with(|s| {
+        let s = s.borrow();
+        if s.audio.as_ref().is_some_and(|a| a.default_output == Some(id)) {
+            return; // already the default
+        }
+        if let Some(m) = s.system.as_ref() {
+            if let Err(e) = m.set_default_output(id) {
+                eprintln!("22nd Dynamic: output {id}: {e:?}");
+            }
         }
     });
 }
