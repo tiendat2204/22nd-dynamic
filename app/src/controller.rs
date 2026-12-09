@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use dyn_core::activity::{self as arb, Arbiter, Kind, Shown, Slot};
 use dyn_core::clock::LyricClock;
 use dyn_core::{
     active_line, AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LyricLine,
@@ -24,11 +25,7 @@ use objc2::AllocAnyThread;
 use objc2_app_kit::NSImage;
 use objc2_foundation::NSData;
 
-use crate::island::{self, Activity, Display};
-
-/// How long transient activities stay before the island settles back.
-const ACTIVITY_SECS: f64 = 2.2;
-const HUD_SECS: f64 = 1.4;
+use crate::island::{self, Activity, Bubble, Display};
 
 #[derive(Default)]
 struct State {
@@ -66,7 +63,10 @@ struct State {
     /// CPU/RAM sampling currently requested from the system monitor.
     load_on: bool,
     audio: Option<AudioState>,
-    activity: Option<Activity>,
+    /// Which activities show, attached and in the bubble (`dyn_core::activity`).
+    arbiter: Arbiter<Activity>,
+    /// An arrival the island has not finished showing (see `consume`).
+    fresh: Option<Fresh>,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
     lyrics_enabled: bool,
@@ -81,7 +81,8 @@ thread_local! {
     /// Generation counters cancel stale scheduled callbacks.
     static LYRIC_GEN: Cell<u64> = const { Cell::new(0) };
     static ACTIVITY_GEN: Cell<u64> = const { Cell::new(0) };
-    static ACTIVITY_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Epoch of the arbiter's clock (`clock`).
+    static EPOCH: Instant = Instant::now();
     static ART_GEN: Cell<u64> = const { Cell::new(0) };
     static GUARD_GEN: Cell<u64> = const { Cell::new(0) };
 }
@@ -105,14 +106,14 @@ pub fn start() {
     crate::widgets::timer::set_on_finish(|| {
         crate::widgets::timer::play_finish_sound();
         show_activity(
+            Kind::FocusDone,
             Activity {
                 icon: "checkmark.circle.fill".into(),
                 text: crate::settings::t("island.focus.done").into(),
                 level: None,
                 tint: dyn_style::look::SYSTEM_ORANGE,
-                id: 0,
+                ..Default::default()
             },
-            3.0,
         );
     });
     STATE.with(|s| {
@@ -430,22 +431,41 @@ fn schedule_lyrics() {
 
 // ---------------------------------------------------------------- activities
 
-fn show_activity(mut a: Activity, secs: f64) {
-    // Every event gets a fresh id so an identical HUD (e.g. volume already at
-    // 100%) still counts as a new activity and is shown.
-    a.id = ACTIVITY_SEQ.with(|q| {
-        q.set(q.get() + 1);
-        q.get()
+/// Seconds on the arbiter's clock (monotonic, process epoch).
+fn clock() -> f64 {
+    EPOCH.with(|e| e.elapsed().as_secs_f64())
+}
+
+/// Push an activity into the arbiter (it lasts its kind's time, see
+/// `dyn_core::activity`) and show what that changes.
+fn show_activity(kind: Kind, a: Activity) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let push = s.arbiter.push(kind, a, clock());
+        if push.arrival {
+            s.fresh = Some(Fresh { id: push.id, slot: None });
+        }
     });
-    STATE.with(|s| s.borrow_mut().activity = Some(a));
+    arm_expiry();
+    refresh();
+}
+
+/// One one-shot timer at the arbiter's next deadline; after every expiry it
+/// re-arms (an entry pushed since, or a timer that fired early, must not be
+/// left without one). A newer arm cancels an older one.
+fn arm_expiry() {
     let gen = ACTIVITY_GEN.with(|g| {
         g.set(g.get() + 1);
         g.get()
     });
-    refresh();
-    island::dispatch_after(secs, move || {
-        if ACTIVITY_GEN.with(|g| g.get()) == gen {
-            STATE.with(|s| s.borrow_mut().activity = None);
+    let Some(at) = STATE.with(|s| s.borrow().arbiter.next_deadline()) else { return };
+    island::dispatch_after((at - clock()).max(0.0), move || {
+        if ACTIVITY_GEN.with(|g| g.get()) != gen {
+            return;
+        }
+        let changed = STATE.with(|s| s.borrow_mut().arbiter.expire(clock()));
+        arm_expiry();
+        if changed {
             refresh();
         }
     });
@@ -462,14 +482,14 @@ fn on_power(p: PowerState) {
         && crate::settings::read(|c| c.system.charging_activity);
     if plugged_in {
         show_activity(
+            Kind::Charging,
             Activity {
                 icon: if p.percent >= 100 { "battery.100.bolt".into() } else { "battery.75.bolt".into() },
                 text: format!("{}%", p.percent),
                 level: Some(p.percent as f32 / 100.0),
                 tint: dyn_style::look::SYSTEM_GREEN,
-                id: 0,
+                ..Default::default()
             },
-            ACTIVITY_SECS,
         );
     }
 }
@@ -484,14 +504,14 @@ fn on_bluetooth(b: BluetoothEvent) {
         (false, _) => format!("{} ✕", short(&b.name, 16)),
     };
     show_activity(
+        Kind::Bluetooth,
         Activity {
             icon: if b.name.to_lowercase().contains("airpods") { "airpods".into() } else { "headphones".into() },
             text,
             level: None,
             tint: if b.connected { (0.35, 0.65, 1.0) } else { (0.7, 0.7, 0.75) },
-            id: 0,
+            ..Default::default()
         },
-        ACTIVITY_SECS,
     );
 }
 
@@ -506,15 +526,20 @@ fn on_hud(h: HudState) {
         HudKind::Brightness => "sun.max.fill",
         HudKind::KeyboardBacklight => "light.max",
     };
+    let kind = match h.kind {
+        HudKind::Volume => Kind::Volume,
+        HudKind::Brightness => Kind::Brightness,
+        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+    };
     show_activity(
+        kind,
         Activity {
             icon: icon.into(),
             text: String::new(),
             level: Some(if h.muted { 0.0 } else { h.level }),
             tint: (1.0, 1.0, 1.0),
-            id: 0,
+            ..Default::default()
         },
-        HUD_SECS,
     );
 }
 
@@ -551,8 +576,22 @@ fn nudge_volume(up: bool) {
 
 /// Push current state into the island.
 pub fn refresh() {
-    let (now, lyric, accent, activity, has_lyrics, position, status, privacy, lyric_next) = STATE.with(|s| {
-        let s = s.borrow();
+    let timer_active = crate::widgets::timer::is_active();
+    let (now, lyric, accent, view, has_lyrics, position, status, privacy, lyric_next) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let media = match &s.now {
+            Some(n) if n.is_playing => arb::Media::Playing,
+            Some(_) => arb::Media::Paused,
+            None => arb::Media::None,
+        };
+        s.arbiter.set_media(media);
+        s.arbiter.set_timer(timer_active);
+        // A refresh may run between an entry's deadline and its timer.
+        s.arbiter.expire(clock());
+        let shown = s.arbiter.shown();
+        let (fresh, arrival) = consume(s.fresh, shown);
+        s.fresh = fresh;
+        let view = slots(shown, |id| s.arbiter.get(id).map(|e| e.payload.clone()), arrival);
         let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
         let pos = s.clock.position(Instant::now());
         let (show_batt, show_load, show_dots) =
@@ -566,11 +605,13 @@ pub fn refresh() {
         }
         let privacy = if show_dots { (s.privacy.camera_in_use, s.privacy.mic_in_use) } else { (false, false) };
         let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
-        (s.now.clone(), s.lyric.clone(), s.accent, s.activity.clone(), has, pos, status.join("  "), privacy, next)
+        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, next)
     });
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
-        d.activity = activity;
+        d.activity = view.activity;
+        d.bubble = view.bubble;
+        d.timer_attached = view.timer_attached;
         // A named accent wins; "Album art" uses the artwork tint.
         d.accent = crate::settings::read(|c| c.accent.rgb()).or(accent);
         d.has_lyrics = has_lyrics;
@@ -578,7 +619,7 @@ pub fn refresh() {
         d.privacy = privacy;
         d.lyric = lyric;
         d.lyric_next = lyric_next;
-        d.timer = crate::widgets::timer::is_active().then(crate::widgets::timer::compact_text);
+        d.timer = timer_active.then(crate::widgets::timer::compact_text);
         match &now {
             Some(n) => {
                 d.has_media = true;
@@ -603,6 +644,79 @@ pub fn refresh() {
         i.set_display(d);
     });
     update_load_sampling();
+}
+
+/// What the island draws for the arbiter's answer.
+#[derive(Debug, Default, PartialEq)]
+struct Slots {
+    /// The attached activity (the island's activity presentation).
+    activity: Option<Activity>,
+    /// What the detached bubble shows.
+    bubble: Option<Bubble>,
+    /// The focus timer owns the compact island (media, if any, is in the bubble).
+    timer_attached: bool,
+}
+
+/// An arrival (`Push::arrival`) and the slot it first showed in (`Some(true)`
+/// attached, `Some(false)` the bubble, `None` not shown yet).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fresh {
+    id: u64,
+    slot: Option<bool>,
+}
+
+/// Follow an arrival across refreshes: it counts (returns its id) from the
+/// moment its entry shows, in either slot, for as long as it stays there,
+/// and is spent once it leaves that slot — hidden under a HUD, or moved
+/// between island and bubble — so a returning activity never re-arrives (no
+/// second bounce or announcement). Pushed while hidden, it arrives when it
+/// first shows.
+fn consume(fresh: Option<Fresh>, shown: Shown) -> (Option<Fresh>, Option<u64>) {
+    let Some(f) = fresh else { return (None, None) };
+    let now = if shown.attached == Some(Slot::Activity(f.id)) {
+        Some(true)
+    } else if shown.detached == Some(Slot::Activity(f.id)) {
+        Some(false)
+    } else {
+        None
+    };
+    match (f.slot, now) {
+        (None, None) => (Some(f), None),
+        (None, Some(at)) => (Some(Fresh { id: f.id, slot: Some(at) }), Some(f.id)),
+        (Some(was), Some(at)) if was == at => (Some(f), Some(f.id)),
+        _ => (None, None),
+    }
+}
+
+/// Map the arbiter's `shown` slots to the island: an attached pushed activity
+/// is the activity presentation (its id the arbiter's; `arrival` while it is
+/// the unspent arrival, see `consume`); the detached slot becomes the bubble.
+/// `entry` looks up a live entry's payload.
+fn slots(shown: Shown, entry: impl Fn(u64) -> Option<Activity>, arrival: Option<u64>) -> Slots {
+    let activity = |id: u64| {
+        entry(id).map(|mut a| {
+            a.id = id;
+            a.arrival = arrival == Some(id);
+            a
+        })
+    };
+    Slots {
+        activity: match shown.attached {
+            Some(Slot::Activity(id)) => activity(id),
+            _ => None,
+        },
+        bubble: match shown.detached {
+            Some(Slot::Media) => Some(Bubble::Media),
+            Some(Slot::Timer) => Some(Bubble::Timer),
+            Some(Slot::Activity(id)) => activity(id).map(|a| Bubble::Activity {
+                label: crate::accessibility::activity_label(&a.icon, &a.text, a.level),
+                icon: a.icon,
+                tint: a.tint,
+            }),
+            None => None,
+        },
+        timer_attached: shown.attached == Some(Slot::Timer),
+    }
 }
 
 /// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it.
@@ -713,4 +827,113 @@ fn app_name(bundle_id: &str) -> String {
         .and_then(|u| u.lastPathComponent())
         .map(|n| n.to_string().trim_end_matches(".app").to_string())
         .unwrap_or_else(|| bundle_id.rsplit('.').next().unwrap_or(bundle_id).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn act(icon: &str) -> Activity {
+        Activity { icon: icon.into(), tint: (0.1, 0.2, 0.3), ..Default::default() }
+    }
+
+    /// The arbiter + `slots`, as `refresh` runs them (`fresh` as kept in `State`).
+    fn shown(a: &Arbiter<Activity>, fresh: &mut Option<Fresh>) -> Slots {
+        let (f, arrival) = consume(*fresh, a.shown());
+        *fresh = f;
+        slots(a.shown(), |id| a.get(id).map(|e| e.payload.clone()), arrival)
+    }
+
+    fn push(a: &mut Arbiter<Activity>, fresh: &mut Option<Fresh>, kind: Kind, icon: &str, now: f64) -> dyn_core::activity::Push {
+        let p = a.push(kind, act(icon), now);
+        if p.arrival {
+            *fresh = Some(Fresh { id: p.id, slot: None });
+        }
+        p
+    }
+
+    #[test]
+    fn media_and_timer_both_show_the_timer_in_the_bubble() {
+        let mut a = Arbiter::new();
+        a.set_media(arb::Media::Playing);
+        a.set_timer(true);
+        let s = shown(&a, &mut None);
+        assert_eq!((s.activity, s.bubble, s.timer_attached), (None, Some(Bubble::Timer), false));
+        // Paused media: the counting timer attaches, media goes to the bubble.
+        a.set_media(arb::Media::Paused);
+        let s = shown(&a, &mut None);
+        assert_eq!((s.bubble, s.timer_attached), (Some(Bubble::Media), true));
+    }
+
+    #[test]
+    fn hud_attaches_and_media_splits_off() {
+        let mut a = Arbiter::new();
+        a.set_media(arb::Media::Playing);
+        let mut f = None;
+        let p = push(&mut a, &mut f, Kind::Volume, "speaker.wave.2.fill", 0.0);
+        let s = shown(&a, &mut f);
+        let attached = s.activity.expect("HUD attached");
+        assert_eq!((attached.id, attached.arrival), (p.id, true));
+        assert_eq!(s.bubble, Some(Bubble::Media));
+        // Unrelated refreshes keep the same picture (no flip, no re-apply).
+        assert_eq!(shown(&a, &mut f).activity.map(|x| x.arrival), Some(true));
+        // A level tick: a fresh id, not an arrival.
+        let p2 = push(&mut a, &mut f, Kind::Volume, "speaker.wave.3.fill", 0.2);
+        let s = shown(&a, &mut f);
+        assert_eq!(s.activity.map(|x| (x.id, x.arrival)), Some((p2.id, false)));
+    }
+
+    #[test]
+    fn charging_beside_media_is_the_bubble_with_its_icon() {
+        let mut a = Arbiter::new();
+        a.set_media(arb::Media::Playing);
+        let mut f = None;
+        push(&mut a, &mut f, Kind::Charging, "battery.75.bolt", 0.0);
+        let s = shown(&a, &mut f);
+        assert_eq!(s.activity, None, "media stays attached");
+        assert_eq!(s.bubble, Some(Bubble::Activity { icon: "battery.75.bolt".into(), tint: (0.1, 0.2, 0.3), label: "Charging".into() }));
+        // Alone it is attached; it expires on the arbiter's clock.
+        a.set_media(arb::Media::None);
+        let s = shown(&a, &mut f);
+        assert_eq!(s.activity.map(|x| x.arrival), Some(false), "moved from the bubble: already arrived");
+        assert_eq!(a.next_deadline(), Some(arb::ACTIVITY_SECS));
+        assert!(a.expire(arb::ACTIVITY_SECS));
+        assert_eq!(shown(&a, &mut f), Slots::default());
+        assert_eq!(a.next_deadline(), None, "nothing left to arm");
+    }
+
+    #[test]
+    fn an_activity_back_from_under_a_hud_does_not_arrive_again() {
+        let mut a = Arbiter::new();
+        let mut f = None;
+        push(&mut a, &mut f, Kind::Bluetooth, "airpods", 0.0);
+        assert_eq!(shown(&a, &mut f).activity.map(|x| x.arrival), Some(true));
+        push(&mut a, &mut f, Kind::Volume, "speaker.wave.2.fill", 0.5);
+        let s = shown(&a, &mut f);
+        assert!(s.activity.is_some_and(|x| x.arrival && x.icon.starts_with("speaker")));
+        // The AirPods sit in the bubble under the HUD, then come back.
+        assert!(matches!(s.bubble, Some(Bubble::Activity { .. })));
+        a.expire(0.5 + arb::HUD_SECS);
+        let s = shown(&a, &mut f);
+        assert_eq!(s.activity.map(|x| (x.icon, x.arrival)), Some(("airpods".to_string(), false)));
+    }
+
+    #[test]
+    fn pushed_while_hidden_arrives_when_first_shown() {
+        let mut a = Arbiter::new();
+        a.set_media(arb::Media::Playing);
+        let mut f = None;
+        push(&mut a, &mut f, Kind::Volume, "speaker.wave.2.fill", 0.0);
+        shown(&a, &mut f);
+        // Charging under HUD + media bubble: hidden, not yet arrived.
+        push(&mut a, &mut f, Kind::Charging, "battery.75.bolt", 0.1);
+        let s = shown(&a, &mut f);
+        assert_eq!(s.bubble, Some(Bubble::Media));
+        assert_eq!(f.map(|x| x.slot), Some(None));
+        a.expire(arb::HUD_SECS);
+        // HUD gone: media attached, charging in the bubble — its arrival, spent there.
+        let s = shown(&a, &mut f);
+        assert!(matches!(s.bubble, Some(Bubble::Activity { .. })));
+        assert_eq!(f.map(|x| x.slot), Some(Some(false)));
+    }
 }

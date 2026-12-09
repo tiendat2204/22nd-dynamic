@@ -39,6 +39,7 @@ use dyn_style::layout::ProgressPlan;
 use dyn_style::{layout as tok_layout, timing};
 
 use crate::morph::{self, Action, Element, Slot};
+use crate::split;
 use crate::motion::{self, ContentTransition, Spring};
 use crate::screen::Geometry;
 
@@ -47,7 +48,7 @@ use crate::screen::Geometry;
 pub use dyn_style::layout::{Mode, Page};
 
 /// A transient live activity.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Activity {
     /// SF Symbol name for the leading icon.
     pub icon: String,
@@ -59,6 +60,21 @@ pub struct Activity {
     pub tint: (f64, f64, f64),
     /// Unique per event (assigned by the controller) so repeats are re-shown.
     pub id: u64,
+    /// A new arrival (empty slot or another kind), not a level tick
+    /// (`dyn_core::activity::Push::arrival`).
+    pub arrival: bool,
+}
+
+/// What the detached bubble beside the island shows (the arbiter's second
+/// activity, `dyn_core::activity`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bubble {
+    /// The media artwork.
+    Media,
+    /// The focus timer.
+    Timer,
+    /// A pushed activity: its icon in its tint, and what VoiceOver says.
+    Activity { icon: String, tint: (f64, f64, f64), label: String },
 }
 
 /// Panel big enough for the expanded island; the transparent rest lets clicks through.
@@ -78,10 +94,6 @@ const NOTCH_TOP_PAD: CGFloat = 8.0;
 const NOTCH_EXPANDED_PAD: CGFloat = NOTCH_TOP_PAD + 10.0;
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
-/// Minimal bubble: black fill alpha and white border alpha (`look::HC`
-/// replaces both under Increase Contrast).
-const BUBBLE_FILL: f64 = 0.92;
-const BUBBLE_BORDER: f64 = 0.16;
 /// The secondary-control hover band reaches this far past the controls.
 const REVEAL_SLOP: CGFloat = 8.0;
 
@@ -106,6 +118,10 @@ pub struct Display {
     pub accent: Option<(f64, f64, f64)>,
     /// Focus timer countdown ("24:59") while a timer is active.
     pub timer: Option<String>,
+    /// The focus timer owns the compact island (any media is in the bubble).
+    pub timer_attached: bool,
+    /// The detached bubble (second activity), if any.
+    pub bubble: Option<Bubble>,
     /// Battery / CPU & RAM text for the idle pill (empty = none).
     pub status: String,
     /// Camera, microphone in use (privacy dots).
@@ -169,8 +185,27 @@ pub struct Island {
     seek_hold: Cell<Option<(f64, std::time::Instant)>>,
     /// Where the progress fill's running animation started from.
     progress: Progress,
+    /// Bubble content (art / icon) over the bubble's material: a host
+    /// subview moving with the bubble in the split path (see `layout_split`).
     bubble: Retained<NSView>,
     bubble_art: Retained<NSImageView>,
+    bubble_icon: Retained<NSImageView>,
+    /// Metaball outline of island + bubble (`crate::split`): the body's mask
+    /// while a bubble is out or travelling, so the bubble shares the body's
+    /// glass / black / solid fill. Detached at rest without a bubble.
+    split_mask: Retained<objc2_quartz_core::CAShapeLayer>,
+    /// The split mask is attached.
+    split_on: Cell<bool>,
+    /// The bubble's travel (0 docked, 1 split) as it springs, for its velocity.
+    travel: Cell<dyn_style::SpringTrack>,
+    /// Holds the rim; masked by `rim_cut_mask` while the bubble passes over
+    /// the island's right edge (no rim seam inside the merged shape).
+    rim_cut: Retained<CALayer>,
+    rim_cut_mask: Retained<objc2_quartz_core::CAShapeLayer>,
+    /// Last artwork set (restored on the compact tile after the timer held it).
+    artwork: RefCell<Option<Retained<NSImage>>>,
+    /// The compact tile shows the timer symbol.
+    compact_timer: Cell<bool>,
     /// Camera (green) / microphone (orange) dots beside the island.
     dots: Retained<NSView>,
     dot_cam: Retained<CALayer>,
@@ -1275,25 +1310,40 @@ impl Island {
             ActivityView { root, icon, text, track, fill, value }
         };
 
-        // Minimal bubble: the media activity, split off while another activity shows.
-        let bubble = layer_view(mtm, NSRect::ZERO);
+        // Minimal bubble: the arbiter's second activity beside the island.
+        // Its material is the body's (the split mask joins it to the island);
+        // this view only carries its content.
+        let bubble = layer_view(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(BUBBLE, BUBBLE)));
         {
             let l = layer(&bubble);
-            l.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, BUBBLE_FILL).CGColor()));
-            l.setBorderColor(Some(&color(1.0, 1.0, 1.0, BUBBLE_BORDER).CGColor()));
-            l.setBorderWidth(1.0);
-            l.setMasksToBounds(true);
             l.setOpacity(0.0);
+            // Increase Contrast: a hairline of its own (the metaball path is
+            // fill only), see `restyle_contrast`.
+            l.setCornerRadius(BUBBLE / 2.0);
+            l.setBorderColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::HC.stroke_alpha).CGColor()));
+            l.setBorderWidth(0.0);
         }
         let bubble_art = NSImageView::imageViewWithImage(&placeholder(BUBBLE_ART_TILE).unwrap(), mtm);
         bubble_art.setWantsLayer(true);
         bubble_art.setImageScaling(NSImageScaling::ScaleNone);
         bubble_art.setContentTintColor(Some(&ramp(Label::Tertiary)));
         layer(&bubble_art).setMasksToBounds(true);
+        let inset = (BUBBLE - CGFloat::from(BUBBLE_ART_TILE)) / 2.0;
+        bubble_art.setFrame(NSRect::new(NSPoint::new(inset, inset), NSSize::new(BUBBLE - 2.0 * inset, BUBBLE - 2.0 * inset)));
+        layer(&bubble_art).setCornerRadius((BUBBLE - 2.0 * inset) / 2.0);
         bubble.addSubview(&bubble_art);
         crate::accessibility::set_decorative(&bubble_art);
         bubble.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityImageRole }));
+        let bubble_icon = NSImageView::imageViewWithImage(&symbol("timer", BUBBLE_GLYPH_PT).unwrap(), mtm);
+        bubble_icon.setImageScaling(NSImageScaling::ScaleNone);
+        bubble_icon.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(BUBBLE, BUBBLE)));
+        bubble_icon.setHidden(true);
+        bubble.addSubview(&bubble_icon);
         host.addSubview(&bubble);
+        let split_mask = objc2_quartz_core::CAShapeLayer::new();
+        split_mask.setAnchorPoint(CGPoint::ZERO);
+        split_mask.setPosition(CGPoint::ZERO);
+        split_mask.setFillColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
 
         let dots = layer_view(mtm, NSRect::ZERO);
         let make_dot = |(r, g, b): (f64, f64, f64)| {
@@ -1323,8 +1373,20 @@ impl Island {
         // The rim lights the edge above the content (zPosition keeps it on top
         // of the content roots' layers), clipped to the shape with them.
         let rim = Rim::new();
-        layer(&clip).addSublayer(&rim.container);
-        layer(&clip).addSublayer(&rim.stroke);
+        // Inside a wrapper at the clip's origin (same coordinates), which the
+        // split masks while the bubble crosses the island's edge.
+        let rim_cut = CALayer::new();
+        rim_cut.setAnchorPoint(CGPoint::ZERO);
+        rim_cut.setPosition(CGPoint::ZERO);
+        rim_cut.setZPosition(100.0);
+        rim_cut.addSublayer(&rim.container);
+        rim_cut.addSublayer(&rim.stroke);
+        layer(&clip).addSublayer(&rim_cut);
+        let rim_cut_mask = objc2_quartz_core::CAShapeLayer::new();
+        rim_cut_mask.setAnchorPoint(CGPoint::ZERO);
+        rim_cut_mask.setPosition(CGPoint::ZERO);
+        rim_cut_mask.setFillColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+        rim_cut_mask.setFillRule(unsafe { objc2_quartz_core::kCAFillRuleEvenOdd });
         // Shared-element ghosts fly above the content roots, under the rim,
         // clipped to the shape with them.
         let morph = CALayer::new();
@@ -1375,6 +1437,14 @@ impl Island {
             progress: Progress::default(),
             bubble,
             bubble_art,
+            bubble_icon,
+            split_mask,
+            split_on: Cell::new(false),
+            travel: Cell::new(dyn_style::SpringTrack { spring: Spring::SMOOTH, start: 0.0, from: 0.0, to: 0.0, v0: 0.0 }),
+            rim_cut,
+            rim_cut_mask,
+            artwork: RefCell::new(None),
+            compact_timer: Cell::new(false),
             dots,
             dot_cam,
             dot_mic,
@@ -1442,10 +1512,10 @@ impl Island {
             && p.y <= r.origin.y + r.size.height + slack
     }
 
-    /// Soft drop shadow that follows the shape: the same continuous-corner
-    /// outline and corner mask as the body, its path sprung with the body's
-    /// spring and `velocity`, its opacity faded in and out.
-    fn layout_shadow(&self, frame: NSRect, radius: CGFloat, spring: Spring, velocity: f64, on: bool) {
+    /// Soft drop shadow that follows the shape: the split outline (the body's
+    /// continuous-corner outline, plus the bubble when it is out), its path
+    /// sprung with the body's spring and `velocity`, its opacity faded in and out.
+    fn layout_shadow(&self, frame: NSRect, outline: &[crate::shape::El], spring: Spring, velocity: f64, on: bool) {
         let l = layer(&self.lift);
         // Re-set every time: AppKit manages a backing layer's shadow properties.
         motion::no_actions(|| {
@@ -1454,8 +1524,8 @@ impl Island {
             l.setShadowOffset(CGSize::new(0.0, -SHADOW.offset_y));
         });
         motion::fade_shadow(&l, if on { SHADOW.opacity as f32 } else { 0.0 }, SHADOW.fade);
-        let corners = if self.geo.get().has_notch() { crate::shape::Corners::BOTTOM } else { crate::shape::Corners::ALL };
-        let path = crate::shape::path(frame, radius, corners);
+        // The split outline (island + bubble + bridge, `layout_split`) in host space.
+        let path = crate::shape::build(outline, (frame.origin.x, frame.origin.y));
         motion::spring_shadow_path(&l, spring, velocity, &path);
     }
 
@@ -1719,13 +1789,14 @@ impl Island {
             self.seek_hold.set(None);
         }
         d.position = scrub_position(d.position, dragging.filter(|_| same_track), held.filter(|_| same_track));
-        let (old_activity, old_privacy, old_idle) = {
+        let (old_activity, old_privacy, old_idle, old_bubble) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.privacy, idle_text(&o))
+            (o.activity.clone(), o.privacy, idle_text(&o), o.bubble.is_some())
         };
         let privacy_changed = old_privacy != d.privacy;
         let idle_changed = old_idle != idle_text(&d);
         let activity_changed = old_activity != d.activity;
+        let bubble_changed = old_bubble != d.bubble.is_some();
         let old_compact = self.size_for(Mode::Compact);
         let old_expanded = self.size_for(Mode::Expanded);
         let old_idle_w = self.idle_width();
@@ -1778,6 +1849,9 @@ impl Island {
         } else if mode == Mode::Activity && activity_changed {
             // Same mode, new activity: a small bounce re-asserts it.
             self.apply(Mode::Activity, true);
+        } else if bubble_changed && mode != Mode::Expanded {
+            // A second activity came or went: the bubble splits / merges.
+            self.apply(mode, true);
         }
     }
 
@@ -1803,6 +1877,20 @@ impl Island {
         let frame = self.align(self.rect_for(mode));
         let radius = self.radius_for(mode, frame.size);
         let corners = self.corners_for();
+
+        // Split island: is the bubble out, and where is it on its travel?
+        let out = split::bubble_out(mode, self.display.borrow().bubble.is_some(), self.tucked(mode));
+        let to_t = if out { 1.0 } else { 0.0 };
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let (travel_now, travel_vel) = self.travel.get().state(now);
+        let travels = animate && split::travels(travel_now, travel_vel, to_t);
+        let was_split = self.split_on.get();
+        let attach = split::needs_mask(out, travel_now, was_split);
+        // Only the bubble moves: the activity spring (gooey); splitting caps
+        // its bounce (see `split::split_spring`).
+        let spring = if travels && prev == mode { Spring::BOUNCY } else { spring };
+        let spring = if travels { split::split_spring(spring, out) } else { spring };
+        let reach = if attach { split::REACH } else { 0.0 };
         let bounds = NSRect::new(NSPoint::ZERO, frame.size);
         let views: [(&NSView, Mode); 4] = [
             (&self.idle, Mode::Idle),
@@ -1854,12 +1942,21 @@ impl Island {
         // (Reduce Motion: no spring, so the glass goes straight to the shape.)
         let in_flight = animate && !crate::accessibility::reduce_motion();
         let glass = glass_size(shown, frame.size, self.glass.frame().size, in_flight);
+        // A bubble may be out: the material reaches past the island's right
+        // end (the split mask trims it), and square (the mask rounds it).
+        let glass = if attach { NSSize::new(glass.width.max(shown.width.max(frame.size.width) + reach), glass.height) } else { glass };
         let glass_radius = glass_corner_radius(glass == frame.size, radius, corners == ALL_CORNERS);
         let gen = self.apply_gen.get() + 1;
         self.apply_gen.set(gen);
         motion::no_actions(|| {
             if cl.mask().is_none() {
                 unsafe { cl.setMask(Some(&self.clip_mask)) };
+            }
+            if attach && !was_split {
+                // The split path (set below, same transaction) shapes the body.
+                bl.setMasksToBounds(false);
+                unsafe { bl.setMask(Some(&self.split_mask)) };
+                self.split_on.set(true);
             }
             bl.setMaskedCorners(corners);
             self.body.setFrame(frame);
@@ -1871,7 +1968,7 @@ impl Island {
             bl.setCornerRadius(radius);
             self.glass.setFrame(NSRect::new(NSPoint::ZERO, glass));
             self.set_glass_radius(glass_radius);
-            self.black.setFrame(bounds);
+            self.black.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(frame.size.width + reach, frame.size.height)));
             self.rim.set_geometry(bounds, radius, corners);
             self.layout_content(mode, frame.size);
             for (n, (v, m)) in views.iter().enumerate() {
@@ -1886,7 +1983,11 @@ impl Island {
             let target = views[incoming].0.frame();
             group.start_from_frame(&root_layers[incoming], pin_top_centre(target, frame.size, shown));
         }
+        let body_moves = group.moved();
+        let shown_radius = group.radius_of(&bl).unwrap_or(radius);
         let velocity = group.spring(spring);
+        let split_move = SplitMove { out, to_t, now, travel_now, travels, attach, was_split, body_moves, shown, shown_radius };
+        let (split_outline, split_velocity) = self.layout_split(&split_move, frame, radius, spring, velocity, animate);
         // Shape settled, outgoing content hidden, incoming content faded in:
         // nothing overhangs the shape any more, so drop the mask. (Lyric
         // slides at rest are clipped by their own labels, see `push_transition`.)
@@ -1898,18 +1999,31 @@ impl Island {
                 }
             });
         });
-        if glass != frame.size {
-            dispatch_after(motion::settle_secs(spring, velocity), move || {
+        if glass != frame.size || attach {
+            let settle = motion::settle_secs(spring, velocity).max(motion::settle_secs(spring, split_velocity));
+            dispatch_after(settle, move || {
                 with(|i| {
-                    if i.apply_gen.get() == gen {
+                    if i.apply_gen.get() != gen {
+                        return;
+                    }
+                    if out {
+                        // Split at rest: the material keeps covering the bubble.
+                        let reach = NSSize::new(bounds.size.width + split::REACH, bounds.size.height);
+                        motion::no_actions(|| {
+                            i.glass.setFrame(NSRect::new(NSPoint::ZERO, reach));
+                            i.set_glass_radius(0.0);
+                        });
+                    } else {
                         // At rest: the glass takes the exact shape, and its
                         // own (continuous) corners so Liquid Glass lenses the edge.
                         let r = glass_corner_radius(true, radius, corners == ALL_CORNERS);
                         motion::no_actions(|| {
+                            i.detach_split(bounds);
                             i.glass.setFrame(bounds);
                             i.set_glass_radius(r);
                         });
                     }
+                    i.close_rim_cut(gen);
                 });
             });
         }
@@ -1921,11 +2035,15 @@ impl Island {
         let solid = crate::accessibility::reduce_transparency();
         self.set_solid(solid);
         let high_contrast = crate::accessibility::increase_contrast();
-        let dim = black_opacity(black, solid, self.glass_dim.get(), high_contrast);
+        // While split, the black layer also carries the solid fill (the
+        // body's own background covers the island only, not the bubble).
+        let fill = fill_color(black, solid, attach);
+        motion::no_actions(|| kl.setBackgroundColor(Some(&fill.CGColor())));
+        let dim = fill_opacity(black, solid, self.glass_dim.get(), high_contrast, attach);
         motion::fade(&kl, dim, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
         let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
         // Shadow only under glass (the notch-black island merges with the bezel).
-        self.layout_shadow(frame, radius, spring, velocity, shadow_on && !black && !self.tucked(mode));
+        self.layout_shadow(frame, &split_outline, spring, split_velocity, shadow_on && !black && !self.tucked(mode));
         self.rim.set_visible(!black && rim_on);
         self.rim.set_stroke(high_contrast && !black);
         self.update_rim_color();
@@ -1974,7 +2092,6 @@ impl Island {
             self.update_title();
         }
 
-        self.layout_bubble(mode, frame, spring);
         self.layout_dots(mode, frame, spring);
         self.update_tracking(mode);
         self.sync_progress();
@@ -2010,7 +2127,7 @@ impl Island {
         let (cam, mic) = self.display.borrow().privacy;
         let enabled = crate::settings::read(|c| c.island.privacy_dots);
         let show = enabled && (cam || mic) && mode != Mode::Expanded && !self.tucked(mode);
-        let bubble = mode == Mode::Activity && self.display.borrow().has_media;
+        let bubble = split::bubble_out(mode, self.display.borrow().bubble.is_some(), self.tucked(mode));
         let x = island.origin.x + island.size.width + 6.0 + if bubble { BUBBLE + 10.0 } else { 0.0 };
         let band = island.size.height.min(32.0);
         let y = island.origin.y + island.size.height - band / 2.0 - 3.0;
@@ -2029,28 +2146,163 @@ impl Island {
         motion::fade(&dl, if show { 1.0 } else { 0.0 }, timing::DOTS, 0.0);
     }
 
-    /// Split the media activity into a bubble beside the island while a
-    /// transient activity owns the island; merge it back afterwards.
-    fn layout_bubble(&self, mode: Mode, island: NSRect, spring: Spring) {
-        let show = mode == Mode::Activity && self.display.borrow().has_media;
-        let y = island.origin.y + island.size.height - BUBBLE - if self.geo.get().has_notch() { 0.0 } else { (island.size.height - BUBBLE) / 2.0 };
-        let docked = NSRect::new(NSPoint::new(island.origin.x + island.size.width - BUBBLE, y), NSSize::new(BUBBLE, BUBBLE));
-        let out = NSRect::new(NSPoint::new(island.origin.x + island.size.width + 8.0, y), NSSize::new(BUBBLE, BUBBLE));
-        let bl = layer(&self.bubble);
-        let target = self.align(if show { out } else { docked });
-        motion::spring_change(&bl, spring, || {
-            self.bubble.setFrame(target);
-            bl.setCornerRadius(BUBBLE / 2.0);
+    /// The island as the split path sees it: its size and corners, and the
+    /// row the bubble centres on (the notch row on a notch display).
+    fn split_island(&self, size: NSSize, radius: CGFloat) -> split::Island {
+        let notch = self.geo.get().notch;
+        split::Island {
+            w: size.width,
+            h: size.height,
+            radius,
+            corners: if notch.is_some() { crate::shape::Corners::BOTTOM } else { crate::shape::Corners::ALL },
+            band: notch.map_or(size.height, |n| n.height),
+        }
+    }
+
+    /// Spring the split outline (island + bubble + bridge) to the bubble's
+    /// travel end: the body's mask while attached, the shadow's path always
+    /// (returned, with the path's initial velocity). The bubble content and
+    /// the path move on one progress curve: the body's velocity while the
+    /// body moves (so the outline stays on the springing glass, rim and
+    /// content), else the bubble's own carried travel velocity. Merge = the
+    /// bubble springs into the island's right end while the neck widens;
+    /// split = the reverse. Reduce Motion: no neck, a cross-fade.
+    fn layout_split(&self, m: &SplitMove, frame: NSRect, radius: CGFloat, spring: Spring, body_v: f64, animate: bool) -> (Vec<crate::shape::El>, f64) {
+        let island = self.split_island(frame.size, radius);
+        let outline = split::outline(island, m.to_t);
+        let reduce = crate::accessibility::reduce_motion();
+        let real = motion::real(spring);
+        let travel_v = if m.travels { self.travel.get().retarget(m.now, m.to_t, real).initial_velocity_ratio() } else { 0.0 };
+        let v = split::path_velocity(m.body_moves, body_v, travel_v);
+        self.travel.set(if m.travels && !reduce {
+            dyn_style::SpringTrack { spring: real, start: m.now, from: m.travel_now, to: m.to_t, v0: v * (m.to_t - m.travel_now) }
+        } else {
+            dyn_style::SpringTrack { spring: real, start: m.now, from: m.to_t, to: m.to_t, v0: 0.0 }
         });
-        let inset = (BUBBLE - CGFloat::from(BUBBLE_ART_TILE)) / 2.0;
-        self.bubble_art.setFrame(NSRect::new(NSPoint::new(inset, inset), NSSize::new(BUBBLE - 2.0 * inset, BUBBLE - 2.0 * inset)));
-        layer(&self.bubble_art).setCornerRadius((BUBBLE - 2.0 * inset) / 2.0);
-        motion::fade(&bl, if show { 1.0 } else { 0.0 }, if show { timing::BUBBLE_IN } else { timing::BUBBLE_OUT }, if show { timing::BUBBLE_IN_DELAY } else { 0.0 });
-        // VoiceOver: the bubble is the now-playing item while it is out.
-        self.bubble.setAccessibilityElement(show);
-        if show {
-            let d = self.display.borrow();
-            crate::accessibility::set_label(&self.bubble, &now_playing_label(&d.title, &d.artist));
+
+        if m.attach {
+            let to = crate::shape::build(&outline, (0.0, 0.0));
+            let shown = self.split_island(m.shown, m.shown_radius);
+            let from = if m.was_split {
+                unsafe { self.split_mask.presentationLayer() }.and_then(|p| p.downcast::<objc2_quartz_core::CAShapeLayer>().ok()).and_then(|p| p.path())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| crate::shape::build(&split::outline(shown, m.travel_now), (0.0, 0.0)).into());
+            motion::no_actions(|| self.split_mask.setPath(Some(&to)));
+            motion::spring_path(&self.split_mask, "path", spring, v, &from, &to);
+
+            // The rim's right cap would be a seam inside the merged shape:
+            // cut it while the bubble crosses it (closed again at rest).
+            let cut_on = self.rim_cut.mask().is_some();
+            if (m.travels || cut_on) && !reduce {
+                let to = crate::shape::build(&split::rim_cut(island, true), (0.0, 0.0));
+                let from = if cut_on {
+                    unsafe { self.rim_cut_mask.presentationLayer() }.and_then(|p| p.downcast::<objc2_quartz_core::CAShapeLayer>().ok()).and_then(|p| p.path())
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| crate::shape::build(&split::rim_cut(shown, false), (0.0, 0.0)).into());
+                motion::no_actions(|| {
+                    self.rim_cut_mask.setPath(Some(&to));
+                    unsafe { self.rim_cut.setMask(Some(&self.rim_cut_mask)) };
+                });
+                motion::spring_path(&self.rim_cut_mask, "path", spring, v, &from, &to);
+            }
+        }
+        if reduce && m.travels && !m.body_moves {
+            // Only the bubble changed: the lift's picture cross-fades (the
+            // group fades it when the body moves).
+            if let motion::Motion::Fade { duration } = motion::motion_for(spring, true) {
+                cross_fade(&self.lift, duration);
+            }
+        }
+
+        // The bubble's content rides on its circle.
+        let b = island.bubble(m.to_t);
+        let target = self.align(NSRect::new(NSPoint::new(frame.origin.x + b.origin.x, frame.origin.y + b.origin.y), b.size));
+        let bl = layer(&self.bubble);
+        let group = motion::Group::take(&[&bl]);
+        motion::no_actions(|| self.bubble.setFrame(target));
+        if animate && !reduce {
+            group.spring_with(spring, v);
+        } else {
+            motion::no_actions(|| bl.removeAllAnimations());
+        }
+        if (bl.opacity() > 0.5) != m.out {
+            let (to, dur, delay) = if m.out { (1.0, timing::BUBBLE_IN, timing::BUBBLE_IN_DELAY) } else { (0.0, timing::BUBBLE_OUT, 0.0) };
+            motion::fade(&bl, to, dur, delay);
+        }
+        // VoiceOver: the bubble is an element (its second activity) while out.
+        self.bubble.setAccessibilityElement(m.out);
+        if m.out {
+            if let Some(label) = bubble_label(&self.display.borrow()) {
+                crate::accessibility::set_label(&self.bubble, &label);
+            }
+        }
+        (outline, v)
+    }
+
+    /// At rest with the bubble docked: the body clips to its own shape again
+    /// (the split mask would cost an offscreen pass per frame) and the black
+    /// layer covers just the island. Call inside `no_actions`.
+    fn detach_split(&self, bounds: NSRect) {
+        if !self.split_on.replace(false) {
+            return;
+        }
+        let bl = layer(&self.body);
+        unsafe { bl.setMask(None) };
+        bl.setMasksToBounds(true);
+        self.black.setFrame(bounds);
+        let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
+        let solid = crate::accessibility::reduce_transparency();
+        let kl = layer(&self.black);
+        kl.removeAnimationForKey(&NSString::from_str("fade"));
+        kl.setBackgroundColor(Some(&fill_color(black, solid, false).CGColor()));
+        kl.setOpacity(fill_opacity(black, solid, self.glass_dim.get(), crate::accessibility::increase_contrast(), false));
+    }
+
+    /// At rest: close the rim cut (the right cap's rim draws back in), then
+    /// drop its mask — unless a newer `apply` (`gen`) owns it by then.
+    fn close_rim_cut(&self, gen: u64) {
+        if self.rim_cut.mask().is_none() {
+            return;
+        }
+        let size = self.body.frame().size;
+        let island = self.split_island(size, self.radius_for(self.mode(), size));
+        let to = crate::shape::build(&split::rim_cut(island, false), (0.0, 0.0));
+        let from = unsafe { self.rim_cut_mask.presentationLayer() }
+            .and_then(|p| p.downcast::<objc2_quartz_core::CAShapeLayer>().ok())
+            .and_then(|p| p.path());
+        motion::no_actions(|| self.rim_cut_mask.setPath(Some(&to)));
+        if let Some(from) = from {
+            motion::ease_path(&self.rim_cut_mask, "path", timing::RIM_FADE, &from, &to);
+        }
+        dispatch_after(motion::secs(timing::RIM_FADE), move || {
+            with(|i| {
+                if i.apply_gen.get() == gen {
+                    motion::no_actions(|| unsafe { i.rim_cut.setMask(None) });
+                }
+            });
+        });
+    }
+
+    /// The bubble's content: the artwork, or the timer / activity symbol.
+    fn render_bubble(&self) {
+        let d = self.display.borrow();
+        let Some(b) = d.bubble.as_ref() else { return };
+        let (icon, tint) = match b {
+            Bubble::Media => (None, None),
+            Bubble::Timer => (Some("timer"), Some(SYSTEM_ORANGE)),
+            Bubble::Activity { icon, tint, .. } => (Some(icon.as_str()), Some(*tint)),
+        };
+        self.bubble_art.setHidden(icon.is_some());
+        self.bubble_icon.setHidden(icon.is_none());
+        if let (Some(name), Some((r, g, b))) = (icon, tint) {
+            if let Some(img) = symbol(name, BUBBLE_GLYPH_PT) {
+                self.bubble_icon.setImage(Some(&img));
+            }
+            self.bubble_icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         }
     }
 
@@ -2363,12 +2615,10 @@ impl Island {
         // through `contrast_rgba`), the shelf pills and timer chips here.
         self.shelf.style_header(reveal_alpha(self.reveal.get(), high), 0.0, true);
         self.timer.restyle();
-        let hc = dyn_style::look::HC;
+        // The bubble's material is the island's (HC dim included); its
+        // hairline is its own outline, as the island's rim stroke.
         let l = layer(&self.bubble);
-        motion::no_actions(|| {
-            l.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, if high { hc.glass_alpha } else { BUBBLE_FILL }).CGColor()));
-            l.setBorderColor(Some(&color(1.0, 1.0, 1.0, if high { hc.stroke_alpha } else { BUBBLE_BORDER }).CGColor()));
-        });
+        motion::no_actions(|| l.setBorderWidth(if high { dyn_style::look::HC.stroke_width } else { 0.0 }));
         self.shelf.reload();
     }
 
@@ -2476,8 +2726,9 @@ impl Island {
         set_eq_running(&self.compact.eq, d.playing);
         let high = crate::accessibility::increase_contrast();
         set_eq_look(&self.compact.eq, &rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high)));
-        // Timer-only compact: timer icon on the left, countdown on the right wing.
-        let timer_only = !d.has_media && d.timer.is_some();
+        // Timer compact (the timer is attached; media, if any, is in the
+        // bubble): timer icon on the left, countdown on the right wing.
+        let timer_only = compact_shows_timer(&d);
         self.compact.eq.setHidden(timer_only);
         self.compact.wing.setHidden(!timer_only);
         if let Some(t) = &d.timer {
@@ -2490,8 +2741,13 @@ impl Island {
             }
             self.compact.art.setContentTintColor(Some(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0)));
         } else {
+            if self.compact_timer.get() {
+                // The timer let go of the tile: the artwork comes back.
+                set_art(&self.compact.art, self.artwork.borrow().as_deref(), COMPACT_ART_TILE);
+            }
             self.compact.art.setContentTintColor(Some(&ramp(Label::Tertiary)));
         }
+        self.compact_timer.set(timer_only);
 
         let e = &self.expanded;
         e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
@@ -2506,7 +2762,9 @@ impl Island {
         }
         // The bubble's label follows the track while it is out.
         if self.bubble.isAccessibilityElement() {
-            crate::accessibility::set_label(&self.bubble, &now_playing_label(&d.title, &d.artist));
+            if let Some(label) = bubble_label(&d) {
+                crate::accessibility::set_label(&self.bubble, &label);
+            }
         }
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
         e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
@@ -2549,6 +2807,7 @@ impl Island {
         drop(d);
         self.sync_progress();
         self.render_activity();
+        self.render_bubble();
         self.refresh_ghosts();
     }
 
@@ -2621,7 +2880,7 @@ impl Island {
         }
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         a.text.setStringValue(&NSString::from_str(&act.text));
-        crate::accessibility::set_label(&a.root, &crate::accessibility::activity_label(&act.icon, &act.text, act.level));
+        crate::accessibility::set_label(&a.root, &attached_label(&crate::accessibility::activity_label(&act.icon, &act.text, act.level), bubble_label(&d).as_deref()));
         if let Some(level) = act.level {
             let text = tokens::level_value(level);
             let old = a.value.stringValue().to_string();
@@ -2823,7 +3082,7 @@ impl Island {
     /// Rim tint: the accent while media shows, white otherwise.
     fn update_rim_color(&self) {
         let d = self.display.borrow();
-        let media = rim_shows_media(self.mode(), self.page.get(), d.has_media);
+        let media = rim_shows_media(self.mode(), self.page.get(), d.has_media && !(self.mode() == Mode::Compact && compact_shows_timer(&d)));
         self.rim.set_color(dyn_style::look::rim_color(d.accent, media));
     }
 
@@ -2852,12 +3111,16 @@ impl Island {
     }
 
     pub fn set_artwork(&self, image: Option<&NSImage>) {
+        *self.artwork.borrow_mut() = image.map(objc2::Message::retain);
         for (v, tile) in [
             (&self.compact.art, COMPACT_ART_TILE),
             (&self.bubble_art, BUBBLE_ART_TILE),
             (&self.expanded.art, tok_layout::media::ART.w),
         ] {
-            set_art(v, image, tile);
+            // The timer holds the compact tile; it gets the art back after.
+            if !(std::ptr::eq(v, &self.compact.art) && self.compact_timer.get()) {
+                set_art(v, image, tile);
+            }
         }
         self.refresh_ghosts();
     }
@@ -3333,6 +3596,8 @@ fn snapshot(v: &NSView) -> Option<(Retained<AnyObject>, CGFloat)> {
 const COMPACT_ART_TILE: f32 = 22.0;
 /// Artwork tile inside the minimal bubble.
 const BUBBLE_ART_TILE: f32 = 20.0;
+/// Symbol size inside the minimal bubble (timer, activity icon).
+const BUBBLE_GLYPH_PT: CGFloat = 14.0;
 
 /// The no-artwork placeholder: `music.note` at about 44 % of a `tile`-sized
 /// tile, never below `layout::MIN_GLYPH_PT` (the 20 pt bubble tile would give 9).
@@ -3397,6 +3662,56 @@ fn black_opacity(black: bool, solid: bool, dim: f32, high_contrast: bool) -> f32
     }
 }
 
+/// The compact island shows the focus timer: it is attached (the arbiter), or
+/// it is all there is.
+fn compact_shows_timer(d: &Display) -> bool {
+    d.timer.is_some() && (d.timer_attached || !d.has_media)
+}
+
+/// Colour of the black layer: black, except while the split mask is
+/// attached under Reduce Transparency, where it carries the solid fill over
+/// island and bubble (the body's background covers the island only).
+fn fill_color(black: bool, solid: bool, split: bool) -> Retained<NSColor> {
+    if split && solid && !black {
+        let (r, g, b) = dyn_style::look::SOLID_FALLBACK;
+        color(f64::from(r), f64::from(g), f64::from(b), 1.0)
+    } else {
+        color(0.0, 0.0, 0.0, 1.0)
+    }
+}
+
+/// Opacity of the black layer (see [`fill_color`] and [`black_opacity`]).
+fn fill_opacity(black: bool, solid: bool, dim: f32, high_contrast: bool, split: bool) -> f32 {
+    if split && solid && !black {
+        1.0
+    } else {
+        black_opacity(black, solid, dim, high_contrast)
+    }
+}
+
+/// One `apply`'s split-island state (see [`Island::layout_split`]).
+struct SplitMove {
+    /// A bubble is out at the target.
+    out: bool,
+    /// Travel target (0 docked, 1 split).
+    to_t: f64,
+    /// `CACurrentMediaTime` of the change.
+    now: f64,
+    /// Travel on screen now.
+    travel_now: f64,
+    /// The bubble moves in this change.
+    travels: bool,
+    /// The split mask shapes the body for this change.
+    attach: bool,
+    /// It already did before it.
+    was_split: bool,
+    /// The body's geometry springs in this change.
+    body_moves: bool,
+    /// The body on screen before the change, and its corner radius.
+    shown: NSSize,
+    shown_radius: CGFloat,
+}
+
 /// The glint sweeps when the island `opens` (expands, or a new activity
 /// arrives) with the rim and glint `enabled` and visible — never when the
 /// island must hold `still` (Reduce Motion, Increase Contrast).
@@ -3452,16 +3767,13 @@ fn activity_family(icon: &str) -> &str {
     icon.split('.').next().unwrap_or(icon)
 }
 
-/// The activity icon bounces (`timing::ATTENTION`) on arrival or when the
-/// kind changes (volume → brightness, charging → AirPods) — never on a level
-/// tick, mute or battery step within the family. (Round 3 M2 can drive this
-/// from `dyn_core::activity::Arbiter`'s arrival instead.)
+/// The activity icon bounces (`timing::ATTENTION`) once per arrival — the
+/// arbiter's `arrival` (`dyn_core::activity::Push`: a new activity or another
+/// kind, never a level tick, mute or battery step), and only as it first
+/// shows: an activity back from under a HUD or from the bubble has arrived
+/// already (the controller spends the flag, see `controller::consume`).
 fn attention_fires(old: Option<&Activity>, new: Option<&Activity>) -> bool {
-    match (old, new) {
-        (_, None) => false,
-        (None, Some(_)) => true,
-        (Some(o), Some(n)) => activity_family(&o.icon) != activity_family(&n.icon),
-    }
+    new.is_some_and(|n| n.arrival && old.is_none_or(|o| o.id != n.id))
 }
 
 /// Quiet time after the last level tick before its value is announced.
@@ -3482,8 +3794,17 @@ fn announcement(old: Option<&Activity>, new: Option<&Activity>) -> Announcement 
     let Some(n) = new else { return Announcement::None };
     match old {
         Some(o) if o.id == n.id => Announcement::None,
-        Some(_) if !attention_fires(old, new) && n.level.is_some() => Announcement::Settled,
-        _ => Announcement::Now,
+        _ if attention_fires(old, new) => Announcement::Now,
+        // A new event of the shown kind: a level settles, a text speaks now.
+        Some(o) if activity_family(&o.icon) == activity_family(&n.icon) => {
+            if n.level.is_some() {
+                Announcement::Settled
+            } else {
+                Announcement::Now
+            }
+        }
+        // Back from under a HUD / from the bubble: announced on its arrival.
+        _ => Announcement::None,
     }
 }
 
@@ -3542,6 +3863,26 @@ fn seek_step(has_media: bool, position: f64, duration: f64, delta: f64) -> Optio
 }
 
 /// VoiceOver label of the now-playing bubble.
+/// What VoiceOver says for the bubble (`None` without one).
+fn bubble_label(d: &Display) -> Option<String> {
+    Some(match d.bubble.as_ref()? {
+        Bubble::Media => now_playing_label(&d.title, &d.artist),
+        Bubble::Timer => match &d.timer {
+            Some(t) => format!("Focus timer {t}"),
+            None => "Focus timer".to_owned(),
+        },
+        Bubble::Activity { label, .. } => label.clone(),
+    })
+}
+
+/// The attached activity's label, naming the bubble beside it too.
+fn attached_label(attached: &str, bubble: Option<&str>) -> String {
+    match bubble {
+        Some(b) if !b.is_empty() => format!("{attached}; beside it: {b}"),
+        _ => attached.to_owned(),
+    }
+}
+
 fn now_playing_label(title: &str, artist: &str) -> String {
     match (title.trim(), artist.trim()) {
         ("", _) => "Now playing".to_owned(),
@@ -4134,7 +4475,7 @@ mod tests {
     }
 
     fn act(icon: &str, level: Option<f32>) -> Activity {
-        Activity { icon: icon.into(), text: String::new(), level, tint: (1.0, 1.0, 1.0), id: 0 }
+        Activity { icon: icon.into(), text: String::new(), level, tint: (1.0, 1.0, 1.0), id: 0, arrival: false }
     }
 
     #[test]
@@ -4147,36 +4488,42 @@ mod tests {
     }
 
     #[test]
-    fn bounce_on_arrival_and_kind_change_only() {
-        let v = |l| act("speaker.wave.1.fill", Some(l));
-        assert!(attention_fires(None, Some(&v(0.2))));
-        // A level tick across the old wave steps is the same kind.
-        assert!(!attention_fires(Some(&v(0.2)), Some(&act("speaker.wave.3.fill", Some(0.9)))));
-        // Mute and battery steps stay in their family.
-        assert!(!attention_fires(Some(&v(0.2)), Some(&act("speaker.slash.fill", Some(0.0)))));
-        assert!(!attention_fires(Some(&act("battery.75.bolt", Some(0.9))), Some(&act("battery.100.bolt", Some(1.0)))));
-        assert!(attention_fires(Some(&v(0.2)), Some(&act("sun.max.fill", Some(0.5)))));
-        assert!(attention_fires(Some(&act("battery.75.bolt", Some(0.9))), Some(&act("airpods", None))));
+    fn bounce_once_per_arbiter_arrival() {
+        let arrive = |id, icon, l| Activity { id, arrival: true, ..act(icon, l) };
+        let tick = |id, icon, l| Activity { id, ..act(icon, l) };
+        assert!(attention_fires(None, Some(&arrive(1, "speaker.wave.1.fill", Some(0.2)))));
+        // The same arrival on a later refresh: no second bounce.
+        assert!(!attention_fires(Some(&arrive(1, "speaker.wave.1.fill", Some(0.2))), Some(&arrive(1, "speaker.wave.1.fill", Some(0.2)))));
+        // Level ticks and mute are no arrivals.
+        assert!(!attention_fires(Some(&arrive(1, "speaker.wave.1.fill", Some(0.2))), Some(&tick(2, "speaker.slash.fill", Some(0.0)))));
+        // Another kind in the HUD slot is.
+        assert!(attention_fires(Some(&tick(2, "speaker.wave.1.fill", Some(0.2))), Some(&arrive(3, "sun.max.fill", Some(0.5)))));
+        // Back from under a HUD: already arrived.
+        assert!(!attention_fires(Some(&tick(3, "sun.max.fill", Some(0.5))), Some(&tick(1, "airpods", None))));
+        assert!(!attention_fires(Some(&tick(2, "speaker.wave.1.fill", Some(0.2))), None));
         assert_eq!(activity_family("speaker.wave.2.fill"), "speaker");
         assert_eq!(activity_family("airpods"), "airpods");
-        assert!(!attention_fires(Some(&v(0.2)), None));
     }
 
     #[test]
     fn announce_arrivals_now_and_level_ticks_once_settled() {
         let tick = |id, l| Activity { id, ..act("speaker.wave.2.fill", Some(l)) };
-        assert_eq!(announcement(None, Some(&tick(1, 0.5))), Announcement::Now);
-        assert_eq!(announcement(Some(&tick(1, 0.5)), Some(&tick(2, 0.56))), Announcement::Settled);
+        let first = Activity { arrival: true, ..tick(1, 0.5) };
+        assert_eq!(announcement(None, Some(&first)), Announcement::Now);
+        assert_eq!(announcement(Some(&first), Some(&tick(2, 0.56))), Announcement::Settled);
         assert_eq!(announcement(Some(&tick(2, 0.56)), Some(&tick(2, 0.56))), Announcement::None);
         assert_eq!(announcement(Some(&tick(2, 0.5)), None), Announcement::None);
         // Mute is a level change of the same family: settled.
         let mute = Activity { id: 3, ..act("speaker.slash.fill", Some(0.0)) };
         assert_eq!(announcement(Some(&tick(2, 0.5)), Some(&mute)), Announcement::Settled);
-        // A kind change and text-only events speak at once.
-        let sun = Activity { id: 4, ..act("sun.max.fill", Some(0.4)) };
+        // A kind change arrives: at once. A text update of the shown kind too.
+        let sun = Activity { id: 4, arrival: true, ..act("sun.max.fill", Some(0.4)) };
         assert_eq!(announcement(Some(&tick(2, 0.5)), Some(&sun)), Announcement::Now);
         let bt = |id| Activity { id, ..act("airpods", None) };
         assert_eq!(announcement(Some(&bt(4)), Some(&bt(5))), Announcement::Now);
+        // Back from under the HUD (or from the bubble): not again.
+        assert_eq!(announcement(Some(&tick(2, 0.5)), Some(&bt(5))), Announcement::None);
+        assert_eq!(announcement(None, Some(&bt(5))), Announcement::None);
     }
 
     #[test]

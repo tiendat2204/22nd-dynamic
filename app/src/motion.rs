@@ -217,6 +217,11 @@ impl Group {
         self.items.iter().find(|(l, _)| std::ptr::eq(&**l, layer)).map(|(_, g)| g.bounds)
     }
 
+    /// On-screen corner radius of `layer` when the group was taken.
+    pub fn radius_of(&self, layer: &CALayer) -> Option<CGFloat> {
+        self.items.iter().find(|(l, _)| std::ptr::eq(&**l, layer)).map(|(_, g)| g.radius)
+    }
+
     /// Spring `layer` from `frame` (in its superlayer) instead of from its
     /// on-screen value — for a layer that is invisible now, so it comes in
     /// from where it lines up with the shape. Call after the model change.
@@ -250,8 +255,25 @@ impl Group {
         }
     }
 
+    /// Spring every layer from its captured value to its model value with a
+    /// given initial `velocity` (another animation's, to move in lockstep
+    /// with it) instead of the lead's carried one. No Reduce Motion fade:
+    /// the caller decides how a reduced change looks.
+    pub fn spring_with(self, spring: Spring, velocity: f64) {
+        let spring = slowed(spring);
+        for (layer, from) in &self.items {
+            let to = Geo::of(layer);
+            if from.bounds != to.bounds {
+                add(layer, spring, velocity, "bounds", Val::Rect(from.bounds), Val::Rect(to.bounds));
+            }
+            if from.position != to.position {
+                add(layer, spring, velocity, "position", Val::Point(from.position), Val::Point(to.position));
+            }
+        }
+    }
+
     /// Some layer's model geometry differs from what was captured.
-    fn moved(&self) -> bool {
+    pub fn moved(&self) -> bool {
         self.items.iter().any(|(layer, from)| geo_moved(from, &Geo::of(layer)))
     }
 
@@ -397,6 +419,49 @@ pub fn spring_shadow_path(layer: &CALayer, spring: Spring, velocity: f64, path: 
         anim.setToValue(Some(t));
     }
     layer.addAnimation_forKey(&anim, Some(&NSString::from_str("shadowPath")));
+}
+
+/// Spring a `CGPath` property `key` of `layer` (e.g. a `CAShapeLayer`'s
+/// `path`) from `from` to `to` with initial `velocity`. Both paths must have
+/// the same element list. The caller sets the model value. Reduce Motion: no
+/// animation (the caller cross-fades if it wants one).
+pub fn spring_path(layer: &CALayer, key: &str, spring: Spring, velocity: f64, from: &objc2_core_graphics::CGPath, to: &objc2_core_graphics::CGPath) {
+    let ns_key = NSString::from_str(key);
+    if matches!(motion_for(spring, crate::accessibility::reduce_motion()), Motion::Fade { .. }) {
+        layer.removeAnimationForKey(&ns_key);
+        return;
+    }
+    let anim = ca_spring(slowed(spring), key, velocity);
+    // SAFETY: CGPath is a CF type, toll-free bridged to an Objective-C object.
+    unsafe {
+        let f = &*(from as *const objc2_core_graphics::CGPath as *const AnyObject);
+        let t = &*(to as *const objc2_core_graphics::CGPath as *const AnyObject);
+        anim.setFromValue(Some(f));
+        anim.setToValue(Some(t));
+    }
+    layer.addAnimation_forKey(&anim, Some(&ns_key));
+}
+
+/// Ease a `CGPath` property `key` of `layer` from `from` to `to` over
+/// `duration` (slowed). The caller sets the model value.
+pub fn ease_path(layer: &CALayer, key: &str, duration: f64, from: &objc2_core_graphics::CGPath, to: &objc2_core_graphics::CGPath) {
+    let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+    // SAFETY: as in `spring_path`.
+    unsafe {
+        let f = &*(from as *const objc2_core_graphics::CGPath as *const AnyObject);
+        let t = &*(to as *const objc2_core_graphics::CGPath as *const AnyObject);
+        anim.setFromValue(Some(f));
+        anim.setToValue(Some(t));
+        anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+    }
+    anim.setDuration(secs(duration));
+    layer.addAnimation_forKey(&anim, Some(&NSString::from_str(key)));
+}
+
+/// The spring a value is on, slowed by [`slow`] (real seconds), for tracks
+/// kept outside this module.
+pub fn real(spring: Spring) -> Spring {
+    slowed(spring)
 }
 
 // ---------------------------------------------------------------- press

@@ -11,7 +11,7 @@
 //! three curves, then close) whatever the size, radius or corner mask, so Core
 //! Animation can interpolate between any two of them.
 
-use objc2_core_foundation::{CFRetained, CGFloat, CGRect};
+use objc2_core_foundation::{CFRetained, CGRect};
 use objc2_core_graphics::{CGMutablePath, CGPath};
 
 /// Corner smoothing of continuous corners (0 = circular arc, 1 = maximal).
@@ -32,7 +32,7 @@ impl Corners {
     pub const BOTTOM: Corners = Corners { min_x_min_y: true, max_x_min_y: true, min_x_max_y: false, max_x_max_y: false };
 }
 
-type P = (f64, f64);
+pub type P = (f64, f64);
 
 /// One path element.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,24 +112,32 @@ pub fn outline(rect: CGRect, radius: f64, corners: Corners) -> Vec<El> {
     out
 }
 
-/// [`outline`] as a `CGPath`.
-pub fn path(rect: CGRect, radius: CGFloat, corners: Corners) -> CFRetained<CGPath> {
+/// A `CGPath` from elements, moved by `offset`.
+pub fn build(els: &[El], offset: P) -> CFRetained<CGPath> {
     let path = CGMutablePath::new();
     let m = Some(&*path);
-    for el in outline(rect, radius, corners) {
+    let at = |(x, y): P| (x + offset.0, y + offset.1);
+    for &el in els {
         // SAFETY: a null transform is allowed.
         unsafe {
             match el {
-                El::Move((x, y)) => CGMutablePath::move_to_point(m, std::ptr::null(), x, y),
-                El::Line((x, y)) => CGMutablePath::add_line_to_point(m, std::ptr::null(), x, y),
+                El::Move(p) => {
+                    let (x, y) = at(p);
+                    CGMutablePath::move_to_point(m, std::ptr::null(), x, y)
+                }
+                El::Line(p) => {
+                    let (x, y) = at(p);
+                    CGMutablePath::add_line_to_point(m, std::ptr::null(), x, y)
+                }
                 El::Curve(a, b, c) => {
+                    let (a, b, c) = (at(a), at(b), at(c));
                     CGMutablePath::add_curve_to_point(m, std::ptr::null(), a.0, a.1, b.0, b.1, c.0, c.1)
                 }
                 El::Close => CGMutablePath::close_subpath(m),
             }
         }
     }
-    // An immutable copy: what `shadowPath` keeps anyway.
+    // An immutable copy: what `shadowPath` / `CAShapeLayer.path` keep anyway.
     CGPath::new_copy(Some(&path)).expect("copy of a valid path")
 }
 

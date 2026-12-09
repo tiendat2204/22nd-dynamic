@@ -119,7 +119,11 @@ define_class!(
                                     level: Some(level),
                                     tint: (1.0, 1.0, 1.0),
                                     id: 1 + n as u64,
+                                    // As the arbiter would: the first push arrives, ticks don't.
+                                    arrival: n == 0,
                                 });
+                                // HUD attached, media in the bubble.
+                                d.bubble = d.has_media.then_some(island::Bubble::Media);
                                 i.set_display(d);
                             });
                         });
