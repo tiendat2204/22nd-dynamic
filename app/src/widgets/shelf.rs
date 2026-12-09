@@ -22,7 +22,7 @@ use objc2_app_kit::{
     NSDraggingSession, NSDraggingSource, NSEvent, NSFontWeightMedium, NSFontWeightSemibold,
     NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPasteboardItem,
     NSPasteboardTypeFileURL, NSScrollElasticity, NSScrollView, NSSharingService,
-    NSSharingServiceNameSendViaAirDrop, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSSharingServiceNameSendViaAirDrop, NSSharingServicePicker, NSTextAlignment, NSTextField, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSWorkspace,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
@@ -141,6 +141,9 @@ impl Shelf {
 
 thread_local! {
     static SHARED: RefCell<Option<SharedShelf>> = const { RefCell::new(None) };
+    /// The share picker behind the last tile menu's "Share…" item (kept alive while the
+    /// menu and the service it opens run).
+    static PICKER: RefCell<Option<Retained<NSSharingServicePicker>>> = const { RefCell::new(None) };
 }
 
 /// The app-wide shelf, loaded from [`Shelf::default_store`] on first use.
@@ -682,7 +685,7 @@ define_class!(
             let menu = NSMenu::new(mtm);
             for (title, action) in [
                 ("Open", sel!(menuOpen:)),
-                ("Reveal in Finder", sel!(menuReveal:)),
+                ("Show in Finder", sel!(menuReveal:)),
                 ("Remove from Shelf", sel!(menuRemove:)),
             ] {
                 let item = unsafe {
@@ -695,6 +698,12 @@ define_class!(
                 };
                 unsafe { item.setTarget(Some(self)) };
                 menu.addItem(&item);
+                if action == sel!(menuOpen:) {
+                    // "Share…" with the system's services (AirDrop, Mail, Messages…).
+                    if let Some(share) = self.share_item() {
+                        menu.addItem(&share);
+                    }
+                }
             }
             Some(menu)
         }
@@ -784,6 +793,17 @@ impl TileView {
         if let Some(h) = self.ivars().highlight.get() {
             layer(h).setBackgroundColor(Some(&white(if on { 0.12 } else { 0.0 }).CGColor()));
         }
+    }
+
+    /// The standard "Share…" menu item for this file (`NSSharingServicePicker`).
+    fn share_item(&self) -> Option<Retained<NSMenuItem>> {
+        let url = NSURL::from_file_path(&self.ivars().path)?;
+        let obj: &AnyObject = &url;
+        let items = NSArray::from_slice(&[obj]);
+        let picker = unsafe { NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items) };
+        let item = picker.standardShareMenuItem(self.mtm());
+        PICKER.with(|p| *p.borrow_mut() = Some(picker));
+        Some(item)
     }
 
     fn open(&self) {
