@@ -1,5 +1,5 @@
 //! Backends whose events the island shows later (the UI wave): downloads, system alerts,
-//! Keep Awake and the global hotkey.
+//! Keep Awake, the global hotkey and the weather glance.
 //! Started with the controller, configured from the settings, reported through the
 //! controller's sink as `dyn_core::Event`s. Everything here is off (no thread) while its
 //! setting is off.
@@ -15,6 +15,7 @@ use dyn_core::notice::{self, NoticeHandle};
 use dyn_core::EventSink;
 use crate::settings::Config;
 use dyn_core::hotkey::HotkeyAction;
+use dyn_weather::{WeatherConfig, WeatherService};
 use dyn_mac_system::{DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
@@ -28,6 +29,8 @@ struct Backends {
     awake: KeepAwake,
     /// `island.hotkey`: the registered shortcut and the text it came from.
     hotkey: Option<(String, GlobalHotkey)>,
+    /// `weather.*`: started the first time the glance is turned on (idle while off).
+    weather: Option<WeatherService>,
 }
 
 thread_local! {
@@ -39,7 +42,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None }));
     sink
 }
 
@@ -61,6 +64,10 @@ pub fn apply(cfg: &Config) {
                 eprintln!("22nd Dynamic: shortcut {:?} is not valid", cfg.island.hotkey);
             }
         }
+        let want = cfg.weather.active_city().map(|city| WeatherConfig { city: city.to_string(), unit: cfg.weather.units });
+        if want.is_some() || b.weather.is_some() {
+            b.weather.get_or_insert_with(|| WeatherService::start(b.sink.clone())).set(want);
+        }
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
         }
@@ -68,8 +75,17 @@ pub fn apply(cfg: &Config) {
 }
 
 /// `--action=` names the backends handle; `true` when `name` was one of them:
-/// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`.
+/// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
+/// `weather-refresh`.
 pub fn action(name: &str) -> bool {
+    if name == "weather-refresh" {
+        B.with(|b| {
+            if let Some(w) = b.borrow().as_ref().and_then(|b| b.weather.as_ref()) {
+                w.refresh();
+            }
+        });
+        return true;
+    }
     if let Some(r) = KeepAwakeRequest::parse(name) {
         B.with(|b| {
             if let Some(b) = b.borrow_mut().as_mut() {

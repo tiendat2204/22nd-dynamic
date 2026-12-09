@@ -195,7 +195,8 @@ impl SystemState {
             | Event::Download(_)
             | Event::Notice(_)
             | Event::KeepAwake(_)
-            | Event::Hotkey(_) => {
+            | Event::Hotkey(_)
+            | Event::Weather(_) => {
                 Reaction::default()
             }
         }

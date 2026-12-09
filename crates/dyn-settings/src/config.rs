@@ -482,6 +482,38 @@ impl System {
     }
 }
 
+// ------------------------------------------------------------------ weather
+
+pub use dyn_core::weather::TempUnit;
+
+/// Weather glance (Open-Meteo, no key). Off by default: it is the one feature that talks to
+/// a weather service about where the user is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Weather {
+    pub enabled: bool,
+    /// Typed city (`"Hanoi"`, `"Paris, FR"`); empty = nothing to fetch.
+    pub city: String,
+    pub units: TempUnit,
+}
+
+impl Default for Weather {
+    fn default() -> Self {
+        Weather { enabled: false, city: String::new(), units: TempUnit::Celsius }
+    }
+}
+
+impl Weather {
+    /// Longest city text kept.
+    pub const CITY_MAX: usize = 100;
+
+    /// The city to fetch, when the glance is on and a city is set.
+    pub fn active_city(&self) -> Option<&str> {
+        let c = self.city.trim();
+        (self.enabled && !c.is_empty()).then_some(c)
+    }
+}
+
 // ------------------------------------------------------------------ position
 
 /// Where the island docks (no-notch displays; a notch Mac keeps it in the notch).
@@ -567,6 +599,7 @@ pub struct Config {
     pub media: Media,
     pub system: System,
     pub position: Position,
+    pub weather: Weather,
 }
 
 impl Default for Config {
@@ -580,6 +613,7 @@ impl Default for Config {
             media: Media::default(),
             system: System::default(),
             position: Position::default(),
+            weather: Weather::default(),
         }
     }
 }
@@ -635,6 +669,9 @@ impl Config {
         }
         // A zero per-track offset carries no information.
         l.per_track_offsets.retain(|_, v| *v != 0.0);
+
+        let w = &mut self.weather;
+        w.city = w.city.trim().chars().take(Weather::CITY_MAX).collect();
 
         let p = &mut self.position;
         let (lo, hi) = Position::TOP_OFFSET_RANGE;
@@ -830,6 +867,22 @@ mod tests {
         let c = Config::from_json(r#"{"island":{"hotkey":"  ⌃⌥K "}}"#);
         assert_eq!(c.island.hotkey, "⌃⌥K");
         assert!(c.island.hotkey().is_some());
+    }
+
+    #[test]
+    fn weather_is_opt_in_and_needs_a_city() {
+        let c = Config::default();
+        assert!(!c.weather.enabled);
+        assert_eq!(c.weather.active_city(), None);
+        let c = Config::from_json(r#"{"weather":{"enabled":true,"city":"  Hanoi ","units":"fahrenheit"}}"#);
+        assert_eq!(c.weather.active_city(), Some("Hanoi"));
+        assert_eq!(c.weather.units, TempUnit::Fahrenheit);
+        let c = Config::from_json(r#"{"weather":{"enabled":true,"city":"   ","units":"kelvin"}}"#);
+        assert_eq!(c.weather.active_city(), None);
+        assert_eq!(c.weather.units, TempUnit::Celsius, "an unknown unit falls back");
+        let long = "x".repeat(300);
+        let c = Config::from_json(&format!(r#"{{"weather":{{"city":"{long}"}}}}"#));
+        assert_eq!(c.weather.city.len(), Weather::CITY_MAX);
     }
 
     #[test]

@@ -354,7 +354,8 @@ fn handle(ev: Event) {
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_)
         | Event::Notice(_)
         | Event::KeepAwake(_)
-        | Event::Hotkey(_) => {}
+        | Event::Hotkey(_)
+        | Event::Weather(_) => {}
     }
 }
 

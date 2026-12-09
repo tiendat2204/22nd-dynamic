@@ -17,6 +17,7 @@ dependencies = [
  "dyn-media",
  "dyn-settings",
  "dyn-style",
+ "dyn-weather",
  "dyn-widgets",
  "dyn-win-media",
  "dyn-win-studio",
@@ -155,6 +156,16 @@ name = "dyn-style"
 version = "0.1.0"
 dependencies = [
  "dyn-settings",
+]
+
+[[package]]
+name = "dyn-weather"
+version = "0.1.0"
+dependencies = [
+ "dyn-core",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -937,6 +948,7 @@ dependencies = [
  "dyn-media",
  "dyn-settings",
  "dyn-style",
+ "dyn-weather",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

@@ -16,6 +16,7 @@ pub mod notice;
 pub mod paths;
 pub mod status;
 pub mod tint;
+pub mod weather;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -64,6 +65,8 @@ pub enum Event {
     KeepAwake(awake::KeepAwakeState),
     /// The global hotkey was pressed.
     Hotkey(hotkey::HotkeyAction),
+    /// Fresh weather for the chosen city (`weather.enabled`; about every 30 minutes).
+    Weather(weather::WeatherNow),
 }
 
 // ---------------------------------------------------------------- notifications

@@ -5,7 +5,7 @@
 //! No Win32 here: the window builds controls from this description, and the
 //! tests below exercise every getter / setter against a [`Config`].
 
-use dyn_settings::config::{Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, Transition};
+use dyn_settings::config::{Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, TempUnit, Transition};
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
@@ -528,6 +528,30 @@ fn system(lang: Language) -> Vec<Group> {
             ],
         ),
         group(
+            Some(t("system.group.weather")),
+            vec![
+                toggle(
+                    t("weather.enabled"),
+                    // The city comes from the settings file / `--action=settings:` until the
+                    // Studio has a text field.
+                    Desc::Live(|c, lang| match c.weather.city.trim() {
+                        "" => tr(lang, "weather.city.none").to_string(),
+                        city => format!("{} · {city}", tr(lang, "weather.enabled.desc")),
+                    }),
+                    |c| c.weather.enabled,
+                    |c, v| c.weather.enabled = v,
+                ),
+                choice(
+                    t("weather.units"),
+                    Desc::None,
+                    TempUnit::ALL.iter().map(|u| u.suffix()).collect(),
+                    |c| TempUnit::ALL.iter().position(|u| *u == c.weather.units).unwrap_or(0),
+                    |c, i| c.weather.units = TempUnit::ALL[i.min(TempUnit::ALL.len() - 1)],
+                )
+                .when(|c| c.weather.enabled),
+            ],
+        ),
+        group(
             Some(t("system.group.general")),
             vec![
                 toggle(
@@ -637,7 +661,7 @@ mod tests {
         assert_eq!(shape(Section::Island), [5, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
-        assert_eq!(shape(Section::System), [3, 4, 3]);
+        assert_eq!(shape(Section::System), [3, 4, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -659,7 +683,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 29);
+        assert_eq!(n, 30);
     }
 
     #[test]
@@ -702,7 +726,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 7);
+        assert_eq!(n, 8);
     }
 
     #[test]

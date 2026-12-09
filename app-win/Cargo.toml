@@ -32,6 +32,7 @@ dyn-widgets = { path = "../crates/dyn-widgets" }
 dyn-win-media = { path = "../crates/dyn-win-media" }
 dyn-win-studio = { path = "../crates/dyn-win-studio" }
 dyn-win-system = { path = "../crates/dyn-win-system" }
+dyn-weather = { path = "../crates/dyn-weather" }
 serde_json.workspace = true
 windows-numerics = "0.3"
 # `#[implement]` (the OLE drop target and drag source) expands to `::windows_core::...` paths.
