@@ -154,6 +154,9 @@ pub struct Island {
     pub keep_expanded: bool,
     /// Overall size multiplier of the island.
     pub scale: f64,
+    /// Global shortcut that opens / closes the island (`"Alt+Win+I"`, `"⌥⌘I"`, …; see
+    /// `dyn_core::hotkey`); empty = none.
+    pub hotkey: String,
     pub show_clock: bool,
     /// 24-hour clock ("21:30"); off = 12-hour ("9:30 PM").
     pub clock_24h: bool,
@@ -170,6 +173,22 @@ pub struct Island {
     pub fake_notch: bool,
 }
 
+impl Island {
+    /// The global shortcut, if one is set and valid.
+    pub fn hotkey(&self) -> Option<dyn_core::hotkey::Hotkey> {
+        dyn_core::hotkey::Hotkey::parse(&self.hotkey).ok()
+    }
+
+    /// Studio switch: on puts the platform default back when none is set; off clears it.
+    pub fn set_hotkey_enabled(&mut self, on: bool) {
+        if !on {
+            self.hotkey.clear();
+        } else if self.hotkey().is_none() {
+            self.hotkey = dyn_core::hotkey::default_text().to_string();
+        }
+    }
+}
+
 impl Default for Island {
     fn default() -> Self {
         Island {
@@ -177,6 +196,7 @@ impl Default for Island {
             hover_delay_ms: 90,
             keep_expanded: false,
             scale: 1.0,
+            hotkey: dyn_core::hotkey::default_text().to_string(),
             show_clock: true,
             clock_24h: true,
             show_battery: true,
@@ -462,6 +482,16 @@ pub struct System {
     pub replace_windows_osd: bool,
     pub charging_activity: bool,
     pub bluetooth_activity: bool,
+    /// Show downloads running in the Downloads folder (watches the folder's file names).
+    pub downloads: bool,
+    /// Alert when the default output device changes.
+    pub notify_output: bool,
+    /// Alert when the microphone is muted / unmuted.
+    pub notify_mic: bool,
+    /// Alert at 20 % / 10 % battery, when it is full, and the charger's wattage.
+    pub notify_battery: bool,
+    /// Alert when the internet goes away / comes back.
+    pub notify_network: bool,
     /// Caps Lock / Num Lock, laptop brightness (Windows) and USB device (Windows) activities.
     pub system_huds: bool,
     pub launch_at_login: bool,
@@ -475,10 +505,59 @@ impl Default for System {
             replace_windows_osd: false,
             charging_activity: true,
             bluetooth_activity: true,
+            downloads: true,
+            notify_output: true,
+            notify_mic: true,
+            notify_battery: true,
+            notify_network: true,
             system_huds: true,
             launch_at_login: false,
             language: Language::En,
         }
+    }
+}
+
+impl System {
+    /// The alert groups these settings turn on.
+    pub fn notice_kinds(&self) -> dyn_core::notice::NoticeKinds {
+        dyn_core::notice::NoticeKinds {
+            output: self.notify_output,
+            mic: self.notify_mic,
+            battery: self.notify_battery,
+            network: self.notify_network,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ weather
+
+pub use dyn_core::weather::TempUnit;
+
+/// Weather glance (Open-Meteo, no key). Off by default: it is the one feature that talks to
+/// a weather service about where the user is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Weather {
+    pub enabled: bool,
+    /// Typed city (`"Hanoi"`, `"Paris, FR"`); empty = nothing to fetch.
+    pub city: String,
+    pub units: TempUnit,
+}
+
+impl Default for Weather {
+    fn default() -> Self {
+        Weather { enabled: false, city: String::new(), units: TempUnit::Celsius }
+    }
+}
+
+impl Weather {
+    /// Longest city text kept.
+    pub const CITY_MAX: usize = 100;
+
+    /// The city to fetch, when the glance is on and a city is set.
+    pub fn active_city(&self) -> Option<&str> {
+        let c = self.city.trim();
+        (self.enabled && !c.is_empty()).then_some(c)
     }
 }
 
@@ -598,6 +677,7 @@ pub struct Config {
     pub media: Media,
     pub system: System,
     pub position: Position,
+    pub weather: Weather,
     pub notifications: Notifications,
 }
 
@@ -612,6 +692,7 @@ impl Default for Config {
             media: Media::default(),
             system: System::default(),
             position: Position::default(),
+            weather: Weather::default(),
             notifications: Notifications::default(),
         }
     }
@@ -651,6 +732,7 @@ impl Config {
         let i = &mut self.island;
         i.hover_delay_ms = i.hover_delay_ms.min(Self::HOVER_DELAY_MAX_MS);
         i.scale = clampf(i.scale, Self::SCALE_RANGE.0, Self::SCALE_RANGE.1, 1.0);
+        i.hotkey = i.hotkey.trim().to_string();
 
         let l = &mut self.lyrics;
         l.pill_lines = l.pill_lines.clamp(1, 3);
@@ -667,6 +749,9 @@ impl Config {
         }
         // A zero per-track offset carries no information.
         l.per_track_offsets.retain(|_, v| *v != 0.0);
+
+        let w = &mut self.weather;
+        w.city = w.city.trim().chars().take(Weather::CITY_MAX).collect();
 
         let n = &mut self.notifications;
         let (lo, hi) = Notifications::DURATION_RANGE_MS;
@@ -849,6 +934,39 @@ mod tests {
         let mut d = c.clone();
         d.clamp();
         assert_eq!(c, d);
+    }
+
+    #[test]
+    fn hotkey_defaults_per_platform_and_switches() {
+        let mut i = Island::default();
+        let hk = i.hotkey().expect("default parses");
+        assert_eq!(hk.label_windows(), "Alt+Win+I");
+        i.set_hotkey_enabled(false);
+        assert_eq!((i.hotkey.as_str(), i.hotkey()), ("", None));
+        i.set_hotkey_enabled(true);
+        assert_eq!(i.hotkey(), Some(hk));
+        i.hotkey = "Ctrl+Shift+Space".into();
+        i.set_hotkey_enabled(true);
+        assert_eq!(i.hotkey, "Ctrl+Shift+Space", "a custom shortcut is kept");
+        let c = Config::from_json(r#"{"island":{"hotkey":"  ⌃⌥K "}}"#);
+        assert_eq!(c.island.hotkey, "⌃⌥K");
+        assert!(c.island.hotkey().is_some());
+    }
+
+    #[test]
+    fn weather_is_opt_in_and_needs_a_city() {
+        let c = Config::default();
+        assert!(!c.weather.enabled);
+        assert_eq!(c.weather.active_city(), None);
+        let c = Config::from_json(r#"{"weather":{"enabled":true,"city":"  Hanoi ","units":"fahrenheit"}}"#);
+        assert_eq!(c.weather.active_city(), Some("Hanoi"));
+        assert_eq!(c.weather.units, TempUnit::Fahrenheit);
+        let c = Config::from_json(r#"{"weather":{"enabled":true,"city":"   ","units":"kelvin"}}"#);
+        assert_eq!(c.weather.active_city(), None);
+        assert_eq!(c.weather.units, TempUnit::Celsius, "an unknown unit falls back");
+        let long = "x".repeat(300);
+        let c = Config::from_json(&format!(r#"{{"weather":{{"city":"{long}"}}}}"#));
+        assert_eq!(c.weather.city.len(), Weather::CITY_MAX);
     }
 
     #[test]

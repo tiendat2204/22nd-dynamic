@@ -81,6 +81,20 @@ pub fn read_power_state() -> PowerState {
     })
 }
 
+/// The battery's charge rate in whole watts (`Battery.AggregateBattery` report), or `None`
+/// without a battery, when not charging, or when the driver reports no rate.
+pub(crate) fn charge_watts() -> Option<u32> {
+    let report = windows::Devices::Power::Battery::AggregateBattery().ok()?.GetReport().ok()?;
+    let mw = report.ChargeRateInMilliwatts().ok()?.Value().ok()?;
+    watts_from_milliwatts(mw)
+}
+
+/// Positive milliwatts (charging) rounded to watts; at least 1 W to count.
+pub(crate) fn watts_from_milliwatts(mw: i32) -> Option<u32> {
+    let w = (mw as f64 / 1000.0).round();
+    (w >= 1.0).then_some(w as u32)
+}
+
 thread_local! {
     /// Set by the window procedure on the worker thread when something power-related changed.
     static POWER_DIRTY: Cell<bool> = const { Cell::new(false) };
@@ -185,6 +199,14 @@ impl Drop for PowerWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charge_rate_rounds_to_whole_watts() {
+        assert_eq!(watts_from_milliwatts(45_400), Some(45));
+        assert_eq!(watts_from_milliwatts(600), Some(1));
+        assert_eq!(watts_from_milliwatts(400), None);
+        assert_eq!(watts_from_milliwatts(-12_000), None, "discharging");
+    }
 
     fn raw(ac: u8, flag: u8, pct: u8, secs: u32) -> RawPowerStatus {
         RawPowerStatus {

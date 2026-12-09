@@ -29,14 +29,18 @@
 //! Each observer emits its current state once at start, then on change.
 
 mod audio;
+mod awake;
 mod bluetooth;
 mod brightness;
 pub mod classify;
 mod devices;
+mod downloads;
 mod fullscreen;
+mod hotkey;
 mod huds;
 mod load;
 mod lockkeys;
+mod network;
 #[doc(hidden)]
 pub mod osd;
 mod power;
@@ -46,8 +50,11 @@ mod startup;
 mod worker;
 
 pub use audio::{list_output_devices, read_audio_state, read_volume, set_default_output, set_muted, set_volume};
+pub use awake::KeepAwake;
 pub use brightness::read_laptop_brightness;
+pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::is_fullscreen_app_active;
+pub use hotkey::GlobalHotkey;
 pub use osd::{osd_guard, restore_windows_osd, GUARD_FLAG as OSD_GUARD_FLAG};
 pub use power::read_power_state;
 pub use spectrum::SpectrumMonitor;
@@ -68,6 +75,13 @@ impl SystemMonitor {
     /// Starts all observers. Emits initial `Power`, `Audio` and `Privacy` events right away
     /// (from the worker thread); `Bluetooth` only on later connect / disconnect; `Load` only
     /// while enabled.
+    ///
+    /// Raw system alerts (`Event::Notice`, after a first reading that is the baseline):
+    /// `MicMuted` when the default microphone is muted / unmuted, `Network` when the
+    /// connectivity hint goes from / to internet (settled 2 s), `ChargingWatts` a few
+    /// seconds after the charger is plugged in (the battery's charge rate). Output-changed and
+    /// low / full battery alerts are derived from `Audio` / `Power` by
+    /// `dyn_core::notice::gated`.
     ///
     /// Volume / mute changes made by anyone else (volume keys, the Windows flyout, another
     /// app) emit `Audio` then `Hud`. Changes made through this crate's [`set_volume`] /

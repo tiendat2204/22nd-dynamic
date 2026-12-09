@@ -1028,6 +1028,9 @@ fn island_page(p: &mut Page) {
         |c| c.island.keep_expanded,
         |c, v| c.island.keep_expanded = v,
     );
+    p.toggle(t("island.hotkey"), Some(t("island.hotkey.desc")), |c| c.island.hotkey().is_some(), |c, v| {
+        c.island.set_hotkey_enabled(v)
+    });
     let (lo, hi) = Config::SCALE_RANGE;
     p.number(
         t("island.scale"),
@@ -1258,6 +1261,34 @@ fn system_page(p: &mut Page) {
     p.toggle(t("system.system_huds"), Some(t("system.system_huds.desc")), |c| c.system.system_huds, |c, v| {
         c.system.system_huds = v
     });
+    p.toggle(t("system.downloads"), Some(t("system.downloads.desc")), |c| c.system.downloads, |c, v| c.system.downloads = v);
+
+    p.card(Some(t("system.group.alerts")));
+    p.toggle(t("system.notify_output"), Some(t("system.notify_output.desc")), |c| c.system.notify_output, |c, v| {
+        c.system.notify_output = v
+    });
+    p.toggle(t("system.notify_mic"), Some(t("system.notify_mic.desc")), |c| c.system.notify_mic, |c, v| {
+        c.system.notify_mic = v
+    });
+    p.toggle(t("system.notify_battery"), Some(t("system.notify_battery.desc")), |c| c.system.notify_battery, |c, v| {
+        c.system.notify_battery = v
+    });
+    p.toggle(t("system.notify_network"), Some(t("system.notify_network.desc")), |c| c.system.notify_network, |c, v| {
+        c.system.notify_network = v
+    });
+
+    p.card(Some(t("system.group.weather")));
+    // The city comes from the settings file until the Studio has a text field.
+    p.toggle(t("weather.enabled"), Some(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v);
+    let units: Vec<&str> = crate::settings::config::TempUnit::ALL.iter().map(|u| u.suffix()).collect();
+    let units_row = p.segmented(
+        t("weather.units"),
+        None,
+        &units,
+        |c| crate::settings::config::TempUnit::ALL.iter().position(|u| *u == c.weather.units).unwrap_or(0),
+        |c, i| c.weather.units = crate::settings::config::TempUnit::ALL[i.min(1)],
+    );
+    p.enable_when(|c| c.weather.enabled, vec![units_row]);
 
     p.card(Some(t("system.group.general")));
     p.toggle_with(

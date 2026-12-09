@@ -6,7 +6,7 @@
 //! tests below exercise every getter / setter against a [`Config`].
 
 use dyn_settings::config::{
-    Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, Transition, VisualizerStyle,
+    Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, TempUnit, Transition, VisualizerStyle,
 };
 use dyn_settings::i18n::t_in;
 
@@ -287,6 +287,12 @@ fn island(lang: Language) -> Vec<Group> {
                     |c| c.island.keep_expanded,
                     |c, v| c.island.keep_expanded = v,
                 ),
+                toggle(
+                    t("island.hotkey"),
+                    text(t("island.hotkey.desc")),
+                    |c| c.island.hotkey().is_some(),
+                    |c, v| c.island.set_hotkey_enabled(v),
+                ),
                 number(
                     t("island.scale"),
                     Desc::None,
@@ -565,6 +571,12 @@ fn system(lang: Language) -> Vec<Group> {
                     |c| c.system.system_huds,
                     |c, v| c.system.system_huds = v,
                 ),
+                toggle(
+                    t("system.downloads"),
+                    text(t("system.downloads.desc")),
+                    |c| c.system.downloads,
+                    |c, v| c.system.downloads = v,
+                ),
             ],
         ),
         group(
@@ -597,6 +609,59 @@ fn system(lang: Language) -> Vec<Group> {
                     Control::Link { label: t("system.notifications.open_settings"), url: NOTIFICATION_PRIVACY_URL },
                 )
                 .when(|c| c.notifications.enabled),
+            ],
+        ),
+        group(
+            Some(t("system.group.alerts")),
+            vec![
+                toggle(
+                    t("system.notify_output"),
+                    text(t("system.notify_output.desc")),
+                    |c| c.system.notify_output,
+                    |c, v| c.system.notify_output = v,
+                ),
+                toggle(
+                    t("system.notify_mic"),
+                    text(t("system.notify_mic.desc")),
+                    |c| c.system.notify_mic,
+                    |c, v| c.system.notify_mic = v,
+                ),
+                toggle(
+                    t("system.notify_battery"),
+                    text(t("system.notify_battery.desc")),
+                    |c| c.system.notify_battery,
+                    |c, v| c.system.notify_battery = v,
+                ),
+                toggle(
+                    t("system.notify_network"),
+                    text(t("system.notify_network.desc")),
+                    |c| c.system.notify_network,
+                    |c, v| c.system.notify_network = v,
+                ),
+            ],
+        ),
+        group(
+            Some(t("system.group.weather")),
+            vec![
+                toggle(
+                    t("weather.enabled"),
+                    // The city comes from the settings file / `--action=settings:` until the
+                    // Studio has a text field.
+                    Desc::Live(|c, lang| match c.weather.city.trim() {
+                        "" => tr(lang, "weather.city.none").to_string(),
+                        city => format!("{} · {city}", tr(lang, "weather.enabled.desc")),
+                    }),
+                    |c| c.weather.enabled,
+                    |c, v| c.weather.enabled = v,
+                ),
+                choice(
+                    t("weather.units"),
+                    Desc::None,
+                    TempUnit::ALL.iter().map(|u| u.suffix()).collect(),
+                    |c| TempUnit::ALL.iter().position(|u| *u == c.weather.units).unwrap_or(0),
+                    |c, i| c.weather.units = TempUnit::ALL[i.min(TempUnit::ALL.len() - 1)],
+                )
+                .when(|c| c.weather.enabled),
             ],
         ),
         group(
@@ -707,10 +772,10 @@ mod tests {
         // plus the Windows-only System › Replace Windows volume flyout and Notifications group.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
-        assert_eq!(shape(Section::Island), [4, 5, 3, 5]);
+        assert_eq!(shape(Section::Island), [5, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1, 1]);
-        assert_eq!(shape(Section::System), [4, 4, 3]);
+        assert_eq!(shape(Section::System), [5, 4, 4, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -732,7 +797,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 27);
+        assert_eq!(n, 34);
     }
 
     #[test]
@@ -775,7 +840,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 8);
+        assert_eq!(n, 9);
     }
 
     #[test]

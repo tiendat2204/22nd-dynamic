@@ -247,7 +247,15 @@ impl SystemState {
                 self.load = Some(*l);
                 Reaction { refresh: true, ..Default::default() }
             }
-            Event::NowPlaying(_) | Event::Lyrics(_) | Event::Device(_) | Event::Spectrum(_) => Reaction::default(),
+            Event::NowPlaying(_)
+            | Event::Lyrics(_)
+            | Event::Device(_)
+            | Event::Spectrum(_)
+            | Event::Download(_)
+            | Event::Notice(_)
+            | Event::KeepAwake(_)
+            | Event::Hotkey(_)
+            | Event::Weather(_) => Reaction::default(),
         }
     }
 

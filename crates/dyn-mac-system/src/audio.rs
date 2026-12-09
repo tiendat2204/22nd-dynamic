@@ -282,6 +282,24 @@ pub fn read_audio_state() -> AudioState {
 }
 
 /// Whether any input device is being captured by any process.
+/// The default input device's mute property (input scope, main element).
+pub(crate) const MIC_MUTE: PropertyAddress = PropertyAddress::new(kAudioDevicePropertyMute, SCOPE_INPUT);
+
+/// The default input device, if any.
+pub(crate) fn default_input() -> Option<u32> {
+    get::<u32>(
+        kAudioObjectSystemObject,
+        PropertyAddress::new(kAudioHardwarePropertyDefaultInputDevice, SCOPE_GLOBAL),
+    )
+    .filter(|&d| d != 0)
+}
+
+/// `(default input, muted)`; `muted` is `None` when the device has no mute control.
+pub(crate) fn mic_mute_state() -> Option<(u32, Option<bool>)> {
+    let d = default_input()?;
+    Some((d, has(d, MIC_MUTE).then(|| get::<u32>(d, MIC_MUTE).unwrap_or(0) != 0)))
+}
+
 pub fn mic_in_use() -> bool {
     let addr = PropertyAddress::new(kAudioDevicePropertyDeviceIsRunningSomewhere, SCOPE_GLOBAL);
     input_device_ids()
