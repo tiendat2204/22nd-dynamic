@@ -144,6 +144,9 @@ Still to check by hand on Windows:
 - Windows binary: `app-win` builds `22nd-dynamic-win` (`target\release\22nd-dynamic-win.exe`; process name
   `22nd-dynamic-win`), distinct from the macOS `app` bin `22nd-dynamic` so `cargo build --workspace` has no
   output-filename collision. `scripts\build-windows.ps1` packages it as `22nd Dynamic.exe`.
+- Windows release builds (no console) log to `%LOCALAPPDATA%\22nd Dynamic\logs\22nd-dynamic.log` (`app-win/src/log.rs`):
+  stderr is redirected there with `SetStdHandle`, a startup line (time, version, Windows build, pid) is written, and a panic
+  hook logs panics before the abort. Rotated to `.log.1` past 1 MiB. Debug builds keep the console.
 - Windows: scroll-to-volume needs "Scroll inactive windows when I hover over them" (Settings ›
   Bluetooth & devices › Mouse, on by default); otherwise the wheel goes to the focused window.
 - Windows: auto-hide at the top edge watches the reveal band with Raw Input (registered only

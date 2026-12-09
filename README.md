@@ -144,8 +144,9 @@ The release exe carries its own manifest (per-monitor DPI awareness, runs as the
 |---|---|
 | Settings | `%APPDATA%\22nd Dynamic\config.json` |
 | Lyrics cache | `%LOCALAPPDATA%\22nd Dynamic\lyrics` |
+| Log (release builds) | `%LOCALAPPDATA%\22nd Dynamic\logs\22nd-dynamic.log` (rotated to `.log.1` past 1 MiB) |
 
-Delete `config.json` to reset to defaults. The lyrics cache can be deleted at any time; it is refilled on demand.
+Delete `config.json` to reset to defaults. The lyrics cache can be deleted at any time; it is refilled on demand. The release build has no console, so its error messages and panics go to the log file; debug builds print to the console.
 
 ### Screenshots
 
