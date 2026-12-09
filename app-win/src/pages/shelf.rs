@@ -430,7 +430,7 @@ impl ShelfPage {
             let a = motion::natural_motion(self.r.compositor(), Spring { duration: 0.3, bounce: 0.0 })?;
             motion::spring_to(&self.strip, "Offset.X", x, &a)
         } else {
-            motion::stop(&self.strip, "Offset.X")?;
+            motion::rest(&self.strip, "Offset.X", x)?;
             self.strip.SetOffset(Vector3 { X: x, Y: 0.0, Z: 0.0 })
         }
     }

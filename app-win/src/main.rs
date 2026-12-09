@@ -169,7 +169,7 @@ fn run() -> windows::core::Result<()> {
     let cfg = settings::load();
 
     let panel = Panel::create()?;
-    let glass = compose::Glass::new(panel.hwnd(), &dyn_style::GlassLook::from_settings(&cfg.glass))?;
+    let glass = compose::Glass::new(panel.hwnd(), &dyn_style::GlassLook::from_settings(&cfg.glass), cfg.glass.shadow)?;
     let island = Rc::new(Island::new(panel, glass)?);
     island.apply_settings(&cfg)?;
     let started = Instant::now();

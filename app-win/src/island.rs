@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use dyn_settings::{Config, Transition};
 use dyn_style::text::{self as tokens, TextRole};
-use dyn_style::look::LYRIC_ACCENT_MIX;
+use dyn_style::look::{rim_color, LYRIC_ACCENT_MIX};
 use dyn_style::{timing, GlassLook};
 use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
@@ -45,7 +45,7 @@ use crate::compose::{self, Glass};
 use crate::icons::glyph_str;
 use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
-use crate::motion::{self, Spring};
+use crate::motion::{self, Natural, Spring};
 use crate::placement;
 use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
 use crate::transition::{self, Leg, OpacityCurve};
@@ -139,6 +139,8 @@ const BUTTON_SMALL: f32 = 18.0;
 const BUTTON_BIG: f32 = 24.0;
 /// Tab row glyphs (13 pt): selected 0.95, others 0.38, gear 0.45.
 const TAB_GLYPH: f32 = 13.0;
+const TAB_ON: f32 = 0.95;
+const TAB_OFF: f32 = 0.38;
 /// Activity icon: SF Symbol 14 pt; Segoe glyphs draw smaller per em, so 16.
 const ACTIVITY_GLYPH: f32 = 16.0;
 
@@ -173,11 +175,28 @@ fn solid(c: &Compositor, parent: &ContainerVisual, fill: Rgba) -> Result<(Sprite
     Ok((s, brush))
 }
 
-/// Offset (snapped to whole pixels) and size of a visual.
-fn frame(v: &impl Interface, r: Rect, scale: f32) -> Result<()> {
-    let v: Visual = v.cast()?;
-    v.SetOffset(Vector3 { X: snap(r.x, scale), Y: snap(r.y, scale), Z: 0.0 })?;
-    v.SetSize(Vector2 { X: r.w, Y: r.h })
+/// Offset and size of a visual, snapped to whole pixels: sprung with `anim`
+/// (from where it is, keeping its velocity), or set at once.
+fn frame(v: &impl Interface, r: Rect, scale: f32, anim: Option<&Natural>) -> Result<()> {
+    let (x, y) = (snap(r.x, scale), snap(r.y, scale));
+    let (w, h) = (snap(r.w, scale), snap(r.h, scale));
+    match anim {
+        Some(a) => {
+            motion::spring_to(v, "Offset.X", x, a)?;
+            motion::spring_to(v, "Offset.Y", y, a)?;
+            motion::spring_to(v, "Size.X", w, a)?;
+            motion::spring_to(v, "Size.Y", h, a)
+        }
+        None => {
+            motion::rest(v, "Offset.X", x)?;
+            motion::rest(v, "Offset.Y", y)?;
+            motion::rest(v, "Size.X", w)?;
+            motion::rest(v, "Size.Y", h)?;
+            let v: Visual = v.cast()?;
+            v.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+            v.SetSize(Vector2 { X: w, Y: h })
+        }
+    }
 }
 
 /// Rounded-rect clip on a visual; returns the geometry to resize later.
@@ -213,7 +232,7 @@ fn fade(c: &Compositor, v: &impl Interface, to: f32, duration: f64, delay: f64, 
 }
 
 /// Spring a visual's offset (whole pixels at rest) — or jump.
-fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&windows::UI::Composition::SpringScalarNaturalMotionAnimation>) -> Result<()> {
+fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&Natural>) -> Result<()> {
     let (x, y) = (snap(x, scale), snap(y, scale));
     match spring {
         Some(anim) => {
@@ -221,8 +240,8 @@ fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&windo
             motion::spring_to(v, "Offset.Y", y, anim)
         }
         None => {
-            motion::stop(v, "Offset.X")?;
-            motion::stop(v, "Offset.Y")?;
+            motion::rest(v, "Offset.X", x)?;
+            motion::rest(v, "Offset.Y", y)?;
             v.cast::<Visual>()?.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })
         }
     }
@@ -259,8 +278,8 @@ impl Artwork {
         Ok(Artwork { root, clip, placeholder, glyph, image })
     }
 
-    fn set_frame(&self, r: Rect, radius: f32, scale: f32) -> Result<()> {
-        frame(&self.root, r, scale)?;
+    fn set_frame(&self, r: Rect, radius: f32, scale: f32, anim: Option<&Natural>) -> Result<()> {
+        frame(&self.root, r, scale, anim)?;
         set_round(&self.clip, (r.w, r.h), radius)?;
         let local = Rect::new(0.0, 0.0, r.w, r.h);
         self.glyph.set_frame(local)?;
@@ -330,8 +349,8 @@ impl CrossText {
 
     /// Text rect (DIPs in the parent). Only the current label is re-laid
     /// out; an outgoing one finishes inside the new clip.
-    fn set_frame(&self, r: Rect, scale: f32) -> Result<()> {
-        frame(&self.root, r, scale)?;
+    fn set_frame(&self, r: Rect, scale: f32, anim: Option<&Natural>) -> Result<()> {
+        frame(&self.root, r, scale, anim)?;
         self.size.set((r.w, r.h));
         self.labels[self.front.get()].set_frame(self.local())
     }
@@ -555,6 +574,18 @@ impl Progress {
     }
 }
 
+/// The island shows media (artwork, title, controls): compact or the
+/// expanded Media page with something playing. Idle (clock), activities (HUD)
+/// and the Shelf / Timer pages don't; a timer-only compact has no media.
+fn shows_media(mode: Mode, page: Page, has_media: bool) -> bool {
+    has_media
+        && match mode {
+            Mode::Compact => true,
+            Mode::Expanded => page == Page::Media,
+            Mode::Idle | Mode::Activity => false,
+        }
+}
+
 /// Identity of the playing track (macOS `track_identity`).
 fn track_identity(d: &Display) -> String {
     format!("{}\u{1f}{}\u{1f}{}", d.source, d.artist, d.title)
@@ -668,12 +699,13 @@ impl Views {
             let root = container(c, content)?;
             let tabbar = container(c, &root)?;
             let tabs = [
-                icon("music.note", TAB_GLYPH, WHITE(0.95), &tabbar)?,
-                icon("tray.full.fill", TAB_GLYPH, WHITE(0.38), &tabbar)?,
-                icon("timer", TAB_GLYPH, WHITE(0.38), &tabbar)?,
+                icon("music.note", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
+                icon("tray.full.fill", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
+                icon("timer", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
             ];
             for (n, t) in tabs.iter().enumerate() {
                 t.set_frame(layout::tab_rect(n))?;
+                t.visual().SetOpacity(if n == 0 { 1.0 } else { TAB_OFF / TAB_ON })?;
             }
             let gear = icon("gearshape.fill", TAB_GLYPH, WHITE(0.45), &tabbar)?;
             gear.set_frame(layout::gear_rect())?;
@@ -881,8 +913,13 @@ impl Island {
         let mode = self.mode();
         let old_size = self.size_for(mode)?;
         let old = self.cfg.replace(cfg.clone());
+        // The glass was built for the launch settings: later changes fade.
+        let launch = self.behaviour.get().is_none();
         if old.glass != cfg.glass {
-            self.glass.set_look(&GlassLook::from_settings(&cfg.glass))?;
+            self.glass.set_look(&GlassLook::from_settings(&cfg.glass), !launch)?;
+        }
+        if launch || old.glass.shadow != cfg.glass.shadow {
+            self.glass.set_shadow(cfg.glass.shadow, !launch)?;
         }
         let behaviour = crate::input::Behaviour::from_config(cfg);
         let prev = self.behaviour.replace(Some(behaviour));
@@ -963,7 +1000,7 @@ impl Island {
     /// The bubble's artwork, framed for the current DPI scale.
     fn layout_bubble_art(&self) -> Result<()> {
         let inner = BUBBLE - 10.0;
-        self.views.bubble.art.set_frame(Rect::new(5.0, 5.0, inner, inner), inner / 2.0, self.scale())
+        self.views.bubble.art.set_frame(Rect::new(5.0, 5.0, inner, inner), inner / 2.0, self.scale(), None)
     }
 
     pub fn panel(&self) -> &Panel {
@@ -1211,12 +1248,20 @@ impl Island {
             None => self.glass.shape.jump(sz, radius, offset)?,
         }
         if expanding && animate && self.glass.rim_on() && self.cfg.borrow().glass.glint {
-            self.glass.sweep(size.0)?;
+            self.glass.sweep(size.0, radius.min(size.1 / 2.0))?;
         }
+        self.update_rim()?;
 
-        // Content cross-fade. Incoming content waits for the shape to open.
-        self.layout_content(mode, size)?;
         let c = self.compositor();
+        let anim = match spring {
+            Some(s) => Some(motion::natural_motion(c, s)?),
+            None => None,
+        };
+        // Content cross-fade. Incoming content waits for the shape to open.
+        // Content already on screen (same mode, new size) springs to its new
+        // rects with the shape; incoming content is placed at once (it is
+        // faded out until then).
+        self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate)?;
         for (v, m) in self.views.roots() {
             let on = m == mode;
             fade(c, v, if on { 1.0 } else { 0.0 }, if on { timing::CONTENT_IN } else { timing::CONTENT_OUT }, if on && animate { timing::CONTENT_IN_DELAY } else { 0.0 }, animate)?;
@@ -1230,10 +1275,6 @@ impl Island {
             progress.disarm()?;
         }
 
-        let anim = match spring {
-            Some(s) => Some(motion::natural_motion(c, s)?),
-            None => None,
-        };
         self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
         self.layout_dots(mode, place, spring)?;
         // The hit window covers the old and the new island while the shape springs.
@@ -1273,7 +1314,10 @@ impl Island {
         self.views.compact.eq.set_running(self.compositor(), on)
     }
 
-    fn layout_content(&self, mode: Mode, size: (f32, f32)) -> Result<()> {
+    /// Lay out `mode`'s content for an island of `size`: content rects
+    /// spring with `anim` (or are set at once); the tab highlight fades when
+    /// `animate`.
+    fn layout_content(&self, mode: Mode, size: (f32, f32), anim: Option<&Natural>, animate: bool) -> Result<()> {
         let k = self.scale();
         let v = &self.views;
         match mode {
@@ -1282,9 +1326,9 @@ impl Island {
                 let pill = self.pill()?;
                 let r = layout::compact_rects(size, pill);
                 let c = &v.compact;
-                c.art.set_frame(r.art, 6.0, k)?;
+                c.art.set_frame(r.art, 6.0, k, anim)?;
                 c.art.root.SetIsVisible(r.show_art)?;
-                frame(&c.eq.root, r.eq, k)?;
+                frame(&c.eq.root, r.eq, k, anim)?;
                 c.wing.set_frame(r.wing)?;
                 let align = match (pill.is_some(), self.cfg.borrow().lyrics.align) {
                     (false, _) => HAlign::Left,
@@ -1295,28 +1339,31 @@ impl Island {
                 let mut style = COMPACT_TEXT.align(align);
                 style.lines = r.lines;
                 c.text.set_style(style)?;
-                c.text.set_frame(r.text, k)?;
+                c.text.set_frame(r.text, k, anim)?;
             }
             Mode::Expanded => {
                 let page = self.page.get();
                 let lyric_row = self.display.borrow().has_lyrics && page == Page::Media;
                 let e = &v.expanded;
-                frame(&e.root, layout::pages_rect(size, lyric_row), k)?;
-                e.art.set_frame(media::ART, media::ART_RADIUS, k)?;
+                frame(&e.root, layout::pages_rect(size, lyric_row), k, anim)?;
+                e.art.set_frame(media::ART, media::ART_RADIUS, k, anim)?;
                 e.title.set_frame(media::TITLE)?;
                 e.artist.set_frame(media::ARTIST)?;
                 e.source.set_frame(media::SOURCE)?;
                 e.elapsed.set_frame(media::ELAPSED)?;
                 e.remaining.set_frame(media::REMAINING)?;
-                frame(&e.progress.track, media::TRACK, k)?;
+                frame(&e.progress.track, media::TRACK, k, anim)?;
                 e.prev.set_frame(media::PREV)?;
                 e.toggle.set_frame(media::TOGGLE)?;
                 e.next.set_frame(media::NEXT)?;
-                e.lyric.set_frame(media::LYRIC, k)?;
+                e.lyric.set_frame(media::LYRIC, k, anim)?;
                 e.lyric.root.SetIsVisible(lyric_row)?;
                 // Page visibility is faded by `set_page`.
+                // Tab highlight: the glyphs are drawn at TAB_ON; the
+                // unselected ones fade to TAB_OFF.
                 for (n, t) in e.tabs.iter().enumerate() {
-                    t.set_color(WHITE(if n == page as usize { 0.95 } else { 0.38 }))?;
+                    let to = if n == page as usize { 1.0 } else { TAB_OFF / TAB_ON };
+                    fade(self.compositor(), t.visual(), to, timing::RIM_FADE, 0.0, animate)?;
                 }
             }
             Mode::Activity => {
@@ -1324,7 +1371,7 @@ impl Island {
                 let a = &v.activity;
                 a.icon.set_frame(r.icon)?;
                 a.text.set_frame(r.text)?;
-                frame(&a.track, r.track, k)?;
+                frame(&a.track, r.track, k, anim)?;
                 set_round(&a.track_clip, (r.track.w, r.track.h), 2.5)?;
                 self.render_activity()?;
             }
@@ -1338,7 +1385,7 @@ impl Island {
         &self,
         mode: Mode,
         island: Rect,
-        spring: Option<&windows::UI::Composition::SpringScalarNaturalMotionAnimation>,
+        spring: Option<&Natural>,
         animate: bool,
     ) -> Result<()> {
         let show = mode == Mode::Activity && self.display.borrow().has_media;
@@ -1423,7 +1470,18 @@ impl Island {
         e.progress.fill_brush.SetColor(color(rgb_a((r, g, b), 0.95)))?;
         let mix = |x: f64| (x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX)) as f32;
         e.lyric.set_color((mix(r), mix(g), mix(b), 0.95))?;
+        self.update_rim()?;
         self.render_activity()
+    }
+
+    /// Rim colour for what the island shows now: the accent (30 %) while it
+    /// shows media, white otherwise (`look::rim_color`); fades on a change.
+    fn update_rim(&self) -> Result<()> {
+        let rgb = {
+            let d = self.display.borrow();
+            rim_color(d.accent, shows_media(self.mode(), self.page.get(), d.has_media))
+        };
+        self.glass.set_rim_color(rgb, true)
     }
 
     fn render_activity(&self) -> Result<()> {
@@ -1466,6 +1524,16 @@ mod tests {
     fn colors_round_to_bytes() {
         assert_eq!(color((1.0, 0.5, 0.0, 0.16)), Color { A: 41, R: 255, G: 128, B: 0 });
         assert_eq!(color((2.0, -1.0, 0.0, 1.0)), Color { A: 255, R: 255, G: 0, B: 0 });
+    }
+
+    #[test]
+    fn rim_tinted_only_while_media_shows() {
+        assert!(shows_media(Mode::Compact, Page::Shelf, true));
+        assert!(shows_media(Mode::Expanded, Page::Media, true));
+        assert!(!shows_media(Mode::Expanded, Page::Timer, true));
+        assert!(!shows_media(Mode::Activity, Page::Media, true));
+        assert!(!shows_media(Mode::Idle, Page::Media, true));
+        assert!(!shows_media(Mode::Compact, Page::Media, false));
     }
 
     #[test]
