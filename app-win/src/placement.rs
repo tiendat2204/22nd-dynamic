@@ -319,7 +319,8 @@ pub fn settling_duration(spring: Spring) -> f64 {
 /// wider than the card and taller than the pill. The larger radius would shave
 /// the corners of the shape.) The price is a little transparent corner taking
 /// clicks for half a second. Overshoot (SNAPPY 0.6 %, BOUNCY 4.6 % of the
-/// travel, about 1 DIP) is not covered.
+/// travel: ~1 DIP for small moves, up to ~8 DIP on the largest 172 DIP move)
+/// is not covered.
 ///
 /// An empty (tucked) hit rect adds nothing, so a tucking pill keeps its hit
 /// window while it slides away and a revealed one only gets its own. The reveal

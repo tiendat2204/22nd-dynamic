@@ -81,8 +81,9 @@ fn open_log(dir: &Path) -> io::Result<File> {
     let path = log_path(dir);
     if let Ok(meta) = fs::metadata(&path) {
         if needs_rotation(meta.len()) {
-            // Replaces an older `.1` (MOVEFILE_REPLACE_EXISTING).
-            fs::rename(&path, rotated_path(dir))?;
+            // Replaces an older `.1` (MOVEFILE_REPLACE_EXISTING). If the rename fails
+            // (file held without share-delete), keep appending to the current log.
+            let _ = fs::rename(&path, rotated_path(dir));
         }
     }
     OpenOptions::new().create(true).append(true).open(path)
@@ -306,7 +307,7 @@ mod tests {
         assert!(!out.status.success(), "the child panics on purpose");
         assert!(piped.contains("probe-before-init"), "before init stderr is the pipe: {piped}");
         assert!(!piped.contains("probe-after-init"), "after init stderr is the log: {piped}");
-        assert!(log.contains("22nd Dynamic 0.1.0 started (Windows build "), "{log}");
+        assert!(log.contains(&format!("22nd Dynamic {} started (Windows build ", env!("CARGO_PKG_VERSION"))), "{log}");
         assert!(log.contains("probe-after-init\n"), "{log}");
         assert!(!log.contains("probe-before-init"), "{log}");
         assert!(log.contains("PANIC in thread ") && log.contains("log.rs:") && log.contains("probe-panic"), "{log}");

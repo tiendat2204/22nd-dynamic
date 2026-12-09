@@ -72,9 +72,6 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    // Release builds have no console: log stderr and panics to a file first.
-    #[cfg(not(debug_assertions))]
-    log::init();
     if let Err(e) = run() {
         eprintln!("22nd Dynamic: {e}");
         std::process::exit(1);
@@ -164,6 +161,10 @@ fn run() -> windows::core::Result<()> {
     let Some(_instance) = window::single_instance() else {
         return Ok(()); // already running
     };
+    // Release builds have no console: log stderr and panics to a file. Only the
+    // running instance logs (and rotates), not `--action` calls or second launches.
+    #[cfg(not(debug_assertions))]
+    log::init();
     window::set_dpi_awareness();
     let queue = window::dispatcher_queue()?;
     ui::init()?;

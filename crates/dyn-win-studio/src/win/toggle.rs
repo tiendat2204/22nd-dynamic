@@ -284,8 +284,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_MOUSELEAVE => {
             st.hot.set(false);
+            // Let the native button clear its own hot state too.
+            let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             refresh(hwnd, st);
-            LRESULT(0)
+            r
         }
         WM_TIMER if wparam.0 == TIMER_ID => {
             step_slide(hwnd, st);
