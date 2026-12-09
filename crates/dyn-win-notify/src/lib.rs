@@ -17,6 +17,9 @@
 //! unread tabs are never announced: the first pass after enabling only seeds.
 
 mod activate;
+mod banners;
+mod clipboard;
+mod otp;
 mod tabs;
 mod text;
 mod toast;
@@ -24,6 +27,9 @@ mod track;
 mod worker;
 
 pub use activate::activate_notification_target;
+pub use banners::restore_system_banners;
+pub use clipboard::copy_to_clipboard;
+pub use otp::find_otp;
 
 use dyn_core::{Banner, EventSink};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -83,6 +89,14 @@ impl NotificationMonitor {
     /// nothing already there is announced.
     pub fn set_enabled(&self, on: bool) {
         let _ = self.tx.send(Msg::Enable(on));
+    }
+
+    /// `notifications.hide_system_banner`: turn Windows' own banner off for every app whose
+    /// toasts the island shows (only while notifications are on and readable), recording each
+    /// previous value; `false` puts them all back. Call once after [`Self::start`] with the
+    /// saved setting and on every change. Dropping the monitor (quit) restores them too.
+    pub fn set_hide_system_banners(&self, hide: bool) {
+        let _ = self.tx.send(Msg::HideBanners(hide));
     }
 
     /// Notification access for toasts, as last seen by the worker.
@@ -159,7 +173,7 @@ mod tests {
             toasts.as_ref().map(|t| t.has_events())
         );
         if let Some(mut t) = toasts.filter(|t| t.allowed()) {
-            println!("first pass (seeds): {:?}", t.poll().map(|f| f.app));
+            println!("first pass (seeds): {:?}", t.poll(None).map(|f| f.app));
         }
     }
 }

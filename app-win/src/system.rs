@@ -69,7 +69,7 @@ pub struct Settings {
 impl Settings {
     /// A banner's life in seconds (clamped to the setting's range).
     pub fn banner_secs(&self) -> f64 {
-        Notifications { enabled: self.notifications, duration_ms: self.notification_ms }.duration_secs()
+        Notifications { enabled: self.notifications, duration_ms: self.notification_ms, ..Default::default() }.duration_secs()
     }
 }
 
@@ -667,6 +667,12 @@ impl SystemHooks {
         }
     }
 
+    /// `system.replace_windows_osd`: hide Windows' own volume / brightness flyout (a repeat of
+    /// the same value costs nothing).
+    pub fn set_replace_windows_osd(&self, on: bool) {
+        self.monitor.set_replace_windows_osd(on);
+    }
+
     /// Turn CPU/RAM sampling (every 2 s, `Event::Load`) on or off; see
     /// [`SystemState::wants_load_sampling`]. Only a change reaches the monitor.
     pub fn set_load_sampling(&self, on: bool) {
@@ -964,6 +970,7 @@ mod tests {
             badge: "M",
             unread: 0,
             target: dyn_core::BannerTarget { window: 0, hint: app.into() },
+            otp: None,
         })
     }
 

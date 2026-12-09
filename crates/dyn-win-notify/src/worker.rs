@@ -3,6 +3,8 @@
 //! thread drops every listener and UIA handle and blocks until re-enabled.
 
 use crate::tabs::{collect_browser_windows, scan_all_social_tabs, UiaTabScanner};
+use crate::banners::{default_state_file, BannerHider, SETTINGS};
+use crate::otp::find_otp;
 use crate::text::classify_brand;
 use crate::toast::{FreshToast, Toasts};
 use crate::track::{TabTracker, TabUnread};
@@ -23,6 +25,8 @@ const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) enum Msg {
     Enable(bool),
+    /// `notifications.hide_system_banner`.
+    HideBanners(bool),
     ToastChanged,
     Stop,
 }
@@ -43,6 +47,11 @@ struct Worker {
     tabs: TabTracker,
     last_tab_scan: Option<Instant>,
     next_id: u64,
+    /// Windows' own banners: `None` until the host says, then the option's value.
+    hide_banners: Option<bool>,
+    hider: BannerHider,
+    /// App ids of the toasts in the last pass, while hiding.
+    toast_apps: Vec<String>,
 }
 
 pub(crate) fn run(rx: Receiver<Msg>, wake: Sender<Msg>, sink: EventSink, enabled: bool, access: Arc<AtomicU8>) {
@@ -63,8 +72,13 @@ pub(crate) fn run(rx: Receiver<Msg>, wake: Sender<Msg>, sink: EventSink, enabled
         tabs: TabTracker::default(),
         last_tab_scan: None,
         next_id: 0,
+        hide_banners: None,
+        hider: BannerHider::load(SETTINGS, default_state_file()),
+        toast_apps: Vec::new(),
     };
     w.run(rx);
+    // Quitting (or the monitor dropped): Windows' banners come back.
+    w.hider.restore_all();
     // COM objects must go before COM does.
     drop(w);
     if com {
@@ -110,6 +124,16 @@ impl Worker {
     fn apply(&mut self, m: Msg) -> bool {
         match m {
             Msg::Enable(on) => self.enabled = on,
+            Msg::HideBanners(on) if self.hide_banners != Some(on) => {
+                self.hide_banners = Some(on);
+                if on {
+                    // One pass to see which apps are in the Action Center now.
+                    self.toast_dirty = true;
+                } else {
+                    self.hider.restore_all();
+                }
+            }
+            Msg::HideBanners(_) => {}
             Msg::ToastChanged => self.toast_dirty = true,
             Msg::Stop => return true,
         }
@@ -126,6 +150,8 @@ impl Worker {
         self.browser_cache.clear();
         self.tabs.reset();
         self.last_tab_scan = None;
+        // Banners off: the island shows no toasts, so Windows must.
+        self.hider.restore_all();
     }
 
     fn tick(&mut self) {
@@ -144,8 +170,16 @@ impl Worker {
             }
             if t.allowed() && (self.toast_dirty || !t.has_events()) {
                 self.toast_dirty = false;
-                banner = t.poll().map(|f| toast_banner(f, &mut self.next_id));
+                let hiding = self.hide_banners == Some(true);
+                banner = t.poll(hiding.then_some(&mut self.toast_apps)).map(|f| toast_banner(f, &mut self.next_id));
+                for app in self.toast_apps.drain(..) {
+                    self.hider.hide(&app);
+                }
             }
+        }
+        // Toasts unreadable (access denied, no listener): the island cannot replace Windows' banners.
+        if !self.toasts.as_ref().is_some_and(Toasts::allowed) {
+            self.hider.restore_all();
         }
         if self.last_tab_scan.is_none_or(|t| t.elapsed() >= TAB_SCAN_INTERVAL) {
             self.last_tab_scan = Some(Instant::now());
@@ -189,7 +223,9 @@ fn toast_banner(t: FreshToast, id: &mut u64) -> Banner {
     // A browser toast shown as its site's brand: the browser's logo would mislead.
     let rebranded = style.brand.is_some_and(|b| !t.app.to_lowercase().contains(&b.to_lowercase()));
     let app = style.brand.map_or(t.app, str::to_string);
+    let otp = find_otp(&format!("{}\n{}", t.title, t.body));
     Banner {
+        otp,
         id: next(id),
         target: BannerTarget { window: 0, hint: app.clone() },
         app,
@@ -214,5 +250,6 @@ fn tab_banner(t: TabUnread, id: &mut u64) -> Banner {
         badge: style.badge,
         unread: t.count,
         target: BannerTarget { window: t.window, hint: t.brand.to_string() },
+        otp: None,
     }
 }

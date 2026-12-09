@@ -271,6 +271,13 @@ fn on_settings(cfg: &Config) {
     let turned_on = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let on = cfg.notifications.enabled;
+        // Both ignore a repeat of the same value (this also runs at launch).
+        if let Some(m) = s.notify.as_ref() {
+            m.set_hide_system_banners(cfg.notifications.hide_system_banner);
+        }
+        if let Some(h) = s.hooks.as_ref() {
+            h.set_replace_windows_osd(cfg.system.replace_windows_osd);
+        }
         let changed = std::mem::replace(&mut s.notify_on, on) != on;
         if changed {
             if let Some(m) = s.notify.as_ref() {

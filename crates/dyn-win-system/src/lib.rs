@@ -37,6 +37,8 @@ mod fullscreen;
 mod huds;
 mod load;
 mod lockkeys;
+#[doc(hidden)]
+pub mod osd;
 mod power;
 mod privacy;
 mod spectrum;
@@ -46,6 +48,7 @@ mod worker;
 pub use audio::{list_output_devices, read_audio_state, read_volume, set_default_output, set_muted, set_volume};
 pub use brightness::read_laptop_brightness;
 pub use fullscreen::is_fullscreen_app_active;
+pub use osd::{osd_guard, restore_windows_osd, GUARD_FLAG as OSD_GUARD_FLAG};
 pub use power::read_power_state;
 pub use spectrum::SpectrumMonitor;
 pub use startup::{is_start_with_windows, set_start_with_windows};
@@ -102,6 +105,16 @@ impl SystemMonitor {
         self.waker.send(Msg::SetSystemHuds(on));
     }
 
+    /// `system.replace_windows_osd`: hide Windows' own volume / brightness flyout while the
+    /// island shows the HUD (default off). On starts a guard process (this exe with
+    /// `--osd-guard <pid>`, which the host must answer with [`osd_guard`] before anything
+    /// else) that restores the flyout if this process dies; off, or dropping the monitor,
+    /// restores it and stops the guard. Only flyouts visible right after a volume or
+    /// brightness change from someone else are touched.
+    pub fn set_replace_windows_osd(&self, on: bool) {
+        osd::set_replace_windows_osd(on);
+    }
+
     /// See [`set_volume`].
     pub fn set_volume(&self, v: f32) -> Result<(), String> {
         audio::set_volume(v)
@@ -119,6 +132,8 @@ impl Drop for SystemMonitor {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+        // Quit: Windows' flyout comes back and the guard stops.
+        osd::set_replace_windows_osd(false);
     }
 }
 

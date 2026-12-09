@@ -457,6 +457,9 @@ impl Language {
 pub struct System {
     /// Replace the volume / brightness / keyboard backlight HUD (needs Accessibility).
     pub replace_system_hud: bool,
+    /// Windows: hide Windows' own volume / brightness flyout while the island shows its HUD
+    /// (opt-in; a guard process puts it back if the app ends without cleaning up).
+    pub replace_windows_osd: bool,
     pub charging_activity: bool,
     pub bluetooth_activity: bool,
     /// Caps Lock / Num Lock, laptop brightness (Windows) and USB device (Windows) activities.
@@ -469,6 +472,7 @@ impl Default for System {
     fn default() -> Self {
         System {
             replace_system_hud: true,
+            replace_windows_osd: false,
             charging_activity: true,
             bluetooth_activity: true,
             system_huds: true,
@@ -487,6 +491,9 @@ pub struct Notifications {
     pub enabled: bool,
     /// How long a banner stays before it dismisses itself, milliseconds.
     pub duration_ms: u32,
+    /// Windows: turn Windows' own banner off for the apps the island shows (restored when
+    /// turned off or on quit), so each notification pops up once.
+    pub hide_system_banner: bool,
 }
 
 impl Notifications {
@@ -502,7 +509,7 @@ impl Notifications {
 
 impl Default for Notifications {
     fn default() -> Self {
-        Notifications { enabled: true, duration_ms: Self::DEFAULT_DURATION_MS }
+        Notifications { enabled: true, duration_ms: Self::DEFAULT_DURATION_MS, hide_system_banner: false }
     }
 }
 
@@ -1030,9 +1037,9 @@ mod tests {
         let c = Config::from_json(r#"{"notifications": {"enabled": false, "duration_ms": 10}}"#);
         assert_eq!((c.notifications.enabled, c.notifications.duration_ms), (false, 2000));
         // Unclamped values still give a valid life.
-        let n = Notifications { enabled: true, duration_ms: 1 };
+        let n = Notifications { duration_ms: 1, ..Default::default() };
         assert_eq!(n.duration_secs(), 2.0);
-        let n = Notifications { enabled: true, duration_ms: u32::MAX };
+        let n = Notifications { duration_ms: u32::MAX, ..Default::default() };
         assert_eq!(n.duration_secs(), 15.0);
         assert_eq!(Config::from_json(&d.to_json()).notifications, d.notifications);
     }

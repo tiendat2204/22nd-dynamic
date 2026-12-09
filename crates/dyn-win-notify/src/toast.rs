@@ -96,8 +96,9 @@ impl Toasts {
     }
 
     /// Reads the Action Center; returns the newest toast that is new or changed since the
-    /// last pass (the first pass only seeds).
-    pub fn poll(&mut self) -> Option<FreshToast> {
+    /// last pass (the first pass only seeds). With `apps`, the AppUserModelID of every toast
+    /// there is added to it (the seeding pass included).
+    pub fn poll(&mut self, mut apps: Option<&mut Vec<String>>) -> Option<FreshToast> {
         let op = self.listener.GetNotificationsAsync(NotificationKinds::Toast).ok()?;
         let list = await_op(&op, LIST_TIMEOUT)?;
         let count = list.Size().unwrap_or(0);
@@ -108,6 +109,13 @@ impl Toasts {
             let Ok(id) = n.Id() else { continue };
             live.insert(id);
             let ticks = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
+            if let Some(apps) = apps.as_deref_mut() {
+                if let Some(aumid) = n.AppInfo().and_then(|a| a.AppUserModelId()).ok().map(|s| s.to_string()) {
+                    if !aumid.is_empty() && !apps.contains(&aumid) {
+                        apps.push(aumid);
+                    }
+                }
+            }
             if self.tracker.is_unchanged(id, ticks) {
                 continue;
             }
