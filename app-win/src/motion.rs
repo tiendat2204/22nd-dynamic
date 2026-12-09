@@ -98,22 +98,24 @@ mod tests {
 
     #[test]
     fn presets_match_macos() {
-        assert_eq!(Spring::SMOOTH, Spring { duration: 0.5, bounce: 0.0 });
-        assert_eq!(Spring::SNAPPY, Spring { duration: 0.5, bounce: 0.15 });
-        assert_eq!(Spring::BOUNCY, Spring { duration: 0.5, bounce: 0.3 });
+        assert_eq!(Spring::SMOOTH, Spring { duration: 0.38, bounce: 0.0 });
+        assert_eq!(Spring::SNAPPY, Spring { duration: 0.42, bounce: 0.12 });
+        assert_eq!(Spring::BOUNCY, Spring { duration: 0.5, bounce: 0.25 });
     }
 
     #[test]
     fn period_is_time_constant() {
-        // 0.5 / 2π s = 79.577 ms = 795 775 ticks.
-        assert_eq!(period(Spring::SMOOTH).Duration, 795_775);
+        // d / 2π s in 100 ns ticks.
+        assert_eq!(period(Spring::SMOOTH).Duration, 604_789);
+        assert_eq!(period(Spring::SNAPPY).Duration, 668_451);
+        assert_eq!(period(Spring::BOUNCY).Duration, 795_775);
     }
 
     #[test]
     fn damping_from_bounce() {
         assert_eq!(damping_ratio(Spring::SMOOTH), 1.0);
-        assert!((damping_ratio(Spring::SNAPPY) - 0.85).abs() < 1e-6);
-        assert!((damping_ratio(Spring::BOUNCY) - 0.7).abs() < 1e-6);
+        assert!((damping_ratio(Spring::SNAPPY) - 0.88).abs() < 1e-6);
+        assert!((damping_ratio(Spring::BOUNCY) - 0.75).abs() < 1e-6);
         // Negative bounce = overdamped.
         assert!((damping_ratio(Spring { duration: 0.5, bounce: -0.5 }) - 2.0).abs() < 1e-6);
     }

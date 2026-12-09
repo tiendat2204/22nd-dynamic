@@ -4,6 +4,8 @@
 
 use std::f64::consts::PI;
 
+use crate::timing::REDUCED_FADE;
+
 /// A spring described like SwiftUI: how long it feels and how much it bounces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spring {
@@ -13,20 +15,21 @@ pub struct Spring {
 
 impl Spring {
     /// SwiftUI `.smooth` — no overshoot. Used for collapsing.
-    pub const SMOOTH: Spring = Spring { duration: 0.5, bounce: 0.0 };
+    pub const SMOOTH: Spring = Spring { duration: 0.38, bounce: 0.0 };
     /// SwiftUI `.snappy` — quick with a small overshoot. Used for expanding.
-    pub const SNAPPY: Spring = Spring { duration: 0.5, bounce: 0.15 };
+    pub const SNAPPY: Spring = Spring { duration: 0.42, bounce: 0.12 };
     /// SwiftUI `.bouncy` — playful, used for transient activities (charging, HUD).
-    pub const BOUNCY: Spring = Spring { duration: 0.5, bounce: 0.3 };
+    pub const BOUNCY: Spring = Spring { duration: 0.5, bounce: 0.25 };
 
     /// Undamped angular frequency `2π / duration` (rad/s).
     pub fn omega(self) -> f64 {
         2.0 * PI / self.duration.max(0.001)
     }
 
-    /// Damping ratio: `1 − bounce` (`1 / (1 + bounce)` for negative bounce).
+    /// Damping ratio: `1 − bounce` (`1 / (1 + bounce)` for negative bounce),
+    /// with the bounce clamped to ±0.95.
     pub fn zeta(self) -> f64 {
-        let b = self.bounce;
+        let b = self.bounce.clamp(-0.95, 0.95);
         if b >= 0.0 {
             1.0 - b
         } else {
@@ -112,10 +115,10 @@ pub enum Motion {
     Fade { duration: f64 },
 }
 
-/// `spring`, or a 0.2 s fade when the user prefers reduced motion.
+/// `spring`, or a [`REDUCED_FADE`] fade when the user prefers reduced motion.
 pub fn motion(spring: Spring, reduce_motion: bool) -> Motion {
     if reduce_motion {
-        Motion::Fade { duration: 0.2 }
+        Motion::Fade { duration: REDUCED_FADE }
     } else {
         Motion::Spring(spring)
     }
@@ -187,8 +190,23 @@ mod tests {
     }
 
     #[test]
+    fn presets_are_apple_timing() {
+        assert_eq!(Spring::SMOOTH, Spring { duration: 0.38, bounce: 0.0 });
+        assert_eq!(Spring::SNAPPY, Spring { duration: 0.42, bounce: 0.12 });
+        assert_eq!(Spring::BOUNCY, Spring { duration: 0.5, bounce: 0.25 });
+    }
+
+    #[test]
+    fn zeta_clamped_for_extreme_bounce() {
+        let z = Spring { duration: 0.5, bounce: -5.0 }.zeta();
+        assert!(z.is_finite() && z > 0.0, "{z}");
+        let z = Spring { duration: 0.5, bounce: 2.0 }.zeta();
+        assert!(z >= 0.05, "{z}");
+    }
+
+    #[test]
     fn reduce_motion_is_fade() {
-        assert_eq!(motion(Spring::BOUNCY, true), Motion::Fade { duration: 0.2 });
+        assert_eq!(motion(Spring::BOUNCY, true), Motion::Fade { duration: REDUCED_FADE });
         assert_eq!(motion(Spring::SNAPPY, false), Motion::Spring(Spring::SNAPPY));
     }
 }

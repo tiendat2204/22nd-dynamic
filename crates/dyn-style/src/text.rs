@@ -33,7 +33,7 @@ const fn t(size: f64, weight: Weight, alpha: f64) -> TextStyle {
 }
 
 const fn mono(size: f64, alpha: f64) -> TextStyle {
-    TextStyle { size, weight: Weight::Regular, alpha, mono_digits: true }
+    TextStyle { size, weight: Weight::Medium, alpha, mono_digits: true }
 }
 
 pub const fn style(role: TextRole) -> TextStyle {
@@ -59,6 +59,12 @@ mod tests {
     fn title_is_semibold_15() {
         let s = style(TextRole::Title);
         assert_eq!((s.size, s.weight, s.alpha, s.mono_digits), (15.0, Weight::Semibold, 0.96, false));
+    }
+
+    #[test]
+    fn mono_roles_are_medium() {
+        assert_eq!(style(TextRole::Clock).weight, Weight::Medium);
+        assert_eq!(style(TextRole::Times).weight, Weight::Medium);
     }
 
     #[test]

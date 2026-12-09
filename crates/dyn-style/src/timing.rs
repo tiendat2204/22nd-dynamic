@@ -1,8 +1,42 @@
 //! Animation timings (seconds), shared by both apps.
 
-/// Outgoing mode content fades out this fast.
+/// Mode-content transition: old content scales/fades out, new content in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContentTransition {
+    pub out_duration: f64,
+    pub in_duration: f64,
+    pub in_delay: f64,
+    /// Scale of content at the faded end.
+    pub scale: f64,
+    /// Blur radius at the faded end (applied on macOS only).
+    pub blur: f64,
+}
+
+pub const CONTENT: ContentTransition = ContentTransition {
+    out_duration: 0.12,
+    in_duration: 0.30,
+    in_delay: 0.08,
+    scale: 0.96,
+    blur: 6.0,
+};
+
+/// Press feedback on buttons; release springs back with `Spring::SNAPPY`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Press {
+    pub scale: f64,
+    pub opacity: f64,
+    /// Seconds to press down.
+    pub down: f64,
+}
+
+pub const PRESS: Press = Press { scale: 0.92, opacity: 0.7, down: 0.08 };
+
+/// Cross-fade length used instead of a spring under Reduce Motion.
+pub const REDUCED_FADE: f64 = 0.2;
+
+/// Outgoing mode content fades out this fast. Superseded by [`CONTENT`], removed in Tasks 4/8.
 pub const CONTENT_OUT: f64 = 0.10;
-/// Incoming mode content fades in over this long…
+/// Incoming mode content fades in over this long… (superseded by [`CONTENT`])
 pub const CONTENT_IN: f64 = 0.28;
 /// …after waiting for the shape to start opening.
 pub const CONTENT_IN_DELAY: f64 = 0.10;
@@ -45,6 +79,7 @@ pub fn text_transition(speed: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Spring;
 
     #[test]
     fn duration_follows_speed() {
@@ -55,5 +90,17 @@ mod tests {
         assert!((text_transition(0.0) - 3.2).abs() < 1e-12);
         assert!((text_transition(-4.0) - 3.2).abs() < 1e-12);
         assert_eq!(text_transition(f64::NAN), 0.32);
+    }
+
+    #[test]
+    fn content_in_ends_before_spring_settles() {
+        let end = CONTENT.in_delay + CONTENT.in_duration;
+        assert!(end <= Spring::SNAPPY.duration + 0.05);
+    }
+
+    #[test]
+    fn press_and_fade_tokens() {
+        assert_eq!(PRESS, Press { scale: 0.92, opacity: 0.7, down: 0.08 });
+        assert_eq!(REDUCED_FADE, 0.2);
     }
 }
