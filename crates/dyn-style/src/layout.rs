@@ -21,8 +21,14 @@ pub const LYRIC_AREA: f32 = 66.0;
 /// Extra height under the lyric row for its translation line
 /// (`lyrics.show_translation`, bilingual lyrics).
 pub const TRANSLATION_ROW: f32 = 18.0;
-/// Diameter of the minimal bubble.
-pub const BUBBLE: f32 = 30.0;
+/// Height (and round diameter) of the minimal bubble: the compact island's
+/// height, as Apple's minimal presentation is the island's height.
+pub const BUBBLE: f32 = 34.0;
+/// The bubble widens into an oval for wide content (`12:04`) up to this
+/// multiple of its height (Apple's minimal: 36.67–45 pt wide).
+pub const BUBBLE_MAX_ASPECT: f32 = 1.23;
+/// Side padding of wide bubble content.
+pub const BUBBLE_PAD: f32 = 6.0;
 /// Gap between the screen top and the floating island.
 pub const FLOAT_GAP: f32 = 6.0;
 /// Size of the expanded island's page content (macOS `widgets::EXPANDED`).
@@ -44,13 +50,10 @@ impl Mode {
     #[cfg(test)]
     pub const ALL: [Mode; 4] = [Mode::Idle, Mode::Compact, Mode::Expanded, Mode::Activity];
 
-    /// Spring used to move *into* this mode (macOS `apply`).
+    /// Spring used to move *into* this mode (macOS `apply`) in the Snappy
+    /// style; the style-aware one is `Springs::for_mode`.
     pub fn spring(self) -> Spring {
-        match self {
-            Mode::Expanded => Spring::SNAPPY,
-            Mode::Activity => Spring::BOUNCY,
-            _ => Spring::SMOOTH,
-        }
+        crate::spring::Springs::SNAPPY.for_mode(self)
     }
 
     /// `--demo` order: Idle → Compact → Expanded → Activity → Idle …
@@ -256,13 +259,46 @@ pub fn size_for(mode: Mode, input: &SizeInput) -> (f32, f32) {
     }
 }
 
+/// Corner radius of the expanded card (Apple's island: 44 at ≤ 160 tall).
+pub const EXPANDED_RADIUS: f32 = 42.0;
+
 /// Corner radius (macOS `radius_for`, floating case): a capsule, except the
 /// expanded card.
 pub fn radius_for(mode: Mode, size: (f32, f32)) -> f32 {
     match mode {
-        Mode::Expanded => 36.0,
+        Mode::Expanded => EXPANDED_RADIUS,
         _ => size.1 / 2.0,
     }
+}
+
+/// Smallest radius [`concentric`] gives (badges, Rex's 4 pt).
+pub const CONCENTRIC_MIN: f32 = 4.0;
+
+/// Radius of a shape nested `inset` inside a parent of radius `outer_r`, so
+/// both corners share a centre: `outer_r − inset`, at least
+/// [`CONCENTRIC_MIN`] (also for non-finite input).
+pub fn concentric(outer_r: f32, inset: f32) -> f32 {
+    let r = outer_r - inset;
+    if r.is_finite() {
+        r.max(CONCENTRIC_MIN)
+    } else {
+        CONCENTRIC_MIN
+    }
+}
+
+/// Left edge from which a pill of radius `r` that keeps a margin `m` from a
+/// card's top edge also keeps `m` from the card's corner arc (radius
+/// `outer_r`): its cap centre must be at least `outer_r` in, so `outer_r − r`.
+pub fn corner_clear_x(outer_r: f32, r: f32) -> f32 {
+    (outer_r - r).max(0.0)
+}
+
+/// The minimal bubble's size for content `content_w` wide: a circle, widening
+/// into an oval (padding [`BUBBLE_PAD`] a side) up to [`BUBBLE_MAX_ASPECT`].
+pub fn bubble_size(content_w: f32) -> (f32, f32) {
+    let w = content_w + 2.0 * BUBBLE_PAD;
+    let w = if w.is_finite() { w.clamp(BUBBLE, BUBBLE * BUBBLE_MAX_ASPECT) } else { BUBBLE };
+    (w, BUBBLE)
 }
 
 /// Island rect inside the panel: centred, `FLOAT_GAP` below the screen top
@@ -372,6 +408,64 @@ pub fn tab_capsule_rect(n: usize) -> Rect {
     let t = tab_rect(n);
     let (w, h) = TAB_CAPSULE;
     Rect::new(t.x + (t.w - w) / 2.0, t.y + (t.h - h) / 2.0, w, h)
+}
+
+/// Rex tab track: the tabs sit in a recessed pill (window + a little white)
+/// and the selected one is a raised capsule — lighter fill, a 1 px top
+/// highlight and a soft short shadow — that springs between tabs on
+/// `Springs::expand` (cross-fades on the fade path). Rects are in the tab
+/// row's coordinates, like [`tab_rect`]. The track's cap is concentric with
+/// the card: it starts where its cap clears [`EXPANDED_RADIUS`] with the same
+/// margin the row keeps from the top edge.
+pub mod tab_track {
+    use super::{concentric, corner_clear_x, Rect, CONTENT_INSET, EXPANDED_RADIUS, TAB_CAPSULE, TAB_PITCH, TAB_ROW};
+    use crate::look::ShadowSpec;
+
+    /// Capsule inset inside the track.
+    pub const INSET: f32 = 2.0;
+    /// Track height: the capsule plus its inset, the full tab row.
+    pub const H: f32 = TAB_CAPSULE.1 + 2.0 * INSET;
+    pub const RADIUS: f32 = H / 2.0;
+    /// Track top in the row.
+    pub const TOP: f32 = (TAB_ROW - H) / 2.0;
+    /// Track fill: white at this alpha over the glass (Rex: window + 6–8 %).
+    pub const FILL_WHITE: f64 = 0.07;
+    /// Raised capsule fill (white alpha, = `look::TAB_CAPSULE_WHITE`).
+    pub const CAPSULE_WHITE: f64 = crate::look::TAB_CAPSULE_WHITE;
+    /// 1 px highlight along the capsule's top edge (white alpha).
+    pub const CAPSULE_RIM_TOP: f64 = 0.20;
+    /// The capsule's faint shadow onto the track.
+    pub const CAPSULE_SHADOW: ShadowSpec = ShadowSpec { radius: 3.0, offset_y: 1.0, opacity: 0.25, fade: 0.2 };
+    /// 1 px dividers between unselected tabs: this share of the track height, white alpha.
+    pub const DIVIDER_H: f32 = 0.5;
+    pub const DIVIDER_WHITE: f64 = 0.12;
+
+    /// Selected capsule radius: concentric with the track.
+    pub fn capsule_radius() -> f32 {
+        concentric(RADIUS, INSET)
+    }
+
+    /// Track left edge.
+    pub fn left() -> f32 {
+        (CONTENT_INSET - INSET).max(corner_clear_x(EXPANDED_RADIUS, RADIUS))
+    }
+
+    /// The track around `n` tabs.
+    pub fn rect(n: usize) -> Rect {
+        let n = n.max(1) as f32;
+        Rect::new(left(), TOP, (n - 1.0) * TAB_PITCH + TAB_CAPSULE.0 + 2.0 * INSET, H)
+    }
+
+    /// The raised capsule on tab `i` (where it springs to).
+    pub fn capsule(i: usize) -> Rect {
+        Rect::new(left() + INSET + i as f32 * TAB_PITCH, TOP + INSET, TAB_CAPSULE.0, TAB_CAPSULE.1)
+    }
+
+    /// Hit target of tab `i`: the row's full height, centred on its capsule.
+    pub fn tab(i: usize) -> Rect {
+        let c = capsule(i);
+        Rect::new(c.x + (c.w - super::TAB_TARGET) / 2.0, 0.0, super::TAB_TARGET, TAB_ROW)
+    }
 }
 
 /// Settings (gear) button at the right of the tab row, on the content inset.
@@ -1071,10 +1165,56 @@ mod tests {
     fn radii_match_macos_floating() {
         for m in Mode::ALL {
             let s = size_for(m, &input());
-            let want = if m == Mode::Expanded { 36.0 } else { s.1 / 2.0 };
+            let want = if m == Mode::Expanded { 42.0 } else { s.1 / 2.0 };
             assert_eq!(radius_for(m, s), want);
         }
         assert_eq!(radius_for(Mode::Idle, (110.0, 30.0)), 15.0);
+        assert_eq!(EXPANDED_RADIUS, 42.0);
+        // Every expanded page is tall enough to keep the radius (no pinched capsule).
+        for h in [page_heights::NOT_PLAYING, page_heights::SYSTEM, page_heights::TIMER] {
+            assert!(EXPANDED_RADIUS <= (h + TAB_ROW) / 2.0, "{h}");
+        }
+    }
+
+    #[test]
+    fn concentric_radii() {
+        // r = parent r − inset (WWDC25 356), floored.
+        assert_eq!(concentric(42.0, 6.0), 36.0);
+        assert_eq!(concentric(17.0, 6.0), 11.0);
+        assert_eq!(concentric(14.0, 2.0), 12.0);
+        assert_eq!(concentric(10.0, 9.0), CONCENTRIC_MIN);
+        assert_eq!(concentric(f32::NAN, 2.0), CONCENTRIC_MIN);
+        assert_eq!(concentric(20.0, f32::NAN), CONCENTRIC_MIN);
+        // The compact art tile in a 34 pill sits 6 in: concentric would be 11.
+        assert_eq!(concentric(17.0, compact_rects((250.0, 34.0), None).art.x), 11.0);
+    }
+
+    #[test]
+    fn corner_clearance_for_pills_under_a_corner() {
+        // A pill of radius r touching the top margin keeps that margin to the
+        // corner arc only when its cap centre is at least R in from the side.
+        assert_eq!(corner_clear_x(42.0, 14.0), 28.0);
+        assert_eq!(corner_clear_x(10.0, 14.0), 0.0);
+        let (big_r, r, margin) = (42.0_f32, 14.0_f32, 4.0_f32);
+        let x = corner_clear_x(big_r, r);
+        let (cx, cy) = (x + r, margin + r);
+        let gap = big_r - r - ((big_r - cx).powi(2) + (big_r - cy).powi(2)).sqrt();
+        assert!((gap - margin).abs() < 1e-4, "{gap}");
+    }
+
+    #[test]
+    fn bubble_is_the_compact_height_and_ovals_for_wide_content() {
+        assert_eq!(BUBBLE, 34.0);
+        assert_eq!(BUBBLE, compact_size(None).1, "Apple's minimal = the island height");
+        assert_eq!(bubble_size(0.0), (BUBBLE, BUBBLE));
+        assert_eq!(bubble_size(BUBBLE_GLYPH_PT), (BUBBLE, BUBBLE));
+        // "12:04" at the bubble's text size grows it into an oval…
+        let (w, h) = bubble_size(26.0);
+        assert_eq!((w, h), (26.0 + 2.0 * BUBBLE_PAD, BUBBLE));
+        // …up to 1.23× (Apple 36.67–45).
+        assert_eq!(bubble_size(500.0), (BUBBLE * BUBBLE_MAX_ASPECT, BUBBLE));
+        assert_eq!(BUBBLE_MAX_ASPECT, 1.23);
+        assert_eq!(bubble_size(f32::NAN), (BUBBLE, BUBBLE));
     }
 
     #[test]
@@ -1346,6 +1486,37 @@ mod tests {
     }
 
     #[test]
+    fn tab_track_is_recessed_concentric_and_clear_of_the_buttons() {
+        use tab_track as tt;
+        assert_eq!((tt::INSET, tt::H, tt::RADIUS, tt::TOP), (2.0, 28.0, 14.0, 0.0));
+        assert_eq!(tt::capsule_radius(), TAB_CAPSULE_RADIUS);
+        // Rex layering: the raised capsule is lighter than the recessed track.
+        const { assert!(tt::CAPSULE_WHITE > tt::FILL_WHITE && tt::FILL_WHITE >= 0.06 && tt::FILL_WHITE <= 0.08) };
+        // The track's cap clears the 42 corner with the row's top margin (the
+        // pages container sits 4 below the card's top).
+        assert_eq!(tt::left(), 28.0);
+        let margin = pages_rect((420.0, 206.0), false).y + tt::TOP;
+        let (cx, cy) = (tt::left() + tt::RADIUS, margin + tt::RADIUS);
+        let gap = EXPANDED_RADIUS - tt::RADIUS - ((EXPANDED_RADIUS - cx).powi(2) + (EXPANDED_RADIUS - cy).powi(2)).sqrt();
+        assert!(gap >= margin - 1e-4, "gap {gap} margin {margin}");
+        // Four tabs: capsules on the pitch, inside the track, the track clear of the pin.
+        let track = tt::rect(4);
+        assert_eq!(track, Rect::new(28.0, 0.0, 128.0, 28.0));
+        for i in 0..4 {
+            let c = tt::capsule(i);
+            assert_eq!((c.w, c.h), TAB_CAPSULE);
+            assert_eq!(c.x - track.x, tt::INSET + i as f32 * TAB_PITCH);
+            assert!(c.right() <= track.right() && c.bottom() <= track.bottom());
+            let t = tt::tab(i);
+            assert_eq!(t.x + t.w / 2.0, c.x + c.w / 2.0);
+            assert_eq!((t.y, t.h), (0.0, TAB_ROW));
+        }
+        assert_eq!(tt::capsule(3).right() + tt::INSET, track.right());
+        assert!(track.right() < pin_rect().x);
+        assert_eq!(tt::rect(0), tt::rect(1));
+    }
+
+    #[test]
     fn media_block_centred_on_art() {
         let art_mid = media::ART.y + media::ART.h / 2.0;
         assert_eq!(media::TITLE, Rect::new(100.0, 34.0, 290.0, 20.0));
@@ -1423,11 +1594,12 @@ mod tests {
         let island = island_rect((290.0, 36.0));
         let out = bubble_rect(island, true);
         assert_eq!(out.x, island.right() + 8.0);
-        assert_eq!(out.y, island.y + 3.0);
+        // Centred on the 36 activity pill.
+        assert_eq!(out.y, island.y + 1.0);
         let docked = bubble_rect(island, false);
         assert_eq!(docked.right(), island.right());
         let d = dots_rect(island, true, true);
-        assert_eq!(d.x, island.right() + 6.0 + 40.0);
+        assert_eq!(d.x, island.right() + 6.0 + 44.0);
         assert_eq!(d.w, 16.0);
         assert_eq!(dots_rect(island, false, false).w, 6.0);
     }

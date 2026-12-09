@@ -592,6 +592,50 @@ impl Default for Notifications {
     }
 }
 
+// ------------------------------------------------------------------ motion
+
+/// How the island moves (Rex's "Animation style"). Reduce Motion (macOS) /
+/// animation effects off (Windows) always wins and behaves as [`MotionStyle::Off`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionStyle {
+    /// The quicker, stiffer springs the island shipped with.
+    Snappy,
+    /// Apple's spring presets (0.5 s pacing, small bounce on expand).
+    #[default]
+    Natural,
+    /// Short cross-fades instead of springs (the Reduce Motion path).
+    Off,
+}
+
+impl MotionStyle {
+    pub const ALL: [MotionStyle; 3] = [Self::Snappy, Self::Natural, Self::Off];
+
+    /// i18n key of the style's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Snappy => "motion.snappy",
+            Self::Natural => "motion.natural",
+            Self::Off => "motion.off",
+        }
+    }
+}
+
+/// The `motion` section: animation style and the pointer-following rim light.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionSettings {
+    pub style: MotionStyle,
+    /// Specular highlights: the rim's bright spot follows the pointer over the island.
+    pub specular: bool,
+}
+
+impl Default for MotionSettings {
+    fn default() -> Self {
+        MotionSettings { style: MotionStyle::Natural, specular: true }
+    }
+}
+
 // ------------------------------------------------------------------ position
 
 /// Where the island docks (no-notch displays; a notch Mac keeps it in the notch).
@@ -679,6 +723,7 @@ pub struct Config {
     pub position: Position,
     pub weather: Weather,
     pub notifications: Notifications,
+    pub motion: MotionSettings,
 }
 
 impl Default for Config {
@@ -694,6 +739,7 @@ impl Default for Config {
             position: Position::default(),
             weather: Weather::default(),
             notifications: Notifications::default(),
+            motion: MotionSettings::default(),
         }
     }
 }
@@ -1034,6 +1080,33 @@ mod tests {
         assert!(!c.island.hover_open);
         assert_eq!(c.island.scale, 1.0);
         assert_eq!(c.lyrics, Lyrics::default());
+    }
+
+    #[test]
+    fn motion_defaults_to_natural_with_specular() {
+        let c = Config::default();
+        assert_eq!(c.motion.style, MotionStyle::Natural);
+        assert!(c.motion.specular);
+        assert_eq!(MotionStyle::ALL, [MotionStyle::Snappy, MotionStyle::Natural, MotionStyle::Off]);
+        assert_eq!(MotionStyle::ALL.map(MotionStyle::key), ["motion.snappy", "motion.natural", "motion.off"]);
+    }
+
+    #[test]
+    fn motion_section_loads_leniently() {
+        // A config.json written before the section existed keeps working.
+        let old = Config::from_json(r#"{"version":2,"glass":{"preset":"smoked"},"island":{"hover_open":false}}"#);
+        assert_eq!(old.motion, MotionSettings::default());
+        assert_eq!(old.glass.preset, GlassPreset::Smoked);
+        assert!(!old.island.hover_open);
+        // Stored values round-trip as snake_case.
+        let c = Config { motion: MotionSettings { style: MotionStyle::Off, specular: false }, ..Config::default() };
+        assert!(c.to_json().contains(r#""style": "off""#));
+        assert_eq!(Config::from_json(&c.to_json()).motion, c.motion);
+        // An unknown style (a newer build) costs only that field.
+        let c = Config::from_json(r#"{"motion":{"style":"bouncy","specular":false}}"#);
+        assert_eq!(c.motion.style, MotionStyle::Natural);
+        assert!(!c.motion.specular);
+        assert_eq!(Config::from_json(r#"{"motion":{"style":"snappy"}}"#).motion.style, MotionStyle::Snappy);
     }
 
     #[test]

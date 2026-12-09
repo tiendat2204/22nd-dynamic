@@ -218,7 +218,8 @@ mod tests {
 
     #[test]
     fn marquee_waits_for_the_spring_to_settle() {
-        for s in [Spring::SMOOTH, Spring::SNAPPY] {
+        let n = crate::Springs::NATURAL;
+        for s in [Spring::SMOOTH, Spring::SNAPPY, n.collapse, n.expand] {
             let t = settle(s);
             assert!(t > timing::MORPH_CONTENT_LAG + s.duration * 0.8, "{s:?} {t}");
             assert!(t < 1.0, "{s:?} {t}");

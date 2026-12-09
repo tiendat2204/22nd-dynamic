@@ -42,6 +42,35 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("glass.glint", "Glint", "Tia lấp lánh", "闪光"),
     ("glass.glint.desc", "A highlight sweeps the rim when the island opens.", "Một vệt sáng lướt qua viền khi đảo mở ra.", "灵动岛展开时，高光沿边缘扫过。"),
     ("glass.shadow", "Shadow", "Đổ bóng", "阴影"),
+    // ---- motion
+    ("motion.style", "Animation", "Hoạt ảnh", "动画"),
+    (
+        "motion.style.desc",
+        "Natural uses Apple's springs, Snappy is quicker, Off uses short fades. Off while Reduce Motion is on.",
+        "Tự nhiên dùng lò xo kiểu Apple, Nhanh gọn thì nhanh hơn, Tắt chỉ mờ dần ngắn. Luôn tắt khi bật Giảm chuyển động.",
+        "自然：采用 Apple 的弹簧动画；灵敏：更快；关闭：仅短暂淡入淡出。开启“减弱动态效果”时始终关闭。",
+    ),
+    (
+        "motion.style.desc.win",
+        "Natural uses Apple's springs, Snappy is quicker, Off uses short fades. Off while Windows animation effects are off.",
+        "Tự nhiên dùng lò xo kiểu Apple, Nhanh gọn thì nhanh hơn, Tắt chỉ mờ dần ngắn. Luôn tắt khi tắt hiệu ứng hoạt ảnh của Windows.",
+        "自然：采用 Apple 的弹簧动画；灵敏：更快；关闭：仅短暂淡入淡出。关闭 Windows 动画效果时始终关闭。",
+    ),
+    ("motion.snappy", "Snappy", "Nhanh gọn", "灵敏"),
+    ("motion.natural", "Natural", "Tự nhiên", "自然"),
+    ("motion.off", "Off", "Tắt", "关闭"),
+    ("motion.specular", "Specular highlights", "Ánh phản chiếu", "镜面高光"),
+    // ---- status (activities, alert cards)
+    ("status.working", "Working", "Đang chạy", "进行中"),
+    ("status.blocked", "Needs you", "Cần bạn", "需要处理"),
+    ("status.done", "Done", "Xong", "已完成"),
+    ("status.error", "Error", "Lỗi", "出错"),
+    (
+        "motion.specular.desc",
+        "The light on the rim follows the pointer over the island.",
+        "Vệt sáng trên viền đi theo con trỏ khi rê qua đảo.",
+        "指针移过灵动岛时，边缘的光随之移动。",
+    ),
     ("glass.accent", "Accent color", "Màu nhấn", "强调色"),
     // ---- accents
     ("accent.blue", "Blue", "Xanh dương", "蓝色"),

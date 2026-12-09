@@ -553,16 +553,16 @@ mod tests {
 
     #[test]
     fn hit_corners_follow_the_island_shape() {
-        // The expanded card has 36 DIP corners; the pills are capsules.
+        // The expanded card has 42 DIP corners; the pills are capsules.
         let p = place(EXPANDED, Mode::Expanded, true, false, 1.0);
-        assert_eq!(p.zone(1.0).corner, 36);
-        assert_eq!(p.zone(1.5).corner, 54, "DPI scales the radius");
+        assert_eq!(p.zone(1.0).corner, 42);
+        assert_eq!(p.zone(1.5).corner, 63, "DPI scales the radius");
         let p = place(COMPACT, Mode::Compact, true, false, 1.0);
         assert_eq!(p.zone(1.0).corner, 17);
         assert_eq!(p.zone(2.0).corner, 34);
         // Size (user scale) is part of k.
         let k = pixel_scale(1.25, 1.1);
-        assert_eq!(place(EXPANDED, Mode::Expanded, true, false, 1.1).zone(k).corner, (36.0 * k).round() as i32);
+        assert_eq!(place(EXPANDED, Mode::Expanded, true, false, 1.1).zone(k).corner, (42.0 * k).round() as i32);
     }
 
     #[test]
