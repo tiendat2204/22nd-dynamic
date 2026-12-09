@@ -27,6 +27,7 @@ use windows_numerics::{Vector2, Vector3};
 use super::layout::timer as lay;
 use super::strings::{self, Status};
 use super::vis::{add, color, container, secs, white, Rounded};
+use crate::contrast;
 use crate::layout::Rect;
 use crate::motion;
 use crate::render::{label, HAlign, Renderer, Rgba, TextStyle, TextSurface, Weight};
@@ -35,8 +36,20 @@ use dyn_style::text as tokens;
 
 /// The timer's orange: the dark-mode system orange (ring, hot status).
 pub const ACCENT: (f32, f32, f32) = (SYSTEM_ORANGE.0 as f32, SYSTEM_ORANGE.1 as f32, SYSTEM_ORANGE.2 as f32);
+
+/// A white fill at alpha `a` (button, chip, track). Under High Contrast it
+/// moves up the same ramp as the text (`contrast::alpha`, macOS `label_white`
+/// / `swap_ramp`), so the island's translucent fills don't vanish on its
+/// solid black. Text colours are NOT passed through here: the renderer maps
+/// them when it draws.
+fn fill(a: f32, high_contrast: bool) -> Rgba {
+    white(contrast::alpha(a, high_contrast))
+}
+
 /// The ring's track, like every other track: Quaternary.
-const RING_TRACK: Rgba = label(Label::Quaternary);
+fn ring_track(high_contrast: bool) -> Rgba {
+    fill(Label::Quaternary.alpha() as f32, high_contrast)
+}
 
 // ------------------------------------------------------------------ engine
 
@@ -178,11 +191,14 @@ struct PageState {
     vm: Option<ViewModel>,
     hover: Option<lay::Hit>,
     lang: Language,
+    /// Windows High Contrast is on ([`TimerPage::set_high_contrast`]).
+    high_contrast: bool,
 }
 
 pub struct TimerPage {
     r: Renderer,
     _track: ShapeVisual,
+    track_brush: CompositionColorBrush,
     ring: ShapeVisual,
     ring_geo: CompositionEllipseGeometry,
     toggle: Rounded,
@@ -207,13 +223,29 @@ const DIGITS: TextStyle = {
 /// "FOCUS · 25 MIN": the shared caps style (Tertiary, tracked).
 const STATUS: TextStyle = TextStyle::from_token(tokens::CAPS);
 
+/// Start / pause disc fill: lightens on hover.
+fn toggle_fill(hover: bool, high_contrast: bool) -> Rgba {
+    fill(if hover { 0.14 } else { 0.08 }, high_contrast)
+}
+
 /// Reset button (fill, glyph): a live button lightens on hover; a disabled
-/// one is a Tertiary glyph on a Quaternary fill so it stays legible.
-fn reset_look(enabled: bool, hover: bool) -> (Rgba, Rgba) {
+/// one is a Tertiary glyph on a Quaternary fill so it stays legible. The
+/// glyph is text (the renderer applies High Contrast), the fill is not.
+fn reset_look(enabled: bool, hover: bool, high_contrast: bool) -> (Rgba, Rgba) {
     if enabled {
-        (white(if hover { 0.20 } else { 0.12 }), label(Label::Primary))
+        (fill(if hover { 0.20 } else { 0.12 }, high_contrast), label(Label::Primary))
     } else {
-        (label(Label::Quaternary), label(Label::Tertiary))
+        (ring_track(high_contrast), label(Label::Tertiary))
+    }
+}
+
+/// Preset / custom chip (fill, text): the selected one is a near-white pill
+/// with black text; the others a faint fill that lightens on hover.
+fn chip_look(selected: bool, hover: bool, high_contrast: bool) -> (Rgba, Rgba) {
+    if selected {
+        (fill(if hover { 1.0 } else { 0.92 }, high_contrast), (0.0, 0.0, 0.0, 0.9))
+    } else {
+        (fill(if hover { 0.16 } else { 0.10 }, high_contrast), label(Label::Primary))
     }
 }
 
@@ -262,7 +294,7 @@ impl TimerPage {
         let k = r.scale();
         let root = container(c, parent)?;
 
-        let track_brush = c.CreateColorBrushWithColor(color(RING_TRACK))?;
+        let track_brush = c.CreateColorBrushWithColor(color(ring_track(r.high_contrast())))?;
         let (track, _) = ring_shape(r, &root, &track_brush, false)?;
         let accent = c.CreateColorBrushWithColor(color((ACCENT.0, ACCENT.1, ACCENT.2, 1.0)))?;
         let (ring, ring_geo) = ring_shape(r, &root, &accent, true)?;
@@ -299,6 +331,7 @@ impl TimerPage {
         Ok(TimerPage {
             r: r.clone(),
             _track: track,
+            track_brush,
             ring,
             ring_geo,
             toggle,
@@ -309,7 +342,7 @@ impl TimerPage {
             reset_glyph,
             chips,
             custom,
-            state: RefCell::new(PageState::default()),
+            state: RefCell::new(PageState { high_contrast: r.high_contrast(), ..PageState::default() }),
             animating: Cell::new(false),
         })
     }
@@ -335,6 +368,17 @@ impl TimerPage {
             vm.digits = digits.to_string();
         }
         self.digits.set_text(digits)
+    }
+
+    /// Windows High Contrast on or off: the ring's track and every button and
+    /// chip fill move up the High Contrast ramp (or back); the island's
+    /// `apply_contrast` reaches this through `Pages::set_reveal`.
+    pub fn set_high_contrast(&self, on: bool) -> Result<()> {
+        if std::mem::replace(&mut self.state.borrow_mut().high_contrast, on) == on {
+            return Ok(());
+        }
+        self.track_brush.SetColor(color(ring_track(on)))?;
+        self.paint()
     }
 
     /// The pointer moved over `hit` (or off every control).
@@ -387,20 +431,17 @@ impl TimerPage {
         let st = self.state.borrow();
         let Some(vm) = st.vm.as_ref() else { return Ok(()) };
         let on = |h: lay::Hit| st.hover == Some(h);
-        self.toggle.set_fill(white(if on(lay::Hit::Toggle) { 0.14 } else { 0.08 }))?;
+        let hc = st.high_contrast;
+        self.toggle.set_fill(toggle_fill(on(lay::Hit::Toggle), hc))?;
 
-        let (fill, glyph) = reset_look(vm.reset_enabled, on(lay::Hit::Reset));
-        self.reset.set_fill(fill)?;
+        let (bg, glyph) = reset_look(vm.reset_enabled, on(lay::Hit::Reset), hc);
+        self.reset.set_fill(bg)?;
         self.reset_glyph.set_color(glyph)?;
 
         self.status.set_color(status_color(vm.hot))?;
 
         let paint_chip = |chip: &Chip, selected: bool, hover: bool| -> Result<()> {
-            let (bg, fg) = if selected {
-                (white(if hover { 1.0 } else { 0.92 }), (0.0, 0.0, 0.0, 0.9))
-            } else {
-                (white(if hover { 0.16 } else { 0.10 }), label(Label::Primary))
-            };
+            let (bg, fg) = chip_look(selected, hover, hc);
             chip.bg.set_fill(bg)?;
             chip.label.set_color(fg)
         };
@@ -418,11 +459,49 @@ mod tests {
 
     #[test]
     fn disabled_reset_stays_legible() {
-        let (fill, glyph) = reset_look(false, true);
+        let (fill, glyph) = reset_look(false, true, false);
         assert_eq!(fill, label(Label::Quaternary));
         assert_eq!(glyph, label(Label::Tertiary));
-        assert_eq!(reset_look(true, false).1, label(Label::Primary));
-        assert!(reset_look(true, true).0 .3 > reset_look(true, false).0 .3, "hover lightens");
+        assert_eq!(reset_look(true, false, false).1, label(Label::Primary));
+        assert!(reset_look(true, true, false).0 .3 > reset_look(true, false, false).0 .3, "hover lightens");
+    }
+
+    /// Normal contrast keeps the plain ramp; High Contrast moves the ring's
+    /// track and the disabled reset's fill (both Quaternary) up the ramp, as
+    /// macOS does (`label_white`).
+    #[test]
+    fn high_contrast_boosts_the_track_and_the_disabled_reset_fill() {
+        assert_eq!(ring_track(false), label(Label::Quaternary));
+        let hc = ring_track(true);
+        assert_eq!((hc.0, hc.1, hc.2), (1.0, 1.0, 1.0));
+        assert!((hc.3 - Label::Quaternary.high_contrast() as f32).abs() < 1e-5, "{hc:?}");
+        let (fill, glyph) = reset_look(false, false, true);
+        assert_eq!(fill, hc, "same Quaternary level as the track");
+        // The glyph is text: the renderer maps its alpha, so it stays on the plain ramp here.
+        assert_eq!(glyph, label(Label::Tertiary));
+        assert_eq!(reset_look(false, false, false).0, ring_track(false));
+    }
+
+    #[test]
+    fn high_contrast_chip_and_button_fills_only_get_stronger() {
+        for hover in [false, true] {
+            assert!(toggle_fill(hover, true).3 > toggle_fill(hover, false).3, "toggle hover={hover}");
+            assert!(reset_look(true, hover, true).0 .3 > reset_look(true, hover, false).0 .3, "reset hover={hover}");
+            for selected in [false, true] {
+                let (hc, plain) = (chip_look(selected, hover, true), chip_look(selected, hover, false));
+                assert!(hc.0 .3 >= plain.0 .3, "chip fill selected={selected} hover={hover}");
+                assert!(hc.0 .3 <= 1.0);
+                // Text is the renderer's to map: never mapped twice.
+                assert_eq!(hc.1, plain.1, "chip text selected={selected} hover={hover}");
+            }
+        }
+        // Hover still lightens, and the selected chip is still the strongest fill.
+        for hc in [false, true] {
+            assert!(chip_look(false, true, hc).0 .3 > chip_look(false, false, hc).0 .3);
+            assert!(chip_look(true, false, hc).0 .3 > chip_look(false, true, hc).0 .3);
+            assert_eq!(chip_look(true, true, hc).0 .3, 1.0);
+            assert!(toggle_fill(true, hc).3 > toggle_fill(false, hc).3);
+        }
     }
 
     #[test]

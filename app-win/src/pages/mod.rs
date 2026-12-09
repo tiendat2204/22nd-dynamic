@@ -273,6 +273,9 @@ impl Pages {
     /// Hover reveal of the shelf's Clear pill (`crate::reveal`): the pointer
     /// is in the shelf header band; never dimmed under High Contrast.
     pub fn set_reveal(&self, revealed: bool, high_contrast: bool, animate: bool) -> Result<()> {
+        // The island calls this on every High Contrast change too: the timer's
+        // track and fills follow it here (no-op when unchanged).
+        self.inner.timer.set_high_contrast(high_contrast)?;
         self.inner.shelf.set_reveal(revealed, high_contrast, animate)
     }
 
