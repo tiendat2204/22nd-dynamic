@@ -33,7 +33,7 @@ use objc2_quartz_core::{
     CACornerMask, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction,
 };
 
-use dyn_style::look::{Label, GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, SYSTEM_GREEN, SYSTEM_ORANGE};
+use dyn_style::look::{Label, GLINT, LYRIC_ACCENT_MIX, RIM, SYSTEM_GREEN, SYSTEM_ORANGE};
 use dyn_style::speech;
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::layout::ProgressPlan;
@@ -69,6 +69,12 @@ pub struct Activity {
     /// A new arrival (empty slot or another kind), not a level tick
     /// (`dyn_core::activity::Push::arrival`).
     pub arrival: bool,
+    /// Rex status (`dyn_style::status`): an arriving activity with one is
+    /// presented as the alert card (title `text`, subtitle `detail`).
+    pub status: Option<dyn_style::status::Status>,
+    pub detail: Option<String>,
+    /// The glyph's effect on arrival, instead of the status's own.
+    pub effect: Option<dyn_style::symbol::SymbolEffect>,
 }
 
 /// What the detached bubble beside the island shows (the arbiter's second
@@ -285,9 +291,6 @@ pub struct Island {
     morph_gen: Cell<u64>,
     /// When the pending morph finish runs (`CACurrentMediaTime` seconds).
     morph_end: Cell<Option<f64>>,
-    /// When the activity value last rolled (`CACurrentMediaTime`), for
-    /// `timing::ROLL.coalesce`.
-    roll_at: Cell<f64>,
     /// Kind (`speech::kind`) of the activity whose value is on screen: a
     /// value of another kind jumps in, it does not roll (as Windows).
     value_kind: RefCell<String>,
@@ -296,6 +299,54 @@ pub struct Island {
     /// Progress slider as last exposed to VoiceOver: (position, duration)
     /// in whole seconds, `None` while hidden (Not playing).
     shown_slider: Cell<Option<Option<(i64, i64)>>>,
+    // ---- Apple + Rex polish
+    /// The activity's level value and the compact timer countdown: drawn
+    /// digit by digit so only changed digits roll (`crate::digits`).
+    value_roll: crate::digits::DigitRoll,
+    wing_roll: crate::digits::DigitRoll,
+    /// The idle clock / status line (centred), digit by digit too.
+    clock_roll: crate::digits::DigitRoll,
+    /// A press on the island itself is held (it swells, `timing::ISLAND_PRESS`).
+    pressed: Cell<bool>,
+    /// Cancels a pending press-and-hold expand.
+    press_gen: Cell<u64>,
+    /// Spring for the next `apply` (a press swell / release), taken once.
+    press_spring: Cell<Option<Spring>>,
+    /// Rex tab track: the 1 px dividers between unselected tabs.
+    tab_dividers: Vec<Retained<CALayer>>,
+    /// The alert card on screen (`dyn_style::alert`), if any.
+    alert: RefCell<Option<AlertCard>>,
+    /// Cancels a pending alert dwell expiry.
+    alert_gen: Cell<u64>,
+    alert_view: AlertView,
+    /// An alert just replaced another in place: its content materializes.
+    alert_arrived: Cell<bool>,
+    /// `--glass-merge` (macOS 26): island and bubble glass merged by an
+    /// `NSGlassEffectContainerView` instead of the metaball mask.
+    glass_merge: Option<GlassMerge>,
+}
+
+/// The alert card's activity and its dwell (hover pauses it).
+struct AlertCard {
+    act: Activity,
+    dwell: dyn_style::alert::Dwell,
+}
+
+/// Alert card content: a concentric tile with the glyph, title, subtitle.
+struct AlertView {
+    root: Retained<NSView>,
+    tile: Retained<NSView>,
+    icon: Retained<NSImageView>,
+    title: Retained<NSTextField>,
+    subtitle: Retained<NSTextField>,
+    /// The glyph shown (re-set only on change: setting it ends an effect).
+    shown_icon: RefCell<String>,
+}
+
+/// The `--glass-merge` experiment's views (see `GlassMerge::build`).
+struct GlassMerge {
+    /// The bubble's own glass (the island's is the usual `glass` view).
+    bubble: Retained<NSView>,
 }
 
 thread_local! {
@@ -393,6 +444,8 @@ define_class!(
             } else if e.clickCount() == 1 {
                 // Press-and-drag moves the floating island; a click then opens it on release.
                 if with(|i| i.drag_begin()).unwrap_or(false) {
+                    // Until then the island swells under the finger; held, it opens.
+                    with(|i| i.press_island());
                     return;
                 }
                 // Click opens the island (the only way when "Open on hover" is off).
@@ -416,8 +469,14 @@ define_class!(
             with(|i| i.seek_from_event(e));
         }
 
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, e: &NSEvent) {
+            with(|i| i.pointer_moved(e));
+        }
+
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, e: &NSEvent) {
+            with(|i| i.release_press());
             if with(|i| i.drag_end(e)).flatten() == Some(false) {
                 with(|i| i.open_on_click());
             }
@@ -748,19 +807,21 @@ define_class!(
         /// mouse-up, after firing the action), so down / up bracket it.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, e: &NSEvent) {
-            self.pressed(true);
+            let at = self.convertPoint_fromView(e.locationInWindow(), None);
+            self.pressed(true, Some(at));
             unsafe {
                 let _: () = msg_send![super(self), mouseDown: e];
             }
-            self.pressed(false);
+            self.pressed(false, None);
         }
     }
 );
 
 impl PressButton {
-    fn pressed(&self, down: bool) {
+    fn pressed(&self, down: bool, pointer: Option<NSPoint>) {
         let Some(l) = self.layer() else { return };
         motion::press(&l, down);
+        crate::fx::glyph_press(self, down, pointer);
         if down {
             // The tracking loop runs before this transaction would commit.
             objc2_quartz_core::CATransaction::flush();
@@ -812,6 +873,15 @@ struct Rim {
     stroke: Retained<CALayer>,
     /// Edge light colour now (sRGB), see [`dyn_style::look::rim_color`].
     color: Cell<(f64, f64, f64)>,
+    /// The rim-intensity setting, and the size gain on it (`look::rim_for`:
+    /// bigger glass, a brighter edge); the edge shows their product.
+    base: Cell<f32>,
+    gain: Cell<f32>,
+    /// Pointer-following specular (`look::SPECULAR`): a radial spot on the
+    /// top edge, seen through the rim's hairline mask.
+    spot: Retained<CAGradientLayer>,
+    /// When the spot last moved (`CACurrentMediaTime`), for the throttle.
+    spot_at: Cell<Option<f64>>,
 }
 
 impl Rim {
@@ -858,7 +928,18 @@ impl Rim {
         stroke.setBorderColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::HC.stroke_alpha).CGColor()));
         stroke.setOpacity(0.0);
 
-        Rim { container, edge, mask, glint, stroke, color: Cell::new(white) }
+        let spot = CAGradientLayer::new();
+        unsafe { spot.setType(objc2_quartz_core::kCAGradientLayerRadial) };
+        let spec = dyn_style::look::SPECULAR;
+        set_gradient_colors(&spot, &spec.falloff.map(|(_, share)| color(1.0, 1.0, 1.0, spec.alpha * share)));
+        let locations: Vec<_> = spec.falloff.iter().map(|&(pos, _)| NSNumber::new_f64(pos)).collect();
+        spot.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+        spot.setStartPoint(CGPoint::new(0.5, 0.5));
+        spot.setEndPoint(CGPoint::new(1.0, 1.0));
+        spot.setOpacity(0.0);
+        container.addSublayer(&spot);
+
+        Rim { container, edge, mask, glint, stroke, color: Cell::new(white), base: Cell::new(0.0), gain: Cell::new(1.0), spot, spot_at: Cell::new(None) }
     }
 
     /// Layers that spring with the body (see [`Island::apply`]).
@@ -895,9 +976,64 @@ impl Rim {
 
     /// Brightness of the edge light (0..1), faded over `RIM_FADE`.
     fn set_intensity(&self, v: f32) {
-        let v = v.clamp(0.0, 1.0);
+        self.base.set(v.clamp(0.0, 1.0));
+        let v = self.level();
         if (self.edge.opacity() - v).abs() > 1e-3 {
             motion::fade(&self.edge, v, timing::RIM_FADE, 0.0);
+        }
+    }
+
+    fn level(&self) -> f32 {
+        (self.base.get() * self.gain.get()).clamp(0.0, 1.0)
+    }
+
+    /// The size gain on the edge light (`look::rim_for`), on the shape's
+    /// spring so the rim thickens as the glass grows (a fade when the shape
+    /// does not spring).
+    fn set_gain(&self, gain: f32, spring: Spring, fades: bool) {
+        if (self.gain.replace(gain) - gain).abs() < 1e-3 {
+            return;
+        }
+        let to = self.level();
+        let from = unsafe { self.edge.presentationLayer() }.map_or(self.edge.opacity(), |p| p.opacity());
+        if fades || spring.duration < 0.01 {
+            motion::fade(&self.edge, to, timing::RIM_FADE, 0.0);
+            return;
+        }
+        self.edge.removeAnimationForKey(&NSString::from_str("fade"));
+        motion::no_actions(|| self.edge.setOpacity(to));
+        motion::spring_key(&self.edge, spring, 0.0, 0.0, "opacity", "rimGain", f64::from(from), f64::from(to));
+    }
+
+    /// The pointer is at `x` (island coordinates) over an island of `size`:
+    /// the specular spot slides there on the interactive spring, at most
+    /// `SPECULAR.max_hz` times a second, fading in on its first move.
+    fn spot_move(&self, x: CGFloat, size: CGSize, spring: Spring) {
+        let spec = dyn_style::look::SPECULAR;
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        if !spec.due(self.spot_at.get(), now) {
+            return;
+        }
+        let first = self.spot_at.replace(Some(now)).is_none();
+        let r = CGFloat::from(spec.radius(size.width as f32));
+        let to = CGFloat::from(spec.spot_x(x as f32, size.width as f32));
+        let from = unsafe { self.spot.presentationLayer() }.map_or(self.spot.position().x, |p| p.position().x);
+        motion::no_actions(|| {
+            self.spot.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(2.0 * r, 2.0 * r)));
+            // AppKit layers are not flipped: the top edge is at y = h.
+            self.spot.setPosition(CGPoint::new(to, size.height));
+        });
+        if first {
+            motion::fade(&self.spot, 1.0, timing::RIM_FADE, 0.0);
+        } else {
+            motion::spring_key(&self.spot, spring, 0.0, 0.0, "position.x", "spot", from, to);
+        }
+    }
+
+    /// The pointer left (or the shape changed): the spot fades out.
+    fn spot_leave(&self) {
+        if self.spot_at.take().is_some() {
+            motion::fade(&self.spot, 0.0, timing::RIM_FADE, 0.0);
         }
     }
 
@@ -1012,6 +1148,151 @@ fn set_gradient_colors(layer: &CAGradientLayer, colors: &[Retained<NSColor>]) {
         .collect();
     let arr = NSArray::from_retained_slice(&cg);
     unsafe { layer.setColors(Some(&arr)) };
+}
+
+// ---------------------------------------------------------------- tab track (Rex)
+
+/// The recessed track behind the four tabs (`layout::tab_track`) and its
+/// three 1 px dividers (shown between unselected tabs only).
+fn build_tab_track(mtm: MainThreadMarker) -> (Retained<NSView>, Vec<Retained<CALayer>>) {
+    use tok_layout::tab_track as tt;
+    let rect = tt::rect(4);
+    let track = layer_view(mtm, flip(rect, TAB_ROW));
+    let l = layer(&track);
+    l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::FILL_WHITE).CGColor()));
+    l.setCornerRadius(CGFloat::from(tt::RADIUS));
+    l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    crate::accessibility::set_decorative(&track);
+    let h = CGFloat::from(tt::H * tt::DIVIDER_H);
+    let dividers = (0..3)
+        .map(|i| {
+            let (a, b) = (tt::capsule(i), tt::capsule(i + 1));
+            let x = CGFloat::from((a.right() + b.x) / 2.0 - rect.x);
+            let d = CALayer::new();
+            // A device pixel on Retina (Rex's 1 px), half a point.
+            d.setFrame(CGRect::new(CGPoint::new(x - 0.25, (CGFloat::from(tt::H) - h) / 2.0), CGSize::new(0.5, h)));
+            d.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::DIVIDER_WHITE).CGColor()));
+            l.addSublayer(&d);
+            d
+        })
+        .collect();
+    (track, dividers)
+}
+
+/// Style the selected tab's capsule as Rex's raised one: the lighter fill,
+/// a 1 px highlight on its top edge, a soft short shadow onto the track
+/// (with a path: no offscreen pass).
+fn raise_capsule(capsule: &NSView) {
+    use tok_layout::tab_track as tt;
+    let l = layer(capsule);
+    let r = CGFloat::from(tt::capsule_radius());
+    l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::CAPSULE_WHITE).CGColor()));
+    l.setCornerRadius(r);
+    l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    let size = CGSize::new(CGFloat::from(tok_layout::TAB_CAPSULE.0), CGFloat::from(tok_layout::TAB_CAPSULE.1));
+    let bounds = CGRect::new(CGPoint::ZERO, size);
+    let s = tt::CAPSULE_SHADOW;
+    l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+    l.setShadowOpacity(s.opacity as f32);
+    l.setShadowRadius(s.radius);
+    l.setShadowOffset(CGSize::new(0.0, -s.offset_y));
+    let path = unsafe { objc2_core_graphics::CGPath::with_rounded_rect(bounds, r, r, std::ptr::null()) };
+    l.setShadowPath(Some(&path));
+    // Top highlight: a top-bright gradient seen only through a hairline
+    // border of the capsule's shape (as the island's rim).
+    let edge = CAGradientLayer::new();
+    edge.setFrame(bounds);
+    set_gradient_colors(&edge, &[color(1.0, 1.0, 1.0, 0.0), color(1.0, 1.0, 1.0, 0.0), color(1.0, 1.0, 1.0, tt::CAPSULE_RIM_TOP)]);
+    let locations: Vec<_> = [0.0, 0.5, 1.0].iter().map(|&v| NSNumber::new_f64(v)).collect();
+    edge.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+    // Not flipped: y = 0 is the bottom, so the bright end is at the top.
+    edge.setStartPoint(CGPoint::new(0.5, 0.0));
+    edge.setEndPoint(CGPoint::new(0.5, 1.0));
+    let mask = CALayer::new();
+    mask.setFrame(bounds);
+    mask.setCornerRadius(r);
+    mask.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    mask.setBorderWidth(RIM.width);
+    mask.setBorderColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+    unsafe { edge.setMask(Some(&mask)) };
+    l.addSublayer(&edge);
+}
+
+// ---------------------------------------------------------------- alert card
+
+/// The alert card's content (`dyn_style::alert::rects`): a concentric tile
+/// with the status glyph, a title and a subtitle.
+fn build_alert_view(mtm: MainThreadMarker) -> AlertView {
+    let r = dyn_style::alert::rects();
+    let h = CGFloat::from(dyn_style::alert::SIZE.1);
+    let root = layer_view(mtm, NSRect::ZERO);
+    let tile = layer_view(mtm, flip(r.tile, h));
+    {
+        let l = layer(&tile);
+        l.setCornerRadius(CGFloat::from(r.tile_radius));
+        l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        l.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
+    }
+    let pt = CGFloat::from(dyn_style::alert::GLYPH_PT);
+    let icon = NSImageView::imageViewWithImage(&symbol("checkmark.circle.fill", pt).expect("SF Symbol"), mtm);
+    icon.setWantsLayer(true);
+    icon.setImageScaling(NSImageScaling::ScaleNone);
+    icon.setFrame(NSRect::new(NSPoint::ZERO, tile.frame().size));
+    tile.addSubview(&icon);
+    let title = role_label(mtm, TextRole::Title);
+    title.setFrame(flip(r.title, h));
+    let subtitle = role_label(mtm, TextRole::Artist);
+    subtitle.setFrame(flip(r.subtitle, h));
+    root.addSubview(&tile);
+    root.addSubview(&title);
+    root.addSubview(&subtitle);
+    for v in [&*tile as &NSView, &icon, &title, &subtitle] {
+        crate::accessibility::set_decorative(v);
+    }
+    root.setAccessibilityElement(true);
+    root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
+    layer(&root).setOpacity(0.0);
+    root.setHidden(true);
+    AlertView { root, tile, icon, title, subtitle, shown_icon: RefCell::new(String::new()) }
+}
+
+// ---------------------------------------------------------------- glass merge
+
+impl GlassMerge {
+    /// `--glass-merge` on macOS 26: the island's Liquid Glass moves into an
+    /// `NSGlassEffectContainerView` (filling the body) next to a second glass
+    /// view for the bubble, so the system merges the two with real lensing
+    /// in the bridge instead of our metaball mask. `None` without the flag,
+    /// before macOS 26, or on the vibrancy fallback.
+    fn build(mtm: MainThreadMarker, body: &NSView, glass: &NSView, effect: Option<&NSGlassEffectView>) -> Option<GlassMerge> {
+        if !crate::polish::glass_merge_flag(&std::env::args().collect::<Vec<_>>()) {
+            return None;
+        }
+        let effect = effect?;
+        let cls = objc2::runtime::AnyClass::get(c"NSGlassEffectContainerView")?;
+        let full = NSRect::new(NSPoint::ZERO, PANEL);
+        let container: Retained<NSView> = unsafe { msg_send![cls, new] };
+        container.setFrame(full);
+        // Merge distance: the bubble's gap (plus a little, so the bridge forms).
+        let spacing = CGFloat::from(dyn_style::split::GAP) + 4.0;
+        let content = layer_view(mtm, full);
+        unsafe {
+            let _: () = msg_send![&container, setSpacing: spacing];
+            let _: () = msg_send![&container, setContentView: &*content];
+        }
+        // The island glass keeps its frame logic (`apply`); only its parent changes.
+        glass.removeFromSuperview();
+        content.addSubview(glass);
+        let bubble = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(BUBBLE, BUBBLE)));
+        bubble.setTintColor(effect.tintColor().as_deref());
+        bubble.setCornerRadius(BUBBLE / 2.0);
+        bubble.setHidden(true);
+        let bubble: Retained<NSView> = Retained::into_super(bubble);
+        content.addSubview(&bubble);
+        // Bottom-most in the body: the black / dim layer stays above it.
+        body.addSubview_positioned_relativeTo(&container, objc2_app_kit::NSWindowOrderingMode::Below, None);
+        Some(GlassMerge { bubble })
+    }
 }
 
 // ---------------------------------------------------------------- content
@@ -1407,14 +1688,14 @@ impl Island {
         system.root.setHidden(true);
         pages.addSubview(&system.root);
         let tabbar = layer_view(mtm, NSRect::ZERO);
-        // Selection: a neutral capsule behind the selected tab (accent is for state only).
-        let tab_capsule = layer_view(mtm, flip(tok_layout::tab_capsule_rect(0), TAB_ROW));
-        {
-            let l = layer(&tab_capsule);
-            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::TAB_CAPSULE_WHITE).CGColor()));
-            l.setCornerRadius(CGFloat::from(tok_layout::TAB_CAPSULE_RADIUS));
-            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
-        }
+        // Rex tab track: the tabs sit in a recessed pill (glass + a little
+        // white), concentric with the card's corner; the selected tab is a
+        // raised capsule (lighter, a 1 px top highlight, a short shadow)
+        // that springs between them (accent is for state only).
+        let (tab_track, tab_dividers) = build_tab_track(mtm);
+        tabbar.addSubview(&tab_track);
+        let tab_capsule = layer_view(mtm, flip(tok_layout::tab_track::capsule(0), TAB_ROW));
+        raise_capsule(&tab_capsule);
         tabbar.addSubview(&tab_capsule);
         // Per-glyph point sizes so the three glyphs read optically equal.
         let pt = |n: usize| CGFloat::from(tok_layout::TAB_GLYPH_PT[n]);
@@ -1425,7 +1706,7 @@ impl Island {
             symbol_button(mtm, "cpu", pt(3), &host, sel!(actionTabSystem:)),
         ];
         for (n, t) in tabs.iter().enumerate() {
-            t.setFrame(flip(tok_layout::tab_rect(n), TAB_ROW));
+            t.setFrame(flip(tok_layout::tab_track::tab(n), TAB_ROW));
             tabbar.addSubview(t);
         }
         let gear = symbol_button(mtm, "gearshape.fill", CGFloat::from(tok_layout::GEAR_GLYPH_PT), &host, sel!(actionSettings:));
@@ -1485,6 +1766,12 @@ impl Island {
             clip.addSubview(&root);
             ActivityView { root, icon, text, track, fill, value }
         };
+        let alert_view = build_alert_view(mtm);
+        clip.addSubview(&alert_view.root);
+        let value_roll = crate::digits::DigitRoll::attach(&activity.value);
+        let wing_roll = crate::digits::DigitRoll::attach(&compact.wing);
+        let clock_roll = crate::digits::DigitRoll::attach(&idle_clock);
+        let glass_merge = GlassMerge::build(mtm, &body, &glass, glass_effect.as_deref());
 
         // Minimal bubble: the arbiter's second activity beside the island.
         // Its material is the body's (the split mask joins it to the island);
@@ -1578,7 +1865,7 @@ impl Island {
         }
         layer(&clip).addSublayer(&morph);
         // Content transitions blur these views' layers (CIFilter in `filters`).
-        for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer, &*system.root] {
+        for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer, &*system.root, &*alert_view.root, &*bubble] {
             v.setLayerUsesCoreImageFilters(true);
         }
 
@@ -1652,10 +1939,21 @@ impl Island {
             ghosts,
             morph_gen: Cell::new(0),
             morph_end: Cell::new(None),
-            roll_at: Cell::new(0.0),
             value_kind: RefCell::new(String::new()),
             announce_gen: Cell::new(0),
             shown_slider: Cell::new(None),
+            value_roll,
+            wing_roll,
+            clock_roll,
+            pressed: Cell::new(false),
+            press_gen: Cell::new(0),
+            press_spring: Cell::new(None),
+            tab_dividers,
+            alert: RefCell::new(None),
+            alert_gen: Cell::new(0),
+            alert_view,
+            alert_arrived: Cell::new(false),
+            glass_merge,
         }
     }
 
@@ -1668,7 +1966,7 @@ impl Island {
         let notch = self.geo.get().has_notch();
         let tucked = self.tucked(mode);
         if notch {
-            return NSRect::new(NSPoint::new((space.width - size.width) / 2.0, space.height - size.height), size);
+            return self.swollen(NSRect::new(NSPoint::new((space.width - size.width) / 2.0, space.height - size.height), size), mode, true);
         }
         // Pinned where the position setting docks it (top-left maths, flipped).
         let anchor = self.anchor.get();
@@ -1679,7 +1977,19 @@ impl Island {
         } else {
             space.height - CGFloat::from(anchor.island_y(sp, size.height as f32))
         };
-        NSRect::new(NSPoint::new(CGFloat::from(anchor.island_x(sp, size.width as f32)), top - size.height), size)
+        self.swollen(NSRect::new(NSPoint::new(CGFloat::from(anchor.island_x(sp, size.width as f32)), top - size.height), size), mode, false)
+    }
+
+    /// `r` swollen by a press on the island (`timing::ISLAND_PRESS`): about
+    /// its centre, or (hanging from the notch) its top edge.
+    fn swollen(&self, r: NSRect, mode: Mode, hangs: bool) -> NSRect {
+        if !self.pressed.get() || mode == Mode::Expanded {
+            return r;
+        }
+        let (w, h) = timing::ISLAND_PRESS.swell_size((r.size.width as f32, r.size.height as f32));
+        let (w, h) = (CGFloat::from(w), CGFloat::from(h));
+        let dy = if hangs { h - r.size.height } else { (h - r.size.height) / 2.0 };
+        NSRect::new(NSPoint::new(r.origin.x - (w - r.size.width) / 2.0, r.origin.y - dy), NSSize::new(w, h))
     }
 
     /// The panel hangs from the screen's top edge (a top preset): auto-hide and
@@ -1728,8 +2038,9 @@ impl Island {
             crate::dock::Moved::NotArmed => false,
             crate::dock::Moved::Slop => true,
             crate::dock::Moved::To(origin) => {
-                // No hover open on the way.
+                // No hover open on the way, no swell or hold-open either.
                 self.hover_gen.set(self.hover_gen.get() + 1);
+                self.release_press();
                 self.panel.setFrameOrigin(origin);
                 true
             }
@@ -1779,12 +2090,11 @@ impl Island {
     fn layout_shadow(&self, frame: NSRect, outline: &[crate::shape::El], spring: Spring, velocity: f64, on: bool) {
         let l = layer(&self.lift);
         // Re-set every time: AppKit manages a backing layer's shadow properties.
-        motion::no_actions(|| {
-            l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
-            l.setShadowRadius(SHADOW.radius);
-            l.setShadowOffset(CGSize::new(0.0, -SHADOW.offset_y));
-        });
-        motion::fade_shadow(&l, if on { SHADOW.opacity as f32 } else { 0.0 }, SHADOW.fade);
+        motion::no_actions(|| l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0))));
+        // Bigger glass casts deeper (`look::shadow_for`): radius, offset and
+        // opacity spring with the shape, the path below rides the same spring.
+        let s = dyn_style::look::shadow_for((frame.size.width as f32, frame.size.height as f32));
+        motion::spring_shadow(&l, s.radius, s.offset_y, if on { s.opacity as f32 } else { 0.0 }, spring, velocity, s.fade);
         // The split outline (island + bubble + bridge, `layout_split`) in host space.
         let path = crate::shape::build(outline, (frame.origin.x, frame.origin.y));
         motion::spring_shadow_path(&l, spring, velocity, &path);
@@ -1830,6 +2140,13 @@ impl Island {
                 NSSize::new(n.width + 2.0 * 46.0, n.height + COMPACT_LYRIC_ROW)
             }
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
+            (Some(n), Mode::Activity) if self.alert.borrow().is_some() => {
+                // Under the notch: the card hangs below the notch's own height.
+                NSSize::new(CGFloat::from(dyn_style::alert::SIZE.0).max(n.width + 2.0 * 78.0), n.height + CGFloat::from(dyn_style::alert::SIZE.1))
+            }
+            (None, Mode::Activity) if self.alert.borrow().is_some() => {
+                NSSize::new(CGFloat::from(dyn_style::alert::SIZE.0), CGFloat::from(dyn_style::alert::SIZE.1))
+            }
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
             (Some(_), Mode::Expanded) => NSSize::new(NOTCH_EXPANDED_W, NOTCH_EXPANDED_PAD + TAB_ROW + self.page_h()),
             (None, Mode::Compact) => self.floating_compact_size(),
@@ -1944,7 +2261,8 @@ impl Island {
             (true, Mode::Expanded) => 32.0,
             (true, Mode::Compact) if self.compact_lyric_visible() => 14.0,
             (true, _) => 10.0,
-            (false, Mode::Expanded) => 36.0,
+            // Apple's island: 44 at <= 160 tall; ours is taller (`EXPANDED_RADIUS`).
+            (false, Mode::Expanded) => CGFloat::from(tok_layout::EXPANDED_RADIUS),
             (false, _) => size.height / 2.0,
         }
     }
@@ -1982,7 +2300,7 @@ impl Island {
     /// The mode the island rests in when not hovered.
     fn resting_mode(&self) -> Mode {
         let d = self.display.borrow();
-        if d.activity.is_some() {
+        if d.activity.is_some() || self.alert.borrow().is_some() {
             Mode::Activity
         } else if d.has_media || d.timer.is_some() {
             Mode::Compact
@@ -2002,6 +2320,13 @@ impl Island {
         if was_tucked != self.tucked(self.mode()) {
             // Auto-hide: reveal on hover (even with "Open on hover" off), tuck on leave.
             self.apply(self.mode(), true);
+        }
+        if self.alert_hover(inside) {
+            return;
+        }
+        if !inside {
+            self.rim.spot_leave();
+            self.release_press();
         }
         match (inside, self.mode()) {
             (true, Mode::Idle | Mode::Compact | Mode::Activity) => {
@@ -2039,6 +2364,161 @@ impl Island {
         }
     }
 
+    // ------------------------------------------------------------ polish
+
+    /// The Activity mode's content root and the other one: the alert card
+    /// while one shows, else the activity pill.
+    fn activity_roots(&self) -> (&NSView, &NSView) {
+        if self.alert.borrow().is_some() {
+            (&self.alert_view.root, &self.activity.root)
+        } else {
+            (&self.activity.root, &self.alert_view.root)
+        }
+    }
+
+    /// Present `act` as the alert card (`dyn_style::alert`): it dwells
+    /// `DWELL` seconds, held while the pointer is over it.
+    fn show_alert(&self, act: Activity) {
+        let replacing = self.alert.borrow().is_some();
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let mut dwell = dyn_style::alert::Dwell::start(now, dyn_style::alert::DWELL);
+        if self.mouse_inside() {
+            dwell.pause(now);
+        }
+        *self.alert.borrow_mut() = Some(AlertCard { act, dwell });
+        self.alert_arrived.set(replacing);
+        self.arm_alert();
+    }
+
+    /// (Re-)arm the card's expiry for its dwell's deadline.
+    fn arm_alert(&self) {
+        let gen = self.alert_gen.get() + 1;
+        self.alert_gen.set(gen);
+        let Some(deadline) = self.alert.borrow().as_ref().and_then(|c| c.dwell.deadline()) else { return };
+        let wait = (deadline - objc2_quartz_core::CACurrentMediaTime()).max(0.0);
+        dispatch_after(wait, move || {
+            with(|i| {
+                let expired = i.alert.borrow().as_ref().is_some_and(|c| c.dwell.expired(objc2_quartz_core::CACurrentMediaTime()));
+                if i.alert_gen.get() == gen && expired {
+                    i.drop_alert();
+                    if i.mode() == Mode::Activity {
+                        i.apply(i.resting_mode(), true);
+                    }
+                }
+            });
+        });
+    }
+
+    /// The card goes (dwell over, or a HUD took the island).
+    fn drop_alert(&self) {
+        if self.alert.borrow_mut().take().is_some() {
+            self.alert_gen.set(self.alert_gen.get() + 1);
+            crate::fx::stop_effects(&self.alert_view.icon);
+        }
+    }
+
+    /// Hover over a card holds its dwell (leaving runs the rest). Whether
+    /// the hover was the card's (no hover-open over an alert).
+    fn alert_hover(&self, inside: bool) -> bool {
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let shown = self.mode() == Mode::Activity;
+        let held = {
+            let mut a = self.alert.borrow_mut();
+            let Some(card) = a.as_mut() else { return false };
+            if inside {
+                card.dwell.pause(now);
+            } else {
+                card.dwell.resume(now);
+            }
+            inside && shown
+        };
+        if !inside {
+            self.arm_alert();
+        }
+        held
+    }
+
+    /// Fill the card from its activity: the glyph on a tile of its status
+    /// tint, the title and the detail (or the status's word).
+    fn render_alert(&self) {
+        let card = self.alert.borrow();
+        let Some(c) = card.as_ref() else { return };
+        let (a, v) = (&c.act, &self.alert_view);
+        let (r, g, b) = a.status.map_or(a.tint, |s| {
+            let (r, g, b, _) = s.tint();
+            (r, g, b)
+        });
+        if *v.shown_icon.borrow() != a.icon {
+            if let Some(img) = symbol(&a.icon, CGFloat::from(dyn_style::alert::GLYPH_PT)) {
+                v.icon.setImage(Some(&img));
+                *v.shown_icon.borrow_mut() = a.icon.clone();
+            }
+        }
+        v.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
+        v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
+        layer(&v.tile).setBackgroundColor(Some(&color(r, g, b, 0.18).CGColor()));
+        let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
+        v.title.setStringValue(&NSString::from_str(&a.text));
+        v.subtitle.setStringValue(&NSString::from_str(&subtitle));
+        let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };
+        crate::accessibility::set_label(&v.root, &words);
+    }
+
+    /// A press on the resting island (not on a control): it swells on the
+    /// interactive spring; held `ISLAND_PRESS.hold` it opens.
+    fn press_island(&self) {
+        let springs = motion::springs();
+        let mode = self.mode();
+        if crate::polish::swells(springs.elastic, mode == Mode::Expanded) && !self.pressed.replace(true) {
+            self.press_spring.set(Some(springs.interactive));
+            self.apply(mode, true);
+        }
+        let gen = self.press_gen.get() + 1;
+        self.press_gen.set(gen);
+        dispatch_after(timing::ISLAND_PRESS.hold, move || {
+            with(|i| {
+                // A release or a drag bumped the generation.
+                if i.press_gen.get() != gen {
+                    return;
+                }
+                let hover_open = crate::settings::read(|c| c.island.hover_open);
+                if crate::polish::hold_expands(hover_open, i.mode() == Mode::Expanded, true, false) {
+                    i.pressed.set(false);
+                    i.hover_gen.set(i.hover_gen.get() + 1);
+                    i.apply(Mode::Expanded, true);
+                }
+            });
+        });
+    }
+
+    /// The press ended (release, drag, pointer gone): the swell springs back.
+    fn release_press(&self) {
+        self.press_gen.set(self.press_gen.get() + 1);
+        if self.pressed.replace(false) && self.mode() != Mode::Expanded {
+            self.press_spring.set(Some(motion::springs().pop));
+            self.apply(self.mode(), true);
+        }
+    }
+
+    /// The pointer-following rim spot runs (`polish::specular_on`).
+    fn specular_on(&self) -> bool {
+        let (setting, rim) = crate::settings::read(|c| (c.motion.specular, c.glass.rim_light));
+        let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
+        crate::polish::specular_on(setting, &motion::springs(), crate::accessibility::increase_contrast(), rim && !black)
+    }
+
+    /// The pointer moved over the hover area: the spot follows it along the
+    /// island's top edge (throttled in `Rim::spot_move`).
+    fn pointer_moved(&self, e: &NSEvent) {
+        if !self.specular_on() || !self.event_in_island(e) {
+            self.rim.spot_leave();
+            return;
+        }
+        let p = self.host.convertPoint_fromView(e.locationInWindow(), None);
+        let r = self.rect_for(self.mode());
+        self.rim.spot_move(p.x - r.origin.x, r.size, motion::springs().interactive);
+    }
+
     pub fn display_snapshot(&self) -> Display {
         self.display.borrow().clone()
     }
@@ -2048,6 +2528,15 @@ impl Island {
             let o = self.display.borrow();
             (o.activity.clone(), o.bubble.clone())
         };
+        // A statused arrival is presented as the alert card; any other
+        // arrival (a HUD) takes the island back from it.
+        if let Some(a) = d.activity.as_ref().filter(|a| attention_fires(old.as_ref(), Some(a))) {
+            if crate::polish::shows_card(a.status, a.arrival) {
+                self.show_alert(a.clone());
+            } else {
+                self.drop_alert();
+            }
+        }
         self.update_display(d);
         let (new, new_bubble) = {
             let n = self.display.borrow();
@@ -2066,7 +2555,14 @@ impl Island {
             let shown = unsafe { layer(&self.activity.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
             let c = timing::CONTENT;
             let delay = if shown && self.mode() == Mode::Activity { 0.0 } else { c.in_delay + c.in_duration / 2.0 };
-            motion::attention(&layer(&self.activity.icon), timing::ATTENTION, delay);
+            // SF Symbol effects where AppKit has them (macOS 14+), else CA.
+            let a = new.as_ref().expect("attention_fires: an activity");
+            let effect = a.effect.or(a.status.map(|s| s.effect())).unwrap_or(dyn_style::symbol::SymbolEffect::Bounce);
+            if self.alert.borrow().is_some() {
+                crate::fx::symbol_effect(&self.alert_view.icon, effect, delay);
+            } else {
+                crate::fx::symbol_effect(&self.activity.icon, effect, delay);
+            }
         }
         // VoiceOver: the island replaces the system HUD, so speak activities
         // — on arrival at once, level ticks only as the settled final value.
@@ -2132,7 +2628,7 @@ impl Island {
         let idle_changed = idle_changed && self.idle_width() != old_idle_w;
         if privacy_changed {
             let mode = self.mode();
-            self.layout_dots(mode, self.rect_for(mode), Spring::SMOOTH);
+            self.layout_dots(mode, self.rect_for(mode), motion::springs().collapse);
         }
         if idle_changed
             && self.mode() == Mode::Idle
@@ -2195,14 +2691,17 @@ impl Island {
         let morph_before = self.morph_before();
         let prev = self.mode.replace(mode);
         let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
+        // The motion style's springs (Snappy / Natural / Off), Reduce
+        // Motion and the low-power budget, resolved once for this move.
+        let springs = motion::springs();
+        let press = self.press_spring.take();
         let spring = if !animate {
             Spring { duration: 0.001, bounce: 0.0 }
-        } else if mode == Mode::Expanded {
-            Spring::SNAPPY
-        } else if mode == Mode::Activity {
-            Spring::BOUNCY
+        } else if let Some(s) = press {
+            // A press swell / release (`press_island`).
+            s
         } else {
-            Spring::SMOOTH
+            springs.for_mode(mode)
         };
 
         let frame = self.align(self.rect_for(mode));
@@ -2220,14 +2719,17 @@ impl Island {
         // Only the bubble moves: the activity spring (gooey). Its overshoot
         // is safe: a broken neck is a point inside the bubble
         // (`dyn_style::split::metaball`).
-        let spring = if travels && prev == mode { Spring::BOUNCY } else { spring };
+        let spring = if travels && prev == mode { springs.pop } else { spring };
         let reach = if attach { split::REACH } else { 0.0 };
         let bounds = NSRect::new(NSPoint::ZERO, frame.size);
+        // While an alert card shows, its content is the Activity mode's root
+        // (the pill's goes out, and the other way round).
+        let (act_root, act_other) = self.activity_roots();
         let views: [(&NSView, Mode); 4] = [
             (&self.idle, Mode::Idle),
             (&self.compact.root, Mode::Compact),
             (&self.pages, Mode::Expanded),
-            (&self.activity.root, Mode::Activity),
+            (act_root, Mode::Activity),
         ];
 
         // Everything inside the shape springs with it, as one group led by the
@@ -2271,11 +2773,19 @@ impl Island {
         // and the target shape (plus room for overshoot) while the spring runs;
         // the body clips it to the shape. It is trimmed to the shape once settled.
         // (Reduce Motion: no spring, so the glass goes straight to the shape.)
-        let in_flight = animate && !crate::accessibility::reduce_motion();
+        let in_flight = animate && !springs.fade;
         let glass = glass_size(shown, frame.size, self.glass.frame().size, in_flight);
         // A bubble may be out: the material reaches past the island's right
         // end (the split mask trims it), and square (the mask rounds it).
-        let glass = if attach { NSSize::new(glass.width.max(shown.width.max(frame.size.width) + reach), glass.height) } else { glass };
+        let merge = attach && self.glass_merge.is_some();
+        let glass = if merge {
+            // `--glass-merge`: no mask trims the material, so it is the island.
+            frame.size
+        } else if attach {
+            NSSize::new(glass.width.max(shown.width.max(frame.size.width) + reach), glass.height)
+        } else {
+            glass
+        };
         let glass_radius = glass_corner_radius(glass == frame.size, radius, corners == ALL_CORNERS);
         let gen = self.apply_gen.get() + 1;
         self.apply_gen.set(gen);
@@ -2293,7 +2803,13 @@ impl Island {
             bl.setCornerRadius(radius);
             self.glass.setFrame(NSRect::new(NSPoint::ZERO, glass));
             self.set_glass_radius(glass_radius);
-            self.black.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(frame.size.width + reach, frame.size.height)));
+            let black_w = frame.size.width + if merge { 0.0 } else { reach };
+            self.black.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(black_w, frame.size.height)));
+            if self.glass_merge.is_some() {
+                // Unmasked (merge): the dim layer rounds itself to the island.
+                kl.setCornerRadius(if merge { radius } else { 0.0 });
+                kl.setMasksToBounds(merge);
+            }
             self.rim.set_geometry(bounds, radius, corners);
             self.layout_content(mode, frame.size);
             for (n, (v, m)) in views.iter().enumerate() {
@@ -2307,7 +2823,9 @@ impl Island {
                 self.body.setClipsToBounds(false);
                 bl.setMasksToBounds(false);
                 if !was_split {
-                    unsafe { bl.setMask(Some(&self.split_mask)) };
+                    if !merge {
+                        unsafe { bl.setMask(Some(&self.split_mask)) };
+                    }
                     self.split_on.set(true);
                 }
             }
@@ -2320,13 +2838,21 @@ impl Island {
         }
         let body_moves = group.moved();
         let shown_radius = group.radius_of(&bl).unwrap_or(radius);
-        let velocity = group.spring(spring);
+        // Expand widens, then drips down; collapse retracts the height first
+        // (`polish::axes`). Everything after rides the height's spring.
+        let axes = crate::polish::stagger(springs.elastic, animate, attach, prev == Mode::Expanded, mode == Mode::Expanded)
+            .map(|expanding| crate::polish::axes(spring, expanding));
+        let velocity = match axes {
+            Some(a) => group.spring_axes(a.w, a.h, a.h_delay),
+            None => group.spring(spring),
+        };
+        let (spring, h_lag) = axes.map_or((spring, 0.0), |a| (a.h, motion::secs(a.h_delay)));
         let split_move = SplitMove { out, to_t, now, travel_now, travels, attach, was_split, body_moves, shown, shown_radius };
         let (split_outline, split_velocity) = self.layout_split(&split_move, frame, radius, spring, velocity, animate);
         // Shape settled, outgoing content hidden, incoming content faded in:
         // nothing overhangs the shape any more, so drop the mask. (Lyric
         // slides at rest are clipped by their own labels, see `push_transition`.)
-        let hold = motion::settle_secs(spring, velocity).max(motion::secs(content_settle(&timing::CONTENT)));
+        let hold = (h_lag + motion::settle_secs(spring, velocity)).max(motion::secs(content_settle(&timing::CONTENT)));
         dispatch_after(hold, move || {
             with(|i| {
                 if i.apply_gen.get() == gen {
@@ -2335,7 +2861,7 @@ impl Island {
             });
         });
         if glass != frame.size || attach {
-            let settle = motion::settle_secs(spring, velocity).max(motion::settle_secs(spring, split_velocity));
+            let settle = h_lag + motion::settle_secs(spring, velocity).max(motion::settle_secs(spring, split_velocity));
             dispatch_after(settle, move || {
                 with(|i| {
                     if i.apply_gen.get() != gen {
@@ -2381,10 +2907,19 @@ impl Island {
         // Shadow only under glass (the notch-black island merges with the bezel).
         self.layout_shadow(frame, &split_outline, spring, split_velocity, shadow_on && !black && !self.tucked(mode));
         self.rim.set_visible(!black && rim_on);
+        // Bigger glass, a brighter edge (`look::rim_for`), on the shape's spring.
+        let gain = dyn_style::look::rim_for((frame.size.width as f32, frame.size.height as f32)).stops[0].1 / RIM.stops[0].1;
+        self.rim.set_gain(gain as f32, spring, springs.fade);
         self.rim.set_stroke(high_contrast && !black);
+        if prev != mode {
+            // The pointer spot belongs to the shape it was on.
+            self.rim.spot_leave();
+        }
         self.update_rim_color();
-        let new_activity = mode == Mode::Activity && prev != Mode::Activity;
-        let still = crate::accessibility::reduce_motion() || high_contrast;
+        // An alert card replacing another in place also shines (Rex).
+        let alert_arrived = self.alert_arrived.replace(false);
+        let new_activity = mode == Mode::Activity && (prev != Mode::Activity || alert_arrived);
+        let still = !springs.glint || high_contrast;
         if glint_fires(animate && (expanding || new_activity), rim_on && glint_on && !black, still) {
             self.rim.sweep(bounds, radius);
         } else if still {
@@ -2394,14 +2929,27 @@ impl Island {
         // Content transition (fade + scale + blur). Incoming content waits for
         // the shape to open.
         let no_delay = ContentTransition { in_delay: 0.0, ..timing::CONTENT };
+        // A HUD / alert arriving grows out of the island (scale 0.6 → 1, blur
+        // off at rest) instead of the plain content cross-fade.
+        let materialize = crate::polish::materialize(timing::Materialize::under(&springs));
         for (v, m) in views {
             let on = m == mode;
             v.setHidden(false);
             if on {
-                motion::content_in(&layer(v), &if animate { timing::CONTENT } else { no_delay });
+                let t = if !animate {
+                    no_delay
+                } else if m == Mode::Activity && (prev != Mode::Activity || alert_arrived) {
+                    materialize
+                } else {
+                    timing::CONTENT
+                };
+                motion::content_in(&layer(v), &t);
             } else {
                 motion::content_out(&layer(v), &timing::CONTENT);
             }
+        }
+        if !act_other.isHidden() {
+            motion::content_out(&layer(act_other), &timing::CONTENT);
         }
         // Artwork and title fly from their old rects to their new ones.
         self.layout_morph(prev, mode, animate, spring, &morph_before);
@@ -2410,14 +2958,16 @@ impl Island {
         let hide = move || {
             with(|i| {
                 if i.mode() == token {
+                    let (act_root, act_other) = i.activity_roots();
                     for (v, m) in [
                         (&*i.idle, Mode::Idle),
                         (&*i.compact.root, Mode::Compact),
                         (&*i.pages, Mode::Expanded),
-                        (&*i.activity.root, Mode::Activity),
+                        (act_root, Mode::Activity),
                     ] {
                         v.setHidden(m != token);
                     }
+                    act_other.setHidden(true);
                     // Collapsed: the marquee stops once the content has faded.
                     i.update_title();
                 }
@@ -2516,7 +3066,7 @@ impl Island {
     fn layout_split(&self, m: &SplitMove, frame: NSRect, radius: CGFloat, spring: Spring, body_v: f64, animate: bool) -> (Vec<crate::shape::El>, f64) {
         let island = self.split_island(frame.size, radius);
         let outline = split::outline(island, m.to_t);
-        let reduce = crate::accessibility::reduce_motion();
+        let reduce = motion::fades();
         let real = motion::real(spring);
         let travel_v = if m.travels { self.travel.get().retarget(m.now, m.to_t, real).initial_velocity_ratio() } else { 0.0 };
         let v = split::path_velocity(m.body_moves, body_v, travel_v);
@@ -2571,14 +3121,26 @@ impl Island {
         let bl = layer(&self.bubble);
         let group = motion::Group::take(&[&bl]);
         motion::no_actions(|| self.bubble.setFrame(target));
+        if let Some(gm) = &self.glass_merge {
+            // `--glass-merge`: the bubble's own glass, at its travel's end in
+            // the body (the container merges it with the island's glass).
+            // Glass views can't spring (see `apply`): it moves at once.
+            motion::no_actions(|| {
+                gm.bubble.setFrame(self.align(NSRect::new(b.origin, b.size)));
+                gm.bubble.setHidden(!m.out);
+            });
+        }
         if animate && !reduce {
             group.spring_with(spring, v);
         } else {
             motion::no_actions(|| bl.removeAllAnimations());
         }
         if (bl.opacity() > 0.5) != m.out {
-            let (to, dur, delay) = if m.out { (1.0, timing::BUBBLE_IN, timing::BUBBLE_IN_DELAY) } else { (0.0, timing::BUBBLE_OUT, 0.0) };
-            motion::fade(&bl, to, dur, delay);
+            // Materializes out of the island (scale 0.6 -> 1 from its left
+            // edge, blur gone at rest); goes back the same way.
+            let mat = crate::polish::materialize(timing::Materialize::under(&motion::springs()));
+            let t = ContentTransition { in_duration: timing::BUBBLE_IN, in_delay: timing::BUBBLE_IN_DELAY, out_duration: timing::BUBBLE_OUT, ..mat };
+            motion::content_about(&bl, &t, m.out, (0.0, 0.5));
         }
         // Increase Contrast hairline: only around a bubble resting out (a
         // second edge while it docks or travels); `apply`'s settle puts it back.
@@ -2682,6 +3244,7 @@ impl Island {
                 if let Some(c) = self.idle.viewWithTag(1) {
                     c.setFrame(self.align(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0))));
                 }
+                self.clock_roll.relayout(&ramp(Label::Primary));
             }
             Mode::Compact => {
                 self.compact.root.setFrame(full);
@@ -2705,6 +3268,7 @@ impl Island {
                 self.compact.art.setFrame(r(rects.art));
                 self.compact.eq.setFrame(r(rects.eq));
                 self.compact.wing.setFrame(r(rects.wing));
+                self.wing_roll.relayout(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0));
                 self.compact.lyric.setHidden(!lyric_row);
                 let lyric_y = CGFloat::from(tok_layout::NOTCH_LYRIC_BOTTOM);
                 self.compact.lyric.setFrame(self.align(NSRect::new(NSPoint::new(12.0, lyric_y), NSSize::new(size.width - 24.0, 16.0))));
@@ -2755,10 +3319,16 @@ impl Island {
                 // cross-fade) — only while the tab row is on screen. Coming
                 // in (first expand, page changed while collapsed) it is
                 // simply there, not sliding over from the old tab.
-                let capsule = flip(tok_layout::tab_capsule_rect(page as usize), TAB_ROW);
+                let capsule = flip(tok_layout::tab_track::capsule(page as usize), TAB_ROW);
+                for (i, d) in self.tab_dividers.iter().enumerate() {
+                    let on = crate::polish::divider_visible(i, page as usize);
+                    if (d.opacity() > 0.5) != on {
+                        motion::fade(d, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0);
+                    }
+                }
                 if self.tab_capsule.frame() != capsule {
                     if tab_row_on_screen(self.pages.isHidden(), layer(&self.pages).opacity()) {
-                        motion::spring_change(&layer(&self.tab_capsule), Spring::SNAPPY, || self.tab_capsule.setFrame(capsule));
+                        motion::spring_change(&layer(&self.tab_capsule), motion::springs().expand, || self.tab_capsule.setFrame(capsule));
                     } else {
                         let l = layer(&self.tab_capsule);
                         motion::no_actions(|| {
@@ -2768,6 +3338,14 @@ impl Island {
                     }
                 }
                 self.style_secondary(timing::RIM_FADE);
+            }
+            Mode::Activity if self.alert.borrow().is_some() => {
+                // The card's content sits under the notch (notch island) or
+                // fills the card (floating).
+                let card = NSSize::new(CGFloat::from(dyn_style::alert::SIZE.0), CGFloat::from(dyn_style::alert::SIZE.1));
+                let x = (size.width - card.width) / 2.0;
+                self.alert_view.root.setFrame(self.align(NSRect::new(NSPoint::new(x, 0.0), card)));
+                self.render_alert();
             }
             Mode::Activity => {
                 let a = &self.activity;
@@ -2798,6 +3376,7 @@ impl Island {
                     a.value.setFrame(r(rects.value));
                 }
                 self.render_activity();
+                self.value_roll.relayout(&ramp(Label::Secondary));
             }
         }
     }
@@ -2820,11 +3399,13 @@ impl Island {
         } else if self.at_top_edge() {
             r.size.height = self.space().height - r.origin.y;
         }
+        // Pointer moves feed the rim's specular spot (only when it runs).
+        let moved = if self.specular_on() { NSTrackingAreaOptions::MouseMoved } else { NSTrackingAreaOptions::empty() };
         let area = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(
                 NSTrackingArea::alloc(),
                 r,
-                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | moved,
                 Some(&self.host),
                 None,
             )
@@ -3020,14 +3601,15 @@ impl Island {
         let radius = CGFloat::from(tok_layout::track_radius(grow));
         let fill = &self.expanded.fill;
         let from_h = unsafe { fill.presentationLayer() }.map_or(fill.bounds().size.height, |p| p.bounds().size.height);
-        if crate::accessibility::reduce_motion() {
+        let springs = motion::springs();
+        if springs.fade {
             motion::no_actions(|| {
                 tl.removeAllAnimations();
                 t.setFrame(frame);
                 tl.setCornerRadius(radius);
             });
         } else {
-            motion::spring_change(&tl, Spring::SNAPPY, || {
+            motion::spring_change(&tl, springs.expand, || {
                 t.setFrame(frame);
                 tl.setCornerRadius(radius);
             });
@@ -3037,7 +3619,7 @@ impl Island {
             fill.setBounds(CGRect::new(b.origin, CGSize::new(b.size.width, frame.size.height)));
             fill.setCornerRadius(radius);
         });
-        motion::spring_scalar(fill, Spring::SNAPPY, "bounds.size.height", from_h, frame.size.height);
+        motion::spring_scalar(fill, springs.expand, "bounds.size.height", from_h, frame.size.height);
     }
 
     /// Knob on the fill's end while scrubbing (`at` = fraction), hidden after.
@@ -3088,10 +3670,13 @@ impl Island {
     pub fn render_content(&self) {
         let d = self.display.borrow();
         self.extras.render(&d, self.media_page_h());
-        if let Some(c) = self.idle.viewWithTag(1) {
-            if let Ok(t) = c.downcast::<NSTextField>() {
-                t.setStringValue(&NSString::from_str(&idle_text(&d)));
-            }
+        {
+            // The clock (and battery %) ticks roll digit by digit while shown.
+            let text = idle_text(&d);
+            let old = self.idle.viewWithTag(1).and_then(|c| c.downcast::<NSTextField>().ok()).map(|t| t.stringValue().to_string()).unwrap_or_default();
+            let on_screen = self.mode() == Mode::Idle && !old.is_empty();
+            let dir = (on_screen && old != text).then(|| dyn_style::roll::direction(&old, &text));
+            self.clock_roll.set(&text, &ramp(Label::Primary), dir);
         }
         let ns = |s: &str| NSString::from_str(s);
         let lyric = d.lyric.as_deref().filter(|l| !l.is_empty());
@@ -3120,7 +3705,8 @@ impl Island {
         let accent = d.accent.map(dyn_style::look::accent_on_dark);
         // No spectrum source on macOS: every visualizer style loops the bars, Off stills them.
         let eq_style = crate::settings::read(|c| c.media.visualizer_style);
-        set_eq_running(&self.compact.eq, d.playing && eq_style != dyn_settings::VisualizerStyle::Off);
+        // Decorative loop: paused under Low Power Mode (`Springs::loops`).
+        set_eq_running(&self.compact.eq, d.playing && eq_style != dyn_settings::VisualizerStyle::Off && motion::springs().loops);
         let high = crate::accessibility::increase_contrast();
         set_eq_look(&self.compact.eq, &rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high)));
         // Timer compact (the timer is attached; media, if any, is in the
@@ -3129,7 +3715,11 @@ impl Island {
         self.compact.eq.setHidden(timer_only);
         self.compact.wing.setHidden(!timer_only);
         if let Some(t) = &d.timer {
-            self.compact.wing.setStringValue(&ns(t));
+            // Per-digit roll: only the changing seconds move (down: a countdown).
+            let old = self.compact.wing.stringValue().to_string();
+            let on_screen = timer_only && self.mode() == Mode::Compact;
+            let dir = (on_screen && old != *t && !old.is_empty()).then(|| dyn_style::roll::direction(&old, t));
+            self.wing_roll.set(t, &color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0), dir);
         }
         if timer_only {
             if let Some(img) = symbol("timer", f64::from(tok_layout::TIMER_GLYPH_PT)) {
@@ -3177,8 +3767,14 @@ impl Island {
                 crate::accessibility::set_decorative(&e.track);
             }
         }
-        if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
-            if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
+        let was_playing = self.shown_playing.replace(Some(d.playing));
+        if was_playing != Some(d.playing) {
+            let glyph = |playing: bool| if playing { "pause.fill" } else { "play.fill" };
+            if let Some(img) = symbol(glyph(d.playing), 24.0) {
+                // SF Symbols' replace (fade + scale), as the system players.
+                if crate::polish::replaces(was_playing.map(glyph), glyph(d.playing)) && self.mode() == Mode::Expanded {
+                    motion::replace(&layer(&e.toggle));
+                }
                 e.toggle.setImage(Some(&img));
             }
             use crate::accessibility::label as ax;
@@ -3321,20 +3917,17 @@ impl Island {
                 let on_screen = self.mode() == Mode::Activity
                     && !a.value.isHidden()
                     && unsafe { layer(&a.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
-                let now = objc2_quartz_core::CACurrentMediaTime();
-                if let Some(up) = roll_direction(&old, &text).filter(|_| on_screen && same_kind) {
-                    if now - self.roll_at.get() >= motion::secs(timing::ROLL.coalesce) {
-                        motion::roll(&layer(&a.value), up, timing::ROLL.duration);
-                        self.roll_at.set(now);
-                    }
-                }
-                a.value.setStringValue(&NSString::from_str(&text));
+                // Digit by digit: only the changing digits roll (`digits`).
+                let dir = roll_direction(&old, &text)
+                    .filter(|_| on_screen && same_kind)
+                    .map(|up| if up { dyn_style::roll::RollDir::Up } else { dyn_style::roll::RollDir::Down });
+                self.value_roll.set(&text, &ramp(Label::Secondary), dir);
             }
             let tw = a.track.frame().size;
             let fl = layer(&a.fill);
             fl.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
             // SMOOTH: a HUD level glides (key repeat retargets from what is on screen).
-            motion::spring_change(&fl, Spring::SMOOTH, || {
+            motion::spring_change(&fl, motion::springs().collapse, || {
                 a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
             });
         }
@@ -3640,7 +4233,7 @@ impl Island {
     /// Plan the shared elements for a move from `prev` to `mode` (after the
     /// model and the content roots' transitions are set).
     fn layout_morph(&self, prev: Mode, mode: Mode, animate: bool, spring: Spring, before: &MorphBefore) {
-        let change = morph::change(prev, mode, animate, crate::accessibility::reduce_motion());
+        let change = morph::change(prev, mode, animate, motion::fades());
         let shows = self.morph_shows();
         let from_visible = morph::slot_for(prev).is_some_and(|s| before.visible[s as usize]);
         let mut finish = 0.0_f64;
@@ -3942,7 +4535,7 @@ impl Island {
                     let from = unsafe { tile.presentationLayer() }.map_or(tile.transform().m11, |p| p.transform().m11);
                     if (from - to).abs() > 1e-4 {
                         motion::no_actions(|| tile.setTransform(objc2_quartz_core::CATransform3D::new_scale(to, to, 1.0)));
-                        motion::spring_key(tile, Spring::SNAPPY, 0.0, 0.0, "transform.scale", INNER_KEY, from, to);
+                        motion::spring_key(tile, motion::springs().expand, 0.0, 0.0, "transform.scale", INNER_KEY, from, to);
                     }
                 }
             }
@@ -4952,7 +5545,7 @@ mod tests {
     }
 
     fn act(icon: &str, level: Option<f32>) -> Activity {
-        Activity { icon: icon.into(), text: String::new(), level, tint: (1.0, 1.0, 1.0), id: 0, arrival: false }
+        Activity { icon: icon.into(), text: String::new(), level, tint: (1.0, 1.0, 1.0), ..Default::default() }
     }
 
     #[test]
