@@ -1,5 +1,7 @@
 //! Text roles: one size / weight / alpha per kind of label.
 
+use crate::look::Label;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
     Clock,
@@ -23,31 +25,52 @@ pub enum Weight {
 pub struct TextStyle {
     pub size: f64,
     pub weight: Weight,
+    /// White alpha, always one of [`Label`]'s.
     pub alpha: f64,
     /// Monospaced digits (clocks, timers).
     pub mono_digits: bool,
+    /// Letter spacing in points (see [`tracking`]).
+    pub tracking: f64,
+    /// Drawn in all caps.
+    pub caps: bool,
 }
 
-const fn t(size: f64, weight: Weight, alpha: f64) -> TextStyle {
-    TextStyle { size, weight, alpha, mono_digits: false }
+/// Letter spacing (points) for a style: all caps +0.5 pt; display sizes
+/// (≥ 20 pt) tighten by 0.3 % of the size; body text 0.
+pub const fn tracking(size: f64, caps: bool) -> f64 {
+    if caps {
+        0.5
+    } else if size >= 20.0 {
+        -0.003 * size
+    } else {
+        0.0
+    }
 }
 
-const fn mono(size: f64, alpha: f64) -> TextStyle {
-    TextStyle { size, weight: Weight::Medium, alpha, mono_digits: true }
+const fn t(size: f64, weight: Weight, label: Label) -> TextStyle {
+    TextStyle { size, weight, alpha: label.alpha(), mono_digits: false, tracking: tracking(size, false), caps: false }
 }
+
+const fn mono(size: f64, label: Label) -> TextStyle {
+    TextStyle { mono_digits: true, ..t(size, Weight::Medium, label) }
+}
+
+/// Small all-caps label (source eyebrow, timer caption "FOCUS · 25 MIN"):
+/// 11 pt Semibold, Tertiary, +0.5 pt tracking.
+pub const CAPS: TextStyle =
+    TextStyle { caps: true, tracking: tracking(11.0, true), ..t(11.0, Weight::Semibold, Label::Tertiary) };
 
 pub const fn style(role: TextRole) -> TextStyle {
     match role {
-        TextRole::Clock => mono(12.0, 0.9),
-        TextRole::Compact => t(12.0, Weight::Medium, 0.9),
-        TextRole::Title => t(15.0, Weight::Semibold, 0.96),
-        TextRole::Artist => t(13.0, Weight::Medium, 0.6),
-        // Both apps draw the source label in Medium today.
-        TextRole::Source => t(11.0, Weight::Medium, 0.45),
-        TextRole::Times => mono(11.0, 0.55),
-        TextRole::Lyric => t(13.0, Weight::Semibold, 0.85),
-        // Both apps draw the activity text at 0.95 today.
-        TextRole::Activity => t(12.0, Weight::Semibold, 0.95),
+        TextRole::Clock => mono(12.0, Label::Primary),
+        TextRole::Compact => t(12.0, Weight::Medium, Label::Primary),
+        TextRole::Title => t(15.0, Weight::Semibold, Label::Primary),
+        TextRole::Artist => t(13.0, Weight::Medium, Label::Secondary),
+        // The eyebrow above the title.
+        TextRole::Source => CAPS,
+        TextRole::Times => mono(11.0, Label::Secondary),
+        TextRole::Lyric => t(13.0, Weight::Semibold, Label::Primary),
+        TextRole::Activity => t(12.0, Weight::Semibold, Label::Primary),
     }
 }
 
@@ -55,10 +78,66 @@ pub const fn style(role: TextRole) -> TextStyle {
 mod tests {
     use super::*;
 
+    use crate::look::Label;
+
+    const ROLES: [TextRole; 8] = [
+        TextRole::Clock,
+        TextRole::Compact,
+        TextRole::Title,
+        TextRole::Artist,
+        TextRole::Source,
+        TextRole::Times,
+        TextRole::Lyric,
+        TextRole::Activity,
+    ];
+
     #[test]
     fn title_is_semibold_15() {
         let s = style(TextRole::Title);
-        assert_eq!((s.size, s.weight, s.alpha, s.mono_digits), (15.0, Weight::Semibold, 0.96, false));
+        assert_eq!((s.size, s.weight, s.alpha, s.mono_digits), (15.0, Weight::Semibold, 0.92, false));
+    }
+
+    #[test]
+    fn every_role_on_the_label_ramp() {
+        use TextRole::*;
+        let want = |r| match r {
+            Clock | Compact | Title | Lyric | Activity => Label::Primary,
+            Artist | Times => Label::Secondary,
+            Source => Label::Tertiary,
+        };
+        for r in ROLES {
+            assert_eq!(style(r).alpha, want(r).alpha(), "{r:?}");
+        }
+        assert_eq!(CAPS.alpha, Label::Tertiary.alpha());
+    }
+
+    #[test]
+    fn island_text_is_medium_plus_and_at_least_10pt() {
+        for r in ROLES {
+            let s = style(r);
+            assert!(s.size >= 10.0, "{r:?}");
+            assert_ne!(s.weight, Weight::Regular, "{r:?}");
+        }
+    }
+
+    #[test]
+    fn tracking_rule() {
+        assert_eq!(tracking(11.0, true), 0.5);
+        assert_eq!(tracking(13.0, false), 0.0);
+        assert!((tracking(50.0, false) - -0.15).abs() < 1e-12);
+        assert!((tracking(20.0, false) - -0.06).abs() < 1e-12);
+        for r in ROLES {
+            let s = style(r);
+            assert_eq!(s.tracking, tracking(s.size, s.caps), "{r:?}");
+        }
+        assert_eq!(CAPS.tracking, tracking(CAPS.size, true));
+    }
+
+    #[test]
+    fn source_is_a_caps_eyebrow() {
+        let s = style(TextRole::Source);
+        assert_eq!(s, CAPS);
+        assert_eq!((s.size, s.weight, s.caps, s.tracking), (11.0, Weight::Semibold, true, 0.5));
     }
 
     #[test]

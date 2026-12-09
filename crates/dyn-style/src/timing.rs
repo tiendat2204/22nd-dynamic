@@ -63,6 +63,27 @@ pub const TEXT_TRANSITION: f64 = 0.32;
 /// Loop period of each equalizer bar.
 pub const EQ_PERIODS: [f64; 4] = [0.42, 0.55, 0.37, 0.61];
 
+/// Expanded-title marquee (Apple Music style), only while the title overflows
+/// and never under Reduce Motion (the fade mask stays).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marquee {
+    /// Seconds the title rests before (each) scroll.
+    pub dwell: f64,
+    /// Scroll speed, points per second.
+    pub speed: f64,
+    /// Gap between the end of the title and its repeat, points.
+    pub gap: f64,
+    /// Width of the edge fade mask, points (also the compact / lyric pill's
+    /// trailing fade).
+    pub fade: f64,
+}
+
+pub const MARQUEE: Marquee = Marquee { dwell: 1.5, speed: 30.0, gap: 24.0, fade: 20.0 };
+
+/// Shared-element morph: content (art, title) follows the container this
+/// long after it starts moving — 1.5 frames at 60 Hz.
+pub const MORPH_CONTENT_LAG: f64 = 1.0 / 60.0 * 1.5;
+
 /// Text transition length for a speed multiplier (1 = normal, higher = faster).
 /// Speed is floored at 0.1; a non-finite speed counts as 1.
 pub fn text_transition(speed: f64) -> f64 {
@@ -90,6 +111,18 @@ mod tests {
     fn content_in_ends_before_spring_settles() {
         let end = CONTENT.in_delay + CONTENT.in_duration;
         assert!(end <= Spring::SNAPPY.duration + 0.05);
+    }
+
+    #[test]
+    fn marquee_tokens() {
+        assert_eq!(MARQUEE, Marquee { dwell: 1.5, speed: 30.0, gap: 24.0, fade: 20.0 });
+    }
+
+    #[test]
+    fn morph_content_lags_one_and_a_half_frames() {
+        assert!((MORPH_CONTENT_LAG - 0.025).abs() < 1e-12);
+        // Within Rex's "1–2 frames later" at 60 Hz.
+        assert!((1.0 / 60.0..=2.0 / 60.0).contains(&MORPH_CONTENT_LAG));
     }
 
     #[test]

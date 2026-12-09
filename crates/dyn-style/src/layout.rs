@@ -143,10 +143,12 @@ pub fn idle_width(text_w: f32) -> f32 {
 pub fn compact_size(pill: Option<LyricPill>) -> (f32, f32) {
     let Some(p) = pill else { return (250.0, 34.0) };
     let h = 34.0 + 15.0 * f32::from(p.lines.max(1) - 1);
-    let art = if p.icon { 22.0 } else { 0.0 };
     let w = match p.width {
         PillWidth::Fixed(px) => px as f32,
-        PillWidth::Auto => p.text_w + 2.0 * (16.0 + art) + 18.0,
+        PillWidth::Auto => {
+            let (lead, trail) = compact_text_insets(h, p.icon);
+            lead + p.text_w + trail
+        }
     };
     // Keep room for the shadow and privacy dots inside the panel.
     let max = (PillWidth::MAX as f32).min(PANEL.0 - 80.0);
@@ -188,6 +190,31 @@ pub fn idle_clock(size: (f32, f32)) -> Rect {
     Rect::new(0.0, (size.1 - 16.0) / 2.0, size.0, 16.0)
 }
 
+/// Gap between the compact text and the artwork / equalizer on either side.
+pub const COMPACT_GAP: f32 = 8.0;
+/// Compact artwork corner radius (continuous corners).
+pub const COMPACT_ART_RADIUS: f32 = 7.0;
+/// Notch Mac: the compact lyric row's distance from the island bottom.
+pub const NOTCH_LYRIC_BOTTOM: f32 = 7.0;
+/// Inset of the text when the compact pill shows no artwork.
+const COMPACT_TEXT_INSET: f32 = 16.0;
+/// Equalizer box (w, h) and its right inset.
+const EQ_BOX: (f32, f32) = (20.0, 14.0);
+const EQ_INSET: f32 = 10.0;
+
+/// Compact artwork side for a pill `h` high.
+fn compact_art(h: f32) -> f32 {
+    (h - 12.0).min(22.0)
+}
+
+/// Room left / right of the compact text: art (concentric with the cap) +
+/// gap, and gap + equalizer + its inset.
+fn compact_text_insets(h: f32, show_art: bool) -> (f32, f32) {
+    let art = compact_art(h);
+    let lead = if show_art { (h - art) / 2.0 + art + COMPACT_GAP } else { COMPACT_TEXT_INSET };
+    (lead, COMPACT_GAP + EQ_BOX.0 + EQ_INSET)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompactRects {
     pub art: Rect,
@@ -204,17 +231,19 @@ pub struct CompactRects {
 /// Compact pill content (macOS `layout_content`, `Mode::Compact`, floating).
 pub fn compact_rects(size: (f32, f32), pill: Option<LyricPill>) -> CompactRects {
     let (w, h) = size;
-    let art = (h - 12.0).min(22.0);
+    let art = compact_art(h);
     let show_art = !pill.is_some_and(|p| !p.icon);
-    let slot = if show_art { art } else { 0.0 };
     let lines = pill.map_or(1, |p| p.lines.max(1));
     let th = 16.0 * f32::from(lines);
+    let (lead, trail) = compact_text_insets(h, show_art);
+    // Art concentric with the cap: same inset on the side as top / bottom.
+    let inset = (h - art) / 2.0;
     CompactRects {
-        art: Rect::new(10.0, (h - art) / 2.0, art, art),
+        art: Rect::new(inset, inset, art, art),
         show_art,
-        eq: Rect::new(w - 10.0 - 20.0, (h - 14.0) / 2.0, 20.0, 14.0),
-        wing: Rect::new(w - 10.0 - 42.0, (h - 14.0) / 2.0, 42.0, 14.0),
-        text: Rect::new(16.0 + slot, (h - th) / 2.0, w - 2.0 * (16.0 + slot) - 18.0, th),
+        eq: Rect::new(w - EQ_INSET - EQ_BOX.0, (h - EQ_BOX.1) / 2.0, EQ_BOX.0, EQ_BOX.1),
+        wing: Rect::new(w - EQ_INSET - 42.0, (h - 14.0) / 2.0, 42.0, 14.0),
+        text: Rect::new(lead, (h - th) / 2.0, w - lead - trail, th),
         lines,
     }
 }
@@ -233,14 +262,56 @@ pub fn pages_rect(size: (f32, f32), lyric_row: bool) -> Rect {
     Rect::new((size.0 - EXPANDED.0) / 2.0, 4.0, EXPANDED.0, h + TAB_ROW)
 }
 
-/// Tab button `n` (Media, Shelf, Timer) in the tab row.
+/// Left / right content inset of the expanded island (art edge, times, tabs).
+pub const CONTENT_INSET: f32 = 22.0;
+/// Tab / gear hit target side (the 28 pt minimum) and the tab pitch.
+pub const TAB_TARGET: f32 = 28.0;
+pub const TAB_PITCH: f32 = 32.0;
+/// Neutral capsule behind the selected tab (white `look::TAB_CAPSULE_WHITE`).
+pub const TAB_CAPSULE: (f32, f32) = (28.0, 24.0);
+pub const TAB_CAPSULE_RADIUS: f32 = TAB_CAPSULE.1 / 2.0;
+
+/// Tab button `n` (Media, Shelf, Timer) in the tab row: 28 × 28 targets on a
+/// 32 pitch from the content inset, filling the row.
 pub fn tab_rect(n: usize) -> Rect {
-    Rect::new(18.0 + n as f32 * 30.0, 4.0, 26.0, 22.0)
+    Rect::new(CONTENT_INSET + n as f32 * TAB_PITCH, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
 }
 
-/// Settings (gear) button at the right of the tab row.
+/// Selection capsule of tab `n`, centred on its target.
+pub fn tab_capsule_rect(n: usize) -> Rect {
+    let t = tab_rect(n);
+    let (w, h) = TAB_CAPSULE;
+    Rect::new(t.x + (t.w - w) / 2.0, t.y + (t.h - h) / 2.0, w, h)
+}
+
+/// Settings (gear) button at the right of the tab row, on the content inset.
 pub fn gear_rect() -> Rect {
-    Rect::new(EXPANDED.0 - 18.0 - 26.0, 4.0, 26.0, 22.0)
+    Rect::new(EXPANDED.0 - CONTENT_INSET - TAB_TARGET, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
+}
+
+/// Placeholder (no artwork) symbol size as a share of its tile.
+pub const PLACEHOLDER_GLYPH_RATIO: f32 = 0.44;
+
+/// Placeholder symbol point size for a `tile`-sized artwork tile, whole points
+/// (64 → 28, 22 → 10).
+pub fn placeholder_glyph(tile: f32) -> f32 {
+    (tile * PLACEHOLDER_GLYPH_RATIO).round()
+}
+
+/// Progress track height at rest and while hovered (spring between them).
+pub const TRACK_REST: f32 = 4.0;
+pub const TRACK_HOVER: f32 = 7.0;
+
+/// Progress track rect, growing about its centre on hover.
+pub fn track_rect(hover: bool) -> Rect {
+    let t = media::TRACK;
+    let h = if hover { TRACK_HOVER } else { TRACK_REST };
+    Rect::new(t.x, t.y + (t.h - h) / 2.0, t.w, h)
+}
+
+/// Progress track corner radius: fully round caps.
+pub fn track_radius(hover: bool) -> f32 {
+    track_rect(hover).h / 2.0
 }
 
 /// The fixed media page layout (macOS frames in the 420 × 178 root, flipped),
@@ -249,12 +320,19 @@ pub mod media {
     use super::Rect;
     pub const ART: Rect = Rect::new(22.0, 22.0, 64.0, 64.0);
     pub const ART_RADIUS: f32 = 14.0;
-    pub const TITLE: Rect = Rect::new(100.0, 40.0, 290.0, 20.0);
-    pub const ARTIST: Rect = Rect::new(100.0, 62.0, 290.0, 18.0);
-    pub const SOURCE: Rect = Rect::new(250.0, 28.0, 148.0, 14.0);
-    pub const ELAPSED: Rect = Rect::new(22.0, 102.0, 50.0, 14.0);
+    /// Title + artist block, centred on the art.
+    pub const TITLE: Rect = Rect::new(100.0, 34.0, 290.0, 20.0);
+    pub const ARTIST: Rect = Rect::new(100.0, 56.0, 290.0, 18.0);
+    /// Source eyebrow above the title (`text::CAPS`).
+    pub const SOURCE: Rect = Rect::new(100.0, 18.0, 290.0, 14.0);
+    /// Gap between each time label and the track.
+    pub const TIME_GAP: f32 = 8.0;
+    /// Elapsed time, right-aligned, ending `TIME_GAP` before the track.
+    pub const ELAPSED: Rect = Rect::new(22.0, 102.0, 40.0, 14.0);
+    /// At rest; see `track_rect` for the hover height.
     pub const TRACK: Rect = Rect::new(70.0, 107.0, 280.0, 4.0);
-    pub const REMAINING: Rect = Rect::new(352.0, 102.0, 46.0, 14.0);
+    /// Remaining time, left-aligned, starting `TIME_GAP` after the track.
+    pub const REMAINING: Rect = Rect::new(358.0, 102.0, 40.0, 14.0);
     pub const PREV: Rect = Rect::new(150.0, 124.0, 36.0, 32.0);
     pub const TOGGLE: Rect = Rect::new(192.0, 120.0, 36.0, 40.0);
     pub const NEXT: Rect = Rect::new(234.0, 124.0, 36.0, 32.0);
@@ -321,6 +399,8 @@ pub struct ActivityRects {
     pub text: Rect,
     /// Level bar track (shown instead of the text when there is a level).
     pub track: Rect,
+    /// Mono level value ("62", Secondary) right of the bar, right-aligned.
+    pub value: Rect,
 }
 
 /// Activity content (macOS `layout_content`, `Mode::Activity`, floating).
@@ -329,11 +409,15 @@ pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
     let wing = w / 2.0;
     let right_x = w - wing + 6.0;
     let right_w = wing - 18.0;
+    let icon = Rect::new(12.0, (h - 18.0) / 2.0, 22.0, 18.0);
+    // The bar runs from just after the icon to the value label.
+    let track_x = icon.right() + 12.0;
+    let track_end = w - 44.0;
     ActivityRects {
-        icon: Rect::new(12.0, (h - 18.0) / 2.0, 22.0, 18.0),
+        icon,
         text: Rect::new(right_x - 20.0, (h - 16.0) / 2.0, right_w + 20.0, 16.0),
-        // The floating pill has room for a longer bar than the notch wing.
-        track: Rect::new(w / 2.0 - 10.0, (h - 5.0) / 2.0, w / 2.0 - 4.0, 5.0),
+        track: Rect::new(track_x, (h - 5.0) / 2.0, track_end - track_x, 5.0),
+        value: Rect::new(track_end + 8.0, (h - 16.0) / 2.0, 24.0, 16.0),
     }
 }
 
@@ -518,10 +602,10 @@ mod tests {
     #[test]
     fn lyric_pill_size() {
         let pill = |text_w, lines, width, icon| Some(LyricPill { text_w, lines, width, icon });
-        // Auto: text + 2 × (16 + art 22) + 18.
-        assert_eq!(compact_size(pill(200.0, 1, PillWidth::Auto, true)), (200.0 + 76.0 + 18.0, 34.0));
-        // No icon: no art slot.
-        assert_eq!(compact_size(pill(200.0, 1, PillWidth::Auto, false)), (200.0 + 32.0 + 18.0, 34.0));
+        // Auto: art inset 6 + art 22 + gap 8, text, gap 8 + eq 20 + 10.
+        assert_eq!(compact_size(pill(200.0, 1, PillWidth::Auto, true)), (36.0 + 200.0 + 38.0, 34.0));
+        // No icon: text starts 16 in.
+        assert_eq!(compact_size(pill(200.0, 1, PillWidth::Auto, false)), (16.0 + 200.0 + 38.0, 34.0));
         // Clamped to 160..520 and taller per extra line.
         assert_eq!(compact_size(pill(10.0, 2, PillWidth::Auto, true)), (160.0, 49.0));
         assert_eq!(compact_size(pill(900.0, 3, PillWidth::Auto, true)), (520.0, 64.0));
@@ -548,12 +632,28 @@ mod tests {
     #[test]
     fn compact_rects_title() {
         let c = compact_rects((250.0, 34.0), None);
-        assert_eq!(c.art, Rect::new(10.0, 6.0, 22.0, 22.0));
+        // Art concentric with the 17-radius cap: inset (34 − 22) / 2.
+        assert_eq!(c.art, Rect::new(6.0, 6.0, 22.0, 22.0));
         assert!(c.show_art);
         assert_eq!(c.eq, Rect::new(220.0, 10.0, 20.0, 14.0));
         assert_eq!(c.wing, Rect::new(198.0, 10.0, 42.0, 14.0));
-        assert_eq!(c.text, Rect::new(38.0, 9.0, 250.0 - 76.0 - 18.0, 16.0));
+        // 8 pt gaps on both sides: art.right + 8 → eq.x − 8.
+        assert_eq!(c.text, Rect::new(36.0, 9.0, 176.0, 16.0));
+        assert_eq!(c.text.x - c.art.right(), COMPACT_GAP);
+        assert_eq!(c.eq.x - c.text.right(), COMPACT_GAP);
         assert_eq!(c.lines, 1);
+        assert_eq!(COMPACT_ART_RADIUS, 7.0);
+    }
+
+    #[test]
+    fn compact_art_is_concentric_with_the_cap() {
+        for h in [34.0, 49.0, 64.0] {
+            let c = compact_rects((300.0, h), None);
+            let cap = h / 2.0;
+            // Art centre sits on the cap centre.
+            assert_eq!(c.art.x + c.art.w / 2.0, cap, "h={h}");
+            assert_eq!(c.art.y + c.art.h / 2.0, cap, "h={h}");
+        }
     }
 
     #[test]
@@ -562,7 +662,21 @@ mod tests {
         let c = compact_rects((300.0, 49.0), Some(pill));
         assert!(!c.show_art);
         assert_eq!(c.lines, 2);
-        assert_eq!(c.text, Rect::new(16.0, (49.0 - 32.0) / 2.0, 300.0 - 32.0 - 18.0, 32.0));
+        assert_eq!(c.text, Rect::new(16.0, (49.0 - 32.0) / 2.0, 300.0 - 16.0 - 38.0, 32.0));
+    }
+
+    #[test]
+    fn auto_lyric_pill_fits_its_text_exactly() {
+        for (lines, icon) in [(1, true), (1, false), (2, true), (3, true), (3, false)] {
+            let p = LyricPill { text_w: 220.0, lines, width: PillWidth::Auto, icon };
+            let size = compact_size(Some(p));
+            assert_eq!(compact_rects(size, Some(p)).text.w, 220.0, "lines={lines} icon={icon}");
+        }
+    }
+
+    #[test]
+    fn notch_lyric_row_sits_7_above_the_bottom() {
+        assert_eq!(NOTCH_LYRIC_BOTTOM, 7.0);
     }
 
     #[test]
@@ -571,8 +685,8 @@ mod tests {
         assert_eq!(p, Rect::new(0.0, 4.0, 420.0, 206.0));
         let p = pages_rect((420.0, 234.0), true);
         assert_eq!(p.h, 234.0);
-        assert_eq!(tab_rect(2), Rect::new(78.0, 4.0, 26.0, 22.0));
-        assert_eq!(gear_rect().right(), 402.0);
+        assert_eq!(tab_rect(2), Rect::new(86.0, 0.0, 28.0, 28.0));
+        assert_eq!(gear_rect().right(), 398.0);
         // Flipped macOS frames: art (22, 92, 64, 64) in a 178-high root.
         assert_eq!(media::ART.y, 178.0 - 92.0 - 64.0);
         assert_eq!(media::TRACK.y, 178.0 - 67.0 - 4.0);
@@ -586,8 +700,81 @@ mod tests {
     fn activity_rects_floating() {
         let a = activity_rects((290.0, 36.0));
         assert_eq!(a.icon, Rect::new(12.0, 9.0, 22.0, 18.0));
-        assert_eq!(a.track, Rect::new(135.0, 15.5, 141.0, 5.0));
+        // Level bar: icon.right + 12 → w − 44.
+        assert_eq!(a.track, Rect::new(46.0, 15.5, 200.0, 5.0));
+        assert_eq!(a.track.x, a.icon.right() + 12.0);
+        assert_eq!(a.track.right(), 290.0 - 44.0);
         assert_eq!(a.text.right(), 290.0 - 12.0);
+        // Mono value ("62") right of the bar, ending with the text.
+        assert_eq!(a.value, Rect::new(254.0, 10.0, 24.0, 16.0));
+        assert_eq!(a.value.x - a.track.right(), 8.0);
+        assert_eq!(a.value.right(), a.text.right());
+    }
+
+    #[test]
+    fn tab_row_targets() {
+        for n in 0..3 {
+            let t = tab_rect(n);
+            assert_eq!((t.w, t.h), (28.0, 28.0));
+            assert_eq!(t.x, 22.0 + 32.0 * n as f32);
+            assert!(t.bottom() <= TAB_ROW);
+        }
+        // Gear on the right content inset, 28 × 28.
+        assert_eq!(gear_rect(), Rect::new(370.0, 0.0, 28.0, 28.0));
+        // Capsule 28 × 24, centred on its tab.
+        for n in 0..3 {
+            let (t, c) = (tab_rect(n), tab_capsule_rect(n));
+            assert_eq!((c.w, c.h), (28.0, 24.0));
+            assert_eq!(c.x + c.w / 2.0, t.x + t.w / 2.0);
+            assert_eq!(c.y + c.h / 2.0, t.y + t.h / 2.0);
+        }
+        assert_eq!(tab_capsule_rect(1), Rect::new(54.0, 2.0, 28.0, 24.0));
+        assert_eq!(TAB_CAPSULE_RADIUS, 12.0);
+    }
+
+    #[test]
+    fn media_block_centred_on_art() {
+        let art_mid = media::ART.y + media::ART.h / 2.0;
+        assert_eq!(media::TITLE, Rect::new(100.0, 34.0, 290.0, 20.0));
+        assert_eq!(media::ARTIST, Rect::new(100.0, 56.0, 290.0, 18.0));
+        assert_eq!((media::TITLE.y + media::ARTIST.bottom()) / 2.0, art_mid);
+        // Source is an eyebrow above the title, on the title's left edge.
+        assert_eq!(media::SOURCE, Rect::new(100.0, 18.0, 290.0, 14.0));
+        assert!(media::SOURCE.bottom() <= media::TITLE.y);
+    }
+
+    #[test]
+    fn progress_row_gaps() {
+        // Elapsed (right-aligned) ends 8 before the track; remaining
+        // (left-aligned) starts 8 after it.
+        assert_eq!(media::ELAPSED, Rect::new(22.0, 102.0, 40.0, 14.0));
+        assert_eq!(media::REMAINING, Rect::new(358.0, 102.0, 40.0, 14.0));
+        assert_eq!(media::TRACK.x - media::ELAPSED.right(), media::TIME_GAP);
+        assert_eq!(media::REMAINING.x - media::TRACK.right(), media::TIME_GAP);
+        assert_eq!(media::TIME_GAP, 8.0);
+        // Both times on the 22 / 398 content inset.
+        assert_eq!(media::ELAPSED.x, 22.0);
+        assert_eq!(media::REMAINING.right(), 398.0);
+    }
+
+    #[test]
+    fn progress_track_grows_on_hover_about_its_centre() {
+        assert_eq!((TRACK_REST, TRACK_HOVER), (4.0, 7.0));
+        assert_eq!(track_rect(false), media::TRACK);
+        let h = track_rect(true);
+        assert_eq!(h, Rect::new(70.0, 105.5, 280.0, 7.0));
+        let mid = |r: Rect| r.y + r.h / 2.0;
+        assert_eq!(mid(h), mid(media::TRACK));
+        // Caps = h / 2.
+        assert_eq!(track_radius(false), 2.0);
+        assert_eq!(track_radius(true), 3.5);
+    }
+
+    #[test]
+    fn placeholder_glyph_is_44_percent() {
+        assert_eq!(PLACEHOLDER_GLYPH_RATIO, 0.44);
+        assert_eq!(placeholder_glyph(64.0), 28.0);
+        assert_eq!(placeholder_glyph(22.0), 10.0);
     }
 
     #[test]

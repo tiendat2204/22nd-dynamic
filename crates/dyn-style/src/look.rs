@@ -64,8 +64,97 @@ pub fn rim_color(accent: Option<(f64, f64, f64)>, showing_media: bool) -> (f64, 
     }
 }
 
-/// Focus-timer / wing text orange.
-pub const TIMER_ORANGE: (f64, f64, f64) = (1.0, 0.7, 0.25);
+/// White label alphas, one ramp for every text and glyph on the dark island
+/// (slightly brighter than AppKit's .85 / .55 / .25 / .10 for the darker glass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Label {
+    /// Title, lyric, compact text, clock.
+    Primary,
+    /// Artist, times, paused fill.
+    Secondary,
+    /// Source eyebrow, inactive tab, gear, placeholder glyph.
+    Tertiary,
+    /// Progress / level tracks, placeholder tile fill.
+    Quaternary,
+}
+
+impl Label {
+    pub const ALL: [Label; 4] = [Label::Primary, Label::Secondary, Label::Tertiary, Label::Quaternary];
+
+    pub const fn alpha(self) -> f64 {
+        match self {
+            Label::Primary => 0.92,
+            Label::Secondary => 0.60,
+            Label::Tertiary => 0.38,
+            Label::Quaternary => 0.18,
+        }
+    }
+}
+
+/// Dark-mode system orange (focus timer ring, wing, status).
+pub const SYSTEM_ORANGE: (f64, f64, f64) = (1.0, 0.624, 0.039);
+/// Dark-mode system green (status, privacy dot).
+pub const SYSTEM_GREEN: (f64, f64, f64) = (0.188, 0.82, 0.345);
+/// Focus-timer / wing text orange: the system orange. Kept as an alias until
+/// the apps name [`SYSTEM_ORANGE`] directly.
+pub const TIMER_ORANGE: (f64, f64, f64) = SYSTEM_ORANGE;
+
+/// White alpha of the neutral capsule behind the selected tab.
+pub const TAB_CAPSULE_WHITE: f64 = 0.12;
+
+/// [`accent_on_dark`] lifts lightness to at least this…
+pub const ACCENT_MIN_L: f64 = 0.62;
+/// …and caps saturation at this.
+pub const ACCENT_MAX_S: f64 = 0.85;
+
+/// sRGB (0..1) → HSL (hue 0..1, saturation, lightness).
+pub fn rgb_to_hsl((r, g, b): (f64, f64, f64)) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d <= 0.0 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, s, l)
+}
+
+/// HSL (hue 0..1, saturation, lightness) → sRGB (0..1).
+pub fn hsl_to_rgb((h, s, l): (f64, f64, f64)) -> (f64, f64, f64) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = h.rem_euclid(1.0) * 6.0;
+    let x = c * (1.0 - (hp.rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match hp as u8 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    (r + m, g + m, b + m)
+}
+
+/// An artwork accent made legible on the dark island: lightness lifted to
+/// [`ACCENT_MIN_L`], saturation capped at [`ACCENT_MAX_S`], hue kept. Used for
+/// the progress fill, EQ bars and lyric mix (fallback white stays white).
+pub fn accent_on_dark(rgb: (f64, f64, f64)) -> (f64, f64, f64) {
+    let (h, s, l) = rgb_to_hsl(rgb);
+    let (s2, l2) = (s.min(ACCENT_MAX_S), l.max(ACCENT_MIN_L));
+    if s2 == s && l2 == l {
+        return rgb;
+    }
+    hsl_to_rgb((h, s2, l2))
+}
 /// How much of the artwork accent the lyric line takes (the rest is white).
 pub const LYRIC_ACCENT_MIX: f64 = 0.35;
 /// Opaque island fill when there is no blurred backdrop.
@@ -102,6 +191,72 @@ mod tests {
         for i in [1, 2] {
             assert!((RIM.stops[i].1 - 0.6 * RIM.stops[3].1).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn label_ramp() {
+        assert_eq!(Label::Primary.alpha(), 0.92);
+        assert_eq!(Label::Secondary.alpha(), 0.60);
+        assert_eq!(Label::Tertiary.alpha(), 0.38);
+        assert_eq!(Label::Quaternary.alpha(), 0.18);
+        let ramp = Label::ALL.map(Label::alpha);
+        assert!(ramp.windows(2).all(|w| w[0] > w[1]));
+    }
+
+    #[test]
+    fn system_colours() {
+        assert_eq!(SYSTEM_ORANGE, (1.0, 0.624, 0.039));
+        assert_eq!(SYSTEM_GREEN, (0.188, 0.82, 0.345));
+        // The old timer orange is now the system orange.
+        assert_eq!(TIMER_ORANGE, SYSTEM_ORANGE);
+        assert_eq!(TAB_CAPSULE_WHITE, 0.12);
+    }
+
+    fn hsl_of(c: (f64, f64, f64)) -> (f64, f64, f64) {
+        rgb_to_hsl(c)
+    }
+
+    fn close(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9 && (a.2 - b.2).abs() < 1e-9
+    }
+
+    #[test]
+    fn hsl_round_trips() {
+        for c in [(0.2, 0.5, 0.9), (1.0, 0.0, 0.0), (0.4, 0.26, 0.13), (0.5, 0.5, 0.5), (0.0, 0.0, 0.0)] {
+            assert!(close(hsl_to_rgb(rgb_to_hsl(c)), c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn accent_on_dark_lifts_black() {
+        let c = accent_on_dark((0.0, 0.0, 0.0));
+        let (_, _, l) = hsl_of(c);
+        assert!(l >= ACCENT_MIN_L - 1e-9, "{c:?}");
+    }
+
+    #[test]
+    fn accent_on_dark_keeps_white() {
+        assert!(close(accent_on_dark((1.0, 1.0, 1.0)), (1.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn accent_on_dark_lifts_brown_keeps_hue() {
+        let brown = (0.40, 0.26, 0.13);
+        let c = accent_on_dark(brown);
+        let (h0, s0, l0) = hsl_of(brown);
+        let (h, s, l) = hsl_of(c);
+        assert!(l0 < ACCENT_MIN_L && (l - ACCENT_MIN_L).abs() < 1e-9);
+        assert!((h - h0).abs() < 1e-9 && (s - s0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn accent_on_dark_tames_neon() {
+        let (_, s, l) = hsl_of(accent_on_dark((1.0, 0.0, 0.0)));
+        assert!((s - ACCENT_MAX_S).abs() < 1e-9);
+        assert!(l >= ACCENT_MIN_L - 1e-9);
+        // Already within bounds: unchanged.
+        let ok = hsl_to_rgb((0.6, 0.5, 0.7));
+        assert!(close(accent_on_dark(ok), ok));
     }
 
     #[test]
