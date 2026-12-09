@@ -80,6 +80,48 @@ pub fn fade_locations(leading: f64, trailing: f64) -> [f64; 4] {
     [0.0, leading, 1.0 - trailing, 1.0]
 }
 
+/// Widest title snapshot (points) the marquee scrolls; wider stays faded.
+pub const MAX_TILE: f64 = 4096.0;
+
+/// What a title update has to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    /// Nothing.
+    Same,
+    /// Only the paint (colour, backing scale) changed: redraw the snapshots
+    /// in place, keep a running loop (no dwell restart).
+    Refresh,
+    /// Text, font, box, width or look changed: set up again (restarts).
+    Rebuild,
+}
+
+/// Geometry part of a title's set-up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TitleLayout {
+    pub text: String,
+    pub font: f64,
+    pub box_w: f64,
+    pub text_w: f64,
+    pub look: Look,
+}
+
+/// Compare a title's set-up (`layout`, paint `P`) with the previous one.
+pub fn title_change<P: PartialEq>(prev: Option<&(TitleLayout, P)>, next: &(TitleLayout, P)) -> Change {
+    match prev {
+        Some((l, p)) if *l == next.0 => {
+            if *p == next.1 { Change::Same } else { Change::Refresh }
+        }
+        _ => Change::Rebuild,
+    }
+}
+
+/// A multi-line label fades only when leading-aligned: one mask spans every
+/// line, so with Centre / Right alignment it would fade lines that fit. Those
+/// pills clip the overflowing line instead.
+pub fn fade_allowed(lines: usize, leading_aligned: bool) -> bool {
+    lines <= 1 || leading_aligned
+}
+
 /// How a title is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Look {
@@ -95,7 +137,7 @@ pub enum Look {
 pub fn look(text_w: f64, box_w: f64, shown: bool, reduce_motion: bool) -> Look {
     if !overflows(text_w, box_w) {
         Look::Fit
-    } else if shown && !reduce_motion {
+    } else if shown && !reduce_motion && text_w <= MAX_TILE {
         Look::Scroll
     } else {
         Look::Faded
@@ -134,7 +176,9 @@ pub fn clip_text(label: &NSTextField) {
 pub fn trailing_fade(label: &NSTextField, text_w: CGFloat) {
     let Some(l) = label.layer() else { return };
     let w = label.frame().size.width;
-    let on = overflows(text_w, w);
+    let lines = label.stringValue().to_string().lines().count();
+    let leading = label.alignment() == NSTextAlignment::Left || label.alignment() == NSTextAlignment::Natural;
+    let on = fade_allowed(lines, leading) && overflows(text_w, w);
     set_mask(&l, on.then_some(fade_share(MARQUEE.fade, w)), 0.0);
 }
 
@@ -176,15 +220,9 @@ pub struct TitleMarquee {
     state: RefCell<Option<TitleState>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct TitleState {
-    text: String,
-    font: CGFloat,
-    color: Option<Retained<NSColor>>,
-    box_w: CGFloat,
-    text_w: CGFloat,
-    look: Look,
-}
+/// Set-up now: layout plus paint (colour by value — `NSColor` equality is
+/// `isEqual:` — and backing scale).
+type TitleState = (TitleLayout, (Option<Retained<NSColor>>, CGFloat));
 
 const KEY_SCROLL: &str = "marquee";
 const KEY_FADE: &str = "marqueeFade";
@@ -222,23 +260,23 @@ impl TitleMarquee {
         let color = self.label.textColor();
         let size = self.boxv.frame().size;
         // Measure only a new text (`render_content` runs on every tick).
-        let known = self.state.borrow().as_ref().filter(|s| s.text == text && s.font == font).map(|s| s.text_w);
+        let known = self.state.borrow().as_ref().filter(|(l, _)| l.text == text && l.font == font).map(|(l, _)| l.text_w);
         let text_w = known.unwrap_or_else(|| self.label.fittingSize().width);
         let look = look(text_w, size.width, shown, crate::accessibility::reduce_motion());
-        let next = TitleState { text, font, color, box_w: size.width, text_w, look };
-        // (Colours compare by value: `NSColor` equality is `isEqual:`.)
+        let scale = self.scale();
+        let next: TitleState = (TitleLayout { text, font, box_w: size.width, text_w, look }, (color, scale));
         let prev = self.state.replace(Some(next.clone()));
-        if prev.as_ref() == Some(&next) {
-            return;
-        }
-        // Only the colour changed (pause / play recolour): the label redraws
-        // itself; a scrolling strip gets fresh snapshots but keeps its loop
-        // (no dwell restart).
-        if prev.is_some_and(|p| TitleState { color: next.color.clone(), ..p } == next) {
-            if next.look == Look::Scroll {
-                self.refresh_tiles();
+        match title_change(prev.as_ref(), &next) {
+            Change::Same => return,
+            // Pause / play recolour or a move to another display: the label
+            // redraws itself; a scrolling strip gets fresh snapshots.
+            Change::Refresh => {
+                if look == Look::Scroll {
+                    self.refresh_tiles();
+                }
+                return;
             }
-            return;
+            Change::Rebuild => {}
         }
         let Some(bl) = self.boxv.layer() else { return };
         self.strip.removeAnimationForKey(&NSString::from_str(KEY_SCROLL));
@@ -258,7 +296,6 @@ impl TitleMarquee {
                     self.label.setHidden(false);
                 }
                 Some(p) => {
-                    let scale = self.boxv.window().map_or(2.0, |w| w.backingScaleFactor());
                     let tile = CGSize::new(text_w.ceil(), size.height);
                     let image = self.snapshot(tile);
                     let contents = image.layerContentsForContentsScale(scale);
@@ -283,14 +320,21 @@ impl TitleMarquee {
     /// Redraw the strip's snapshots in place (same geometry, same animation).
     fn refresh_tiles(&self) {
         let size = self.tiles[0].bounds().size;
-        let scale = self.boxv.window().map_or(2.0, |w| w.backingScaleFactor());
+        let scale = self.scale();
         let image = self.snapshot(size);
         let contents = image.layerContentsForContentsScale(scale);
+        let contents_scale = image.recommendedLayerContentsScale(scale);
         motion::no_actions(|| {
             for t in &self.tiles {
+                t.setContentsScale(contents_scale);
                 unsafe { t.setContents(Some(&contents)) };
             }
         });
+    }
+
+    /// Backing scale of the island's display (2 before it has a window).
+    fn scale(&self) -> CGFloat {
+        self.boxv.window().map_or(2.0, |w| w.backingScaleFactor())
     }
 
     /// The label's text drawn exactly as the label draws it, `size` points
@@ -396,6 +440,37 @@ mod tests {
         // Collapsed / hidden or Reduce Motion: still, with the fade.
         assert_eq!(look(400.0, 290.0, false, false), Look::Faded);
         assert_eq!(look(400.0, 290.0, true, true), Look::Faded);
+    }
+
+    #[test]
+    fn huge_titles_stay_faded() {
+        assert_eq!(look(MAX_TILE, 290.0, true, false), Look::Scroll);
+        assert_eq!(look(MAX_TILE + 1.0, 290.0, true, false), Look::Faded);
+    }
+
+    #[test]
+    fn restart_only_on_layout_refresh_on_paint() {
+        let l = |text: &str, box_w: f64| TitleLayout { text: text.into(), font: 15.0, box_w, text_w: 400.0, look: Look::Scroll };
+        let a = (l("A", 290.0), (1u32, 2.0));
+        assert_eq!(title_change(None, &a), Change::Rebuild);
+        assert_eq!(title_change(Some(&a), &a.clone()), Change::Same);
+        // Colour change (pause / play) or scale change (other display): refresh.
+        assert_eq!(title_change(Some(&a), &(l("A", 290.0), (2, 2.0))), Change::Refresh);
+        assert_eq!(title_change(Some(&a), &(l("A", 290.0), (1, 1.0))), Change::Refresh);
+        // New text or frame: restart (dwell again).
+        assert_eq!(title_change(Some(&a), &(l("B", 290.0), (1, 2.0))), Change::Rebuild);
+        assert_eq!(title_change(Some(&a), &(l("A", 300.0), (1, 2.0))), Change::Rebuild);
+        let mut still = l("A", 290.0);
+        still.look = Look::Faded;
+        assert_eq!(title_change(Some(&a), &(still, (1, 2.0))), Change::Rebuild);
+    }
+
+    #[test]
+    fn multi_line_centre_or_right_pills_never_fade() {
+        assert!(fade_allowed(1, false));
+        assert!(fade_allowed(1, true));
+        assert!(fade_allowed(3, true));
+        assert!(!fade_allowed(2, false));
     }
 
     #[test]

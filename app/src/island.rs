@@ -1453,14 +1453,18 @@ impl Island {
     }
 
     pub fn set_display(&self, mut d: Display) {
-        if let Some((target, at)) = self.seek_hold.get() {
-            let same_track = track_identity(&d) == track_identity(&self.display.borrow());
+        // Mid-drag the pointer owns the position; after a release the
+        // released position holds until the player reports it.
+        let same_track = track_identity(&d) == track_identity(&self.display.borrow());
+        let dragging = self.pending_seek.borrow().as_ref().map(|(_, secs)| *secs);
+        let held = self.seek_hold.get().and_then(|(target, at)| {
             let rate = if d.rate.is_finite() && d.rate > 0.0 { d.rate } else { 1.0 };
-            match held_position(d.position, target, at.elapsed().as_secs_f64(), d.playing, rate).filter(|_| same_track) {
-                Some(p) => d.position = p,
-                None => self.seek_hold.set(None),
-            }
+            held_position(d.position, target, at.elapsed().as_secs_f64(), d.playing, rate)
+        });
+        if held.is_none() || !same_track {
+            self.seek_hold.set(None);
         }
+        d.position = scrub_position(d.position, dragging.filter(|_| same_track), held.filter(|_| same_track));
         let (old_activity, old_lyrics, old_privacy, old_idle) = {
             let o = self.display.borrow();
             (o.activity.clone(), o.has_lyrics, o.privacy, idle_text(&o))
@@ -2262,13 +2266,11 @@ impl Island {
         let track = &self.expanded.track;
         let p = track.convertPoint_fromView(e.locationInWindow(), None);
         let size = track.frame().size;
-        // Generous vertical slop: the bar is only 4pt tall.
-        if p.y < -8.0 || p.y > size.height + 8.0 || p.x < -6.0 || p.x > size.width + 6.0 {
-            return false;
-        }
-        let frac = (p.x / size.width).clamp(0.0, 1.0);
+        let Some(frac) = scrub_fraction(p, size, self.scrubbing.get()) else { return false };
         let secs = frac * duration;
         if !self.scrubbing.replace(true) {
+            // A new drag: an earlier release's hold no longer applies.
+            self.seek_hold.set(None);
             self.layout_track();
         }
         self.show_knob(Some(frac));
@@ -2492,10 +2494,6 @@ fn pin_top_centre(rect: NSRect, from: NSSize, to: NSSize) -> NSRect {
     )
 }
 
-/// Model width (fraction of the track) for the progress fill: where it is on
-/// screen now. A running fill animates on from there; the model must not jump
-/// ahead to the end, or a snapshot of the layer tree (the Reduce Motion
-/// cross-fade) shows a full bar.
 /// Seconds a released scrub is held against stale playback reports.
 const SEEK_HOLD: f64 = 2.0;
 /// An observed position this close to the held one means the seek landed.
@@ -2515,6 +2513,28 @@ fn track_frame(hover: bool) -> NSRect {
     flip(tok_layout::track_rect(hover), crate::widgets::EXPANDED.height)
 }
 
+/// Track fraction under a pointer at `p` (track space) on a `size` track:
+/// outside the click slop (8 pt vertical, 6 pt horizontal — the bar is thin)
+/// it's no seek, unless a scrub is already running — then it clamps, so a
+/// fast drag past an end or off the bar lands on that end.
+fn scrub_fraction(p: NSPoint, size: NSSize, scrubbing: bool) -> Option<f64> {
+    let outside = p.y < -8.0 || p.y > size.height + 8.0 || p.x < -6.0 || p.x > size.width + 6.0;
+    if (outside && !scrubbing) || size.width <= 0.0 {
+        return None;
+    }
+    Some((p.x / size.width).clamp(0.0, 1.0))
+}
+
+/// Position the island shows for a player report `observed`: the drag's
+/// pending position while scrubbing, else a held release, else the report.
+fn scrub_position(observed: f64, dragging: Option<f64>, held: Option<f64>) -> f64 {
+    dragging.or(held).unwrap_or(observed)
+}
+
+/// Model width (fraction of the track) for the progress fill: where it is on
+/// screen now. A running fill animates on from there; the model must not jump
+/// ahead to the end, or a snapshot of the layer tree (the Reduce Motion
+/// cross-fade) shows a full bar.
 fn fill_model(plan: ProgressPlan) -> f32 {
     match plan {
         ProgressPlan::Still(f) | ProgressPlan::Run { from: f, .. } => f,
@@ -2822,6 +2842,28 @@ mod tests {
         assert!(!shape_hit(NSPoint::new(150.0, 50.0), shape));
         // Before the first `apply`: nothing.
         assert!(!shape_hit(NSPoint::new(0.0, 0.0), NSRect::ZERO));
+    }
+
+    #[test]
+    fn scrub_clamps_off_the_bar_once_dragging() {
+        let size = NSSize::new(280.0, 4.0);
+        // A click: only inside the slop.
+        assert_eq!(scrub_fraction(NSPoint::new(140.0, 2.0), size, false), Some(0.5));
+        assert_eq!(scrub_fraction(NSPoint::new(140.0, 20.0), size, false), None);
+        assert_eq!(scrub_fraction(NSPoint::new(300.0, 2.0), size, false), None);
+        // Dragging: past the end → the end; vertical drift keeps following x.
+        assert_eq!(scrub_fraction(NSPoint::new(400.0, 2.0), size, true), Some(1.0));
+        assert_eq!(scrub_fraction(NSPoint::new(-50.0, 2.0), size, true), Some(0.0));
+        assert_eq!(scrub_fraction(NSPoint::new(70.0, 60.0), size, true), Some(0.25));
+    }
+
+    #[test]
+    fn player_reports_never_move_a_dragged_fill() {
+        // Mid-drag: the pointer's position wins over a stale report and an old hold.
+        assert_eq!(scrub_position(30.0, Some(120.0), Some(90.0)), 120.0);
+        // Released: the hold, then the report.
+        assert_eq!(scrub_position(30.0, None, Some(120.0)), 120.0);
+        assert_eq!(scrub_position(121.0, None, None), 121.0);
     }
 
     #[test]
