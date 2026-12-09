@@ -84,6 +84,40 @@ pub const MARQUEE: Marquee = Marquee { dwell: 1.5, speed: 30.0, gap: 24.0, fade:
 /// long after it starts moving — 1.5 frames at 60 Hz.
 pub const MORPH_CONTENT_LAG: f64 = 1.0 / 60.0 * 1.5;
 
+/// Secondary controls (gear, unselected tabs, shelf header pills) rest dim
+/// and fade up while the pointer is in their band (Rex hover-reveal). Off
+/// under Increase Contrast (they stay at `shown`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reveal {
+    pub idle: crate::look::Label,
+    pub shown: crate::look::Label,
+    /// Fade either way, seconds.
+    pub fade: f64,
+}
+
+pub const REVEAL: Reveal = Reveal { idle: crate::look::Label::Tertiary, shown: crate::look::Label::Primary, fade: 0.15 };
+
+/// Activity icon attention bounce: on arrival or a kind change (not on level
+/// ticks) the icon jumps to `scale` and springs back to 1. None under Reduce
+/// Motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Attention {
+    pub scale: f64,
+    pub spring: crate::Spring,
+}
+
+pub const ATTENTION: Attention = Attention { scale: 1.12, spring: crate::Spring::BOUNCY };
+
+/// Rolling level number: the old value pushes out up (rising) or down
+/// (falling) as the new one pushes in; at most one roll per `coalesce`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Roll {
+    pub duration: f64,
+    pub coalesce: f64,
+}
+
+pub const ROLL: Roll = Roll { duration: 0.18, coalesce: 0.05 };
+
 /// Text transition length for a speed multiplier (1 = normal, higher = faster).
 /// Speed is floored at 0.1; a non-finite speed counts as 1.
 pub fn text_transition(speed: f64) -> f64 {
@@ -123,6 +157,22 @@ mod tests {
         assert!((MORPH_CONTENT_LAG - 0.025).abs() < 1e-12);
         // Within Rex's "1–2 frames later" at 60 Hz.
         assert!((1.0 / 60.0..=2.0 / 60.0).contains(&MORPH_CONTENT_LAG));
+    }
+
+    #[test]
+    fn liveliness_tokens() {
+        use crate::look::Label;
+        assert_eq!(REVEAL.idle, Label::Tertiary);
+        assert_eq!(REVEAL.shown, Label::Primary);
+        // Research: 120–180 ms.
+        assert!((0.12..=0.18).contains(&REVEAL.fade));
+        assert_eq!(REVEAL.fade, 0.15);
+        assert_eq!(ATTENTION, Attention { scale: 1.12, spring: Spring::BOUNCY });
+        // Spec: amplitude ≤ 1.15, done well inside Apple's 2 s.
+        const { assert!(ATTENTION.scale > 1.0 && ATTENTION.scale <= 1.15) };
+        const { assert!(ATTENTION.spring.duration < 2.0) };
+        assert_eq!(ROLL, Roll { duration: 0.18, coalesce: 0.05 });
+        const { assert!(ROLL.coalesce < ROLL.duration) };
     }
 
     #[test]

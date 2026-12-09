@@ -89,6 +89,56 @@ impl Label {
             Label::Quaternary => 0.18,
         }
     }
+
+    /// The ramp under Increase Contrast / Windows High Contrast.
+    pub const fn high_contrast(self) -> f64 {
+        match self {
+            Label::Primary => 1.0,
+            Label::Secondary => 0.78,
+            Label::Tertiary => 0.58,
+            Label::Quaternary => 0.34,
+        }
+    }
+
+    /// Alpha for the current contrast setting.
+    pub const fn alpha_for(self, high_contrast: bool) -> f64 {
+        if high_contrast {
+            self.high_contrast()
+        } else {
+            self.alpha()
+        }
+    }
+}
+
+/// Increase Contrast / High Contrast look (Apple gives no numbers; HIG:
+/// "thicker materials", a visible border, brighter secondary text).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HighContrast {
+    /// Rim stop alphas are multiplied by this (capped at 1).
+    pub rim_strength: f64,
+    /// Solid hairline around the island and the bubble, points.
+    pub stroke_width: f64,
+    /// White alpha of that hairline (≥ 0.4 per the round-3 research).
+    pub stroke_alpha: f64,
+    /// Alpha of the black fills that are translucent normally (bubble 0.92).
+    pub glass_alpha: f64,
+    /// Floor of the glass dim layer (more opaque glass behind fine text).
+    pub dim: f64,
+}
+
+pub const HC: HighContrast =
+    HighContrast { rim_strength: 1.6, stroke_width: 1.0, stroke_alpha: 0.4, glass_alpha: 1.0, dim: 0.75 };
+
+impl HighContrast {
+    /// A rim stop alpha under high contrast.
+    pub fn rim(&self, alpha: f64) -> f64 {
+        (alpha * self.rim_strength).min(1.0)
+    }
+
+    /// The glass dim under high contrast: never below [`HighContrast::dim`].
+    pub fn glass_dim(&self, dim: f64) -> f64 {
+        dim.max(self.dim)
+    }
 }
 
 /// Dark-mode system orange (focus timer ring, wing, status).
@@ -286,6 +336,27 @@ mod tests {
         assert_eq!(Label::Quaternary.alpha(), 0.18);
         let ramp = Label::ALL.map(Label::alpha);
         assert!(ramp.windows(2).all(|w| w[0] > w[1]));
+    }
+
+    #[test]
+    fn high_contrast_ramp() {
+        assert_eq!(Label::ALL.map(Label::high_contrast), [1.0, 0.78, 0.58, 0.34]);
+        for l in Label::ALL {
+            assert!(l.high_contrast() > l.alpha(), "{l:?} brighter");
+            assert_eq!(l.alpha_for(true), l.high_contrast());
+            assert_eq!(l.alpha_for(false), l.alpha());
+        }
+    }
+
+    #[test]
+    fn high_contrast_look() {
+        assert_eq!(HC.stroke_width, 1.0);
+        const { assert!(HC.stroke_alpha >= 0.4) };
+        assert_eq!(HC.rim(RIM.stops[0].1), 0.55 * 1.6);
+        assert_eq!(HC.rim(0.9), 1.0);
+        assert_eq!(HC.glass_dim(0.2), 0.75);
+        assert_eq!(HC.glass_dim(0.82), 0.82);
+        const { assert!(HC.glass_alpha >= 0.92) };
     }
 
     #[test]
