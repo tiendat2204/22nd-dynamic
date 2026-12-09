@@ -385,6 +385,17 @@ fn shape_hit(point: NSPoint, shape: NSRect) -> bool {
         && point.y <= shape.origin.y + shape.size.height
 }
 
+/// How long after a tracking-area swap the pointer is re-checked (AppKit
+/// settles a new area on its next event-loop pass, well inside this).
+const HOVER_RECHECK: f64 = 0.12;
+
+/// After a tracking-area swap: the island still believes the pointer is over
+/// it, but the pointer is outside the new area, so the exit was lost. Not
+/// while a button is held (drags / scrubs own the pointer).
+fn missed_leave(believed_inside: bool, pointer_inside: bool, buttons_down: bool) -> bool {
+    believed_inside && !pointer_inside && !buttons_down
+}
+
 // ---------------------------------------------------------------- helpers
 
 fn color(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
@@ -1939,6 +1950,36 @@ impl Island {
         self.host.addTrackingArea(&area);
         *self.tracking.borrow_mut() = Some(area);
         self.update_track_area(mode);
+        self.recheck_hover_after_swap(r);
+    }
+
+    /// Swapping tracking areas can swallow a leave: the old area is gone
+    /// before AppKit reports its exit, and the new one only learns the pointer
+    /// position on its first pass, so a pointer that left in between gets no
+    /// "exited" ever (the island stays expanded). Once AppKit has settled the
+    /// new area, compare the real pointer with it and deliver the missed leave.
+    fn recheck_hover_after_swap(&self, area: NSRect) {
+        let (hover_gen, apply_gen) = (self.hover_gen.get(), self.apply_gen.get());
+        dispatch_after(HOVER_RECHECK, move || {
+            with(|i| {
+                // A newer hover event or area swap owns the state now.
+                if i.hover_gen.get() != hover_gen || i.apply_gen.get() != apply_gen {
+                    return;
+                }
+                let screen = i.panel.convertRectToScreen(i.host.convertRect_toView(area, None));
+                let pointer_inside = shape_hit(NSEvent::mouseLocation(), screen);
+                let buttons_down = NSEvent::pressedMouseButtons() != 0;
+                if std::env::var_os("DYN_DEBUG").is_some() {
+                    eprintln!(
+                        "hover recheck believed={} pointer_inside={pointer_inside} buttons={buttons_down}",
+                        i.hover_inside.get()
+                    );
+                }
+                if missed_leave(i.hover_inside.get(), pointer_inside, buttons_down) {
+                    i.hover(false);
+                }
+            });
+        });
     }
 
     /// The progress track's own hover area (expanded media page only), with
@@ -3276,6 +3317,19 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn missed_leave_only_when_believed_inside_but_pointer_gone() {
+        // The bug: entered, then the pointer left during the area swap.
+        assert!(missed_leave(true, false, false));
+        // Pointer still there: the area reports its own exit later.
+        assert!(!missed_leave(true, true, false));
+        // Never entered (opened by click/flag/activity): nothing to undo.
+        assert!(!missed_leave(false, false, false));
+        assert!(!missed_leave(false, true, false));
+        // A held button means a drag / scrub owns the pointer.
+        assert!(!missed_leave(true, false, true));
     }
 
     #[test]
