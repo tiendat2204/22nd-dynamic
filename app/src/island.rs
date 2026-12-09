@@ -86,8 +86,6 @@ const PANEL: NSSize = NSSize { width: tok_layout::PANEL.0 as CGFloat, height: to
 const TAB_ROW: CGFloat = tok_layout::TAB_ROW as CGFloat;
 /// Diameter of the minimal bubble.
 const BUBBLE: CGFloat = tok_layout::BUBBLE as CGFloat;
-/// Gap between the screen top and a floating (non-notch) island.
-const FLOAT_GAP: CGFloat = tok_layout::FLOAT_GAP as CGFloat;
 /// Notch Mac, expanded: island width, the tab row's distance from the screen
 /// top, and the island height beyond tab row + page (that top pad plus 10 pt
 /// under the page) — the page height itself follows content (`page_h`).
@@ -135,6 +133,8 @@ pub struct Display {
 
 pub struct Island {
     geo: Cell<Geometry>,
+    /// How the floating island is pinned in the panel (the position setting, `crate::dock`).
+    anchor: Cell<dyn_style::position::Anchor>,
     panel: Retained<NSPanel>,
     host: Retained<HostView>,
     /// Unclipped parent of `body` that carries the drop shadow.
@@ -257,6 +257,11 @@ thread_local! {
     static ISLAND: RefCell<Option<std::rc::Rc<Island>>> = const { RefCell::new(None) };
 }
 
+/// Shift is held for this event (drag without magnetic snap).
+fn shift_held(e: &NSEvent) -> bool {
+    e.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift)
+}
+
 /// Access the island from AppKit callbacks.
 pub fn with<R>(f: impl FnOnce(&Island) -> R) -> Option<R> {
     ISLAND.with(|i| i.borrow().as_ref().map(|i| f(i)))
@@ -337,6 +342,10 @@ define_class!(
             if e.clickCount() == 2 {
                 self.fire("activate-source");
             } else if e.clickCount() == 1 {
+                // Press-and-drag moves the floating island; a click then opens it on release.
+                if with(|i| i.drag_begin()).unwrap_or(false) {
+                    return;
+                }
                 // Click opens the island (the only way when "Open on hover" is off).
                 with(|i| i.open_on_click());
             }
@@ -352,11 +361,17 @@ define_class!(
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, e: &NSEvent) {
+            if with(|i| i.drag_move(e)).unwrap_or(false) {
+                return;
+            }
             with(|i| i.seek_from_event(e));
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _e: &NSEvent) {
+        fn mouse_up(&self, e: &NSEvent) {
+            if with(|i| i.drag_end(e)).flatten() == Some(false) {
+                with(|i| i.open_on_click());
+            }
             with(|i| i.commit_seek());
         }
 
@@ -956,13 +971,10 @@ struct ExpandedView {
 
 // ---------------------------------------------------------------- island
 
-/// Panel frame: centred at the top of the island's screen.
+/// Panel frame: where the position setting docks it on the island's screen
+/// (centred at the top of a notch screen).
 fn panel_frame(geo: &Geometry) -> NSRect {
-    let sf = geo.frame;
-    NSRect::new(
-        NSPoint::new(sf.origin.x + (sf.size.width - PANEL.width) / 2.0, sf.origin.y + sf.size.height - PANEL.height),
-        PANEL,
-    )
+    crate::dock::frame(geo, PANEL).0
 }
 
 impl Island {
@@ -998,6 +1010,7 @@ impl Island {
         } else {
             objc2_app_kit::NSWindowSharingType::ReadOnly
         });
+        self.redock();
         self.apply_scale();
         self.render_content();
         self.apply(self.mode(), false);
@@ -1017,7 +1030,9 @@ impl Island {
     /// Move to another display (or the same one with a new resolution).
     pub fn set_geometry(&self, geo: Geometry) {
         self.geo.set(geo);
-        self.panel.setFrame_display(panel_frame(&geo), true);
+        let (frame, anchor) = crate::dock::frame(&geo, PANEL);
+        self.anchor.set(anchor);
+        self.panel.setFrame_display(frame, true);
         self.apply_scale();
         self.apply(self.mode(), false);
     }
@@ -1417,6 +1432,7 @@ impl Island {
 
         Island {
             geo: Cell::new(geo),
+            anchor: Cell::new(crate::dock::frame(&geo, PANEL).1),
             panel,
             host,
             lift,
@@ -1492,15 +1508,86 @@ impl Island {
         let space = self.space();
         let notch = self.geo.get().has_notch();
         let tucked = self.tucked(mode);
-        let top = if notch {
-            space.height
-        } else if tucked {
+        if notch {
+            return NSRect::new(NSPoint::new((space.width - size.width) / 2.0, space.height - size.height), size);
+        }
+        // Pinned where the position setting docks it (top-left maths, flipped).
+        let anchor = self.anchor.get();
+        let sp = (space.width as f32, space.height as f32);
+        let top = if tucked {
             // Auto-hide at top edge: only a 4 pt sliver stays on screen; hovering it opens.
             space.height + size.height - 4.0
         } else {
-            space.height - FLOAT_GAP
+            space.height - CGFloat::from(anchor.island_y(sp, size.height as f32))
         };
-        NSRect::new(NSPoint::new((space.width - size.width) / 2.0, top - size.height), size)
+        NSRect::new(NSPoint::new(CGFloat::from(anchor.island_x(sp, size.width as f32)), top - size.height), size)
+    }
+
+    /// The panel hangs from the screen's top edge (a top preset): auto-hide and
+    /// the hover zones reaching up to the edge apply.
+    fn at_top_edge(&self) -> bool {
+        let a = self.anchor.get();
+        a.top_edge && !a.up
+    }
+
+    /// Re-dock the panel where the position setting says (a notch screen keeps
+    /// it centred). The setting may name another screen: re-detect it.
+    fn redock(&self) {
+        let mut geo = self.geo.get();
+        if !geo.has_notch() {
+            if let Some(mtm) = MainThreadMarker::new() {
+                geo = crate::screen::detect(mtm, false, crate::settings::read(|c| c.position.monitor));
+                self.geo.set(geo);
+            }
+        }
+        let (frame, anchor) = crate::dock::frame(&geo, PANEL);
+        self.anchor.set(anchor);
+        self.panel.setFrame_display(frame, true);
+    }
+
+    /// The island's rect on screen (global points).
+    fn island_on_screen(&self) -> NSRect {
+        let r = self.rect_for(self.mode());
+        let s = self.scale();
+        let o = self.panel.frame().origin;
+        NSRect::new(
+            NSPoint::new(o.x + r.origin.x * s, o.y + r.origin.y * s),
+            NSSize::new(r.size.width * s, r.size.height * s),
+        )
+    }
+
+    /// A press on the island no control took: arm a drag (floating pill only,
+    /// unless the position is locked). The click then waits for the release.
+    fn drag_begin(&self) -> bool {
+        !self.geo.get().has_notch() && crate::dock::begin(self.island_on_screen(), self.panel.frame().origin)
+    }
+
+    /// The pointer moved with the button down: the island follows an armed
+    /// press past the slop. Returns whether the event was the drag's.
+    fn drag_move(&self, e: &NSEvent) -> bool {
+        match crate::dock::moved(shift_held(e)) {
+            crate::dock::Moved::NotArmed => false,
+            crate::dock::Moved::Slop => true,
+            crate::dock::Moved::To(origin) => {
+                // No hover open on the way.
+                self.hover_gen.set(self.hover_gen.get() + 1);
+                self.panel.setFrameOrigin(origin);
+                true
+            }
+        }
+    }
+
+    /// The button was released: `Some(false)` = an armed press that never
+    /// moved (a click), `Some(true)` = dropped (saved and re-docked).
+    fn drag_end(&self, e: &NSEvent) -> Option<bool> {
+        let dropped = crate::dock::end(self.panel.frame().origin, shift_held(e))?;
+        if dropped {
+            // Also when the setting did not change (dropped back onto its preset).
+            self.redock();
+            self.apply_scale();
+            self.apply(self.mode(), false);
+        }
+        Some(dropped)
     }
 
     /// Auto-hide at top edge (as DynamicRust): the floating pill tucks up while
@@ -1508,6 +1595,7 @@ impl Island {
     /// island always show.
     fn tucked(&self, mode: Mode) -> bool {
         !self.geo.get().has_notch()
+            && self.at_top_edge()
             && matches!(mode, Mode::Idle | Mode::Compact)
             && !self.hover_inside.get()
             && crate::settings::read(|c| c.island.auto_hide_top_edge)
@@ -1572,7 +1660,8 @@ impl Island {
         self.lift.setFrame(full);
         // File drops are caught near the island only (the old 260 pt band).
         let band = 260.0_f64.min(space.height);
-        self.catcher.setFrame(NSRect::new(NSPoint::new(0.0, space.height - band), NSSize::new(space.width, band)));
+        let y = if self.anchor.get().up { 0.0 } else { space.height - band };
+        self.catcher.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(space.width, band)));
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
@@ -2496,9 +2585,11 @@ impl Island {
             let h = 16.0;
             r = NSRect::new(NSPoint::new(r.origin.x + r.size.width / 2.0 - w / 2.0, self.space().height - h), NSSize::new(w, h));
         } else if mode != Mode::Expanded {
-            // Generous hot zone around the resting island, reaching the screen top.
-            r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, self.space().height - r.origin.y + 6.0));
-        } else {
+            // Generous hot zone around the resting island, reaching the screen top
+            // (docked lower: just around the island).
+            let top = if self.at_top_edge() { self.space().height } else { r.origin.y + r.size.height + 6.0 };
+            r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, top - r.origin.y + 6.0));
+        } else if self.at_top_edge() {
             r.size.height = self.space().height - r.origin.y;
         }
         let area = unsafe {

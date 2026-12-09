@@ -37,7 +37,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
-use super::config::{Accent, Align, Config, GlassPreset, Language, PillWidth, Transition};
+use super::config::{Accent, Align, Config, Dock, GlassPreset, Language, PillWidth, Position, Transition};
 use super::t;
 use super::login;
 
@@ -1035,6 +1035,43 @@ fn island_page(p: &mut Page) {
         |c| c.island.auto_hide_top_edge,
         |c, v| c.island.auto_hide_top_edge = v,
     );
+
+    // Notch displays keep the island in the notch: these apply to the floating pill.
+    p.card(Some(t("island.group.position")));
+    let docks: Vec<&str> = Dock::ALL.iter().map(|d| t(d.key())).collect();
+    p.popup(
+        t("position.dock"),
+        Some(t("position.dock.desc")),
+        &docks,
+        |c| Dock::ALL.iter().position(|d| *d == c.position.dock).unwrap_or(0),
+        |c, i| c.position.dock = Dock::ALL[i.min(Dock::ALL.len() - 1)],
+    );
+    let (top_lo, top_hi) = Position::TOP_OFFSET_RANGE;
+    let top = p.number(
+        t("position.top_offset"),
+        None,
+        NumSpec { min: top_lo, max: top_hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+        |c| c.position.top_offset,
+        |c, v| c.position.top_offset = v,
+    );
+    p.enable_when(|c| c.position.dock != Dock::Custom, top);
+    let (h_lo, h_hi) = Position::H_OFFSET_RANGE;
+    let side = p.number(
+        t("position.horizontal_offset"),
+        None,
+        NumSpec { min: h_lo, max: h_hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+        |c| c.position.horizontal_offset,
+        |c, v| c.position.horizontal_offset = v,
+    );
+    p.enable_when(|c| c.position.dock != Dock::Custom, side);
+    p.toggle(t("position.lock"), Some(t("position.lock.desc")), |c| c.position.lock, |c, v| c.position.lock = v);
+    let snap = p.toggle(
+        t("position.magnetic_snap"),
+        Some(t("position.magnetic_snap.desc")),
+        |c| c.position.magnetic_snap,
+        |c, v| c.position.magnetic_snap = v,
+    );
+    p.enable_when(|c| !c.position.lock, vec![Retained::into_super(snap)]);
 
     p.card(Some(t("island.group.developer")));
     p.toggle(t("island.fake_notch"), Some(t("island.fake_notch.desc")), |c| c.island.fake_notch, |c, v| c.island.fake_notch = v);

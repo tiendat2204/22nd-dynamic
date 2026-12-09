@@ -1,6 +1,7 @@
-//! The island's windows: a fixed-size, never-activated popup at the top
-//! centre of the primary monitor, rendered only by Composition, plus an
-//! invisible "hit" window that takes the island's clicks.
+//! The island's windows: a fixed-size, never-activated popup docked where the
+//! position setting says (top centre of the primary monitor by default; see
+//! `crate::dock`), rendered only by Composition, plus an invisible "hit"
+//! window that takes the island's clicks.
 //!
 //! The panel is as big as the largest island state (× the maximum island
 //! scale), like the macOS `PANEL`; the island moves and morphs inside it.
@@ -28,10 +29,7 @@ use windows::Win32::Foundation::{
     RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
-use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY,
-};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY};
 use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
@@ -39,15 +37,12 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
 };
-use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    MDT_EFFECTIVE_DPI,
-};
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, KillTimer, LoadCursorW,
     MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, PM_REMOVE,
-    QS_ALLINPUT, DEVICE_NOTIFY_WINDOW_HANDLE, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    QS_ALLINPUT, DEVICE_NOTIFY_WINDOW_HANDLE, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_SHOWNOACTIVATE, CS_DBLCLKS, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
     WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -193,6 +188,10 @@ pub struct Panel {
     scale: Cell<f32>,
     /// Panel's size, pixels.
     size: Cell<(i32, i32)>,
+    /// Where to dock: the position setting and the Size setting ([`Panel::set_dock`]).
+    dock: Cell<(dyn_settings::Position, f32)>,
+    /// How the island is pinned in the panel for that dock ([`Panel::island_anchor`]).
+    anchor: Cell<dyn_style::position::Anchor>,
     /// Energy Saver changes are posted to the panel (`WM_POWERBROADCAST`); unregistered on drop.
     power_notify: Option<HPOWERNOTIFY>,
 }
@@ -327,6 +326,8 @@ impl Panel {
                 hit: Rc::new(HitWindow { hwnd: hit, origin: Cell::new(POINT::default()), shape: Cell::new((0, 0, 0)) }),
                 scale: Cell::new(1.0),
                 size: Cell::new((0, 0)),
+                dock: Cell::new((dyn_settings::Position::default(), 1.0)),
+                anchor: Cell::new(dyn_style::position::Anchor::default()),
                 // Windows drops the blur while Energy Saver is on: tell us when it flips.
                 // Unavailable = the next settings change still re-checks the material.
                 power_notify: RegisterPowerSettingNotification(
@@ -375,29 +376,41 @@ impl Panel {
         }
     }
 
-    /// Size the panel for the primary monitor's DPI and put it at the top
-    /// centre of that monitor's work area. Returns whether the scale,
-    /// position or size changed.
+    /// Dock by `position` at Size `user` from the next [`Panel::anchor`] on.
+    pub fn set_dock(&self, position: dyn_settings::Position, user: f32) {
+        self.dock.set((position, user));
+    }
+
+    /// How the island is pinned in the panel (left / centre / right, grows down
+    /// or up; whether the panel hangs from the top edge).
+    pub fn island_anchor(&self) -> dyn_style::position::Anchor {
+        self.anchor.get()
+    }
+
+    /// The panel's top-left on screen, pixels.
+    pub fn origin(&self) -> POINT {
+        self.hit.origin.get()
+    }
+
+    /// Size the panel for the docking monitor's DPI and put it where the
+    /// position setting says (`crate::dock::place`): by default the top centre
+    /// of the primary monitor's work area. Returns whether the scale, position,
+    /// size or the island's anchor changed.
     pub fn anchor(&self) -> bool {
+        let (position, user) = self.dock.get();
+        let Some(spot) = crate::dock::place(&position, user, scale_override()) else { return false };
+        let (scale, origin, anchor) = (spot.scale, POINT { x: spot.origin.0, y: spot.origin.1 }, spot.anchor);
+        let w = (PANEL.0 * scale).round() as i32;
+        let h = (PANEL.1 * scale).round() as i32;
+        let changed = scale != self.scale.get()
+            || origin != self.hit.origin.get()
+            || (w, h) != self.size.get()
+            || anchor != self.anchor.get();
+        self.scale.set(scale);
+        self.hit.origin.set(origin);
+        self.size.set((w, h));
+        self.anchor.set(anchor);
         unsafe {
-            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return false;
-            }
-            let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() {
-                dpi_x = 96;
-            }
-            let scale = scale_override().unwrap_or(dpi_x as f32 / 96.0);
-            let w = (PANEL.0 * scale).round() as i32;
-            let h = (PANEL.1 * scale).round() as i32;
-            let work = info.rcWork;
-            let origin = POINT { x: work.left + (work.right - work.left - w) / 2, y: work.top };
-            let changed = scale != self.scale.get() || origin != self.hit.origin.get() || (w, h) != self.size.get();
-            self.scale.set(scale);
-            self.hit.origin.set(origin);
-            self.size.set((w, h));
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -407,7 +420,25 @@ impl Panel {
                 h,
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
-            changed
+        }
+        changed
+    }
+
+    /// Move both windows so the panel's top-left is `origin` (a drag), keeping
+    /// the hit window where it is on the island.
+    pub fn move_to(&self, origin: POINT) {
+        let old = self.hit.origin.replace(origin);
+        let (dx, dy) = (origin.x - old.x, origin.y - old.y);
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        unsafe {
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOSIZE;
+            let _ = SetWindowPos(self.hwnd, None, origin.x, origin.y, 0, 0, flags);
+            let mut r = RECT::default();
+            if GetWindowRect(self.hit.hwnd, &mut r).is_ok() {
+                let _ = SetWindowPos(self.hit.hwnd, None, r.left + dx, r.top + dy, 0, 0, flags);
+            }
         }
     }
 
@@ -501,8 +532,8 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
-            // We always sit on the primary monitor: ignore the suggested rect
-            // and re-anchor (size for the new DPI, top centre of the work area).
+            // We sit on the monitor the position setting names: ignore the
+            // suggested rect and re-anchor (size for that monitor's DPI).
             dispatch(hwnd, Some(PanelEvent::Relayout));
             LRESULT(0)
         }

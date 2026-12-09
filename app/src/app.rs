@@ -45,7 +45,7 @@ define_class!(
                 return;
             }
 
-            let geo = screen::detect(mtm, fake_notch);
+            let geo = screen::detect(mtm, fake_notch, cfg.position.monitor);
             let island = Island::install(mtm, geo);
             *island.host().ivars().on_action.borrow_mut() = Some(Box::new(move |name: &str| match name {
                 "settings" => settings::open_studio(mtm),
@@ -313,7 +313,7 @@ fn observe_screen_changes(fake_notch_arg: bool) {
             }
             let Some(mtm) = MainThreadMarker::new() else { return };
             let fake = fake_notch_arg || settings::read(|c| c.island.fake_notch);
-            let geo = screen::detect(mtm, fake);
+            let geo = screen::detect(mtm, fake, settings::read(|c| c.position.monitor));
             island::with(|i| i.set_geometry(geo));
         });
     });

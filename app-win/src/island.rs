@@ -1819,7 +1819,10 @@ impl Island {
         let behaviour = crate::input::Behaviour::from_config(cfg);
         let prev = self.behaviour.replace(Some(behaviour));
         let applied = crate::input::apply_settings(&self.panel, prev.as_ref(), &behaviour);
-        if applied.relayout || prev.is_none() {
+        // Position (or Size, which moves a left / right docked panel): re-dock.
+        self.panel.set_dock(cfg.position, placement::clamp_scale(cfg.island.scale));
+        let docked = !crate::dock::dragging() && self.panel.anchor();
+        if applied.relayout || prev.is_none() || docked {
             // Size changed: the whole island is drawn at the new pixel scale.
             self.rescale()?;
         }
@@ -1831,7 +1834,9 @@ impl Island {
             self.views.pages.set_language(cfg.system.language)?;
         }
         self.render_content()?;
-        if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
+        if docked {
+            self.apply(mode, false)?;
+        } else if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
             self.apply(mode, true)?;
         }
         Ok(())
@@ -1880,7 +1885,7 @@ impl Island {
         let resting = self.resting_mode();
         resting == Mode::Idle
             && !self.suppressed.get()
-            && !placement::is_tucked(resting, self.hover_inside.get(), self.cfg.borrow().island.auto_hide_top_edge)
+            && !placement::is_tucked(resting, self.hover_inside.get(), self.auto_hide())
     }
 
     /// The configured text transition for a label, or `None` (swap) while
@@ -1929,16 +1934,24 @@ impl Island {
         placement::pixel_scale(self.panel.scale(), placement::clamp_scale(self.cfg.borrow().island.scale))
     }
 
-    /// Where the island and its hit zone sit for `mode` at `size`.
+    /// Where the island and its hit zone sit for `mode` at `size`, pinned in
+    /// the panel where the position setting docks it.
     fn placement(&self, mode: Mode, size: (f32, f32)) -> placement::Placement {
         let c = self.cfg.borrow();
-        placement::place(
+        placement::place_at(
             size,
             mode,
             self.hover_inside.get(),
             c.island.auto_hide_top_edge,
             placement::clamp_scale(c.island.scale),
+            &self.panel.island_anchor(),
         )
+    }
+
+    /// Auto-hide at the top edge is on and applies: the panel hangs from the top edge.
+    fn auto_hide(&self) -> bool {
+        let a = self.panel.island_anchor();
+        self.cfg.borrow().island.auto_hide_top_edge && a.top_edge && !a.up
     }
 
     /// The mode and hover settings, for the input layer.
@@ -2261,6 +2274,10 @@ impl Island {
     /// After a DPI / display / work-area change: re-anchor the panel and, if
     /// that moved or resized it, lay everything out again at the new scale.
     pub fn relayout(&self) -> Result<()> {
+        // Mid-drag the panel follows the pointer; the drop re-docks.
+        if crate::dock::dragging() {
+            return Ok(());
+        }
         if self.panel.anchor() {
             self.rescale()?;
             self.apply(self.mode(), false)?;
