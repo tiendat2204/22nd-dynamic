@@ -66,12 +66,16 @@ pub struct Activity {
 const PANEL: NSSize = NSSize { width: tok_layout::PANEL.0 as CGFloat, height: tok_layout::PANEL.1 as CGFloat };
 /// Height of the tab row on top of the expanded island.
 const TAB_ROW: CGFloat = tok_layout::TAB_ROW as CGFloat;
-/// Extra height of the expanded island when a lyric row is shown.
-const LYRIC_ROW: CGFloat = tok_layout::LYRIC_ROW as CGFloat;
 /// Diameter of the minimal bubble.
 const BUBBLE: CGFloat = tok_layout::BUBBLE as CGFloat;
 /// Gap between the screen top and a floating (non-notch) island.
 const FLOAT_GAP: CGFloat = tok_layout::FLOAT_GAP as CGFloat;
+/// Notch Mac, expanded: island width, the tab row's distance from the screen
+/// top, and the island height beyond tab row + page (that top pad plus 10 pt
+/// under the page) — the page height itself follows content (`page_h`).
+const NOTCH_EXPANDED_W: CGFloat = 440.0;
+const NOTCH_TOP_PAD: CGFloat = 8.0;
+const NOTCH_EXPANDED_PAD: CGFloat = NOTCH_TOP_PAD + 10.0;
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
 
@@ -775,6 +779,8 @@ struct ExpandedView {
     marquee: crate::marquee::TitleMarquee,
     toggle: Retained<NSButton>,
     lyric: Retained<NSTextField>,
+    /// Times, track and transport: hidden on the shorter "Not playing" page.
+    playback_rows: [Retained<NSView>; 6],
 }
 
 // ---------------------------------------------------------------- island
@@ -1032,7 +1038,15 @@ impl Island {
             lyric.setWantsLayer(true);
 
             body.addSubview(&root);
-            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric }
+            let playback_rows = [
+                Retained::into_super(Retained::into_super(elapsed.clone())),
+                Retained::into_super(Retained::into_super(remaining.clone())),
+                track.clone(),
+                Retained::into_super(Retained::into_super(prev.clone())),
+                Retained::into_super(Retained::into_super(toggle.clone())),
+                Retained::into_super(Retained::into_super(next.clone())),
+            ];
+            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric, playback_rows }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -1041,6 +1055,14 @@ impl Island {
         pages.addSubview(&expanded.root);
         let page_frame = NSRect::new(NSPoint::ZERO, crate::widgets::EXPANDED);
         let shelf = crate::widgets::shelf::ShelfView::new(mtm, page_frame, crate::widgets::shelf::shared());
+        // Empty ↔ full changes the shelf page's height: re-fit while it shows.
+        shelf.set_on_empty_change(|| {
+            with(|i| {
+                if i.mode() == Mode::Expanded && i.page.get() == Page::Shelf {
+                    i.apply(Mode::Expanded, true);
+                }
+            });
+        });
         shelf.setWantsLayer(true);
         shelf.setHidden(true);
         pages.addSubview(&shelf);
@@ -1306,7 +1328,6 @@ impl Island {
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
-        let lyric_row = if self.display.borrow().has_lyrics && self.page.get() == Page::Media { LYRIC_ROW } else { 0.0 };
         match (self.geo.get().notch, mode) {
             (Some(n), Mode::Idle) => n,
             (Some(n), Mode::Compact) if self.compact_lyric_visible() => {
@@ -1314,7 +1335,7 @@ impl Island {
             }
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
-            (Some(_), Mode::Expanded) => NSSize::new(440.0, 196.0 + TAB_ROW + lyric_row),
+            (Some(_), Mode::Expanded) => NSSize::new(NOTCH_EXPANDED_W, NOTCH_EXPANDED_PAD + TAB_ROW + self.page_h()),
             (None, Mode::Compact) => self.floating_compact_size(),
             (None, mode) => {
                 let (w, h) = tok_layout::size_for(tok_mode(mode), &self.size_input());
@@ -1330,8 +1351,19 @@ impl Island {
             lyric_pill: self.lyric_pill_spec(),
             has_lyrics: self.display.borrow().has_lyrics,
             page: tok_page(self.page.get()),
-            page_state: None,
+            page_state: Some(self.page_state()),
         }
+    }
+
+    /// What the expanded pages' heights depend on (`layout::page_height`).
+    fn page_state(&self) -> tok_layout::PageState {
+        let d = self.display.borrow();
+        tok_layout::PageState { has_media: d.has_media, lyrics: d.has_lyrics, shelf_count: self.shelf.count() }
+    }
+
+    /// Height of the shown expanded page, without the tab row.
+    fn page_h(&self) -> CGFloat {
+        CGFloat::from(tok_layout::page_height(tok_page(self.page.get()), self.page_state()))
     }
 
     /// Floating idle pill width: fits clock + battery + CPU/RAM text.
@@ -1483,15 +1515,15 @@ impl Island {
             self.seek_hold.set(None);
         }
         d.position = scrub_position(d.position, dragging.filter(|_| same_track), held.filter(|_| same_track));
-        let (old_activity, old_lyrics, old_privacy, old_idle) = {
+        let (old_activity, old_privacy, old_idle) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.has_lyrics, o.privacy, idle_text(&o))
+            (o.activity.clone(), o.privacy, idle_text(&o))
         };
         let privacy_changed = old_privacy != d.privacy;
         let idle_changed = old_idle != idle_text(&d);
         let activity_changed = old_activity != d.activity;
-        let lyrics_changed = old_lyrics != d.has_lyrics;
         let old_compact = self.size_for(Mode::Compact);
+        let old_expanded = self.size_for(Mode::Expanded);
         let old_idle_w = self.idle_width();
         *self.display.borrow_mut() = d;
         self.render_content();
@@ -1526,7 +1558,8 @@ impl Island {
             // expanded (the system HUD is swallowed); it settles back after.
             self.apply(Mode::Activity, true);
         } else if mode == Mode::Expanded {
-            if lyrics_changed {
+            // The page's content height changed (lyric row, "Not playing").
+            if self.size_for(Mode::Expanded) != old_expanded {
                 self.apply(Mode::Expanded, true);
             }
         } else if mode == Mode::Activity
@@ -1855,21 +1888,28 @@ impl Island {
                 self.update_text_fades();
             }
             Mode::Expanded => {
-                // Center the fixed `EXPANDED` (420×178) layout inside the island; a lyric row
-                // extends it downward (negative bounds origin keeps the rest fixed).
+                // The pages keep their `EXPANDED` (420 × 178) coordinates, top
+                // pinned under the tab row; the island shows the shown page's
+                // `page_height` of them (a lyric row hangs below, a shorter page
+                // stops early) through each page root's bounds origin.
                 let page = self.page.get();
-                let extra = if self.display.borrow().has_lyrics && page == Page::Media { LYRIC_ROW } else { 0.0 };
-                let top_pad = if self.geo.get().has_notch() { 8.0 } else { 4.0 };
-                let f = expanded_frames(size, extra, top_pad);
+                let (has_media, lyrics) = {
+                    let d = self.display.borrow();
+                    (d.has_media, d.has_lyrics)
+                };
+                let top_pad = if self.geo.get().has_notch() { NOTCH_TOP_PAD } else { 4.0 };
+                let f = expanded_frames(size, self.page_h(), top_pad);
                 self.pages.setFrame(self.align(f.pages));
                 self.tabbar.setFrame(self.align(f.tabbar));
-                self.expanded.root.setFrame(self.align(f.media));
-                self.expanded.root.setBoundsOrigin(NSPoint::new(0.0, f.media_origin_y));
-                self.expanded.lyric.setHidden(extra == 0.0);
                 let shelf_view: &NSView = &self.shelf;
                 let timer_view: &NSView = &self.timer;
-                for v in [shelf_view, timer_view] {
+                for v in [&*self.expanded.root, shelf_view, timer_view] {
                     v.setFrame(self.align(f.page));
+                    v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
+                }
+                self.expanded.lyric.setHidden(!(has_media && lyrics && page == Page::Media));
+                for v in &self.expanded.playback_rows {
+                    v.setHidden(!has_media);
                 }
                 // The capsule springs to the selected tab (Reduce Motion:
                 // cross-fade) — only while the tab row is on screen. Coming
@@ -3249,26 +3289,24 @@ struct ExpandedFrames {
     pages: NSRect,
     /// The tab row, in `pages`.
     tabbar: NSRect,
-    /// The media page, in `pages`, and its bounds origin (a lyric row
-    /// extends it downward while the rest stays put).
-    media: NSRect,
-    media_origin_y: CGFloat,
-    /// The shelf and timer pages, in `pages`.
+    /// Every page root (media, shelf, timer), in `pages`, and its bounds
+    /// origin: pages are laid out in `EXPANDED`-high coordinates with their
+    /// top under the tab row, so a taller page (lyric row) shows below
+    /// `EXPANDED` and a shorter one stops early, the top staying put.
     page: NSRect,
+    page_origin_y: CGFloat,
 }
 
-/// Lay the fixed `EXPANDED` pages out, top-centred in an island of `size`,
-/// with `extra` points of lyric row below them.
-fn expanded_frames(size: NSSize, extra: CGFloat, top_pad: CGFloat) -> ExpandedFrames {
-    let page_size = crate::widgets::EXPANDED;
-    let w = page_size.width;
-    let h = page_size.height + extra;
+/// Lay the pages out, top-centred in an island of `size`, for a shown page
+/// `page_h` high (`layout::page_height`).
+fn expanded_frames(size: NSSize, page_h: CGFloat, top_pad: CGFloat) -> ExpandedFrames {
+    let w = crate::widgets::EXPANDED.width;
+    let h = page_h;
     ExpandedFrames {
         pages: NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW)),
         tabbar: NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW)),
-        media: NSRect::new(NSPoint::ZERO, NSSize::new(w, h)),
-        media_origin_y: -extra,
-        page: NSRect::new(NSPoint::new(0.0, extra), page_size),
+        page: NSRect::new(NSPoint::ZERO, NSSize::new(w, h)),
+        page_origin_y: crate::widgets::EXPANDED.height - h,
     }
 }
 
@@ -3367,28 +3405,40 @@ mod tests {
 
     #[test]
     fn expanded_content_holds_under_the_top_while_the_height_springs() {
-        // The island grows by a lyric row; the shape, `pages` and its children
-        // all spring together (one shared fraction `t`). Measured from the
-        // island's top edge — which stays put on screen — the tab row and the
-        // page content must not move at any point of the spring.
+        // The island changes height with the page's content (lyric row,
+        // "Not playing", empty shelf, timer); the shape, `pages` and its
+        // children all spring together (one shared fraction `t`). Measured
+        // from the island's top edge — which stays put on screen — the tab
+        // row and every point of the page content must not move at any point
+        // of the spring, floating and notch.
+        use tok_layout::page_heights as ph;
         let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
-        let w = 420.0;
-        let base = crate::widgets::EXPANDED.height + TAB_ROW + 4.0;
-        for (e0, e1) in [(0.0, LYRIC_ROW), (LYRIC_ROW, 0.0)] {
-            let (s0, s1) = (NSSize::new(w, base + e0), NSSize::new(w, base + e1));
-            let (a, b) = (expanded_frames(s0, e0, 4.0), expanded_frames(s1, e1, 4.0));
-            for i in 0..=10 {
-                let t = f64::from(i) / 10.0;
-                let top = lerp(s0.height, s1.height, t);
-                let pages_y = lerp(a.pages.origin.y, b.pages.origin.y, t);
-                let tab_top = pages_y + lerp(a.tabbar.origin.y, b.tabbar.origin.y, t) + TAB_ROW;
-                assert!((top - tab_top - 4.0).abs() < 1e-9, "tab row moved at t={t}");
-                // Page content: the media page through its bounds origin, the others by frame.
-                let media = pages_y + lerp(a.media.origin.y, b.media.origin.y, t) - lerp(a.media_origin_y, b.media_origin_y, t);
-                let page = pages_y + lerp(a.page.origin.y, b.page.origin.y, t);
-                let (media0, page0) = (s0.height - (a.pages.origin.y - a.media_origin_y), s0.height - (a.pages.origin.y + a.page.origin.y));
-                assert!((top - media - media0).abs() < 1e-9, "media page moved at t={t}");
-                assert!((top - page - page0).abs() < 1e-9, "shelf/timer moved at t={t}");
+        let heights = [ph::MEDIA, ph::MEDIA_LYRICS, ph::NOT_PLAYING, ph::SHELF_EMPTY, ph::SHELF, ph::TIMER].map(CGFloat::from);
+        for (pad, top_pad) in [(4.0, 4.0), (NOTCH_EXPANDED_PAD, NOTCH_TOP_PAD)] {
+            for h0 in heights {
+                for h1 in heights {
+                    let (s0, s1) = (NSSize::new(420.0, h0 + TAB_ROW + pad), NSSize::new(420.0, h1 + TAB_ROW + pad));
+                    let (a, b) = (expanded_frames(s0, h0, top_pad), expanded_frames(s1, h1, top_pad));
+                    // A point `y` of the page coordinates, measured down from the island top.
+                    let content = |pages_y: f64, page_y: f64, origin: f64, top: f64, y: f64| top - (pages_y + page_y + y - origin);
+                    let at_rest = content(a.pages.origin.y, a.page.origin.y, a.page_origin_y, s0.height, 100.0);
+                    for i in 0..=10 {
+                        let t = f64::from(i) / 10.0;
+                        let top = lerp(s0.height, s1.height, t);
+                        let pages_y = lerp(a.pages.origin.y, b.pages.origin.y, t);
+                        let tab_top = pages_y + lerp(a.tabbar.origin.y, b.tabbar.origin.y, t) + TAB_ROW;
+                        assert!((top - tab_top - top_pad).abs() < 1e-9, "tab row moved at t={t} ({h0}→{h1})");
+                        let page_y = lerp(a.page.origin.y, b.page.origin.y, t);
+                        let origin = lerp(a.page_origin_y, b.page_origin_y, t);
+                        let y = content(pages_y, page_y, origin, top, 100.0);
+                        assert!((y - at_rest).abs() < 1e-9, "page content moved at t={t} ({h0}→{h1})");
+                    }
+                    // The page coordinates' top sits right under the tab row.
+                    let page_top = content(b.pages.origin.y, b.page.origin.y, b.page_origin_y, s1.height, crate::widgets::EXPANDED.height);
+                    assert!((page_top - top_pad - TAB_ROW).abs() < 1e-9);
+                    // And the page shows exactly its height above the island bottom (+ the floating 4 pt hang).
+                    assert!((b.page.size.height - h1).abs() < 1e-9);
+                }
             }
         }
     }

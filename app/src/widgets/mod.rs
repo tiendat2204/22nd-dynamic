@@ -64,6 +64,14 @@ pub(crate) fn rect(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
+/// A page rect given from the page's **top** (`top` points below it), as the
+/// bottom-up frame in the `EXPANDED`-high page coordinates. The island pins
+/// that top under the tab row and shows `layout::page_height` of it, so a
+/// page laid out top-down never clips when its height shrinks.
+pub(crate) fn top_rect(x: CGFloat, top: CGFloat, w: CGFloat, h: CGFloat) -> NSRect {
+    rect(x, EXPANDED.height - top - h, w, h)
+}
+
 pub(crate) fn layer_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
     let v = NSView::initWithFrame(NSView::alloc(mtm), frame);
     v.setWantsLayer(true);

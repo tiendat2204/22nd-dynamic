@@ -31,7 +31,7 @@ use objc2_quartz_core::{
 use dyn_style::look::{Label, SYSTEM_ORANGE};
 use dyn_style::text::{self as tokens, CAPS};
 
-use super::{color, label, label_white, layer, mono_label, rect, round, styled, symbol, tracked, white};
+use super::{color, label, label_white, layer, mono_label, rect, round, styled, symbol, top_rect, tracked, white};
 
 // ================================================================ model
 
@@ -397,10 +397,20 @@ fn ensure_ticking() {
 const ACCENT: (f64, f64, f64) = SYSTEM_ORANGE;
 /// Countdown digits: 50 pt Light, display tracking.
 const DIGITS_PT: CGFloat = 50.0;
+/// The page is laid out top-down (`top_rect`): the island shows the top
+/// `layout::page_heights::TIMER` (156) of it, 4 pt of which hang under the
+/// floating island's bottom edge — the ring sits centred in the 152 pt left.
+const RING_SIDE: CGFloat = 128.0;
+const RING_TOP: CGFloat = 12.0;
 const RING: NSRect = NSRect {
-    origin: NSPoint { x: 26.0, y: 25.0 },
-    size: objc2_foundation::NSSize { width: 128.0, height: 128.0 },
+    origin: NSPoint { x: 26.0, y: super::EXPANDED.height - RING_TOP - RING_SIDE },
+    size: objc2_foundation::NSSize { width: RING_SIDE, height: RING_SIDE },
 };
+/// Right column, from the page top: status caps, digits + reset, chips.
+const STATUS_TOP: CGFloat = 10.0;
+const DIGITS_TOP: CGFloat = 29.0;
+const RESET_TOP: CGFloat = 43.0;
+const CHIPS_TOP: CGFloat = 107.0;
 const RING_WIDTH: CGFloat = 8.0;
 const CHIP_W: CGFloat = 40.0;
 const CHIP_H: CGFloat = 28.0;
@@ -418,7 +428,8 @@ pub struct TimerIvars {
 }
 
 define_class!(
-    /// Focus timer as shown in the expanded island (420 × 178). Any number of
+    /// Focus timer as shown in the expanded island (420 wide; the top
+    /// `layout::page_heights::TIMER` of the 178 pt page coordinates). Any number of
     /// these can exist; they all mirror the one app-wide timer.
     #[unsafe(super = NSView)]
     #[thread_kind = MainThreadOnly]
@@ -560,15 +571,15 @@ impl TimerView {
 
         // Right column: status, digits + reset, chips.
         let status = label(mtm, CAPS.size, unsafe { NSFontWeightSemibold }, CAPS.alpha);
-        status.setFrame(rect(RIGHT_X + 2.0, 140.0, 200.0, 15.0));
+        status.setFrame(top_rect(RIGHT_X + 2.0, STATUS_TOP, 200.0, 15.0));
         self.addSubview(&status);
 
         let digits = mono_label(mtm, DIGITS_PT, unsafe { NSFontWeightLight }, Label::Primary.alpha());
-        digits.setFrame(rect(RIGHT_X - 2.0, 74.0, 186.0, 62.0));
+        digits.setFrame(top_rect(RIGHT_X - 2.0, DIGITS_TOP, 186.0, 62.0));
         self.addSubview(&digits);
 
         let reset = icon_button(mtm, "arrow.counterclockwise", 13.0, self, sel!(timerReset:));
-        reset.setFrame(rect(420.0 - 22.0 - 32.0, 90.0, 32.0, 32.0));
+        reset.setFrame(top_rect(420.0 - 22.0 - 32.0, RESET_TOP, 32.0, 32.0));
         round(&reset, 16.0, Some(&white(0.12)));
         self.addSubview(&reset);
 
@@ -576,13 +587,13 @@ impl TimerView {
         for (i, m) in PRESETS.iter().enumerate() {
             let chip = chip_button(mtm, &format!("{m}m"), self, sel!(timerPreset:));
             chip.setTag(*m as isize);
-            chip.setFrame(rect(RIGHT_X + i as CGFloat * (CHIP_W + CHIP_GAP), 30.0, CHIP_W, CHIP_H));
+            chip.setFrame(top_rect(RIGHT_X + i as CGFloat * (CHIP_W + CHIP_GAP), CHIPS_TOP, CHIP_W, CHIP_H));
             self.addSubview(&chip);
             chips.push(chip);
         }
         let custom = chip_button(mtm, "", self, sel!(timerCustom:));
         let cx = RIGHT_X + PRESETS.len() as CGFloat * (CHIP_W + CHIP_GAP);
-        custom.setFrame(rect(cx, 30.0, 420.0 - 22.0 - cx, CHIP_H));
+        custom.setFrame(top_rect(cx, CHIPS_TOP, 420.0 - 22.0 - cx, CHIP_H));
         self.addSubview(&custom);
 
         let _ = iv.progress.set(progress);
@@ -728,6 +739,19 @@ fn style_chip(b: &NSButton, title: &str, selected: bool) {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn timer_page_fits_its_content_height() {
+        // The floating island shows the page's top `TIMER` minus the 4 pt
+        // the pages container hangs below its edge.
+        let visible = CGFloat::from(dyn_style::layout::page_heights::TIMER) - 4.0;
+        let top_of = |r: NSRect| super::super::EXPANDED.height - r.origin.y - r.size.height;
+        let ring_top = top_of(RING);
+        assert_eq!(ring_top, visible - ring_top - RING.size.height, "ring centred in what shows");
+        for (top, h) in [(STATUS_TOP, 15.0), (DIGITS_TOP, 62.0), (RESET_TOP, 32.0), (CHIPS_TOP, CHIP_H)] {
+            assert!(top >= 8.0 && top + h <= visible - 8.0, "right column row at {top} fits");
+        }
+    }
 
     #[derive(Clone)]
     struct FakeClock(Rc<Cell<f64>>);

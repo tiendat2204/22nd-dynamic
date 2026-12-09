@@ -34,7 +34,7 @@ use objc2_quartz_core::CAShapeLayer;
 
 use dyn_style::look::Label;
 
-use super::{label, label_white, layer, layer_view, medium_font, rect, round, styled, symbol, white};
+use super::{label, label_white, layer, layer_view, medium_font, rect, round, styled, symbol, top_rect, white};
 
 // ================================================================ model
 
@@ -154,14 +154,37 @@ pub fn shared() -> SharedShelf {
 
 // ================================================================ layout
 
+// Laid out top-down (`top_rect`): the island shows the top
+// `layout::page_height` of the page — the full tile row, or a shorter empty
+// drop zone.
 const W: CGFloat = 420.0;
-const HEADER_Y: CGFloat = 136.0;
+const HEADER_TOP: CGFloat = 16.0;
 const HEADER_H: CGFloat = 26.0;
+/// The drop zone / tile row: below the header, `ZONE_BOTTOM` above the page's
+/// bottom edge.
+const ZONE_TOP: CGFloat = HEADER_TOP + HEADER_H + 10.0;
+const ZONE_BOTTOM: CGFloat = 14.0;
+/// The empty-state glyph + hint block is laid out centred in a box this high,
+/// which is centred on the zone.
+const EMPTY_BOX: CGFloat = 112.0;
 const ROW: NSRect = NSRect { origin: NSPoint { x: 12.0, y: 14.0 }, size: NSSize { width: 396.0, height: 112.0 } };
 const TILE: NSSize = NSSize { width: 80.0, height: 104.0 };
 const TILE_GAP: CGFloat = 4.0;
 const TILE_INSET: CGFloat = 6.0;
 const ICON: CGFloat = 48.0;
+
+/// The drop zone (page coordinates): the tile row's rect with items, a
+/// shorter zone when empty (`page_heights::SHELF_EMPTY`).
+fn zone_rect(empty: bool) -> NSRect {
+    use dyn_style::layout::page_heights;
+    let page_h = CGFloat::from(if empty { page_heights::SHELF_EMPTY } else { page_heights::SHELF });
+    top_rect(18.0, ZONE_TOP, W - 36.0, page_h - ZONE_TOP - ZONE_BOTTOM)
+}
+
+/// The empty-state box, centred on `zone`.
+fn empty_rect(zone: NSRect) -> NSRect {
+    rect(zone.origin.x, zone.origin.y + (zone.size.height - EMPTY_BOX) / 2.0, zone.size.width, EMPTY_BOX)
+}
 
 // ================================================================ shelf view
 
@@ -171,6 +194,12 @@ pub struct ShelfIvars {
     strip: OnceCell<Retained<NSView>>,
     empty: OnceCell<Retained<NSView>>,
     zone: OnceCell<Retained<CAShapeLayer>>,
+    zone_view: OnceCell<Retained<NSView>>,
+    /// Emptiness the zone was last laid out for (`None` before the first).
+    laid_out_empty: Cell<Option<bool>>,
+    /// Called (deferred) when the shelf turns empty or gets its first item:
+    /// the island's height follows (`layout::page_height`).
+    on_empty_change: RefCell<Option<Box<dyn Fn()>>>,
     count: OnceCell<Retained<NSTextField>>,
     airdrop: OnceCell<Retained<NSButton>>,
     clear: OnceCell<Retained<NSButton>>,
@@ -178,7 +207,8 @@ pub struct ShelfIvars {
 }
 
 define_class!(
-    /// The shelf as shown in the expanded island (420 × 178).
+    /// The shelf as shown in the expanded island (420 wide; the top
+    /// `layout::page_height` of the 178 pt page coordinates).
     #[unsafe(super = NSView)]
     #[thread_kind = MainThreadOnly]
     #[ivars = ShelfIvars]
@@ -238,6 +268,9 @@ impl ShelfView {
             strip: OnceCell::new(),
             empty: OnceCell::new(),
             zone: OnceCell::new(),
+            zone_view: OnceCell::new(),
+            laid_out_empty: Cell::new(None),
+            on_empty_change: RefCell::new(None),
             count: OnceCell::new(),
             airdrop: OnceCell::new(),
             clear: OnceCell::new(),
@@ -261,48 +294,43 @@ impl ShelfView {
         // Header: tray glyph + "Shelf" + count ............ [AirDrop] [Clear]
         let glyph = NSImageView::imageViewWithImage(&symbol("tray.full.fill", 13.0).expect("SF Symbol"), mtm);
         glyph.setContentTintColor(Some(&label_white(Label::Secondary)));
-        glyph.setFrame(rect(22.0, HEADER_Y + 4.0, 20.0, 18.0));
+        glyph.setFrame(top_rect(22.0, HEADER_TOP + 4.0, 20.0, 18.0));
         self.addSubview(&glyph);
 
         let title = label(mtm, 14.0, unsafe { NSFontWeightSemibold }, Label::Primary.alpha());
         title.setStringValue(&NSString::from_str("Shelf"));
-        title.setFrame(rect(46.0, HEADER_Y + 4.0, 50.0, 18.0));
+        title.setFrame(top_rect(46.0, HEADER_TOP + 4.0, 50.0, 18.0));
         self.addSubview(&title);
 
         let count = label(mtm, 12.0, unsafe { NSFontWeightMedium }, Label::Tertiary.alpha());
-        count.setFrame(rect(94.0, HEADER_Y + 5.0, 90.0, 16.0));
+        count.setFrame(top_rect(94.0, HEADER_TOP + 5.0, 90.0, 16.0));
         self.addSubview(&count);
 
         let clear = pill_button(mtm, "Clear", "xmark", self, sel!(clearAll:));
-        clear.setFrame(rect(W - 18.0 - 74.0, HEADER_Y, 74.0, HEADER_H));
+        clear.setFrame(top_rect(W - 18.0 - 74.0, HEADER_TOP, 74.0, HEADER_H));
         self.addSubview(&clear);
 
         let airdrop_icon = if symbol("airdrop", 12.0).is_some() { "airdrop" } else { "square.and.arrow.up" };
         let airdrop = pill_button(mtm, "AirDrop", airdrop_icon, self, sel!(airDrop:));
-        airdrop.setFrame(rect(W - 18.0 - 74.0 - 8.0 - 96.0, HEADER_Y, 96.0, HEADER_H));
+        airdrop.setFrame(top_rect(W - 18.0 - 74.0 - 8.0 - 96.0, HEADER_TOP, 96.0, HEADER_H));
         self.addSubview(&airdrop);
 
         // Drop zone: dashed continuous-corner outline; visible when empty or
-        // while a drag hovers.
-        let zone_view = layer_view(mtm, rect(18.0, 14.0, W - 36.0, 112.0));
+        // while a drag hovers. Sized for the item count in `layout_zone`.
+        let zone_view = layer_view(mtm, zone_rect(false));
         let zone = CAShapeLayer::new();
         let zb = zone_view.bounds();
-        let path = unsafe {
-            objc2_core_graphics::CGPath::with_rounded_rect(CGRect::new(CGPoint::new(1.0, 1.0), CGSize::new(zb.size.width - 2.0, zb.size.height - 2.0)), 20.0, 20.0, std::ptr::null())
-        };
-        zone.setPath(Some(&path));
         zone.setFillColor(Some(&white(0.03).CGColor()));
         zone.setStrokeColor(Some(&white(0.22).CGColor()));
         zone.setLineWidth(1.5);
         {
             zone.setLineDashPattern(Some(&NSArray::from_retained_slice(&[NSNumber::new_f64(6.0), NSNumber::new_f64(5.0)])));
         }
-        zone.setFrame(zb);
         layer(&zone_view).addSublayer(&zone);
         self.addSubview(&zone_view);
 
         // Empty state, centred in the drop zone.
-        let empty = layer_view(mtm, zone_view.frame());
+        let empty = layer_view(mtm, empty_rect(zone_view.frame()));
         let tray = NSImageView::imageViewWithImage(&symbol("tray.and.arrow.down", 26.0).expect("SF Symbol"), mtm);
         tray.setContentTintColor(Some(&label_white(Label::Tertiary)));
         tray.setFrame(rect(0.0, 52.0, zb.size.width, 34.0));
@@ -329,10 +357,62 @@ impl ShelfView {
         let _ = iv.strip.set(strip);
         let _ = iv.empty.set(empty);
         let _ = iv.zone.set(zone);
+        let _ = iv.zone_view.set(zone_view.clone());
         let _ = iv.count.set(count);
         let _ = iv.airdrop.set(airdrop);
         let _ = iv.clear.set(clear);
-        let _ = zone_view; // kept alive by the view tree
+    }
+
+    /// Items on the shelf (what `layout::page_height` sizes the page for).
+    pub fn count(&self) -> usize {
+        self.model().borrow().len()
+    }
+
+    /// `f` runs (on a later main-queue turn, never inside a layout pass) when
+    /// the shelf turns empty or gets its first item.
+    pub fn set_on_empty_change(&self, f: impl Fn() + 'static) {
+        *self.ivars().on_empty_change.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Size the drop zone (and the empty state in it) for `empty`; tell the
+    /// island when that changed so its height follows.
+    fn layout_zone(&self, empty: bool) {
+        let iv = self.ivars();
+        let was = iv.laid_out_empty.replace(Some(empty));
+        if was == Some(empty) {
+            return;
+        }
+        let zr = zone_rect(empty);
+        if let Some(v) = iv.zone_view.get() {
+            v.setFrame(zr);
+        }
+        if let Some(e) = iv.empty.get() {
+            e.setFrame(empty_rect(zr));
+        }
+        if let Some(zone) = iv.zone.get() {
+            let path = unsafe {
+                objc2_core_graphics::CGPath::with_rounded_rect(
+                    CGRect::new(CGPoint::new(1.0, 1.0), CGSize::new(zr.size.width - 2.0, zr.size.height - 2.0)),
+                    20.0,
+                    20.0,
+                    std::ptr::null(),
+                )
+            };
+            crate::motion::no_actions(|| {
+                zone.setFrame(CGRect::new(CGPoint::ZERO, zr.size));
+                zone.setPath(Some(&path));
+            });
+        }
+        if was.is_some() && iv.on_empty_change.borrow().is_some() {
+            let this = Weak::from_retained(&self.retain());
+            crate::island::dispatch_after(0.0, move || {
+                if let Some(this) = this.load() {
+                    if let Some(f) = this.ivars().on_empty_change.borrow().as_ref() {
+                        f();
+                    }
+                }
+            });
+        }
     }
 
     /// Re-read the model (dropping vanished files) and rebuild the tiles.
@@ -410,6 +490,7 @@ impl ShelfView {
             }
             scroll.setHidden(n == 0);
         }
+        self.layout_zone(n == 0);
         self.render_zone();
     }
 
@@ -836,6 +917,26 @@ pub fn dragged_paths(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_fills_the_shelf_page_height_under_the_header() {
+        use dyn_style::layout::page_heights;
+        let page = super::super::EXPANDED.height;
+        for (empty, page_h) in [(true, page_heights::SHELF_EMPTY), (false, page_heights::SHELF)] {
+            let z = zone_rect(empty);
+            let top = page - z.origin.y - z.size.height;
+            assert_eq!(top, ZONE_TOP, "zone starts under the header");
+            assert_eq!(top + z.size.height + ZONE_BOTTOM, CGFloat::from(page_h), "zone ends ZONE_BOTTOM above the page bottom");
+            // The empty-state block (hint 26..44, glyph 52..86 of its box) is centred on the zone.
+            let e = empty_rect(z);
+            assert_eq!(e.origin.y + (26.0 + 86.0) / 2.0, z.origin.y + z.size.height / 2.0);
+            assert!(e.origin.y + 26.0 >= z.origin.y && e.origin.y + 86.0 <= z.origin.y + z.size.height);
+        }
+        // With items the zone is exactly the tile row (it highlights over it).
+        assert_eq!((zone_rect(false).origin.y, zone_rect(false).size.height), (ROW.origin.y, ROW.size.height));
+        // The header's top band is the same in both states.
+        assert!(page - HEADER_TOP - HEADER_H > zone_rect(false).origin.y + zone_rect(false).size.height);
+    }
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("22nd-shelf-test-{tag}-{}", std::process::id()));
