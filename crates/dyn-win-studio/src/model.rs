@@ -5,12 +5,63 @@
 //! No Win32 here: the window builds controls from this description, and the
 //! tests below exercise every getter / setter against a [`Config`].
 
-use dyn_settings::config::{Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, TempUnit, Transition};
+use dyn_settings::config::{
+    Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, TempUnit, Transition, VisualizerStyle,
+};
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
 
 pub const GITHUB_URL: &str = "https://github.com/tiendat2204/22nd-dynamic";
+/// Settings › Privacy & security › Notifications (notification access for apps).
+pub const NOTIFICATION_PRIVACY_URL: &str = "ms-settings:privacy-notifications";
+
+/// Whether the app may read Windows notifications (the notification monitor's
+/// answer), shown on the System page under "Notification banners".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NotificationAccess {
+    /// Not asked yet, or the user hasn't decided.
+    #[default]
+    Unknown = 0,
+    Allowed = 1,
+    Denied = 2,
+    /// The listener API is missing on this Windows.
+    Unavailable = 3,
+}
+
+impl NotificationAccess {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Allowed,
+            2 => Self::Denied,
+            3 => Self::Unavailable,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// i18n key of the access line.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Unknown => "system.notifications.access.unknown",
+            Self::Allowed => "system.notifications.access.allowed",
+            Self::Denied => "system.notifications.access.denied",
+            Self::Unavailable => "system.notifications.access.unavailable",
+        }
+    }
+}
+
+static NOTIFICATION_ACCESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Record the notification access the app last saw (read by the access row).
+pub fn set_notification_access(a: NotificationAccess) {
+    NOTIFICATION_ACCESS.store(a as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The notification access last recorded with [`set_notification_access`].
+pub fn notification_access() -> NotificationAccess {
+    NotificationAccess::from_u8(NOTIFICATION_ACCESS.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 pub type GetB = fn(&Config) -> bool;
 pub type SetB = fn(&mut Config, bool);
@@ -34,6 +85,8 @@ pub enum Control {
     Accent,
     /// "Clear" button for the per-track lyric offsets.
     ClearOffsets { label: &'static str },
+    /// A button that opens `url` (a Settings page) in the shell.
+    Link { label: &'static str, url: &'static str },
     /// "Reset…" button: asks first ([`ResetConfirm`]), then every setting
     /// but the language goes back to its default.
     Reset { label: &'static str, confirm: ResetConfirm },
@@ -129,6 +182,8 @@ fn group(heading: Option<&'static str>, rows: Vec<Row>) -> Group {
 }
 
 const PERCENT: NumSpec = NumSpec { min: 0.0, max: 1.0, decimals: 0, scale: 100.0, unit: Unit::Percent };
+/// Banner life in whole seconds (stored as milliseconds: `Notifications::DURATION_RANGE_MS`).
+const NOTIFICATION_SECS: NumSpec = NumSpec { min: 2.0, max: 15.0, decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") };
 
 // ------------------------------------------------------------------ pages
 
@@ -334,7 +389,8 @@ fn position(lang: Language) -> Group {
 fn lyrics(lang: Language) -> Vec<Group> {
     let t = |key: &'static str| tr(lang, key);
     const ALIGNS: [Align; 3] = [Align::Left, Align::Center, Align::Right];
-    const TRANSITIONS: [Transition; 4] = [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant];
+    const TRANSITIONS: [Transition; 5] =
+        [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant, Transition::Karaoke];
     let (off_lo, off_hi) = Lyrics::OFFSET_RANGE;
     vec![
         group(
@@ -405,6 +461,7 @@ fn lyrics(lang: Language) -> Vec<Group> {
                         t("lyrics.transition.slide"),
                         t("lyrics.transition.wipe"),
                         t("lyrics.transition.instant"),
+                        t("lyrics.transition.karaoke"),
                     ],
                     |c| TRANSITIONS.iter().position(|x| *x == c.lyrics.transition).unwrap_or(0),
                     |c, i| c.lyrics.transition = TRANSITIONS[i.min(TRANSITIONS.len() - 1)],
@@ -459,15 +516,27 @@ fn lyrics(lang: Language) -> Vec<Group> {
 
 fn media(lang: Language) -> Vec<Group> {
     let t = |key: &'static str| tr(lang, key);
-    vec![group(
-        Some(t("media.group.sources")),
-        vec![toggle(
-            t("media.web_browsing_mode"),
-            text(t("media.web_browsing_mode.desc")),
-            |c| c.media.web_browsing_mode,
-            |c, v| c.media.web_browsing_mode = v,
-        )],
-    )]
+    vec![
+        group(
+            Some(t("media.group.sources")),
+            vec![toggle(
+                t("media.web_browsing_mode"),
+                text(t("media.web_browsing_mode.desc")),
+                |c| c.media.web_browsing_mode,
+                |c, v| c.media.web_browsing_mode = v,
+            )],
+        ),
+        group(
+            Some(t("media.group.visualizer")),
+            vec![choice(
+                t("media.visualizer"),
+                text(t("media.visualizer.desc")),
+                VisualizerStyle::ALL.iter().map(|s| t(s.key())).collect(),
+                |c| VisualizerStyle::ALL.iter().position(|s| *s == c.media.visualizer_style).unwrap_or(0),
+                |c, i| c.media.visualizer_style = VisualizerStyle::ALL[i.min(VisualizerStyle::ALL.len() - 1)],
+            )],
+        ),
+    ]
 }
 
 fn system(lang: Language) -> Vec<Group> {
@@ -476,8 +545,14 @@ fn system(lang: Language) -> Vec<Group> {
         group(
             Some(t("system.group.activities")),
             vec![
-                // No "Replace system HUD" row: Windows cannot hide its own volume flyout, so the
-                // island always mirrors volume changes (the setting is kept for macOS).
+                // The island always mirrors volume changes; this hides Windows' own flyout too
+                // (`replace_system_hud` is kept for macOS).
+                toggle(
+                    t("system.replace_windows_osd"),
+                    text(t("system.replace_windows_osd.desc")),
+                    |c| c.system.replace_windows_osd,
+                    |c, v| c.system.replace_windows_osd = v,
+                ),
                 toggle(
                     t("system.charging"),
                     text(t("system.charging.desc")),
@@ -491,11 +566,49 @@ fn system(lang: Language) -> Vec<Group> {
                     |c, v| c.system.bluetooth_activity = v,
                 ),
                 toggle(
+                    t("system.system_huds"),
+                    text(t("system.system_huds.desc")),
+                    |c| c.system.system_huds,
+                    |c, v| c.system.system_huds = v,
+                ),
+                toggle(
                     t("system.downloads"),
                     text(t("system.downloads.desc")),
                     |c| c.system.downloads,
                     |c, v| c.system.downloads = v,
                 ),
+            ],
+        ),
+        group(
+            Some(t("system.group.notifications")),
+            vec![
+                toggle(
+                    t("system.notifications"),
+                    text(t("system.notifications.desc")),
+                    |c| c.notifications.enabled,
+                    |c, v| c.notifications.enabled = v,
+                ),
+                number(
+                    t("system.notifications.duration"),
+                    text(t("system.notifications.duration.desc")),
+                    NOTIFICATION_SECS,
+                    |c| f64::from(c.notifications.duration_ms) / 1000.0,
+                    |c, v| c.notifications.duration_ms = (v * 1000.0).round() as u32,
+                )
+                .when(|c| c.notifications.enabled),
+                toggle(
+                    t("system.notifications.hide_system"),
+                    text(t("system.notifications.hide_system.desc")),
+                    |c| c.notifications.hide_system_banner,
+                    |c, v| c.notifications.hide_system_banner = v,
+                )
+                .when(|c| c.notifications.enabled),
+                Row::new(
+                    t("system.notifications.access"),
+                    Desc::Live(|_, lang| tr(lang, notification_access().key()).to_string()),
+                    Control::Link { label: t("system.notifications.open_settings"), url: NOTIFICATION_PRIVACY_URL },
+                )
+                .when(|c| c.notifications.enabled),
             ],
         ),
         group(
@@ -655,13 +768,14 @@ mod tests {
 
     #[test]
     fn sections_have_the_same_rows_as_the_macos_studio() {
-        // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD.
+        // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD;
+        // plus the Windows-only System › Replace Windows volume flyout and Notifications group.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
         assert_eq!(shape(Section::Island), [5, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
-        assert_eq!(shape(Section::Media), [1]);
-        assert_eq!(shape(Section::System), [3, 4, 2, 3]);
+        assert_eq!(shape(Section::Media), [1, 1]);
+        assert_eq!(shape(Section::System), [5, 4, 4, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -683,7 +797,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 30);
+        assert_eq!(n, 34);
     }
 
     #[test]
@@ -708,7 +822,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 10);
+        assert_eq!(n, 11);
     }
 
     #[test]
@@ -726,7 +840,23 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 8);
+        assert_eq!(n, 9);
+    }
+
+    #[test]
+    fn visualizer_style_row_lists_every_style() {
+        let p = en(Section::Media);
+        let row = find(&p, "Style");
+        let Control::Choice { items, get, set } = &row.control else { panic!() };
+        assert_eq!(items, &["Bars", "Pulse", "Classic", "Off"]);
+        assert_eq!(get(&Config::default()), 0, "Bars by default");
+        let mut c = Config::default();
+        set(&mut c, 1);
+        assert_eq!(c.media.visualizer_style, VisualizerStyle::Pulse);
+        assert!(matches!(row.desc, Desc::Text(d) if d.contains("this PC")), "the Windows wording");
+        let system = en(Section::System);
+        let huds = find(&system, "Keyboard & device HUDs");
+        assert!(matches!(huds.desc, Desc::Text(d) if d.contains("USB")), "the Windows wording");
     }
 
     #[test]
@@ -787,9 +917,11 @@ mod tests {
         assert_eq!(c.lyrics.align, Align::Right);
 
         let Control::Choice { items, set, .. } = &find(&p, "Transition").control else { panic!() };
-        assert_eq!(items, &["Fade", "Slide", "Wipe", "Instant"]);
+        assert_eq!(items, &["Fade", "Slide", "Wipe", "Instant", "Karaoke"]);
         set(&mut c, 3);
         assert_eq!(c.lyrics.transition, Transition::Instant);
+        set(&mut c, 4);
+        assert_eq!(c.lyrics.transition, Transition::Karaoke);
     }
 
     #[test]
@@ -857,6 +989,43 @@ mod tests {
         c.lyrics.per_track_offsets.insert("c — d".into(), -0.5);
         assert_eq!(text(&c, Language::En), "2 tracks adjusted");
         assert_eq!(text(&c, Language::Vi), "Đã chỉnh 2 bài");
+    }
+
+    #[test]
+    fn notification_rows_follow_the_switch_and_the_access() {
+        let enabled = |p: &Page, title: &str, c: &Config| find(p, title).enabled.is_none_or(|f| f(c));
+        let p = en(Section::System);
+        assert_eq!(p.groups[1].heading, Some("Notifications"));
+        let mut c = Config::default();
+        assert!(enabled(&p, "Dismiss after", &c));
+        assert!(enabled(&p, "Notification access", &c));
+        c.notifications.enabled = false;
+        assert!(!enabled(&p, "Dismiss after", &c));
+        assert!(!enabled(&p, "Notification access", &c));
+
+        let Control::Number { spec, get, set } = &find(&p, "Dismiss after").control else { panic!() };
+        assert_eq!(spec.format_with_unit(get(&Config::default()), Language::En), "5 s");
+        let mut c = Config::default();
+        set(&mut c, spec.value_at(spec.steps()));
+        assert_eq!(c.notifications.duration_ms, 15000);
+        set(&mut c, spec.value_at(0));
+        assert_eq!(c.notifications.duration_ms, 2000);
+
+        let row = find(&p, "Notification access");
+        let Control::Link { label, url } = row.control else { panic!("link") };
+        assert_eq!((label, url), ("Open Settings", "ms-settings:privacy-notifications"));
+        let Desc::Live(text) = row.desc else { panic!("live access line") };
+        let c = Config::default();
+        set_notification_access(NotificationAccess::Denied);
+        assert!(text(&c, Language::En).starts_with("Denied"));
+        set_notification_access(NotificationAccess::Allowed);
+        assert_eq!(text(&c, Language::En), "Allowed.");
+        assert_eq!(text(&c, Language::Vi), "Đã cho phép.");
+        set_notification_access(NotificationAccess::Unknown);
+        for a in [NotificationAccess::Unknown, NotificationAccess::Allowed, NotificationAccess::Denied, NotificationAccess::Unavailable] {
+            assert_eq!(NotificationAccess::from_u8(a as u8), a);
+            assert!(dyn_settings::i18n::has_key(a.key()));
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dyn_core::activity::{self as arb, Arbiter, Kind, Shown, Slot};
@@ -30,7 +30,12 @@ use crate::island::{self, Activity, Bubble, Display};
 #[derive(Default)]
 struct State {
     media: Option<MediaController>,
-    lyrics: Option<LyricsService>,
+    lyrics: Option<Arc<LyricsService>>,
+    /// Lyric requests in order: a video-id lookup still running for an older
+    /// track must not request after a newer one ([`request_lyrics`]).
+    lyric_gen: Arc<Mutex<u64>>,
+    /// The last YouTube video id found: (track key, id).
+    video_id: Arc<Mutex<Option<(String, String)>>>,
     system: Option<SystemMonitor>,
     hud: Option<HudInterceptor>,
     _observers: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
@@ -59,6 +64,9 @@ struct State {
     lyric_next: Vec<String>,
     /// The active line's translation (`lyrics.show_translation`).
     translation: Option<String>,
+    /// The expanded lyric area: previous / next lines, the active line's
+    /// index and its karaoke fill (`Transition::Karaoke`).
+    lyric_area: LyricArea,
     power: Option<PowerState>,
     load: Option<dyn_core::LoadSample>,
     privacy: dyn_core::PrivacyState,
@@ -104,6 +112,9 @@ pub fn start() {
     let system = SystemMonitor::start(sink.clone());
     let replace_hud = crate::settings::read(|c| c.system.replace_system_hud);
     let (hud, _swallowing) = start_hud(sink.clone(), replace_hud);
+    if let Some(h) = hud.as_ref() {
+        h.set_caps_lock_hud(crate::settings::read(|c| c.system.system_huds));
+    }
     let observers = observe_fullscreen();
     crate::widgets::timer::set_on_update(refresh);
     crate::widgets::timer::set_on_finish(|| {
@@ -122,7 +133,7 @@ pub fn start() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.media = Some(media);
-        s.lyrics = Some(lyrics);
+        s.lyrics = Some(Arc::new(lyrics));
         s.system = Some(system);
         s.hud = hud;
         s.hud_replace = replace_hud;
@@ -187,13 +198,16 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             s.hud_replace = cfg.system.replace_system_hud;
         });
     }
+    // The Caps Lock HUD (`system.system_huds`; also after a restart above).
+    STATE.with(|s| {
+        if let Some(h) = s.borrow().hud.as_ref() {
+            h.set_caps_lock_hud(cfg.system.system_huds);
+        }
+    });
     if relyric && cfg.lyrics.enabled {
-        STATE.with(|s| {
-            let s = s.borrow();
-            if let (Some(l), Some(n)) = (s.lyrics.as_ref(), s.now.as_ref()) {
-                l.request(n);
-            }
-        });
+        if let Some(n) = STATE.with(|s| s.borrow().now.clone()) {
+            request_lyrics(&n);
+        }
     }
     schedule_lyrics();
     refresh();
@@ -315,12 +329,9 @@ fn on_now_playing(np: Option<NowPlaying>) {
     schedule_guard_recheck(guard_expiry);
     if track_changed {
         if let Some(n) = &np {
-            STATE.with(|s| {
-                let s = s.borrow();
-                if let (true, Some(l)) = (s.lyrics_enabled, s.lyrics.as_ref()) {
-                    l.request(n);
-                }
-            });
+            if STATE.with(|s| s.borrow().lyrics_enabled) {
+                request_lyrics(n);
+            }
         }
     }
     if let Some(at) = recheck {
@@ -404,6 +415,55 @@ fn decode_image(bytes: &[u8]) -> Option<Retained<NSImage>> {
 
 // ---------------------------------------------------------------- lyrics
 
+/// Ask for the lyrics of `n`. A browser source first has the YouTube video
+/// id of its front tab read with AppleScript on a helper thread (Chrome,
+/// Safari, Arc, Edge, Brave, …; only when that tab shows the track), then
+/// asks; the id is remembered for the track. A lookup that finishes after a
+/// newer request stays silent.
+fn request_lyrics(n: &NowPlaying) {
+    let Some((lyrics, gen, cache)) = STATE.with(|s| {
+        let s = s.borrow();
+        s.lyrics.clone().map(|l| (l, s.lyric_gen.clone(), s.video_id.clone()))
+    }) else {
+        return;
+    };
+    let key = n.track_key();
+    let mine = {
+        let mut g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        *g
+    };
+    let known = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, id)| id.clone());
+    let scriptable = dyn_media::youtube::front_tab_script(&n.bundle_id).is_some();
+    if known.is_some() || !scriptable {
+        lyrics.request_with_video_id(n, known.as_deref());
+        return;
+    }
+    let (np, fallback) = (n.clone(), lyrics.clone());
+    let spawned = std::thread::Builder::new().name("dyn-video-id".into()).spawn(move || {
+        let id = dyn_media::youtube::browser_video_id(&np.bundle_id, &np.title);
+        if let Some(id) = &id {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((np.track_key(), id.clone()));
+        }
+        let g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == mine {
+            lyrics.request_with_video_id(&np, id.as_deref());
+        }
+    });
+    if spawned.is_err() {
+        fallback.request(n);
+    }
+}
+
+/// The expanded lyric area's share of the lyric state.
+#[derive(Default)]
+struct LyricArea {
+    prev: Option<String>,
+    after: Option<String>,
+    idx: Option<usize>,
+    karaoke: Option<dyn_core::karaoke::LineFill>,
+}
+
 /// Show the active lyric line and schedule a wake-up exactly at the next one.
 fn schedule_lyrics() {
     let gen = LYRIC_GEN.with(|g| {
@@ -413,6 +473,7 @@ fn schedule_lyrics() {
     let next_in = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.translation = None;
+        s.lyric_area = LyricArea::default();
         let Some(now) = s.now.clone() else {
             s.lyric = None;
             return None;
@@ -421,7 +482,8 @@ fn schedule_lyrics() {
             s.lyric = None;
             return None;
         }
-        let pos = s.clock.position(Instant::now());
+        let at = Instant::now();
+        let pos = s.clock.position(at);
         let on_bt = s.audio.as_ref().is_some_and(|a| a.default_is_bluetooth());
         let offset = crate::settings::read(|c| c.lyrics.offset_for(&now.artist, &now.title, on_bt));
         let idx = active_line(&s.lines, pos, offset);
@@ -429,6 +491,15 @@ fn schedule_lyrics() {
         let extra = usize::from(crate::settings::read(|c| c.lyrics.pill_lines)).saturating_sub(1);
         s.lyric_next = dyn_core::status::upcoming_lines(&s.lines, idx, extra);
         s.translation = crate::settings::read(|c| c.lyrics.translation_of(idx.map(|i| &s.lines[i])));
+        let karaoke = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Karaoke);
+        s.lyric_area = LyricArea {
+            prev: dyn_core::status::previous_line(&s.lines, idx),
+            after: dyn_core::status::upcoming_lines(&s.lines, idx, 1).pop(),
+            idx,
+            karaoke: idx
+                .filter(|_| karaoke)
+                .and_then(|i| dyn_core::karaoke::LineFill::new(&s.lines, i, pos, offset, now.is_playing, now.playback_rate, at)),
+        };
         if !now.is_playing || now.playback_rate <= 0.0 {
             return None;
         }
@@ -534,10 +605,34 @@ fn on_bluetooth(b: BluetoothEvent) {
     );
 }
 
+/// Caps Lock (Num Lock on Windows only): the key's glyph and "Caps Lock on" /
+/// "… off", bright when on, dim when off (`system.system_huds`).
+fn on_lock_key(h: HudState) {
+    if !crate::settings::read(|c| c.system.system_huds) {
+        return;
+    }
+    let on = h.level >= 0.5;
+    let (icon, key) = match (h.kind, on) {
+        (HudKind::NumLock, true) => ("number.square.fill", "island.num_lock.on"),
+        (HudKind::NumLock, false) => ("number.square", "island.num_lock.off"),
+        (_, true) => ("capslock.fill", "island.caps_lock.on"),
+        (_, false) => ("capslock", "island.caps_lock.off"),
+    };
+    show_activity(
+        Kind::LockKey,
+        Activity {
+            icon: icon.into(),
+            text: crate::settings::t(key).into(),
+            level: None,
+            tint: if on { (1.0, 1.0, 1.0) } else { (0.6, 0.6, 0.64) },
+            ..Default::default()
+        },
+    );
+}
+
 fn on_hud(h: HudState) {
     let icon = match h.kind {
-        // Lock-key HUDs get their own glyph in the UI wave; until then they show nothing.
-        HudKind::CapsLock | HudKind::NumLock => return,
+        HudKind::CapsLock | HudKind::NumLock => return on_lock_key(h),
         // Slashed only when actually muted (VoiceOver: "Volume muted");
         // volume 0 is the wave symbol filled to 0 ("Volume 0%").
         HudKind::Volume if h.muted => "speaker.slash.fill",
@@ -550,7 +645,8 @@ fn on_hud(h: HudState) {
     let kind = match h.kind {
         HudKind::Volume => Kind::Volume,
         HudKind::Brightness => Kind::Brightness,
-        HudKind::KeyboardBacklight | HudKind::CapsLock | HudKind::NumLock => Kind::KeyboardBacklight,
+        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+        HudKind::CapsLock | HudKind::NumLock => Kind::LockKey,
     };
     show_activity(
         kind,
@@ -599,6 +695,7 @@ fn nudge_volume(up: bool) {
 pub fn refresh() {
     let timer_active = crate::widgets::timer::is_active();
     let mut translation = (None, false);
+    let mut area = (None, None, None, None);
     let (now, lyric, accent, view, has_lyrics, position, status, privacy, lyric_next, monitor) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let media = match &s.now {
@@ -638,6 +735,11 @@ pub fn refresh() {
         // The translation row stays for the whole track once any line has one.
         let bilingual = has && crate::settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
         translation = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
+        area = if has {
+            (s.lyric_area.prev.clone(), s.lyric_area.after.clone(), s.lyric_area.idx, s.lyric_area.karaoke.clone())
+        } else {
+            (None, None, None, None)
+        };
         (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs), monitor)
     });
     let (lyric_next, outputs) = lyric_next;
@@ -656,6 +758,7 @@ pub fn refresh() {
         d.monitor = monitor;
         d.outputs = outputs;
         (d.translation, d.has_translation) = translation;
+        (d.lyric_prev, d.lyric_after, d.lyric_idx, d.karaoke) = area;
         d.track_offset = now.as_ref().map_or(0.0, |n| crate::settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
         d.timer = timer_active.then(crate::widgets::timer::compact_text);
         match &now {

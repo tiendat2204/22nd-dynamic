@@ -20,6 +20,7 @@ dependencies = [
  "dyn-weather",
  "dyn-widgets",
  "dyn-win-media",
+ "dyn-win-notify",
  "dyn-win-studio",
  "dyn-win-system",
  "embed-resource",

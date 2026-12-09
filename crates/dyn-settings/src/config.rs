@@ -258,6 +258,9 @@ pub enum Transition {
     Slide,
     Wipe,
     Instant,
+    /// The line cross-fades in, then fills word by word with the accent
+    /// colour (by line progress without word timing).
+    Karaoke,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -390,11 +393,48 @@ pub fn track_key(artist: &str, title: &str) -> String {
 pub struct Media {
     /// Ignore short web clips / social video when picking what is "now playing".
     pub web_browsing_mode: bool,
+    /// What the compact equalizer draws while media plays.
+    pub visualizer_style: VisualizerStyle,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Media { web_browsing_mode: true }
+        Media { web_browsing_mode: true, visualizer_style: VisualizerStyle::default() }
+    }
+}
+
+/// The compact equalizer's look while media plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerStyle {
+    /// Four bars following the sound that plays (Windows: the system audio
+    /// spectrum); the looping animation until sound is heard, and on macOS.
+    #[default]
+    Bars,
+    /// A dot that swells with the beat.
+    Pulse,
+    /// The looping bar animation, without listening to the sound.
+    Classic,
+    /// Still bars.
+    Off,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [VisualizerStyle; 4] = [Self::Bars, Self::Pulse, Self::Classic, Self::Off];
+
+    /// i18n key of the style's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Bars => "media.visualizer.bars",
+            Self::Pulse => "media.visualizer.pulse",
+            Self::Classic => "media.visualizer.classic",
+            Self::Off => "media.visualizer.off",
+        }
+    }
+
+    /// The style follows the sound (Windows listens to the output only while it shows).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Bars | Self::Pulse)
     }
 }
 
@@ -437,6 +477,9 @@ impl Language {
 pub struct System {
     /// Replace the volume / brightness / keyboard backlight HUD (needs Accessibility).
     pub replace_system_hud: bool,
+    /// Windows: hide Windows' own volume / brightness flyout while the island shows its HUD
+    /// (opt-in; a guard process puts it back if the app ends without cleaning up).
+    pub replace_windows_osd: bool,
     pub charging_activity: bool,
     pub bluetooth_activity: bool,
     /// Show downloads running in the Downloads folder (watches the folder's file names).
@@ -449,6 +492,8 @@ pub struct System {
     pub notify_battery: bool,
     /// Alert when the internet goes away / comes back.
     pub notify_network: bool,
+    /// Caps Lock / Num Lock, laptop brightness (Windows) and USB device (Windows) activities.
+    pub system_huds: bool,
     pub launch_at_login: bool,
     pub language: Language,
 }
@@ -457,6 +502,7 @@ impl Default for System {
     fn default() -> Self {
         System {
             replace_system_hud: true,
+            replace_windows_osd: false,
             charging_activity: true,
             bluetooth_activity: true,
             downloads: true,
@@ -464,6 +510,7 @@ impl Default for System {
             notify_mic: true,
             notify_battery: true,
             notify_network: true,
+            system_huds: true,
             launch_at_login: false,
             language: Language::En,
         }
@@ -511,6 +558,37 @@ impl Weather {
     pub fn active_city(&self) -> Option<&str> {
         let c = self.city.trim();
         (self.enabled && !c.is_empty()).then_some(c)
+    }
+}
+
+// ------------------------------------------------------------------ notifications
+
+/// Notification banners in the island (Windows: toasts and social-tab messages).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub enabled: bool,
+    /// How long a banner stays before it dismisses itself, milliseconds.
+    pub duration_ms: u32,
+    /// Windows: turn Windows' own banner off for the apps the island shows (restored when
+    /// turned off or on quit), so each notification pops up once.
+    pub hide_system_banner: bool,
+}
+
+impl Notifications {
+    pub const DURATION_RANGE_MS: (u32, u32) = (2000, 15000);
+    pub const DEFAULT_DURATION_MS: u32 = 5000;
+
+    /// The banner's life in seconds, clamped to the allowed range.
+    pub fn duration_secs(&self) -> f64 {
+        let (lo, hi) = Self::DURATION_RANGE_MS;
+        f64::from(self.duration_ms.clamp(lo, hi)) / 1000.0
+    }
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Notifications { enabled: true, duration_ms: Self::DEFAULT_DURATION_MS, hide_system_banner: false }
     }
 }
 
@@ -600,6 +678,7 @@ pub struct Config {
     pub system: System,
     pub position: Position,
     pub weather: Weather,
+    pub notifications: Notifications,
 }
 
 impl Default for Config {
@@ -614,6 +693,7 @@ impl Default for Config {
             system: System::default(),
             position: Position::default(),
             weather: Weather::default(),
+            notifications: Notifications::default(),
         }
     }
 }
@@ -672,6 +752,10 @@ impl Config {
 
         let w = &mut self.weather;
         w.city = w.city.trim().chars().take(Weather::CITY_MAX).collect();
+
+        let n = &mut self.notifications;
+        let (lo, hi) = Notifications::DURATION_RANGE_MS;
+        n.duration_ms = n.duration_ms.clamp(lo, hi);
 
         let p = &mut self.position;
         let (lo, hi) = Position::TOP_OFFSET_RANGE;
@@ -902,6 +986,14 @@ mod tests {
     }
 
     #[test]
+    fn karaoke_transition_is_stored_by_name() {
+        let mut c = Config::default();
+        c.lyrics.transition = Transition::Karaoke;
+        assert!(c.to_json().contains("\"karaoke\""));
+        assert_eq!(Config::from_json(&c.to_json()).lyrics.transition, Transition::Karaoke);
+    }
+
+    #[test]
     fn default_path_is_in_the_app_folder() {
         // `None` only when HOME / APPDATA is unset; otherwise the layout is fixed.
         if let Some(p) = default_path() {
@@ -1049,6 +1141,25 @@ mod tests {
         assert_eq!(c.lyrics.pill_lines, 1);
         assert_eq!(c.glass.dim, GlassPreset::Liquid.default_dim());
         assert_eq!(c.island.scale, 1.0);
+    }
+
+    #[test]
+    fn notifications_default_and_clamp() {
+        let d = Config::default();
+        assert!(d.notifications.enabled);
+        assert_eq!(d.notifications.duration_ms, 5000);
+        assert_eq!(d.notifications.duration_secs(), 5.0);
+        let c = Config::from_json(r#"{"notifications": {"duration_ms": 90000}}"#);
+        assert_eq!(c.notifications.duration_ms, 15000);
+        assert!(c.notifications.enabled, "missing field keeps its default");
+        let c = Config::from_json(r#"{"notifications": {"enabled": false, "duration_ms": 10}}"#);
+        assert_eq!((c.notifications.enabled, c.notifications.duration_ms), (false, 2000));
+        // Unclamped values still give a valid life.
+        let n = Notifications { duration_ms: 1, ..Default::default() };
+        assert_eq!(n.duration_secs(), 2.0);
+        let n = Notifications { duration_ms: u32::MAX, ..Default::default() };
+        assert_eq!(n.duration_secs(), 15.0);
+        assert_eq!(Config::from_json(&d.to_json()).notifications, d.notifications);
     }
 
     #[test]
@@ -1214,5 +1325,30 @@ mod tests {
         c.position.top_offset = f64::INFINITY;
         c.clamp();
         assert_eq!((c.position.custom, c.position.top_offset), (None, 0.0));
+    }
+
+    #[test]
+    fn visualizer_style_defaults_to_live_bars_and_round_trips() {
+        let c = Config::default();
+        assert_eq!(c.media.visualizer_style, VisualizerStyle::Bars);
+        assert!(VisualizerStyle::Bars.is_live() && VisualizerStyle::Pulse.is_live());
+        assert!(!VisualizerStyle::Classic.is_live() && !VisualizerStyle::Off.is_live());
+        for style in VisualizerStyle::ALL {
+            let mut c = Config::default();
+            c.media.visualizer_style = style;
+            assert_eq!(Config::from_json(&c.to_json()).media.visualizer_style, style);
+        }
+        let c = Config::from_json(r#"{"media": {"visualizer_style": "pulse", "web_browsing_mode": false}}"#);
+        assert_eq!((c.media.visualizer_style, c.media.web_browsing_mode), (VisualizerStyle::Pulse, false));
+        // An unknown style costs only the style.
+        let c = Config::from_json(r#"{"media": {"visualizer_style": "spiral", "web_browsing_mode": false}}"#);
+        assert_eq!((c.media.visualizer_style, c.media.web_browsing_mode), (VisualizerStyle::Bars, false));
+    }
+
+    #[test]
+    fn system_huds_default_on() {
+        assert!(Config::default().system.system_huds);
+        let c = Config::from_json(r#"{"system": {"system_huds": false}}"#);
+        assert!(!c.system.system_huds && c.system.charging_activity);
     }
 }

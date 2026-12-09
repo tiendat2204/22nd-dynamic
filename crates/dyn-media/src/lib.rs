@@ -32,6 +32,7 @@ mod dedup;
 pub mod artgate;
 pub mod browsers;
 pub mod guard;
+pub mod youtube;
 mod noise;
 
 pub use adapter::{artwork_id, AdapterState};

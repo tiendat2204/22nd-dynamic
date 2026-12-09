@@ -16,6 +16,11 @@ pub fn glyph(symbol: &str) -> Option<char> {
         // Display / keyboard brightness HUD.
         "sun.max.fill" => 0xE706, // Brightness
         "light.max" => 0xEA80,    // Lightbulb (keyboard backlight)
+        // Lock keys (on / off differ by tint) and USB devices.
+        "capslock.fill" | "capslock" => 0xE752,           // Shift arrow
+        "number.square.fill" | "number.square" => 0xF14F, // "10"
+        "cable.connector" => 0xE88E,                      // USB
+        "cable.connector.slash" => 0xECF0,                // USB plug (removed)
         // Charging.
         "battery.100.bolt" => 0xEA93, // BatteryCharging10
         "battery.75.bolt" => 0xE861,  // BatteryCharging7
@@ -42,6 +47,9 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "tray.full.fill" => 0xE7B8,               // Archive box (Shelf tab)
         "cpu" => 0xE950,                          // Processing: the chip (System tab)
         "gearshape" | "gearshape.fill" => 0xE713, // Settings
+        // Notification banners.
+        "bell.fill" => 0xEA8F, // Ringer
+        "xmark" => 0xE711,     // Cancel
         // Keep expanded (the pin): outline when off, filled when on.
         "pin" => 0xE718,      // Pin
         "pin.fill" => 0xE842, // PinnedFill
@@ -61,7 +69,15 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 31] = [
+    const USED: [&str; 39] = [
+        "capslock.fill",
+        "capslock",
+        "number.square.fill",
+        "number.square",
+        "cable.connector",
+        "cable.connector.slash",
+        "bell.fill",
+        "xmark",
         "shuffle",
         "repeat",
         "repeat.1",

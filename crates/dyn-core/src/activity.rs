@@ -21,10 +21,15 @@
 //!    with one exception: the two alerts can coexist (a HUD pushed during
 //!    "Focus complete"), and then the newest is attached and the other is
 //!    the bubble (icon only, its text not shown) until one expires.
-//! 2. **Playing media.**
-//! 3. **A running focus timer.**
-//! 4. **Paused media** (still present, but the counting timer is more relevant).
-//! 5. **Transient** — charging, Bluetooth / AirPods: with anything ongoing it
+//! 2. **Notification banner** — another app's notification: over media and
+//!    the timer, under a HUD (a HUD pushed during a banner takes the island
+//!    and the banner waits in the bubble until the HUD ends). The app sets
+//!    its life ([`Arbiter::push_for`]) and may stretch or cut it while it
+//!    shows ([`Arbiter::set_deadline`]: hovered, or queued banners waiting).
+//! 3. **Playing media.**
+//! 4. **A running focus timer.**
+//! 5. **Paused media** (still present, but the counting timer is more relevant).
+//! 6. **Transient** — charging, Bluetooth / AirPods: with anything ongoing it
 //!    becomes the bubble; alone it is attached.
 //!
 //! Within a rank the newest wins. The top entry is attached, the second
@@ -43,6 +48,8 @@ pub const ACTIVITY_SECS: f64 = 2.2;
 pub const HUD_SECS: f64 = 1.4;
 /// Seconds the "Focus complete" alert stays.
 pub const FOCUS_DONE_SECS: f64 = 3.0;
+/// Default seconds a notification banner stays (the app passes the user's setting).
+pub const NOTIFICATION_SECS: f64 = 5.0;
 
 /// A one-shot timer may fire this early (seconds) and still expire its entry.
 pub const EXPIRE_SLACK: f64 = 0.005;
@@ -56,6 +63,12 @@ pub enum Kind {
     Charging,
     Bluetooth,
     FocusDone,
+    /// Caps / Num Lock turned on or off: a HUD (shares the HUD slot).
+    LockKey,
+    /// A removable (USB) device plugged in or removed: a transient.
+    Device,
+    /// A notification banner (Windows toasts, social-tab messages).
+    Notification,
 }
 
 /// Replacement slot: a push replaces the live entry of the same slot.
@@ -65,42 +78,50 @@ enum SlotKey {
     Charging,
     Bluetooth,
     FocusDone,
+    Device,
+    Notification,
 }
 
 impl Kind {
     /// How long this kind stays by default.
     pub fn secs(self) -> f64 {
         match self {
-            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight => HUD_SECS,
-            Kind::Charging | Kind::Bluetooth => ACTIVITY_SECS,
+            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight | Kind::LockKey => HUD_SECS,
+            Kind::Charging | Kind::Bluetooth | Kind::Device => ACTIVITY_SECS,
             Kind::FocusDone => FOCUS_DONE_SECS,
+            Kind::Notification => NOTIFICATION_SECS,
         }
     }
 
     /// An alert takes the attached spot over everything else.
     pub fn is_alert(self) -> bool {
-        !matches!(self, Kind::Charging | Kind::Bluetooth)
+        !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device | Kind::Notification)
     }
 
     fn slot(self) -> SlotKey {
         match self {
-            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight => SlotKey::Hud,
+            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight | Kind::LockKey => SlotKey::Hud,
             Kind::Charging => SlotKey::Charging,
             Kind::Bluetooth => SlotKey::Bluetooth,
             Kind::FocusDone => SlotKey::FocusDone,
+            Kind::Device => SlotKey::Device,
+            Kind::Notification => SlotKey::Notification,
         }
     }
 
     fn rank(self) -> u8 {
         if self.is_alert() {
             RANK_ALERT
+        } else if self == Kind::Notification {
+            RANK_BANNER
         } else {
             RANK_TRANSIENT
         }
     }
 }
 
-const RANK_ALERT: u8 = 5;
+const RANK_ALERT: u8 = 6;
+const RANK_BANNER: u8 = 5;
 const RANK_PLAYING: u8 = 4;
 const RANK_TIMER: u8 = 3;
 const RANK_PAUSED: u8 = 2;
@@ -229,6 +250,18 @@ impl<T> Arbiter<T> {
     /// When the next entry expires (arm one one-shot timer for it).
     pub fn next_deadline(&self) -> Option<f64> {
         self.entries.iter().map(|e| e.deadline).min_by(f64::total_cmp)
+    }
+
+    /// Move a live entry's deadline (hold a hovered banner, cut one short for
+    /// the next). Re-arm the one-shot after it. Returns whether it was live.
+    pub fn set_deadline(&mut self, id: u64, deadline: f64) -> bool {
+        match self.entries.iter_mut().find(|e| e.id == id) {
+            Some(e) => {
+                e.deadline = deadline;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Remove an entry early (e.g. dismissed). Returns whether it was live.
@@ -493,6 +526,50 @@ mod tests {
     }
 
     #[test]
+    fn banner_ranks_over_media_and_timer_under_a_hud() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        a.set_timer(true);
+        let n = a.push_for(Kind::Notification, "msg", 0.0, 5.0);
+        assert!(n.arrival);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(n.id)), Some(Slot::Media)));
+        let h = a.push(Kind::Volume, "62", 1.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(h.id)), Some(Slot::Activity(n.id))));
+        a.expire(1.0 + HUD_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(n.id)), Some(Slot::Media)));
+        // A transient waits under the banner.
+        let c = a.push(Kind::Charging, "85%", 2.0);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(n.id)));
+        a.expire(5.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Timer)));
+        assert!(a.get(c.id).is_none(), "the charge expired meanwhile");
+    }
+
+    #[test]
+    fn a_new_banner_replaces_the_shown_one_without_a_bounce() {
+        let mut a = A::new();
+        let p1 = a.push_for(Kind::Notification, "a", 0.0, 5.0);
+        let p2 = a.push_for(Kind::Notification, "b", 1.0, 5.0);
+        assert!(p1.arrival && !p2.arrival);
+        assert_eq!(a.entries().len(), 1);
+        assert_eq!(a.attached_activity().unwrap().payload, "b");
+        assert_eq!(Kind::Notification.secs(), NOTIFICATION_SECS);
+        assert!(!Kind::Notification.is_alert());
+    }
+
+    #[test]
+    fn set_deadline_moves_a_live_entry() {
+        let mut a = A::new();
+        let n = a.push_for(Kind::Notification, "a", 0.0, 5.0);
+        assert!(a.set_deadline(n.id, 9.0));
+        assert_eq!(a.next_deadline(), Some(9.0));
+        assert!(!a.expire(5.0));
+        assert!(a.set_deadline(n.id, 6.0));
+        assert!(a.expire(6.0));
+        assert!(!a.set_deadline(n.id, 7.0), "gone");
+    }
+
+    #[test]
     fn durations_match_the_apps() {
         assert_eq!((ACTIVITY_SECS, HUD_SECS, FOCUS_DONE_SECS), (2.2, 1.4, 3.0));
         assert_eq!(Kind::Volume.secs(), HUD_SECS);
@@ -502,5 +579,24 @@ mod tests {
         assert_eq!(Kind::FocusDone.secs(), FOCUS_DONE_SECS);
         assert!(Kind::Volume.is_alert() && Kind::FocusDone.is_alert());
         assert!(!Kind::Charging.is_alert() && !Kind::Bluetooth.is_alert());
+        assert_eq!((Kind::LockKey.secs(), Kind::Device.secs()), (HUD_SECS, ACTIVITY_SECS));
+        assert!(Kind::LockKey.is_alert() && !Kind::Device.is_alert());
+    }
+
+    #[test]
+    fn a_lock_key_replaces_the_hud_and_a_device_keeps_its_own_slot() {
+        let mut a: Arbiter<&str> = Arbiter::new();
+        a.push(Kind::Volume, "vol", 0.0);
+        let caps = a.push(Kind::LockKey, "caps", 0.1);
+        assert!(caps.arrival, "another kind in the HUD slot");
+        assert_eq!(a.entries().len(), 1, "the lock key took the volume HUD's slot");
+        let usb = a.push(Kind::Device, "usb", 0.2);
+        let bt = a.push(Kind::Bluetooth, "airpods", 0.3);
+        assert_eq!(a.entries().len(), 3, "device and Bluetooth do not replace each other");
+        // The lock key is an alert: attached over the newer transients.
+        assert_eq!(a.attached_activity().unwrap().id, caps.id);
+        a.expire(0.1 + HUD_SECS);
+        assert_eq!(a.attached_activity().unwrap().id, bt.id, "newest transient");
+        assert_eq!(a.detached_activity().unwrap().id, usb.id);
     }
 }

@@ -8,6 +8,7 @@
 //! | Slide | `kCATransitionPush`, next text in from below | old moves up and out, new comes up from below (clipped to the text box) |
 //! | Wipe | `kCATransitionMoveIn` from the right | new text moves in from the right *over* the old one, which stays fully visible underneath and is hidden when the move ends |
 //! | Instant | no animation | swap |
+//! | Karaoke | fade, then the accent fill | cross-fade (the fill is the island's `KaraokeFill`) |
 //!
 //! Duration `dyn_style::timing::text_transition(speed)` (0.32 s / speed, floored at 0.1), ease-in-out,
 //! as on macOS. The incoming text is always drawn above the outgoing one.
@@ -40,7 +41,9 @@ pub fn legs(kind: Transition, w: f32, h: f32) -> Option<(Leg, Leg)> {
     let eased = |opacity, from, to| Leg { opacity, curve: OpacityCurve::Eased, from, to };
     match kind {
         Transition::Instant => None,
-        Transition::Fade => Some((eased((1.0, 0.0), still, still), eased((0.0, 1.0), still, still))),
+        Transition::Fade | Transition::Karaoke => {
+            Some((eased((1.0, 0.0), still, still), eased((0.0, 1.0), still, still)))
+        }
         Transition::Slide => Some((eased((1.0, 1.0), still, (0.0, -h)), eased((1.0, 1.0), (0.0, h), still))),
         Transition::Wipe => Some((
             Leg { opacity: (1.0, 0.0), curve: OpacityCurve::AtEnd, from: still, to: still },
@@ -88,6 +91,11 @@ mod tests {
         assert_eq!(inn.opacity, (0.0, 1.0));
         assert_eq!((out.curve, inn.curve), (OpacityCurve::Eased, OpacityCurve::Eased));
         assert_eq!((out.from, out.to, inn.from, inn.to), ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)));
+    }
+
+    #[test]
+    fn karaoke_lines_cross_fade() {
+        assert_eq!(legs(Transition::Karaoke, 200.0, 16.0), legs(Transition::Fade, 200.0, 16.0));
     }
 
     #[test]

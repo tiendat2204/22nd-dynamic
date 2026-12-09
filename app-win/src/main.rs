@@ -11,6 +11,8 @@
 //! volume activity (0.62) after 0.8 s; `--demo-mode=<idle|compact|expanded|activity>`
 //! holds one mode (screenshots); `--demo-split` shows the demo content in
 //! compact and splits / merges a charging bubble every 2.5 s (the gooey neck);
+//! `--demo-lyrics` (with a demo mode) steps placeholder word-timed lyric lines
+//! every 3.2 s (the lyric area scroll and the karaoke fill);
 //! `--page=<media|shelf|timer|system>` picks the
 //! expanded page; `--simulate-device-lost` replaces the
 //! rendering device after 3 s (device-lost recovery check).
@@ -28,6 +30,8 @@ use dyn_core as _;
 mod accessibility;
 #[cfg(windows)]
 mod backends;
+#[cfg(windows)]
+mod banner;
 #[cfg(windows)]
 mod compose;
 #[cfg(windows)]
@@ -50,6 +54,8 @@ mod key_lint;
 pub use dyn_style::layout;
 #[cfg(windows)]
 mod log;
+#[cfg(windows)]
+mod lyric_area;
 #[cfg(windows)]
 mod marquee;
 #[cfg(windows)]
@@ -85,6 +91,8 @@ mod ui;
 #[cfg(windows)]
 mod uia;
 #[cfg(windows)]
+mod visualizer;
+#[cfg(windows)]
 mod window;
 
 #[cfg(not(windows))]
@@ -117,6 +125,9 @@ mod timers {
     /// `--demo-split`: split / merge the bubble.
     pub const SPLIT: usize = 6;
     pub const SPLIT_STEP_MS: u32 = 2500;
+    /// `--demo-lyrics`: the next placeholder lyric line.
+    pub const LYRICS: usize = 0x31;
+    pub const LYRICS_STEP_MS: u32 = 3200;
     /// A bubble merge has settled: release the neck.
     pub const NECK: usize = crate::island::NECK_TIMER;
 }
@@ -155,6 +166,45 @@ fn demo_display(position: f64) -> island::Display {
         shuffle: Some(true),
         repeat: Some(dyn_core::RepeatMode::One),
         ..Default::default()
+    }
+}
+
+/// `--demo-lyrics`: placeholder word-timed lines (3.2 s each, four words
+/// sung over the first 2.4 s) for the lyric area and the karaoke fill.
+#[cfg(windows)]
+fn demo_lyric_lines() -> Vec<dyn_core::LyricLine> {
+    (0..8)
+        .map(|i| {
+            let start = f64::from(i) * 3.2;
+            let names = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
+            let words: Vec<dyn_core::LyricWord> = ["line ", names[i as usize], " word ", "a b c"]
+                .iter()
+                .enumerate()
+                .map(|(w, t)| dyn_core::LyricWord { start: start + w as f64 * 0.6, end: start + w as f64 * 0.6 + 0.6, text: (*t).into() })
+                .collect();
+            let text = format!("line {} word a b c", names[i as usize]);
+            dyn_core::LyricLine { start, text, translation: None, words }
+        })
+        .collect()
+}
+
+/// The demo display on placeholder line `idx` (just started).
+#[cfg(windows)]
+fn demo_lyrics_display(base: island::Display, idx: usize) -> island::Display {
+    let lines = demo_lyric_lines();
+    let idx = idx % lines.len();
+    let karaoke = settings::read(|c| c.lyrics.transition == dyn_settings::Transition::Karaoke);
+    island::Display {
+        lyric: Some(lines[idx].text.clone()),
+        lyric_prev: dyn_core::status::previous_line(&lines, Some(idx)),
+        lyric_after: dyn_core::status::upcoming_lines(&lines, Some(idx), 1).pop(),
+        lyric_idx: Some(idx),
+        translation: None,
+        has_translation: false,
+        karaoke: karaoke
+            .then(|| dyn_core::karaoke::LineFill::new(&lines, idx, lines[idx].start, 0.0, true, 1.0, std::time::Instant::now()))
+            .flatten(),
+        ..base
     }
 }
 
@@ -204,10 +254,15 @@ fn run() -> windows::core::Result<()> {
     use window::{Panel, PanelEvent};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The flyout guard (`system.replace_windows_osd`): before the single-instance check.
+    if let Some(pid) = args.iter().position(|a| a == dyn_win_system::OSD_GUARD_FLAG).and_then(|i| args.get(i + 1)) {
+        std::process::exit(dyn_win_system::osd_guard(pid));
+    }
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let hold = args.iter().find_map(|a| a.strip_prefix("--demo-mode=")).and_then(layout::Mode::from_name);
     let demo_activity = has("--demo-activity");
     let demo_split = has("--demo-split");
+    let demo_lyrics = has("--demo-lyrics");
     let cycle = has("--demo") && hold.is_none() && !demo_activity && !demo_split;
     let demo = cycle || demo_activity || demo_split || hold.is_some();
     if let Some(action) = args.iter().find_map(|a| a.strip_prefix("--action=")) {
@@ -302,6 +357,11 @@ fn run() -> windows::core::Result<()> {
                     Some(m) => island.apply(m, true),
                     None => Ok(()),
                 },
+                PanelEvent::Timer(timers::LYRICS) => {
+                    island.panel().start_timer(timers::LYRICS, timers::LYRICS_STEP_MS);
+                    let idx = island.display_snapshot().lyric_idx.map_or(0, |i| i + 1);
+                    island.set_display(demo_lyrics_display(island.display_snapshot(), idx))
+                }
                 PanelEvent::Timer(timers::DEVICE) => island.renderer().recover(),
                 PanelEvent::Timer(timers::NECK) => {
                     island.neck_settled();
@@ -363,6 +423,9 @@ fn run() -> windows::core::Result<()> {
     }
     if demo_split {
         island.panel().start_timer(timers::SPLIT, 800);
+    }
+    if demo_lyrics && demo {
+        island.panel().start_timer(timers::LYRICS, 400);
     }
     if hold.is_some() {
         island.panel().start_timer(timers::HOLD, 600);

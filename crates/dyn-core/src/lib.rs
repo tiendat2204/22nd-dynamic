@@ -12,10 +12,12 @@ pub mod clock;
 pub mod download;
 pub mod hotkey;
 pub mod input;
+pub mod karaoke;
 pub mod notice;
 pub mod paths;
 pub mod status;
 pub mod tint;
+pub mod visualizer;
 pub mod weather;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +94,8 @@ pub struct Banner {
     pub unread: u32,
     /// What clicking the banner should bring to the front.
     pub target: BannerTarget,
+    /// A one-time code found in the title / body (digits only), for a "Copy code" button.
+    pub otp: Option<String>,
 }
 
 /// Where a banner came from, for bringing it to the front on click.

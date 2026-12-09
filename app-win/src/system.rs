@@ -25,10 +25,15 @@ mod foreground;
 use dyn_core::activity::{Arbiter, Kind, Media};
 use dyn_core::status::{battery_label, load_label};
 use dyn_core::{
-    AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState, PrivacyState,
+    AudioState, Banner, BluetoothEvent, DeviceEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState,
+    PrivacyState,
 };
-use dyn_settings::Config;
+use dyn_settings::config::Notifications;
+use dyn_settings::i18n::t_in;
+use dyn_settings::{Config, Language};
 use dyn_style::sysmon;
+
+use crate::banner::{self, Change, Queue};
 
 use crate::island::{Activity, Display};
 use crate::split::{self, Split};
@@ -51,6 +56,21 @@ pub struct Settings {
     pub privacy_dots: bool,
     /// `island.fullscreen_autohide`: hide the island while a fullscreen app is frontmost.
     pub fullscreen_autohide: bool,
+    /// `system.system_huds`: Caps / Num Lock, laptop brightness and USB device activities.
+    pub system_huds: bool,
+    /// `system.language`: the activity texts.
+    pub language: Language,
+    /// `notifications.enabled`: notification banners.
+    pub notifications: bool,
+    /// `notifications.duration_ms`: a banner's life.
+    pub notification_ms: u32,
+}
+
+impl Settings {
+    /// A banner's life in seconds (clamped to the setting's range).
+    pub fn banner_secs(&self) -> f64 {
+        Notifications { enabled: self.notifications, duration_ms: self.notification_ms, ..Default::default() }.duration_secs()
+    }
 }
 
 impl Settings {
@@ -62,6 +82,10 @@ impl Settings {
             show_cpu_ram: c.island.show_cpu_ram,
             privacy_dots: c.island.privacy_dots,
             fullscreen_autohide: c.island.fullscreen_autohide,
+            system_huds: c.system.system_huds,
+            language: c.system.language,
+            notifications: c.notifications.enabled,
+            notification_ms: c.notifications.duration_ms,
         }
     }
 }
@@ -87,6 +111,18 @@ pub struct Reaction {
     pub audio_route_changed: bool,
 }
 
+impl Reaction {
+    /// Both reactions' work.
+    pub fn or(self, o: Reaction) -> Reaction {
+        Reaction {
+            refresh: self.refresh || o.refresh,
+            rearm: self.rearm || o.rearm,
+            suppress: self.suppress.or(o.suppress),
+            audio_route_changed: self.audio_route_changed || o.audio_route_changed,
+        }
+    }
+}
+
 /// Everything the island derives from system events.
 #[derive(Debug, Default)]
 pub struct SystemState {
@@ -103,6 +139,12 @@ pub struct SystemState {
     now: f64,
     /// Id of the latest push that was an arrival (`Display::arrival`).
     arrival: Option<u64>,
+    /// Notification banners: the shown one (an arbiter entry) and those waiting.
+    banners: Queue,
+    /// Arbiter id of the shown banner's entry.
+    banner_entry: Option<u64>,
+    /// The pointer is over the island (a due banner stays).
+    hovered: bool,
 }
 
 impl SystemState {
@@ -148,12 +190,16 @@ impl SystemState {
             self.load = None;
         }
         let suppressed = self.suppressed();
-        Reaction {
+        let mut r = Reaction {
             refresh: (old.show_battery, old.show_cpu_ram, old.privacy_dots)
                 != (s.show_battery, s.show_cpu_ram, s.privacy_dots),
             suppress: (suppressed != was_suppressed).then_some(suppressed),
             ..Default::default()
+        };
+        if !s.notifications || suppressed {
+            r = r.or(self.clear_banners());
         }
+        r
     }
 
     // ------------------------------------------------------------ events
@@ -169,13 +215,27 @@ impl SystemState {
                 Reaction { audio_route_changed: was != a.default_is_bluetooth(), ..Default::default() }
             }
             Event::Bluetooth(b) => self.on_bluetooth(b),
-            // Lock-key HUDs get their own glyph in the UI wave; until then they show nothing.
-            Event::Hud(h) if h.kind.is_lock_key() => Reaction::default(),
+            // Lock keys, laptop brightness and USB devices come from the monitor's system HUD
+            // sources, behind `system.system_huds` (volume always shows).
+            Event::Hud(h) if is_system_hud(h.kind) && !self.settings.system_huds => Reaction::default(),
+            Event::Hud(h) if h.kind.is_lock_key() => {
+                self.push(Kind::LockKey, lock_activity(*h, self.settings.language))
+            }
             Event::Hud(h) => self.push(hud_kind(h.kind), hud_activity(*h)),
+            Event::Device(d) if self.settings.system_huds => {
+                self.push(Kind::Device, device_activity(d, self.settings.language))
+            }
             Event::Fullscreen(on) => {
                 self.fullscreen = *on;
-                Reaction { suppress: Some(self.suppressed()), ..Default::default() }
+                let r = Reaction { suppress: Some(self.suppressed()), ..Default::default() };
+                // A fullscreen app hides the island: what it would have shown is stale after.
+                if self.suppressed() {
+                    r.or(self.clear_banners())
+                } else {
+                    r
+                }
             }
+            Event::Notification(b) => self.on_banner(b.clone()),
             Event::Privacy(p) => {
                 let changed = self.privacy != *p;
                 self.privacy = *p;
@@ -191,14 +251,11 @@ impl SystemState {
             | Event::Lyrics(_)
             | Event::Device(_)
             | Event::Spectrum(_)
-            | Event::Notification(_)
             | Event::Download(_)
             | Event::Notice(_)
             | Event::KeepAwake(_)
             | Event::Hotkey(_)
-            | Event::Weather(_) => {
-                Reaction::default()
-            }
+            | Event::Weather(_) => Reaction::default(),
         }
     }
 
@@ -244,7 +301,83 @@ impl SystemState {
     /// The one-shot fired: drop what is due at `now`. Returns whether anything went (refresh
     /// then). Re-arm at [`SystemState::next_deadline`] after **every** call.
     pub fn expire(&mut self, now: f64) -> bool {
-        self.arbiter.expire(now)
+        // The banner first: a hovered one stays, a gone one lets the next in.
+        self.now = now;
+        let secs = self.settings.banner_secs();
+        let ch = self.banners.due(now, secs, self.hovered);
+        let r = self.sync_banner(ch);
+        self.arbiter.expire(now) | r.refresh
+    }
+
+    // ------------------------------------------------------------ banners
+
+    fn on_banner(&mut self, b: Banner) -> Reaction {
+        if !self.settings.notifications || self.suppressed() {
+            return Reaction::default();
+        }
+        let secs = self.settings.banner_secs();
+        let ch = self.banners.offer(b, self.now, secs);
+        self.sync_banner(ch)
+    }
+
+    /// The pointer entered / left the island: a due banner under it stays.
+    pub fn set_hovered(&mut self, on: bool) {
+        self.hovered = on;
+    }
+
+    /// The banner on the island (or in the bubble under a HUD), if any.
+    pub fn banner(&self) -> Option<&Banner> {
+        self.banners.current().map(|c| &c.banner)
+    }
+
+    /// The shown banner was clicked or dismissed at the clock ([`SystemState::at`]): the next
+    /// one comes, or none.
+    pub fn dismiss_banner(&mut self) -> Reaction {
+        let secs = self.settings.banner_secs();
+        let ch = self.banners.dismiss(self.now, secs);
+        self.sync_banner(ch)
+    }
+
+    /// Drop the shown banner and those waiting (banners off, island hidden).
+    pub fn clear_banners(&mut self) -> Reaction {
+        let ch = self.banners.clear();
+        self.sync_banner(ch)
+    }
+
+    /// Mirror a queue change in the arbiter (the shown banner is its notification entry).
+    fn sync_banner(&mut self, ch: Change) -> Reaction {
+        let changed = Reaction { refresh: true, rearm: true, ..Default::default() };
+        match ch {
+            Change::None => Reaction::default(),
+            Change::Show | Change::Update => {
+                let Some(cur) = self.banners.current() else { return Reaction::default() };
+                let (a, life) = (banner_activity(&cur.banner), cur.until - self.now);
+                if ch == Change::Show {
+                    // A new banner arrives afresh (bounce, announcement), even over the last.
+                    if let Some(id) = self.banner_entry.take() {
+                        self.arbiter.remove(id);
+                    }
+                }
+                let p = self.arbiter.push_for(Kind::Notification, a, self.now, life);
+                if p.arrival {
+                    self.arrival = Some(p.id);
+                }
+                self.banner_entry = Some(p.id);
+                changed
+            }
+            Change::Deadline => {
+                if let (Some(id), Some(cur)) = (self.banner_entry, self.banners.current()) {
+                    self.arbiter.set_deadline(id, cur.until);
+                }
+                Reaction { rearm: true, ..Default::default() }
+            }
+            Change::Gone => {
+                if let Some(id) = self.banner_entry.take() {
+                    self.arbiter.remove(id);
+                }
+                changed
+            }
+        }
     }
 
     /// When the next activity expires (clock seconds), if any.
@@ -300,6 +433,7 @@ impl SystemState {
         d.timer_attached = s.timer_attached;
         d.bubble = s.bubble;
         d.arrival = self.arrival;
+        d.banner = self.banner().cloned();
         d.status = self.status_text();
         d.privacy = self.privacy_dots();
         d.monitor = self.monitor();
@@ -362,8 +496,53 @@ pub fn hud_kind(k: HudKind) -> Kind {
     match k {
         HudKind::Volume => Kind::Volume,
         HudKind::Brightness => Kind::Brightness,
-        // Not pushed yet (see `handle`); a HUD-slot kind keeps the mapping total.
-        HudKind::KeyboardBacklight | HudKind::CapsLock | HudKind::NumLock => Kind::KeyboardBacklight,
+        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+        HudKind::CapsLock | HudKind::NumLock => Kind::LockKey,
+    }
+}
+
+/// On Windows these HUDs come only from the monitor's system HUD sources
+/// (`system.system_huds`): the lock keys and the laptop panel's brightness.
+pub fn is_system_hud(k: HudKind) -> bool {
+    k.is_lock_key() || k == HudKind::Brightness
+}
+
+/// Caps / Num Lock: the key's glyph and "Caps Lock on" / "… off", bright when
+/// on, dim when off (`level` 1.0 = on).
+pub fn lock_activity(h: HudState, lang: Language) -> Activity {
+    let on = h.level >= 0.5;
+    let (icon, key) = match (h.kind, on) {
+        (HudKind::NumLock, true) => ("number.square.fill", "island.num_lock.on"),
+        (HudKind::NumLock, false) => ("number.square", "island.num_lock.off"),
+        (_, true) => ("capslock.fill", "island.caps_lock.on"),
+        (_, false) => ("capslock", "island.caps_lock.off"),
+    };
+    Activity {
+        icon: icon.into(),
+        text: t_in(lang, key).into(),
+        level: None,
+        tint: if on { (1.0, 1.0, 1.0) } else { LOCK_OFF_TINT },
+        id: 0,
+    }
+}
+
+/// A lock key turned off: dimmed.
+const LOCK_OFF_TINT: (f64, f64, f64) = (0.6, 0.6, 0.64);
+/// A USB device plugged in (green) / removed (red).
+const DEVICE_IN_TINT: (f64, f64, f64) = (0.2, 0.83, 0.6);
+const DEVICE_OUT_TINT: (f64, f64, f64) = (0.97, 0.44, 0.44);
+
+/// "SanDisk Cruzer connected" / "… removed" with the USB glyph.
+pub fn device_activity(d: &DeviceEvent, lang: Language) -> Activity {
+    let name = d.name.trim();
+    let name = if name.is_empty() { t_in(lang, "island.device.unnamed").to_string() } else { short(name, 16) };
+    let key = if d.connected { "island.device.connected" } else { "island.device.removed" };
+    Activity {
+        icon: if d.connected { "cable.connector".into() } else { "cable.connector.slash".into() },
+        text: t_in(lang, key).replace("{n}", &name),
+        level: None,
+        tint: if d.connected { DEVICE_IN_TINT } else { DEVICE_OUT_TINT },
+        id: 0,
     }
 }
 
@@ -383,6 +562,18 @@ pub fn hud_activity(h: HudState) -> Activity {
         text: if h.muted { dyn_style::speech::MUTED.into() } else { String::new() },
         level: Some(if h.muted { 0.0 } else { h.level }),
         tint: (1.0, 1.0, 1.0),
+        id: 0,
+    }
+}
+
+/// A notification banner's activity: the bell (its bubble glyph) in the brand
+/// colour; the island draws the banner itself from `Display::banner`.
+pub fn banner_activity(b: &Banner) -> Activity {
+    Activity {
+        icon: banner::ICON.into(),
+        text: short(&format!("{}: {}", b.app, b.title), 60),
+        level: None,
+        tint: banner::accent_rgb(b.accent),
         id: 0,
     }
 }
@@ -414,6 +605,12 @@ pub fn bluetooth_activity(b: &BluetoothEvent) -> Activity {
     }
 }
 
+/// The visualizer listens to the output (WASAPI loopback) only while a live
+/// style's equalizer is on screen and moving: compact, playing, not hidden.
+pub fn wants_spectrum(style: dyn_settings::VisualizerStyle, eq_running: bool) -> bool {
+    style.is_live() && eq_running
+}
+
 /// Scroll-volume: from the live `volume` / `muted`, one step up or down on the 1/16 grid.
 /// Returns the new level and whether the device is still muted afterwards (the volume
 /// setter unmutes only when it raises the volume above zero, like macOS).
@@ -433,8 +630,12 @@ pub struct SystemHooks {
     // Field order is drop order: the hook thread first.
     _fullscreen: foreground::FullscreenWatcher,
     monitor: dyn_win_system::SystemMonitor,
+    /// Loopback spectrum for the visualizer (parked until [`SystemHooks::set_spectrum`]).
+    spectrum: dyn_win_system::SpectrumMonitor,
     /// Sampling as last told to the monitor (`None` = never told; it starts off).
     load_on: std::cell::Cell<Option<bool>>,
+    /// System HUD sources as last told to the monitor (they start off).
+    huds_on: std::cell::Cell<Option<bool>>,
 }
 
 impl SystemHooks {
@@ -444,8 +645,40 @@ impl SystemHooks {
     /// on changes only (and once at start when a fullscreen app is already frontmost).
     pub fn start(sink: EventSink, panel_hwnd: isize) -> SystemHooks {
         let monitor = dyn_win_system::SystemMonitor::start(sink.clone());
+        let spectrum = dyn_win_system::SpectrumMonitor::start(sink.clone());
         let fullscreen = foreground::FullscreenWatcher::start(sink, panel_hwnd);
-        SystemHooks { _fullscreen: fullscreen, monitor, load_on: std::cell::Cell::new(None) }
+        SystemHooks {
+            _fullscreen: fullscreen,
+            monitor,
+            spectrum,
+            load_on: std::cell::Cell::new(None),
+            huds_on: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Caps / Num Lock, laptop brightness and USB device sources on or off
+    /// (`system.system_huds`). Only a change reaches the monitor.
+    pub fn set_system_huds(&self, on: bool) {
+        if load_change(&self.huds_on, on) {
+            self.monitor.set_system_huds(on);
+        }
+    }
+
+    /// Listen to the output for the visualizer (`true`) or park the capture (`false`):
+    /// only while a live style's equalizer is on screen and media plays (see
+    /// [`wants_spectrum`]). Repeated calls are no-ops.
+    pub fn set_spectrum(&self, on: bool) {
+        if self.spectrum.is_active() != on {
+            // One line per switch (the release log): shows the capture stops when it should.
+            eprintln!("22nd Dynamic: visualizer: spectrum {}", if on { "on" } else { "off" });
+            self.spectrum.set_active(on);
+        }
+    }
+
+    /// `system.replace_windows_osd`: hide Windows' own volume / brightness flyout (a repeat of
+    /// the same value costs nothing).
+    pub fn set_replace_windows_osd(&self, on: bool) {
+        self.monitor.set_replace_windows_osd(on);
     }
 
     /// Turn CPU/RAM sampling (every 2 s, `Event::Load`) on or off; see
@@ -619,6 +852,101 @@ mod tests {
         assert_eq!(hud_kind(HudKind::Volume), Kind::Volume);
         assert_eq!(hud_kind(HudKind::Brightness), Kind::Brightness);
         assert_eq!(hud_kind(HudKind::KeyboardBacklight), Kind::KeyboardBacklight);
+        assert_eq!(hud_kind(HudKind::CapsLock), Kind::LockKey);
+        assert_eq!(hud_kind(HudKind::NumLock), Kind::LockKey);
+    }
+
+    // ---- system HUDs (lock keys, brightness, USB)
+
+    fn lock(kind: HudKind, on: bool) -> Event {
+        Event::Hud(HudState { kind, level: if on { 1.0 } else { 0.0 }, muted: false })
+    }
+
+    fn usb(name: &str, connected: bool) -> Event {
+        Event::Device(DeviceEvent { name: name.into(), kind: dyn_core::DeviceKind::Usb, connected })
+    }
+
+    #[test]
+    fn lock_keys_show_glyph_and_on_off_text() {
+        let on = lock_activity(HudState { kind: HudKind::CapsLock, level: 1.0, muted: false }, Language::En);
+        assert_eq!((on.icon.as_str(), on.text.as_str(), on.level), ("capslock.fill", "Caps Lock on", None));
+        assert_eq!(on.tint, (1.0, 1.0, 1.0));
+        let off = lock_activity(HudState { kind: HudKind::CapsLock, level: 0.0, muted: false }, Language::En);
+        assert_eq!((off.icon.as_str(), off.text.as_str()), ("capslock", "Caps Lock off"));
+        assert_ne!(off.tint, on.tint, "dim when off");
+        let num = lock_activity(HudState { kind: HudKind::NumLock, level: 1.0, muted: false }, Language::Vi);
+        assert_eq!((num.icon.as_str(), num.text.as_str()), ("number.square.fill", "Num Lock bật"));
+        let num = lock_activity(HudState { kind: HudKind::NumLock, level: 0.0, muted: false }, Language::Zh);
+        assert_eq!((num.icon.as_str(), num.text.as_str()), ("number.square", "数字锁定已关闭"));
+    }
+
+    #[test]
+    fn devices_show_their_name() {
+        let d = DeviceEvent { name: " SanDisk Cruzer ".into(), kind: dyn_core::DeviceKind::Usb, connected: true };
+        let a = device_activity(&d, Language::En);
+        assert_eq!((a.icon.as_str(), a.text.as_str()), ("cable.connector", "SanDisk Cruzer connected"));
+        let gone = device_activity(&DeviceEvent { connected: false, ..d.clone() }, Language::Vi);
+        assert_eq!((gone.icon.as_str(), gone.text.as_str()), ("cable.connector.slash", "Đã tháo SanDisk Cruzer"));
+        assert_ne!(a.tint, gone.tint);
+        let long = DeviceEvent { name: "Generic Mass Storage Device Of Doom".into(), ..d.clone() };
+        assert_eq!(device_activity(&long, Language::En).text, "Generic Mass St… connected");
+        let unnamed = DeviceEvent { name: "  ".into(), ..d };
+        assert_eq!(device_activity(&unnamed, Language::En).text, "USB device connected");
+    }
+
+    #[test]
+    fn system_huds_go_through_the_arbiter_when_on() {
+        let mut s = state();
+        assert!(s.settings().system_huds, "on by default");
+        let r = s.at(1.0).handle(&lock(HudKind::CapsLock, true));
+        assert!(r.refresh && r.rearm);
+        assert_eq!(s.activity().unwrap().text, "Caps Lock on");
+        assert_eq!(s.next_deadline(), Some(1.0 + HUD_SECS));
+        // A volume HUD replaces it (same HUD slot).
+        s.at(1.2).handle(&hud(0.5));
+        assert_eq!(s.activity().unwrap().icon, "speaker.wave.2.fill");
+        assert!(s.expire(1.2 + HUD_SECS) && s.activity().is_none());
+        s.at(5.0).handle(&usb("Kingston", true));
+        assert_eq!(s.activity().unwrap().text, "Kingston connected");
+        assert_eq!(s.next_deadline(), Some(5.0 + ACTIVITY_SECS));
+        s.at(6.0).handle(&Event::Hud(HudState { kind: HudKind::Brightness, level: 0.4, muted: false }));
+        assert_eq!(s.activity().unwrap().level, Some(0.4), "brightness: an alert over the device");
+    }
+
+    #[test]
+    fn system_huds_off_shows_nothing_but_volume() {
+        let mut s = with(|s| s.system_huds = false);
+        for ev in [
+            lock(HudKind::CapsLock, true),
+            lock(HudKind::NumLock, false),
+            usb("Kingston", true),
+            Event::Hud(HudState { kind: HudKind::Brightness, level: 0.4, muted: false }),
+        ] {
+            assert_eq!(s.at(1.0).handle(&ev), Reaction::default(), "{ev:?}");
+            assert!(s.activity().is_none());
+        }
+        s.at(1.0).handle(&hud(0.5));
+        assert!(s.activity().is_some(), "volume is not a system HUD");
+        assert!(!is_system_hud(HudKind::Volume) && !is_system_hud(HudKind::KeyboardBacklight));
+    }
+
+    #[test]
+    fn hud_texts_follow_the_language() {
+        let mut s = with(|s| s.language = Language::Vi);
+        s.at(0.0).handle(&lock(HudKind::CapsLock, false));
+        assert_eq!(s.activity().unwrap().text, "Caps Lock tắt");
+    }
+
+    // ---- visualizer
+
+    #[test]
+    fn spectrum_only_for_live_styles_on_screen() {
+        use dyn_settings::VisualizerStyle as V;
+        assert!(wants_spectrum(V::Bars, true) && wants_spectrum(V::Pulse, true));
+        assert!(!wants_spectrum(V::Classic, true) && !wants_spectrum(V::Off, true));
+        for style in V::ALL {
+            assert!(!wants_spectrum(style, false), "{style:?}: not on screen / not playing");
+        }
     }
 
     // ---- activities (arbiter)
@@ -637,6 +965,101 @@ mod tests {
         assert_eq!(s.next_deadline(), None);
         // Firing twice does nothing.
         assert!(!s.expire(1.0 + HUD_SECS));
+    }
+
+    fn note(app: &str, title: &str) -> Event {
+        Event::Notification(Banner {
+            id: 1,
+            app: app.into(),
+            title: title.into(),
+            body: String::new(),
+            icon: None,
+            accent: 0x0084FF,
+            badge: "M",
+            unread: 0,
+            target: dyn_core::BannerTarget { window: 0, hint: app.into() },
+            otp: None,
+        })
+    }
+
+    #[test]
+    fn a_banner_takes_the_island_over_media_for_its_duration() {
+        let mut s = with(|c| c.notification_ms = 4000);
+        s.set_sources(Media::Playing, false);
+        let r = s.at(1.0).handle(&note("Messenger", "An"));
+        assert!(r.refresh && r.rearm);
+        let mut d = Display::default();
+        s.apply_to(&mut d);
+        assert_eq!(d.activity.as_ref().map(|a| a.icon.as_str()), Some(banner::ICON));
+        assert_eq!(d.banner.as_ref().map(|b| b.title.as_str()), Some("An"));
+        assert!(matches!(d.bubble, Some(Bubble::Media)), "media waits in the bubble");
+        assert_eq!(d.arrival, d.activity.as_ref().map(|a| a.id));
+        assert_eq!(s.next_deadline(), Some(5.0));
+        assert!(s.expire(5.0));
+        s.apply_to(&mut d);
+        assert!(d.activity.is_none() && d.banner.is_none());
+        assert_eq!(s.next_deadline(), None);
+    }
+
+    #[test]
+    fn banners_queue_hover_holds_and_dismiss_shows_the_next() {
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        s.at(0.5).handle(&note("Discord", "B"));
+        assert_eq!(s.next_deadline(), Some(banner::MIN_SECS), "A cut short for B");
+        s.set_hovered(true);
+        assert!(!s.expire(banner::MIN_SECS), "hovered: A stays");
+        assert_eq!(s.banner().unwrap().title, "A");
+        assert_eq!(s.next_deadline(), Some(banner::MIN_SECS + banner::GRACE_SECS));
+        s.set_hovered(false);
+        let first = s.activity().unwrap().id;
+        assert!(s.expire(banner::MIN_SECS + banner::GRACE_SECS));
+        assert_eq!(s.banner().unwrap().title, "B");
+        let second = s.activity().unwrap();
+        assert_ne!(second.id, first);
+        assert_eq!(s.arrival(), Some(second.id), "the next banner arrives afresh");
+        let r = s.at(4.0).dismiss_banner();
+        assert!(r.refresh);
+        assert!(s.banner().is_none() && s.activity().is_none());
+    }
+
+    #[test]
+    fn banners_respect_the_switch_and_fullscreen() {
+        let mut s = with(|c| c.notifications = false);
+        assert_eq!(s.at(0.0).handle(&note("Zalo", "A")), Reaction::default());
+        assert!(s.banner().is_none());
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        // Turning banners off drops the shown one.
+        let r = s.apply_settings(Settings { notifications: false, ..Settings::default() });
+        assert!(r.refresh && s.banner().is_none() && s.activity().is_none());
+        // A fullscreen app (auto-hide on) drops it too, and later ones are ignored.
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        s.handle(&Event::Fullscreen(true));
+        assert!(s.banner().is_none());
+        s.at(1.0).handle(&note("Zalo", "B"));
+        assert!(s.banner().is_none());
+        s.handle(&Event::Fullscreen(false));
+        s.at(2.0).handle(&note("Zalo", "C"));
+        assert_eq!(s.banner().unwrap().title, "C");
+    }
+
+    #[test]
+    fn a_hud_covers_the_banner_which_comes_back() {
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        s.at(0.5).handle(&hud(0.5));
+        let mut d = Display::default();
+        s.apply_to(&mut d);
+        assert_ne!(d.activity.as_ref().unwrap().icon, banner::ICON);
+        match &d.bubble {
+            Some(Bubble::Activity(a)) => assert_eq!(a.icon, banner::ICON),
+            b => panic!("bubble {b:?}"),
+        }
+        s.expire(0.5 + HUD_SECS);
+        s.apply_to(&mut d);
+        assert_eq!(d.activity.as_ref().unwrap().icon, banner::ICON);
     }
 
     #[test]

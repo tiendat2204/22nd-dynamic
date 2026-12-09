@@ -280,6 +280,7 @@ impl Worker {
         }
         if let Some(h) = brightness_hud(&mut self.last_brightness, read_laptop_brightness()) {
             self.emit(Event::Hud(h));
+            crate::osd::after_change();
         }
     }
 
@@ -331,6 +332,7 @@ impl Worker {
         // The app shows its own HUD for its own changes; everyone else's get one here.
         if !own {
             self.emit(Event::Hud(HudState { kind: HudKind::Volume, level, muted }));
+            crate::osd::after_change();
         }
     }
 
