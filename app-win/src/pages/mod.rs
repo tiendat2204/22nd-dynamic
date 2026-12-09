@@ -1,9 +1,10 @@
-//! The Shelf and Focus timer pages of the expanded island.
+//! The Shelf, Focus timer and System Monitor pages of the expanded island.
 //!
 //! ```text
 //! Pages (one per island)
 //! ├── ShelfPage / ShelfStore   file tiles, dashed drop zone, "Clear"   (shelf.rs)
 //! ├── TimerPage / TimerEngine  ring, start / pause, chips, countdown   (timer.rs)
+//! ├── SystemPage               CPU / RAM / battery rows with bars        (sys.rs)
 //! ├── OLE drop target + drag source on the island's hit window          (dnd.rs)
 //! └── a window subclass on the hit window: mouse, wheel, cursor and one-shot timers
 //! ```
@@ -43,6 +44,7 @@ mod layout;
 mod png;
 mod shelf;
 mod strings;
+mod sys;
 mod timer;
 mod vis;
 
@@ -73,6 +75,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use self::dnd::DropSink;
 use self::layout::{shelf as shelf_lay, timer as timer_lay};
 use self::shelf::{ShelfPage, ShelfStore};
+use self::sys::SystemPage;
 use self::timer::{TimerEngine, TimerPage};
 use crate::island::Activity;
 use crate::layout::Page;
@@ -101,6 +104,9 @@ mod glyph {
         }
     }
 }
+
+/// The System page's rows and the accent its bars take.
+type MonitorRows = (Vec<dyn_style::sysmon::Row>, Option<(f64, f64, f64)>);
 
 /// The event handler (shared so it can be called without holding a borrow).
 type Handler = Rc<dyn Fn(PagesEvent)>;
@@ -192,6 +198,9 @@ struct Inner {
     r: Renderer,
     shelf: ShelfPage,
     timer: TimerPage,
+    system: SystemPage,
+    /// What the System page shows (set whether or not it is on screen).
+    monitor: RefCell<MonitorRows>,
     store: RefCell<ShelfStore>,
     engine: RefCell<TimerEngine>,
     lang: Cell<Language>,
@@ -216,13 +225,15 @@ pub struct Pages {
 }
 
 impl Pages {
-    /// Build both pages' visuals inside the island's page containers and open
+    /// Build the pages' visuals inside the island's page containers and open
     /// the shelf (`%APPDATA%\22nd Dynamic\shelf.json`).
-    pub fn new(r: &Renderer, shelf: &ContainerVisual, timer: &ContainerVisual) -> Result<Pages> {
+    pub fn new(r: &Renderer, shelf: &ContainerVisual, timer: &ContainerVisual, system: &ContainerVisual) -> Result<Pages> {
         let inner = Rc::new(Inner {
             r: r.clone(),
             shelf: ShelfPage::new(r, shelf)?,
             timer: TimerPage::new(r, timer)?,
+            system: SystemPage::new(r, system)?,
+            monitor: RefCell::new((Vec::new(), None)),
             store: RefCell::new(ShelfStore::open_default()),
             engine: RefCell::new(TimerEngine::default()),
             lang: Cell::new(Language::default()),
@@ -276,6 +287,7 @@ impl Pages {
         // The island calls this on every High Contrast change too: the timer's
         // track and fills follow it here (no-op when unchanged).
         self.inner.timer.set_high_contrast(high_contrast)?;
+        self.inner.system.set_high_contrast(high_contrast)?;
         self.inner.shelf.set_reveal(revealed, high_contrast, animate)
     }
 
@@ -290,6 +302,17 @@ impl Pages {
             return Ok(());
         }
         self.inner.refresh_visible()
+    }
+
+    /// What the System page shows: the latest CPU / RAM sample and battery
+    /// (`Display.monitor`), with the accent its bars take. Cheap when nothing
+    /// changed; drawn only while the page is on screen.
+    pub fn set_system(&self, reading: &dyn_style::sysmon::Reading, accent: Option<(f64, f64, f64)>) -> Result<()> {
+        *self.inner.monitor.borrow_mut() = (dyn_style::sysmon::rows(reading), accent);
+        if self.inner.visible.get() == Some(Page::System) {
+            self.inner.sync_system()?;
+        }
+        Ok(())
     }
 
     /// Items on the shelf (the Shelf page's height follows it).
@@ -409,6 +432,7 @@ impl Inner {
                 self.sync_shelf()
             }
             Some(Page::Timer) => self.sync_timer_full(),
+            Some(Page::System) => self.sync_system(),
             _ => Ok(()),
         }
     }
@@ -418,8 +442,14 @@ impl Inner {
         match self.visible.get() {
             Some(Page::Shelf) => self.sync_shelf(),
             Some(Page::Timer) => self.sync_timer_full(),
+            Some(Page::System) => self.sync_system(),
             _ => Ok(()),
         }
+    }
+
+    fn sync_system(&self) -> Result<()> {
+        let m = self.monitor.borrow();
+        self.system.apply(&m.0, m.1, self.lang.get())
     }
 
     fn sync_shelf(&self) -> Result<()> {
@@ -524,7 +554,8 @@ impl Inner {
                 shelf_lay::hit(p, st.len(), self.shelf.scroll()).map(Target::Shelf)
             }
             Page::Timer => timer_lay::hit(p, PRESETS.len()).map(Target::Timer),
-            Page::Media => None,
+            // Read-only pages have no controls.
+            Page::Media | Page::System => None,
         }
     }
 

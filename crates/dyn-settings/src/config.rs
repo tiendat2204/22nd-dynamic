@@ -149,6 +149,9 @@ impl Accent {
 pub struct Island {
     pub hover_open: bool,
     pub hover_delay_ms: u32,
+    /// Keep the island expanded (pinned): it stays open when the pointer leaves, until unpinned.
+    /// Set from the pin button in the expanded tab row or the Studio; persisted.
+    pub keep_expanded: bool,
     /// Overall size multiplier of the island.
     pub scale: f64,
     pub show_clock: bool,
@@ -172,6 +175,7 @@ impl Default for Island {
         Island {
             hover_open: true,
             hover_delay_ms: 90,
+            keep_expanded: false,
             scale: 1.0,
             show_clock: true,
             clock_24h: true,
@@ -746,6 +750,7 @@ mod tests {
         assert!(c.glass.rim_light && c.glass.glint && c.glass.shadow);
         assert_eq!(c.accent, Accent::Blue);
         assert!(c.island.hover_open);
+        assert!(!c.island.keep_expanded, "pinned is opt-in");
         assert!(c.island.hover_delay_ms <= Config::HOVER_DELAY_MAX_MS);
         assert_eq!(c.island.scale, 1.0);
         assert!(!c.island.fake_notch && !c.island.ghost_mode);
@@ -819,6 +824,16 @@ mod tests {
         assert!(!c.island.hover_open);
         assert_eq!(c.island.scale, 1.0);
         assert_eq!(c.lyrics, Lyrics::default());
+    }
+
+    #[test]
+    fn keep_expanded_is_persisted_and_missing_means_unpinned() {
+        let mut c = Config::default();
+        c.island.keep_expanded = true;
+        let back = Config::from_json(&c.to_json());
+        assert!(back.island.keep_expanded);
+        // A config written before the pin existed: not pinned.
+        assert!(!Config::from_json(r#"{"island": {"hover_open": true}}"#).island.keep_expanded);
     }
 
     #[test]

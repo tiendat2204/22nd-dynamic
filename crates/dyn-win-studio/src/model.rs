@@ -226,6 +226,12 @@ fn island(lang: Language) -> Vec<Group> {
                     |c, v| c.island.hover_delay_ms = v.round() as u32,
                 )
                 .when(|c| c.island.hover_open),
+                toggle(
+                    t("island.keep_expanded"),
+                    text(t("island.keep_expanded.desc")),
+                    |c| c.island.keep_expanded,
+                    |c, v| c.island.keep_expanded = v,
+                ),
                 number(
                     t("island.scale"),
                     Desc::None,
@@ -587,7 +593,7 @@ mod tests {
         // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
-        assert_eq!(shape(Section::Island), [3, 5, 3, 5]);
+        assert_eq!(shape(Section::Island), [4, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
         assert_eq!(shape(Section::System), [2, 3]);
@@ -612,7 +618,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 22);
+        assert_eq!(n, 23);
     }
 
     #[test]

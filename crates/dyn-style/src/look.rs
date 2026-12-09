@@ -145,6 +145,8 @@ impl HighContrast {
 pub const SYSTEM_ORANGE: (f64, f64, f64) = (1.0, 0.624, 0.039);
 /// Dark-mode system green (status, privacy dot).
 pub const SYSTEM_GREEN: (f64, f64, f64) = (0.188, 0.82, 0.345);
+/// Dark-mode system red (a System Monitor metric in its warning range).
+pub const SYSTEM_RED: (f64, f64, f64) = (1.0, 0.271, 0.227);
 
 /// White alpha of the neutral capsule behind the selected tab.
 pub const TAB_CAPSULE_WHITE: f64 = 0.12;
@@ -386,6 +388,7 @@ mod tests {
     fn system_colours() {
         assert_eq!(SYSTEM_ORANGE, (1.0, 0.624, 0.039));
         assert_eq!(SYSTEM_GREEN, (0.188, 0.82, 0.345));
+        assert_eq!(SYSTEM_RED, (1.0, 0.271, 0.227));
         assert_eq!(TAB_CAPSULE_WHITE, 0.12);
         assert_eq!(toggle_tint(None, false), white(Label::Secondary));
         assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), false), white(Label::Secondary));

@@ -163,12 +163,7 @@ define_class!(
                 }
             }
             if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--page=")) {
-                let page = match p {
-                    "shelf" => island::Page::Shelf,
-                    "timer" => island::Page::Timer,
-                    _ => island::Page::Media,
-                };
-                island.set_page(page);
+                island.set_page(island::Page::from_name(p).unwrap_or(island::Page::Media));
             }
             // `--studio [section]` opens the settings window on launch.
             if let Some(i) = args.iter().position(|a| a == "--studio") {

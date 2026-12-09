@@ -140,6 +140,9 @@ pub struct Display {
     pub status: String,
     /// Camera, microphone in use (privacy dots).
     pub privacy: (bool, bool),
+    /// What the System Monitor page shows: the latest CPU / RAM sample (only
+    /// while sampling runs) and the battery, if any.
+    pub monitor: dyn_style::sysmon::Reading,
     /// Shuffle / repeat of the player (`None`: unsupported, button hidden).
     pub shuffle: Option<bool>,
     pub repeat: Option<dyn_core::RepeatMode>,
@@ -388,7 +391,7 @@ fn pages_rect(size: (f32, f32)) -> Rect {
 fn live_control(c: layout::Control, has_media: bool, has_lyrics: bool) -> bool {
     use layout::Control;
     match c {
-        Control::Tab(_) | Control::Gear => true,
+        Control::Tab(_) | Control::Gear | Control::Pin => true,
         // The nudge shows only with the lyric row.
         Control::NudgeEarlier | Control::NudgeReset | Control::NudgeLater => has_media && has_lyrics,
         _ => has_media,
@@ -1301,8 +1304,11 @@ struct ExpandedView {
     _tabbar: ContainerVisual,
     /// Neutral capsule behind the selected tab.
     capsule: SpriteVisual,
-    tabs: [Button; 3],
+    tabs: [Button; 4],
     gear: Button,
+    /// Keep expanded (pin) and the neutral capsule behind it while pinned.
+    pin: Button,
+    pin_capsule: SpriteVisual,
     /// Media page (its artwork and title live in [`MorphView`]).
     media: ContainerVisual,
     artist: TextSurface,
@@ -1321,9 +1327,10 @@ struct ExpandedView {
     nudge_earlier: Button,
     nudge_value: Button,
     nudge_later: Button,
-    /// Page containers of the Shelf and Timer ([`crate::pages`] fills them).
+    /// Page containers of the Shelf, Timer and System Monitor ([`crate::pages`] fills them).
     shelf: ContainerVisual,
     timer: ContainerVisual,
+    system: ContainerVisual,
 }
 
 /// Shared elements of the compact pill and the expanded Media page (W4,
@@ -1554,6 +1561,7 @@ impl Views {
                 button("music.note", pt[0], on, &tabbar)?,
                 button("tray.full.fill", pt[1], on, &tabbar)?,
                 button("timer", pt[2], on, &tabbar)?,
+                button("cpu", pt[3], on, &tabbar)?,
             ];
             for (n, t) in tabs.iter().enumerate() {
                 t.set_frame(layout::tab_rect(n))?;
@@ -1562,6 +1570,16 @@ impl Views {
             let gear = button("gearshape.fill", layout::GEAR_GLYPH_PT, on, &tabbar)?;
             gear.set_frame(layout::gear_rect())?;
             gear.label.visual().SetOpacity(reveal::opacity(false, false))?;
+            // The pin: a neutral capsule (like the selected tab's) lights up behind it while pinned.
+            let (pin_capsule, _) = solid(c, &tabbar, (1.0, 1.0, 1.0, look::TAB_CAPSULE_WHITE as f32))?;
+            pin_capsule.SetSize(Vector2 { X: cw, Y: ch })?;
+            round_clip(c, &pin_capsule, (cw, ch), layout::TAB_CAPSULE_RADIUS)?;
+            let pc = layout::pin_capsule_rect();
+            pin_capsule.SetOffset(Vector3 { X: pc.x, Y: pc.y, Z: 0.0 })?;
+            pin_capsule.SetOpacity(0.0)?;
+            let pin = button("pin", layout::PIN_GLYPH_PT, on, &tabbar)?;
+            pin.set_frame(layout::pin_rect())?;
+            pin.label.visual().SetOpacity(reveal::pin_opacity(false, false, false))?;
 
             let media_root = container(c, &root)?;
             media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
@@ -1595,12 +1613,15 @@ impl Views {
             };
             let shelf = page()?;
             let timer = page()?;
+            let system = page()?;
             ExpandedView {
                 root,
                 _tabbar: tabbar,
                 capsule,
                 tabs,
                 gear,
+                pin,
+                pin_capsule,
                 media: media_root,
                 artist,
                 source,
@@ -1618,10 +1639,11 @@ impl Views {
                 nudge_later,
                 shelf,
                 timer,
+                system,
             }
         };
 
-        let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer)?;
+        let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer, &expanded.system)?;
 
         // Above the compact and expanded roots, below the activity.
         let morph = {
@@ -1897,6 +1919,28 @@ impl Island {
         } else if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
             self.apply(mode, true)?;
         }
+        if launch || old.island.keep_expanded != cfg.island.keep_expanded {
+            self.pin_changed(!launch)?;
+        }
+        Ok(())
+    }
+
+    /// Keep expanded (the pin) was switched, or the app started: repaint the
+    /// pin, then open the island (pinned) or let a pointer-less one rest
+    /// (unpinned). An activity on screen is left alone: it gives the island
+    /// back when it ends ([`dyn_style::pin::reopens_after_activity`]).
+    fn pin_changed(&self, animate: bool) -> Result<()> {
+        let pinned = self.cfg.borrow().island.keep_expanded;
+        let e = &self.views.expanded;
+        e.pin.label.set_text(&glyph_str(if pinned { "pin.fill" } else { "pin" }))?;
+        fade(self.compositor(), &e.pin_capsule, if pinned { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0, animate)?;
+        self.paint_reveal(animate)?;
+        let mode = self.mode();
+        if dyn_style::pin::expands_on_pin(pinned, matches!(mode, Mode::Expanded | Mode::Activity)) {
+            self.apply(Mode::Expanded, animate)?;
+        } else if !pinned && dyn_style::pin::collapses_on_unpin(mode == Mode::Expanded, self.hover_inside.get()) {
+            self.apply(self.resting_mode(), animate)?;
+        }
         Ok(())
     }
 
@@ -2027,6 +2071,12 @@ impl Island {
         )
     }
 
+    /// The System Monitor page is on screen (expanded on it, not hidden for a
+    /// fullscreen app): the controller samples CPU / RAM only then (and for the idle pill).
+    pub fn system_page_visible(&self) -> bool {
+        !self.suppressed.get() && dyn_style::sysmon::system_page_visible(self.mode(), self.page.get())
+    }
+
     /// Auto-hide at the top edge is on and applies: the panel hangs from the top edge.
     fn auto_hide(&self) -> bool {
         let a = self.panel.island_anchor();
@@ -2036,7 +2086,12 @@ impl Island {
     /// The mode and hover settings, for the input layer.
     pub fn input_state(&self) -> crate::input::InputState {
         let c = self.cfg.borrow();
-        crate::input::InputState { mode: self.mode(), hover_open: c.island.hover_open, hover_delay_ms: c.island.hover_delay_ms }
+        crate::input::InputState {
+            mode: self.mode(),
+            hover_open: c.island.hover_open,
+            hover_delay_ms: c.island.hover_delay_ms,
+            keep_expanded: c.island.keep_expanded,
+        }
     }
 
     /// The pointer entered / left the hit zone: auto-hide reveals or tucks.
@@ -2145,6 +2200,7 @@ impl Island {
             lyrics: d.has_lyrics,
             shelf_count: self.views.pages.shelf_count(),
             translation: d.has_translation,
+            battery: d.monitor.battery.is_some(),
         }
     }
 
@@ -2224,10 +2280,12 @@ impl Island {
             Ok(())
         } else if mode == Mode::Activity
             && resting != Mode::Activity
-            && self.hover_inside.get()
-            && self.cfg.borrow().island.hover_open
+            && {
+                let c = self.cfg.borrow();
+                dyn_style::pin::reopens_after_activity(self.hover_inside.get(), c.island.hover_open, c.island.keep_expanded)
+            }
         {
-            // Activity ended with the pointer still over the island: reopen.
+            // Activity ended with the pointer still over the island (or the island pinned): reopen.
             self.apply(Mode::Expanded, true)
         } else if resting != mode {
             self.apply(resting, true)
@@ -2262,7 +2320,7 @@ impl Island {
         let prev = self.page.replace(page);
         let e = &self.views.expanded;
         let c = self.compositor();
-        for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer)] {
+        for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer), (&e.system, Page::System)] {
             let on = p == page;
             fade(c, v, if on { 1.0 } else { 0.0 }, if on { timing::PAGE_IN } else { timing::PAGE_OUT }, if on && prev != page { timing::PAGE_IN_DELAY } else { 0.0 }, true)?;
         }
@@ -2385,6 +2443,7 @@ impl Island {
         let button = match control {
             Control::Tab(p) => &e.tabs[p as usize],
             Control::Gear => &e.gear,
+            Control::Pin => &e.pin,
             Control::Prev => &e.prev,
             Control::Toggle => &e.toggle,
             Control::Next => &e.next,
@@ -2503,6 +2562,8 @@ impl Island {
             fade(c, t.label.visual(), reveal::tab_opacity(n == page, b.tab_row, hc), d, 0.0, animate)?;
         }
         fade(c, e.gear.label.visual(), reveal::opacity(b.tab_row, hc), d, 0.0, animate)?;
+        let pinned = self.cfg.borrow().island.keep_expanded;
+        fade(c, e.pin.label.visual(), reveal::pin_opacity(pinned, b.tab_row, hc), d, 0.0, animate)?;
         self.views.extras.reveal(c, reveal::opacity(b.tab_row, hc), d, animate)?;
         self.views.pages.set_reveal(b.shelf_header, hc, animate)
     }
@@ -2934,6 +2995,7 @@ impl Island {
         e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, self.high_contrast.get())))?;
         e.lyric.set_color(lyric_tint(d.accent))?;
+        v.pages.set_system(&d.monitor, d.accent)?;
         e.translation.set_text(comp, d.translation.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         e.nudge_value.label.set_text(&dyn_settings::Lyrics::offset_label(d.track_offset))?;
         // A set offset reads brighter than the resting 0.0s.
@@ -3111,7 +3173,7 @@ mod tests {
     #[test]
     fn pages_follow_the_content_height() {
         use layout::{page_heights, size_for, PageState};
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false };
         let size = |page, s| size_for(Mode::Expanded, &SizeInput { page, page_state: Some(s), ..SizeInput::default() });
         for (page, s, h) in [
             (Page::Media, st(true, false, 0), page_heights::MEDIA),
@@ -3120,6 +3182,8 @@ mod tests {
             (Page::Shelf, st(true, true, 0), page_heights::SHELF_EMPTY),
             (Page::Shelf, st(false, false, 2), page_heights::SHELF),
             (Page::Timer, st(true, false, 0), page_heights::TIMER),
+            (Page::System, st(true, true, 3), page_heights::SYSTEM),
+            (Page::System, PageState { battery: true, ..st(false, false, 0) }, page_heights::SYSTEM_BATTERY),
         ] {
             let sz = size(page, s);
             let r = pages_rect(sz);
@@ -3140,7 +3204,7 @@ mod tests {
             assert!(live_control(c, true, false));
             assert!(!live_control(c, false, false), "{c:?}");
         }
-        for c in [Control::Tab(Page::Shelf), Control::Gear] {
+        for c in [Control::Tab(Page::Shelf), Control::Gear, Control::Pin] {
             assert!(live_control(c, false, false));
         }
         // The lyric nudge only with lyrics (and media).
@@ -3372,7 +3436,7 @@ mod tests {
     #[test]
     fn progress_bar_has_no_press_feedback() {
         use layout::Control;
-        for c in [Control::Prev, Control::Toggle, Control::Next, Control::Gear, Control::Tab(Page::Shelf)] {
+        for c in [Control::Prev, Control::Toggle, Control::Next, Control::Gear, Control::Pin, Control::Tab(Page::Shelf)] {
             assert!(pressable(c));
         }
         assert!(!pressable(Control::Seek(0.5)));
