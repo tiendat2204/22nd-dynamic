@@ -586,6 +586,7 @@ pub fn refresh() {
                 d.playing = n.is_playing;
                 d.position = position;
                 d.duration = n.duration;
+                d.rate = n.playback_rate;
             }
             None => {
                 d.has_media = false;

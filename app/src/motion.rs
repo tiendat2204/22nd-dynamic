@@ -356,6 +356,77 @@ pub fn spring_shadow_path(layer: &CALayer, spring: Spring, velocity: f64, path: 
     layer.addAnimation_forKey(&anim, Some(&NSString::from_str("shadowPath")));
 }
 
+// ---------------------------------------------------------------- press
+
+/// Reduce Motion for press feedback: the one place it is gated (opacity
+/// only, no scale, no spring).
+fn press_reduced() -> bool {
+    crate::accessibility::reduce_motion()
+}
+
+/// Press feedback on a control's layer: `down` dips it to `timing::PRESS`
+/// (scale about its centre + opacity, ease-out over `PRESS.down`); up springs
+/// it back to rest with `Spring::SNAPPY`. Starts from what is on screen, so a
+/// quick tap reverses mid-dip without a jump.
+pub fn press(layer: &CALayer, down: bool) {
+    press_with(layer, down, press_reduced());
+}
+
+/// Where a press goes: scale, opacity, and whether it springs there
+/// (release with motion) or eases (press down, or any Reduce Motion change).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PressTarget {
+    scale: f64,
+    opacity: f32,
+    spring: bool,
+}
+
+fn press_target(down: bool, reduced: bool) -> PressTarget {
+    let p = dyn_style::timing::PRESS;
+    PressTarget {
+        scale: if down && !reduced { p.scale } else { 1.0 },
+        opacity: if down { p.opacity as f32 } else { 1.0 },
+        spring: !down && !reduced,
+    }
+}
+
+fn press_with(layer: &CALayer, down: bool, reduced: bool) {
+    let p = dyn_style::timing::PRESS;
+    let target = press_target(down, reduced);
+    let on_screen = presentation(layer);
+    let (from_t, from_o) = (on_screen.transform(), on_screen.opacity());
+    let to_t = centred_scale(target.scale, layer.bounds().size, layer.anchorPoint());
+    let to_o = target.opacity;
+    no_actions(|| {
+        layer.setTransform(to_t);
+        layer.setOpacity(to_o);
+    });
+    let anim = |key: &str| -> Retained<CABasicAnimation> {
+        if !target.spring {
+            let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+            unsafe {
+                a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseOut)));
+            }
+            a.setDuration(secs(p.down));
+            a
+        } else {
+            Retained::into_super(ca_spring(slowed(Spring::SNAPPY), key, 0.0))
+        }
+    };
+    let t = anim("transform");
+    unsafe {
+        t.setFromValue(Some(&NSValue::valueWithCATransform3D(from_t)));
+        t.setToValue(Some(&NSValue::valueWithCATransform3D(to_t)));
+    }
+    layer.addAnimation_forKey(&t, Some(&NSString::from_str("press")));
+    let o = anim("opacity");
+    unsafe {
+        o.setFromValue(Some(&Val::Num(f64::from(from_o)).object()));
+        o.setToValue(Some(&Val::Num(f64::from(to_o)).object()));
+    }
+    layer.addAnimation_forKey(&o, Some(&NSString::from_str("pressFade")));
+}
+
 /// Ease-in-out tween of the numeric `key` (duration and delay get [`secs`]).
 fn tween(layer: &CALayer, key: &str, from: f64, to: f64, duration: f64, delay: f64, anim_key: &str) {
     let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));

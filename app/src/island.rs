@@ -33,6 +33,7 @@ use objc2_quartz_core::{
 
 use dyn_style::look::{GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, TIMER_ORANGE};
 use dyn_style::text::{self as tokens, TextRole};
+use dyn_style::layout::ProgressPlan;
 use dyn_style::{layout as tok_layout, timing};
 
 use crate::motion::{self, ContentTransition, Spring};
@@ -98,6 +99,8 @@ pub struct Display {
     pub has_media: bool,
     pub position: f64,
     pub duration: f64,
+    /// Playback rate (1 = normal; 0 / unknown counts as 1).
+    pub rate: f64,
     pub lyric: Option<String>,
     /// Lyrics exist for this track (expanded view gets a lyric row).
     pub has_lyrics: bool,
@@ -141,6 +144,8 @@ pub struct Island {
     page: Cell<Page>,
     /// Progress-bar drag in flight: (track identity, position) to seek to on mouse-up.
     pending_seek: RefCell<Option<(String, f64)>>,
+    /// Where the progress fill's running animation started from.
+    progress: Progress,
     bubble: Retained<NSView>,
     bubble_art: Retained<NSImageView>,
     /// Camera (green) / microphone (orange) dots beside the island.
@@ -343,15 +348,71 @@ fn mono_label(mtm: MainThreadMarker, size: CGFloat, alpha: f64) -> Retained<NSTe
     t
 }
 
-fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
-    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
-    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, unsafe { NSFontWeightSemibold });
-    img.imageWithSymbolConfiguration(&cfg)
+/// Cache key of an SF Symbol image: name, point size and weight (as bits).
+type SymbolKey = (String, u64, u64);
+
+thread_local! {
+    /// SF Symbol images by (name, size, weight). Main thread only; the set of
+    /// symbols the island uses is small and fixed, so it never needs evicting.
+    static SYMBOLS: RefCell<std::collections::HashMap<SymbolKey, Option<Retained<NSImage>>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
-fn symbol_button(mtm: MainThreadMarker, name: &str, points: CGFloat, target: &HostView, action: Sel) -> Retained<NSButton> {
+/// A semibold SF Symbol at `points`, built once and then served from a cache.
+fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
+    let weight = unsafe { NSFontWeightSemibold };
+    let key = (name.to_owned(), points.to_bits(), weight.to_bits());
+    SYMBOLS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
+                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
+                img.imageWithSymbolConfiguration(&cfg)
+            })
+            .clone()
+    })
+}
+
+define_class!(
+    /// Borderless symbol button with press feedback (`motion::press`).
+    #[unsafe(super(NSButton, objc2_app_kit::NSControl, NSView, objc2_app_kit::NSResponder, objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct PressButton;
+
+    unsafe impl NSObjectProtocol for PressButton {}
+
+    impl PressButton {
+        /// AppKit tracks the click inside `super`'s `mouseDown:` (it returns on
+        /// mouse-up, after firing the action), so down / up bracket it.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) {
+            self.pressed(true);
+            unsafe {
+                let _: () = msg_send![super(self), mouseDown: e];
+            }
+            self.pressed(false);
+        }
+    }
+);
+
+impl PressButton {
+    fn pressed(&self, down: bool) {
+        let Some(l) = self.layer() else { return };
+        motion::press(&l, down);
+        if down {
+            // The tracking loop runs before this transaction would commit.
+            objc2_quartz_core::CATransaction::flush();
+        }
+    }
+}
+
+fn symbol_button(_mtm: MainThreadMarker, name: &str, points: CGFloat, target: &HostView, action: Sel) -> Retained<NSButton> {
     let img = symbol(name, points).expect("SF Symbol");
-    let b = unsafe { NSButton::buttonWithImage_target_action(&img, Some(target), Some(action), mtm) };
+    let b: Retained<PressButton> =
+        unsafe { msg_send![<PressButton as objc2::ClassType>::class(), buttonWithImage: &*img, target: target, action: action] };
+    let b: Retained<NSButton> = Retained::into_super(b);
     b.setBordered(false);
     b.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.95)));
     b
@@ -557,7 +618,9 @@ struct ExpandedView {
     elapsed: Retained<NSTextField>,
     remaining: Retained<NSTextField>,
     track: Retained<NSView>,
-    fill: Retained<NSView>,
+    /// Progress fill: a plain sublayer of `track` anchored at its left edge,
+    /// so its width animates linearly (see [`Island::sync_progress`]).
+    fill: Retained<CALayer>,
     toggle: Retained<NSButton>,
     lyric: Retained<NSTextField>,
 }
@@ -588,10 +651,15 @@ impl Island {
 
     /// Push Studio settings into the island (called at launch and on every change).
     pub fn apply_settings(&self, cfg: &crate::settings::Config) {
-        self.glass_dim.set(cfg.glass.dim as f32);
+        let dim_changed = (self.glass_dim.replace(cfg.glass.dim as f32) - cfg.glass.dim as f32).abs() > 1e-4;
         if let Some(g) = &self.glass_effect {
             let (r, gr, b, a) = cfg.glass.preset.tint();
-            g.setTintColor(Some(&color(r, gr, b, a)));
+            let tint = color(r, gr, b, a);
+            // The glass draws its tint internally (not CA-animatable): cross-fade it.
+            if g.tintColor().is_some_and(|old| !old.isEqual(Some(&tint))) {
+                cross_fade(g, timing::RIM_FADE);
+            }
+            g.setTintColor(Some(&tint));
         }
         self.rim.set_intensity(cfg.glass.rim_intensity as f32);
         // Ghost mode: hidden from screenshots and screen sharing.
@@ -603,6 +671,12 @@ impl Island {
         self.apply_scale();
         self.render_content();
         self.apply(self.mode(), false);
+        // A new Glass Opacity eases in over the rim fade (notch-black / solid fills have no dim).
+        let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
+        let solid = crate::accessibility::reduce_transparency();
+        if dim_changed && !black && !solid {
+            motion::fade(&layer(&self.black), black_opacity(black, solid, self.glass_dim.get()), timing::RIM_FADE, 0.0);
+        }
     }
 
     /// Move to another display (or the same one with a new resolution).
@@ -742,10 +816,12 @@ impl Island {
             let track = layer_view(mtm, NSRect::ZERO);
             layer(&track).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.16).CGColor()));
             layer(&track).setCornerRadius(2.0);
-            let fill = layer_view(mtm, NSRect::ZERO);
-            layer(&fill).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.92).CGColor()));
-            layer(&fill).setCornerRadius(2.0);
-            track.addSubview(&fill);
+            let fill = CALayer::new();
+            fill.setAnchorPoint(CGPoint::ZERO);
+            fill.setPosition(CGPoint::ZERO);
+            fill.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.92).CGColor()));
+            fill.setCornerRadius(2.0);
+            layer(&track).addSublayer(&fill);
             let lyric = role_label(mtm, TextRole::Lyric);
             lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
 
@@ -898,6 +974,7 @@ impl Island {
             timer,
             page: Cell::new(Page::Media),
             pending_seek: RefCell::new(None),
+            progress: Progress::default(),
             bubble,
             bubble_art,
             dots,
@@ -1336,6 +1413,7 @@ impl Island {
         self.layout_bubble(mode, frame, spring);
         self.layout_dots(mode, frame, spring);
         self.update_tracking(mode);
+        self.sync_progress();
     }
 
     /// A lyric line is showing in the floating compact pill.
@@ -1494,8 +1572,12 @@ impl Island {
                     v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, h - 178.0), crate::widgets::EXPANDED)));
                 }
                 for (n, t) in self.tabs.iter().enumerate() {
-                    let on = n == page as usize;
-                    t.setContentTintColor(Some(&color(1.0, 1.0, 1.0, if on { 0.95 } else { 0.38 })));
+                    let alpha = if n == page as usize { 0.95 } else { 0.38 };
+                    let was = t.contentTintColor().map(|c| c.alphaComponent());
+                    if was.is_some_and(|a| (a - alpha).abs() > 1e-3) {
+                        cross_fade(t, timing::RIM_FADE);
+                    }
+                    t.setContentTintColor(Some(&color(1.0, 1.0, 1.0, alpha)));
                 }
             }
             Mode::Activity => {
@@ -1603,9 +1685,6 @@ impl Island {
         e.source.setStringValue(&ns(&d.source));
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
         e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
-        let frac = if d.duration > 0.0 { (d.position / d.duration).clamp(0.0, 1.0) } else { 0.0 };
-        let tf = e.track.frame();
-        e.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tf.size.width * frac, tf.size.height)));
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
                 e.toggle.setImage(Some(&img));
@@ -1618,11 +1697,62 @@ impl Island {
             *self.shown_lyric.borrow_mut() = lyric;
         }
         let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
-        layer(&e.fill).setBackgroundColor(Some(&color(r, g, b, 0.95).CGColor()));
+        motion::no_actions(|| e.fill.setBackgroundColor(Some(&color(r, g, b, 0.95).CGColor())));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
         e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), 0.95)));
         drop(d);
+        self.sync_progress();
         self.render_activity();
+    }
+
+    /// Keep the progress fill moving: while the media page shows, one linear
+    /// animation from where playback is now to the end of the track (the
+    /// shared `ProgressPlan`, as on Windows), re-armed only on a seek, pause /
+    /// play, rate or track change — so the 2 Hz tick only updates the labels.
+    /// Paused: still at the fraction. Hidden: frozen, nothing animates.
+    fn sync_progress(&self) {
+        let fill = &self.expanded.fill;
+        let key = NSString::from_str("progress");
+        let height = self.expanded.track.frame().size.height;
+        let width = self.expanded.track.frame().size.width;
+        let rearm = self.progress.observe(&self.display.borrow(), std::time::Instant::now());
+        let visible = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
+        if !visible {
+            if self.progress.armed.replace(false) {
+                let shown = unsafe { fill.presentationLayer() }.map_or(fill.bounds().size.width, |p| p.bounds().size.width);
+                motion::no_actions(|| {
+                    fill.removeAnimationForKey(&key);
+                    fill.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(shown, height)));
+                });
+            }
+            return;
+        }
+        if !rearm && self.progress.armed.get() {
+            return;
+        }
+        self.progress.armed.set(true);
+        let plan = self.progress.plan(std::time::Instant::now());
+        let at = |f: f32| CGRect::new(CGPoint::ZERO, CGSize::new(width * f64::from(f), height));
+        motion::no_actions(|| {
+            fill.removeAnimationForKey(&key);
+            fill.setBounds(at(match plan {
+                ProgressPlan::Still(f) => f,
+                ProgressPlan::Run { .. } => 1.0,
+            }));
+        });
+        if let ProgressPlan::Run { from, secs } = plan {
+            // Real time: playback does not slow down with `DYN_SLOW`.
+            let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("bounds.size.width")));
+            unsafe {
+                anim.setFromValue(Some(&NSNumber::new_f64(width * f64::from(from))));
+                anim.setToValue(Some(&NSNumber::new_f64(width)));
+                anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+                    objc2_quartz_core::kCAMediaTimingFunctionLinear,
+                )));
+            }
+            anim.setDuration(secs);
+            fill.addAnimation_forKey(&anim, Some(&key));
+        }
     }
 
     fn render_activity(&self) {
@@ -1898,6 +2028,71 @@ fn track_identity(d: &Display) -> String {
     format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", d.source, d.artist, d.title, d.duration)
 }
 
+/// Cross-fade whatever `v` draws next (a tint change AppKit can't animate)
+/// over `duration` seconds (slowed by `DYN_SLOW`).
+fn cross_fade(v: &NSView, duration: f64) {
+    let Some(l) = v.layer() else { return };
+    let t = objc2_quartz_core::CATransition::new();
+    unsafe {
+        t.setType(objc2_quartz_core::kCATransitionFade);
+        t.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+    }
+    t.setDuration(motion::secs(duration));
+    l.addAnimation_forKey(&t, Some(&NSString::from_str("crossFade")));
+}
+
+/// Playback state the progress fill's running animation was armed from
+/// (macOS twin of app-win's `Progress` anchor).
+#[derive(Clone, Debug, PartialEq)]
+struct ProgressAnchor {
+    pos: f64,
+    rate: f64,
+    playing: bool,
+    duration: f64,
+    track: String,
+    at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct Progress {
+    anchor: RefCell<Option<ProgressAnchor>>,
+    /// The fill animates (media page visible).
+    armed: Cell<bool>,
+}
+
+impl Progress {
+    /// New playback state from the display. Returns true when the animation
+    /// has to be re-armed (seek, pause / play, rate or track change); the
+    /// player's clock ticking along with the animation is not a change.
+    fn observe(&self, d: &Display, now: std::time::Instant) -> bool {
+        let rate = if d.rate.is_finite() && d.rate > 0.0 { d.rate } else { 1.0 };
+        let track = track_identity(d);
+        let rearm = match &*self.anchor.borrow() {
+            None => true,
+            Some(a) => {
+                let expected = tok_layout::extrapolate(a.pos, a.rate, a.playing, (now - a.at).as_secs_f64(), a.duration);
+                tok_layout::needs_rearm(expected, d.position, a.track == track, a.playing == d.playing, a.rate == rate, d.playing)
+            }
+        };
+        if rearm {
+            *self.anchor.borrow_mut() =
+                Some(ProgressAnchor { pos: d.position, rate, playing: d.playing, duration: d.duration, track, at: now });
+        }
+        rearm
+    }
+
+    /// How the fill moves from `now` on.
+    fn plan(&self, now: std::time::Instant) -> ProgressPlan {
+        match &*self.anchor.borrow() {
+            None => ProgressPlan::Still(0.0),
+            Some(a) => {
+                let pos = tok_layout::extrapolate(a.pos, a.rate, a.playing, (now - a.at).as_secs_f64(), a.duration);
+                tok_layout::progress_plan(pos, a.duration, a.rate, a.playing)
+            }
+        }
+    }
+}
+
 /// Slide the next text in from below (lyrics / titles).
 fn push_transition(v: &NSView) {
     use crate::settings::Transition;
@@ -2117,5 +2312,53 @@ mod tests {
         // …but the glass never shrinks in flight, so it covers the peak.
         let g2 = glass_size(NSSize::new(back.from, 34.0), rest, g1, true);
         assert!(g2.width >= top, "glass {} < peak {top}", g2.width);
+    }
+
+    fn playing(pos: f64) -> Display {
+        Display { title: "T".into(), playing: true, has_media: true, position: pos, duration: 200.0, rate: 1.0, ..Default::default() }
+    }
+
+    #[test]
+    fn progress_runs_to_the_end_and_ignores_the_clock_ticking() {
+        let p = Progress::default();
+        let t0 = std::time::Instant::now();
+        assert!(p.observe(&playing(50.0), t0), "first state arms");
+        assert_eq!(p.plan(t0), ProgressPlan::Run { from: 0.25, secs: 150.0 });
+        // The 2 Hz tick: the player's clock moves with the animation → no re-arm.
+        let t1 = t0 + std::time::Duration::from_millis(500);
+        assert!(!p.observe(&playing(50.5), t1));
+        assert!(!p.observe(&playing(51.2), t1), "drift within tolerance");
+        // Seek → re-arm (the fill jumps to the new spot).
+        assert!(p.observe(&playing(120.0), t1));
+        assert_eq!(p.plan(t1), ProgressPlan::Run { from: 0.6, secs: 80.0 });
+    }
+
+    #[test]
+    fn progress_holds_still_when_paused_and_rearms_on_track_change() {
+        let p = Progress::default();
+        let t0 = std::time::Instant::now();
+        p.observe(&playing(50.0), t0);
+        let paused = Display { playing: false, rate: 0.0, ..playing(50.0) };
+        let t1 = t0 + std::time::Duration::from_secs(3);
+        assert!(p.observe(&paused, t1), "pause re-arms");
+        assert_eq!(p.plan(t1), ProgressPlan::Still(0.25));
+        assert!(!p.observe(&paused, t1 + std::time::Duration::from_secs(5)), "still paused");
+        let other = Display { title: "U".into(), ..playing(0.0) };
+        assert!(p.observe(&other, t1), "track change re-arms");
+        // Double speed halves the remaining time.
+        let fast = Display { rate: 2.0, ..playing(0.0) };
+        let other_fast = Display { title: "U".into(), ..fast };
+        assert!(p.observe(&other_fast, t1), "rate change re-arms");
+        assert_eq!(p.plan(t1), ProgressPlan::Run { from: 0.0, secs: 100.0 });
+    }
+
+    #[test]
+    fn symbols_are_built_once_per_name_size_and_weight() {
+        let a = symbol("music.note", 12.0).expect("symbol");
+        let b = symbol("music.note", 12.0).expect("symbol");
+        assert!(std::ptr::eq(&*a, &*b), "served from the cache");
+        let c = symbol("music.note", 26.0).expect("symbol");
+        assert!(!std::ptr::eq(&*a, &*c), "size is part of the key");
+        assert!(symbol("no.such.symbol.anywhere", 12.0).is_none());
     }
 }
