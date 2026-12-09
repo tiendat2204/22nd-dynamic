@@ -746,6 +746,20 @@ impl InputSink for Pointer {
         }
     }
 
+    fn swipe_move(&self, pts: f64) {
+        // Positive travel scrolls right: the island leans left, with the
+        // content (towards the fingers under natural scrolling).
+        let lean = -pts as f32;
+        log_err("swipe", with_island(|i| i.stretch(lean)).unwrap_or(Ok(())));
+    }
+
+    fn swipe_end(&self, dir: Option<dyn_core::gesture::SwipeDir>) {
+        log_err("swipe", with_island(|i| i.release_stretch(dir.is_some())).unwrap_or(Ok(())));
+        if let (Some(dir), Some(mode)) = (dir, with_island(|i| i.mode())) {
+            crate::interact::swipe(dir, mode);
+        }
+    }
+
     fn peek(&self, on: bool) {
         log_err("peek", with_island(|i| i.peek(on)).unwrap_or(Ok(())));
     }

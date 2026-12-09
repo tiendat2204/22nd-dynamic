@@ -3005,12 +3005,23 @@ impl Island {
     }
 
     /// A swipe's stretch (points, + = towards the right) following the
-    /// finger on the interactive spring; `release`: the gesture ended, spring
-    /// back on it (the pop spring after a commit: a small bounce).
-    pub fn stretch(&self, pts: f32, release: Option<Spring>) -> Result<()> {
+    /// finger on the interactive spring.
+    pub fn stretch(&self, pts: f32) -> Result<()> {
         let d = self.deform.get();
         self.deform.set(polish::Deform { stretch: pts, ..d });
-        self.reshape(release.unwrap_or(self.springs.get().interactive))
+        self.reshape(self.springs.get().interactive)
+    }
+
+    /// The swipe ended: the stretch springs back, with a small bounce (the
+    /// pop spring) when it `committed`.
+    pub fn release_stretch(&self, committed: bool) -> Result<()> {
+        let d = self.deform.get();
+        if d.stretch == 0.0 {
+            return Ok(());
+        }
+        self.deform.set(polish::Deform { stretch: 0.0, ..d });
+        let springs = self.springs.get();
+        self.reshape(if committed { springs.pop } else { springs.expand })
     }
 
     /// Spring the shape to what [`Island::deform`] says now.

@@ -121,6 +121,17 @@ impl Scroll {
     }
 }
 
+/// One `WM_MOUSEHWHEEL` delta as swipe travel in points (+ = scrolled right
+/// = forward): a touchpad's travel at the volume scale ([`POINTS_PER_DELTA`]),
+/// a tilt-wheel notch as a full swipe (its repeats while held stay one
+/// gesture, one commit).
+pub fn swipe_travel(delta: i16) -> f64 {
+    match classify_wheel(delta) {
+        Wheel::Notches(n) => f64::from(n) * dyn_core::gesture::SWIPE_COMMIT_PT,
+        Wheel::Precise(points) => points,
+    }
+}
+
 // ====================================================================== hover
 
 /// What the hover state machine needs to know about the island right now.
@@ -310,7 +321,7 @@ mod win {
         GetCursorPos, GetMessageTime, KillTimer, SetTimer, SetWindowDisplayAffinity, WindowFromPoint,
         WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONUP,
-        WM_INPUT, WM_MOUSEWHEEL, WM_TIMER,
+        WM_INPUT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_TIMER,
     };
 
     use super::*;
@@ -324,6 +335,8 @@ mod win {
 
     /// Hover-open timer, on the hit window (`crate::pages` owns 0x2201..0x2203).
     pub const HOVER_TIMER: usize = 0x2101;
+    /// Ends a horizontal swipe after `SWIPE_QUIET_MS` without an event.
+    pub const SWIPE_TIMER: usize = 0x2102;
 
     /// `WM_MOUSELEAVE` (`TrackMouseEvent`); `windows` keeps it in `Win32_UI_Controls`.
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -360,6 +373,13 @@ mod win {
         fn right_click(&self) {}
         /// Scroll over the island: signed volume steps (+ = up).
         fn scroll_steps(&self, steps: i32);
+        /// A horizontal swipe over the island is under way: stretch it by
+        /// `pts` (points, + = forward; `dyn_core::gesture::swipe_stretch` of
+        /// the travel so far, rubber-banded past the commit threshold).
+        fn swipe_move(&self, _pts: f64) {}
+        /// The swipe ended (no event for `SWIPE_QUIET_MS`, inertia included):
+        /// commit `dir` if it went far enough, and spring the stretch back.
+        fn swipe_end(&self, _dir: Option<dyn_core::gesture::SwipeDir>) {}
         /// The two-stage hover's bulge on (the pointer came onto the resting
         /// island, [`peeks`]) or off (it left). Opening replaces it.
         fn peek(&self, _on: bool) {}
@@ -464,6 +484,7 @@ mod win {
     struct Input {
         hover: Hover,
         scroll: Scroll,
+        swipe: dyn_core::gesture::Swipe,
         zone: Option<Zone>,
         /// The panel window (pointer positions for auto-hide are in its client pixels).
         panel: Option<HWND>,
@@ -772,10 +793,11 @@ mod win {
     pub fn hit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN
-            | WM_MBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED | WM_INPUT => {}
+            | WM_MBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_TIMER | WM_CAPTURECHANGED
+            | WM_INPUT => {}
             _ => return None,
         }
-        if msg == WM_TIMER && wparam.0 != HOVER_TIMER {
+        if msg == WM_TIMER && wparam.0 != HOVER_TIMER && wparam.0 != SWIPE_TIMER {
             return None;
         }
         let Some(sink) = sink() else { return (msg != WM_INPUT).then_some(LRESULT(0)) };
@@ -826,6 +848,13 @@ mod win {
                     sink.pointer_move(None);
                     leave(hwnd, sink);
                 }
+            }
+            WM_TIMER if wparam.0 == SWIPE_TIMER => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), SWIPE_TIMER);
+                }
+                let dir = INPUT.with(|i| i.borrow_mut().swipe.end());
+                sink.swipe_end(dir);
             }
             WM_TIMER => {
                 unsafe {
@@ -918,6 +947,22 @@ mod win {
                     if steps != 0 {
                         sink.scroll_steps(steps);
                     }
+                }
+            }
+            WM_MOUSEHWHEEL => {
+                // Horizontal: a two-finger swipe or a tilt wheel. lParam is on screen.
+                let mut at = POINT { x: x_of(lparam), y: y_of(lparam) };
+                // SAFETY: `at` is a valid point; `hwnd` is our window.
+                let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+                if locate(at.x, at.y).0 {
+                    let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                    let now = unsafe { GetMessageTime() } as u32;
+                    let feed = INPUT.with(|i| i.borrow_mut().swipe.feed(swipe_travel(delta), now));
+                    // One-shot, replaced by every event: fires once the gesture is quiet.
+                    unsafe {
+                        SetTimer(Some(hwnd), SWIPE_TIMER, dyn_core::gesture::SWIPE_QUIET_MS, None);
+                    }
+                    sink.swipe_move(feed.stretch);
                 }
             }
             _ => unreachable!("filtered above"),
@@ -1130,6 +1175,25 @@ mod tests {
         assert!(!raw_input_wanted(true, true), "hidden for a fullscreen app");
         assert!(!raw_input_wanted(false, false), "auto-hide off");
         assert!(!raw_input_wanted(false, true));
+    }
+
+    #[test]
+    fn a_tilt_notch_is_a_whole_swipe_touchpad_travel_is_scaled() {
+        use dyn_core::gesture::{Swipe, SwipeDir, SWIPE_COMMIT_PT};
+        assert_eq!(swipe_travel(120), SWIPE_COMMIT_PT);
+        assert_eq!(swipe_travel(-240), -2.0 * SWIPE_COMMIT_PT);
+        assert!((swipe_travel(60) - 13.0).abs() < 1e-9, "26 pt per 120 units");
+        // A two-finger flick: ~600 units in small deltas, then inertia, one skip.
+        let mut s = Swipe::default();
+        for i in 0..40 {
+            s.feed(swipe_travel(15), i * 8);
+        }
+        assert_eq!(s.end(), Some(SwipeDir::Forward));
+        // A nudge of ~200 units springs back.
+        for i in 0..10 {
+            s.feed(swipe_travel(-20), 1000 + i * 8);
+        }
+        assert_eq!(s.end(), None);
     }
 
     #[test]
