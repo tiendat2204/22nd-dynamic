@@ -200,6 +200,8 @@ pub struct Island {
     ghosts: [Ghost; 2],
     /// Bumped whenever a morph is (re)planned; a pending finish only runs if current.
     morph_gen: Cell<u64>,
+    /// When the pending morph finish runs (`CACurrentMediaTime` seconds).
+    morph_end: Cell<Option<f64>>,
 }
 
 thread_local! {
@@ -1214,6 +1216,7 @@ impl Island {
             morph,
             ghosts,
             morph_gen: Cell::new(0),
+            morph_end: Cell::new(None),
         }
     }
 
@@ -2138,6 +2141,7 @@ impl Island {
         drop(d);
         self.sync_progress();
         self.render_activity();
+        self.refresh_ghosts();
     }
 
     /// Keep the progress fill moving: while the media page shows, one linear
@@ -2407,6 +2411,7 @@ impl Island {
         ] {
             set_art(v, image, tile);
         }
+        self.refresh_ghosts();
     }
 
     // ------------------------------------------------------------ morph (W4)
@@ -2455,10 +2460,12 @@ impl Island {
         let shows = self.morph_shows();
         let from_visible = morph::slot_for(prev).is_some_and(|s| before.visible[s as usize]);
         let mut finish = 0.0_f64;
+        let mut acted = false;
         for el in Element::ALL {
             let g = &self.ghosts[el as usize];
             let act = morph::action(change, g.state.get().is_some(), morph::shared(el, shows), from_visible);
             let target = morph::slot_for(mode);
+            acted |= act != Action::None;
             match (act, target) {
                 (Action::Start, Some(cfg)) => {
                     let a = before.rects[el as usize][cfg.other() as usize];
@@ -2479,13 +2486,18 @@ impl Island {
             }
         }
         if !self.ghosts.iter().any(|g| g.holding.get()) {
+            self.morph_end.set(None);
             return;
         }
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        let Some(end) = morph::finish_at(self.morph_end.get(), now, finish, acted) else { return };
+        self.morph_end.set(Some(end));
         let gen = self.morph_gen.get() + 1;
         self.morph_gen.set(gen);
-        dispatch_after(finish, move || {
+        dispatch_after(end - now, move || {
             with(|i| {
                 if i.morph_gen.get() == gen {
+                    i.morph_end.set(None);
                     for el in Element::ALL {
                         i.ghost_end(el);
                     }
@@ -2509,8 +2521,10 @@ impl Island {
             Element::Title => title_refs(&self.compact.text, &self.expanded.marquee.label),
         };
         if el == Element::Title {
-            // Collapsing: the marquee stops at once (the still title is
-            // what flies; an expand restarts it after its dwell).
+            // The still title is what flies: a scrolling marquee stops at
+            // once (it only scrolls while expanded, so this matters on a
+            // collapse). An expand restarts it after its dwell because
+            // `apply` calls `update_title()` after `layout_morph`.
             self.expanded.marquee.update(false);
         }
         // The expanded title draws through its label (the box may hold the strip).
@@ -2540,9 +2554,6 @@ impl Island {
                     None => unsafe { tile.setContents(None) },
                 }
                 tile.setBackgroundColor(real.backgroundColor().as_deref());
-                // The paused artwork rests a little smaller, about its centre.
-                let inner = unsafe { real.presentationLayer() }.map_or(real.transform().m11, |p| p.transform().m11);
-                tile.setTransform(objc2_quartz_core::CATransform3D::new_scale(inner, inner, 1.0));
                 if el == Element::Title {
                     crate::marquee::copy_fade(&real, tile);
                 }
@@ -2552,6 +2563,15 @@ impl Island {
         });
         g.state.set(Some((cfg, refs)));
         g.holding.set(true);
+        *g.key.borrow_mut() = self.ghost_key(el);
+        // The paused artwork rests a little smaller, about its centre: both
+        // tiles start at the outgoing view's scale (they coincide) and each
+        // springs to its own with the morph.
+        let shown = |v: &NSView| {
+            let l = layer(v);
+            unsafe { l.presentationLayer() }.map_or(l.transform().m11, |p| p.transform().m11)
+        };
+        let inner = morph::start_inner(el, shown(views[from as usize]));
         let radius = |s: Slot| layer(views[s as usize]).cornerRadius();
         let corner = match el {
             Element::Art => Some((radius(from), radius(cfg))),
@@ -2563,7 +2583,7 @@ impl Island {
         let mut start = [0.0_f32; 2];
         start[from as usize] = 1.0;
         start[cfg as usize] = if el == Element::Art { 1.0 } else { 0.0 };
-        self.ghost_fly(el, cfg, fly, morph::lag(false), spring, Some(start))
+        self.ghost_fly(el, cfg, fly, morph::lag(false), spring, Some(start), inner)
     }
 
     /// A flying ghost changes course (a reversal, or its target moved): from
@@ -2584,19 +2604,25 @@ impl Island {
         let corner = (el == Element::Art).then(|| k * s_old[old as usize] * corner_now);
         let radius = (el == Element::Art).then(|| layer(views[cfg as usize]).cornerRadius());
         let fly = Fly { from: (at.x, at.y), size, corner, to, radius };
-        self.ghost_fly(el, cfg, fly, morph::lag(true), spring, None)
+        let inner = g.tiles.each_ref().map(|t| unsafe { t.presentationLayer() }.map_or(t.transform().m11, |p| p.transform().m11));
+        self.ghost_fly(el, cfg, fly, morph::lag(true), spring, None, inner)
     }
 
     /// Spring `el`'s ghost towards `cfg` (see [`Fly`]) after `lag` seconds;
     /// the slots' opacities start at `start` (a new ghost) or where they are
-    /// on screen (`None`). Returns seconds until it is at rest (fades included).
-    fn ghost_fly(&self, el: Element, cfg: Slot, f: Fly, lag: f64, spring: Spring, start: Option<[f32; 2]>) -> f64 {
+    /// on screen (`None`); the tiles' inner scales start at `inner` and
+    /// spring to their real views' (model) scales. Returns seconds until it
+    /// is at rest (fades included).
+    #[allow(clippy::too_many_arguments)]
+    fn ghost_fly(&self, el: Element, cfg: Slot, f: Fly, lag: f64, spring: Spring, start: Option<[f32; 2]>, inner: [f64; 2]) -> f64 {
         let g = &self.ghosts[el as usize];
         let Some((_, refs)) = g.state.get() else { return 0.0 };
         let s = morph::slot_scales(refs, cfg);
         let to = morph::anchor(el, f.to);
         let k0 = morph::rebase(f.size, refs[cfg as usize]);
         let corners_to = f.radius.map(|r| morph::slot_corners(r, s));
+        let views = self.morph_views(el);
+        let inner_to = views.map(|v| layer(v).transform().m11);
         motion::no_actions(|| {
             g.wrap.setPosition(CGPoint::new(to.0, to.1));
             g.wrap.setTransform(objc2_quartz_core::CATransform3D::new_scale(1.0, 1.0, 1.0));
@@ -2607,6 +2633,7 @@ impl Island {
                 if let Some(c) = corners_to {
                     g.tiles[i].setCornerRadius(c[i]);
                 }
+                g.tiles[i].setTransform(objc2_quartz_core::CATransform3D::new_scale(inner_to[i], inner_to[i], 1.0));
             }
         });
         let velocity = motion::carry(&g.wrap, spring, lag, &[("x", f.from.0, to.0), ("y", f.from.1, to.1), ("size", f.size, refs[cfg as usize])]);
@@ -2619,6 +2646,9 @@ impl Island {
             for i in 0..2 {
                 motion::spring_key(&g.tiles[i], spring, velocity, lag, "cornerRadius", "morphCorner", from[i], corners_to[i]);
             }
+        }
+        for i in 0..2 {
+            motion::spring_key(&g.tiles[i], spring, velocity, lag, "transform.scale", INNER_KEY, inner[i], inner_to[i]);
         }
         let mut fades = 0.0_f64;
         for i in 0..2 {
@@ -2667,7 +2697,77 @@ impl Island {
             }
         });
     }
+
+    /// What a ghost's snapshots depend on: the views' content and the
+    /// paint (play / pause recolours the title, rescales the artwork).
+    fn ghost_key(&self, el: Element) -> String {
+        let d = self.display.borrow();
+        match el {
+            Element::Art => {
+                let img = |v: &NSImageView| v.image().map_or(0, |i| Retained::as_ptr(&i) as usize);
+                format!("{:x}/{:x}/{}/{}", img(&self.compact.art), img(&self.expanded.art), d.playing, d.has_media)
+            }
+            Element::Title => format!(
+                "{}\u{1f}{}\u{1f}{}\u{1f}{:?}",
+                self.compact.text.stringValue(),
+                self.expanded.marquee.label.stringValue(),
+                d.playing,
+                d.accent
+            ),
+        }
+    }
+
+    /// Content changed while a ghost flies (track, artwork, play / pause):
+    /// re-take its snapshots so nothing pops when the real views come back.
+    /// Event-driven (called by `render_content` / `set_artwork`), a no-op
+    /// unless a ghost is flying and what it shows changed.
+    fn refresh_ghosts(&self) {
+        for el in Element::ALL {
+            let g = &self.ghosts[el as usize];
+            if g.state.get().is_none() {
+                continue;
+            }
+            let key = self.ghost_key(el);
+            if *g.key.borrow() == key {
+                continue;
+            }
+            *g.key.borrow_mut() = key;
+            let views = self.morph_views(el);
+            let drawn: [&NSView; 2] = match el {
+                Element::Art => views,
+                Element::Title => [views[0], &self.expanded.marquee.label],
+            };
+            motion::no_actions(|| {
+                for i in 0..2 {
+                    let tile = &g.tiles[i];
+                    if let Some((img, s)) = snapshot(drawn[i]) {
+                        tile.setContentsScale(s);
+                        unsafe { tile.setContents(Some(&img)) };
+                    }
+                    if el == Element::Title {
+                        crate::marquee::copy_fade(&layer(views[i]), tile);
+                    }
+                }
+            });
+            if el == Element::Art {
+                // The paused / playing artwork scale: follow the real view's
+                // new model scale from what the tile shows.
+                for i in 0..2 {
+                    let tile = &g.tiles[i];
+                    let to = layer(views[i]).transform().m11;
+                    let from = unsafe { tile.presentationLayer() }.map_or(tile.transform().m11, |p| p.transform().m11);
+                    if (from - to).abs() > 1e-4 {
+                        motion::no_actions(|| tile.setTransform(objc2_quartz_core::CATransform3D::new_scale(to, to, 1.0)));
+                        motion::spring_key(tile, Spring::SNAPPY, 0.0, 0.0, "transform.scale", INNER_KEY, from, to);
+                    }
+                }
+            }
+        }
+    }
 }
+
+/// Animation key of a ghost tile's inner (paused artwork) scale.
+const INNER_KEY: &str = "morphInner";
 
 /// Shared views before an `apply`: host rect per element and slot, and
 /// whether each mode's content (`[compact, expanded]`) is on screen.
@@ -2698,6 +2798,9 @@ struct Ghost {
     state: Cell<Option<(Slot, [f64; 2])>>,
     /// The real views are hidden for it until `ghost_end`.
     holding: Cell<bool>,
+    /// What its snapshots show (see `Island::ghost_key`): a change mid-flight
+    /// re-takes them.
+    key: RefCell<String>,
 }
 
 impl Ghost {
@@ -2718,7 +2821,7 @@ impl Ghost {
         };
         let (s0, t0) = mk();
         let (s1, t1) = mk();
-        Ghost { wrap, slots: [s0, s1], tiles: [t0, t1], state: Cell::new(None), holding: Cell::new(false) }
+        Ghost { wrap, slots: [s0, s1], tiles: [t0, t1], state: Cell::new(None), holding: Cell::new(false), key: RefCell::new(String::new()) }
     }
 
     fn layers(&self) -> [&CALayer; 5] {
@@ -2750,7 +2853,27 @@ fn snapshot(v: &NSView) -> Option<(Retained<AnyObject>, CGFloat)> {
         return None;
     }
     let rep = v.bitmapImageRepForCachingDisplayInRect(bounds)?;
-    v.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    // A scrolling marquee hides its label (the strip shows it): draw it
+    // anyway, synchronously, without the change ever reaching the screen.
+    // A real view hidden for a flying ghost (opacity 0) draws blank too.
+    let hidden = v.isHidden();
+    let l = v.layer();
+    let opacity = l.as_ref().map_or(1.0, |l| l.opacity());
+    motion::no_actions(|| {
+        if hidden {
+            v.setHidden(false);
+        }
+        if let Some(l) = &l {
+            l.setOpacity(1.0);
+        }
+        v.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+        if let Some(l) = &l {
+            l.setOpacity(opacity);
+        }
+        if hidden {
+            v.setHidden(true);
+        }
+    });
     let image = rep.CGImage()?;
     let s = (rep.pixelsWide() as CGFloat / bounds.size.width).max(1.0);
     // SAFETY: CGImage is a CF type, toll-free bridged to an Objective-C object.

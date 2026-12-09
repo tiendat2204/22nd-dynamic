@@ -287,6 +287,29 @@ pub fn covered(el: Element, anchor: (f64, f64), k: f64, s: f64, native: (f64, f6
     Rect { x: anchor.0 - ux * w, y: anchor.1 - uy * h, w, h }
 }
 
+/// Inner scale both artwork tiles start a morph at (they coincide): the
+/// outgoing view's (the paused expanded art rests at 0.92); each then springs
+/// to its own view's scale with the morph, so no ring of the incoming tile
+/// shows around the outgoing one at the start. Titles have none.
+pub fn start_inner(el: Element, outgoing: f64) -> [f64; 2] {
+    match el {
+        Element::Art => [outgoing, outgoing],
+        Element::Title => [1.0, 1.0],
+    }
+}
+
+/// When the pending finish (real views back, ghosts parked) should run, in
+/// absolute seconds, after an `apply`: never earlier than one already
+/// pending (an aborting ghost's fade must not be cut short), and not
+/// re-planned at all when no element acted (`None` = keep the pending one).
+pub fn finish_at(pending: Option<f64>, now: f64, finish: f64, acted: bool) -> Option<f64> {
+    if !acted && pending.is_some() {
+        return None;
+    }
+    let end = now + finish.max(0.0);
+    Some(pending.map_or(end, |p| p.max(end)))
+}
+
 /// ζω·t for which a spring of damping ζ ≤ 1 has settled (≤ 1 % left).
 #[cfg(test)]
 const SETTLE_RADIANS: f64 = 7.0;
@@ -438,6 +461,26 @@ mod tests {
         assert_eq!(title_refs([150.0, 196.0], [12.0, 15.0]), [150.0, 196.0]);
         // An empty label (nothing measured): the point sizes.
         assert_eq!(title_refs([0.0, 196.0], [12.0, 15.0]), [12.0, 15.0]);
+    }
+
+    #[test]
+    fn art_tiles_start_together_at_the_outgoing_scale() {
+        // Collapse from paused: both at 0.92, the compact tile then grows to 1.
+        assert_eq!(start_inner(Element::Art, 0.92), [0.92, 0.92]);
+        assert_eq!(start_inner(Element::Title, 0.92), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn finish_never_cuts_a_pending_one_short() {
+        // Nothing acted: keep the pending finish.
+        assert_eq!(finish_at(Some(10.3), 10.0, 0.5, false), None);
+        // Acted: the later of the two.
+        assert_eq!(finish_at(Some(10.3), 10.0, 0.1, true), Some(10.3));
+        assert_eq!(finish_at(Some(10.3), 10.0, 0.5, true), Some(10.5));
+        // Nothing pending: from now (also when nothing acted, e.g. a holding
+        // ghost whose finish was never planned).
+        assert_eq!(finish_at(None, 10.0, 0.5, true), Some(10.5));
+        assert_eq!(finish_at(None, 10.0, 0.5, false), Some(10.5));
     }
 
     #[test]
