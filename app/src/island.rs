@@ -906,9 +906,9 @@ impl Island {
 
         let compact = {
             let root = layer_view(mtm, NSRect::ZERO);
-            let art = NSImageView::imageViewWithImage(&symbol("music.note", 12.0).unwrap(), mtm);
+            let art = NSImageView::imageViewWithImage(&placeholder(COMPACT_ART_TILE).unwrap(), mtm);
             art.setWantsLayer(true);
-            art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            art.setImageScaling(NSImageScaling::ScaleNone);
             art.setContentTintColor(Some(&ramp(Label::Tertiary)));
             let al = layer(&art);
             al.setCornerRadius(6.0);
@@ -933,9 +933,9 @@ impl Island {
 
         let expanded = {
             let root = layer_view(mtm, NSRect::ZERO);
-            let art = NSImageView::imageViewWithImage(&symbol("music.note", 26.0).unwrap(), mtm);
+            let art = NSImageView::imageViewWithImage(&placeholder(tok_layout::media::ART.w).unwrap(), mtm);
             art.setWantsLayer(true);
-            art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            art.setImageScaling(NSImageScaling::ScaleNone);
             art.setContentTintColor(Some(&ramp(Label::Tertiary)));
             let al = layer(&art);
             al.setCornerRadius(14.0);
@@ -1062,9 +1062,9 @@ impl Island {
             l.setMasksToBounds(true);
             l.setOpacity(0.0);
         }
-        let bubble_art = NSImageView::imageViewWithImage(&symbol("music.note", 11.0).unwrap(), mtm);
+        let bubble_art = NSImageView::imageViewWithImage(&placeholder(BUBBLE_ART_TILE).unwrap(), mtm);
         bubble_art.setWantsLayer(true);
-        bubble_art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        bubble_art.setImageScaling(NSImageScaling::ScaleNone);
         bubble_art.setContentTintColor(Some(&ramp(Label::Tertiary)));
         layer(&bubble_art).setMasksToBounds(true);
         bubble.addSubview(&bubble_art);
@@ -1676,8 +1676,9 @@ impl Island {
             self.bubble.setFrame(target);
             bl.setCornerRadius(BUBBLE / 2.0);
         });
-        self.bubble_art.setFrame(NSRect::new(NSPoint::new(5.0, 5.0), NSSize::new(BUBBLE - 10.0, BUBBLE - 10.0)));
-        layer(&self.bubble_art).setCornerRadius((BUBBLE - 10.0) / 2.0);
+        let inset = (BUBBLE - CGFloat::from(BUBBLE_ART_TILE)) / 2.0;
+        self.bubble_art.setFrame(NSRect::new(NSPoint::new(inset, inset), NSSize::new(BUBBLE - 2.0 * inset, BUBBLE - 2.0 * inset)));
+        layer(&self.bubble_art).setCornerRadius((BUBBLE - 2.0 * inset) / 2.0);
         motion::fade(&bl, if show { 1.0 } else { 0.0 }, if show { timing::BUBBLE_IN } else { timing::BUBBLE_OUT }, if show { timing::BUBBLE_IN_DELAY } else { 0.0 });
     }
 
@@ -1863,6 +1864,7 @@ impl Island {
         }
         if timer_only {
             if let Some(img) = symbol("timer", 12.0) {
+                self.compact.art.setImageScaling(NSImageScaling::ScaleNone);
                 self.compact.art.setImage(Some(&img));
             }
             self.compact.art.setContentTintColor(Some(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0)));
@@ -2147,11 +2149,38 @@ impl Island {
     }
 
     pub fn set_artwork(&self, image: Option<&NSImage>) {
-        let fallback_small = symbol("music.note", 12.0);
-        let fallback_big = symbol("music.note", 26.0);
-        self.compact.art.setImage(image.or(fallback_small.as_deref()));
-        self.bubble_art.setImage(image.or(fallback_small.as_deref()));
-        self.expanded.art.setImage(image.or(fallback_big.as_deref()));
+        for (v, tile) in [
+            (&self.compact.art, COMPACT_ART_TILE),
+            (&self.bubble_art, BUBBLE_ART_TILE),
+            (&self.expanded.art, tok_layout::media::ART.w),
+        ] {
+            set_art(v, image, tile);
+        }
+    }
+}
+
+/// Compact artwork tile side (the floating pill's; the notch wings use the same).
+const COMPACT_ART_TILE: f32 = 22.0;
+/// Artwork tile inside the minimal bubble.
+const BUBBLE_ART_TILE: f32 = 20.0;
+
+/// The no-artwork placeholder: `music.note` at about 44 % of a `tile`-sized tile.
+fn placeholder(tile: f32) -> Option<Retained<NSImage>> {
+    symbol("music.note", CGFloat::from(tok_layout::placeholder_glyph(tile)))
+}
+
+/// Show `image` in an artwork view (scaled to fill), or the placeholder glyph
+/// at its own size (never scaled up to the tile edge).
+fn set_art(v: &NSImageView, image: Option<&NSImage>, tile: f32) {
+    match image {
+        Some(img) => {
+            v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            v.setImage(Some(img));
+        }
+        None => {
+            v.setImageScaling(NSImageScaling::ScaleNone);
+            v.setImage(placeholder(tile).as_deref());
+        }
     }
 }
 
