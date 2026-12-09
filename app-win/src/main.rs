@@ -69,6 +69,10 @@ mod pages;
 #[cfg(windows)]
 mod placement;
 #[cfg(windows)]
+mod polish;
+#[cfg(windows)]
+mod digits;
+#[cfg(windows)]
 mod reveal;
 #[cfg(windows)]
 mod render;

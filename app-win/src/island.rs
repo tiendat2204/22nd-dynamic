@@ -50,7 +50,8 @@ use std::time::Instant;
 use dyn_settings::{Config, Transition};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::look::{self, accent_on_dark, rim_color, Label, LYRIC_ACCENT_MIX};
-use dyn_style::{motion as how_to_move, speech, timing, GlassLook, Motion};
+use dyn_style::look::SPECULAR;
+use dyn_style::{speech, springs_for, timing, GlassLook, Motion, Springs};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Color;
 use windows::UI::Composition::{
@@ -69,6 +70,7 @@ pub use crate::layout::{Mode, Page};
 use crate::morph::{self, Change, CompactShows, Element, Places, Slot, Step};
 use crate::motion::{self, secs, Natural, Spring};
 use crate::placement;
+use crate::polish;
 use crate::split::{self, NeckExpr};
 use crate::render::{label, HAlign, ImageSurface, Overflow, Renderer, Rgba, TextStyle, TextSurface};
 use crate::transition::{self, Leg, OpacityCurve};
@@ -314,13 +316,13 @@ fn compact_align(lyric_pill: bool, align: dyn_settings::Align) -> HAlign {
     }
 }
 
-/// The selected-tab capsule springs (SNAPPY) between tabs only while the tab
-/// row is already on screen (`row_shown`: the island was expanded before
-/// this apply). Coming in (first expand, page changed while collapsed) it is
-/// simply there, not sliding over from the old tab (macOS
-/// `tab_row_on_screen`). Jumps when not animating or under reduce motion.
-fn capsule_spring(animate: bool, reduce_motion: bool, row_shown: bool) -> Option<Spring> {
-    (animate && !reduce_motion && row_shown).then_some(Spring::SNAPPY)
+/// The selected-tab capsule springs (`Springs::expand`) between tabs only
+/// while the tab row is already on screen (`row_shown`: the island was
+/// expanded before this apply). Coming in (first expand, page changed while
+/// collapsed) it is simply there, not sliding over from the old tab (macOS
+/// `tab_row_on_screen`). Jumps when not animating or on the fade path.
+fn capsule_spring(animate: bool, springs: &Springs, row_shown: bool) -> Option<Spring> {
+    (animate && !springs.fade && row_shown).then_some(springs.expand)
 }
 
 /// Placeholder glyph size for a `tile`: the shared ratio, floored at
@@ -513,14 +515,14 @@ fn glint_fires(prev: Mode, mode: Mode, springing: bool) -> bool {
 
 // ---------------------------------------------------------------- press feedback
 
-/// Scale and opacity of a pressable while held (`down`) or released; no
-/// scaling under reduce motion.
-fn press_look(down: bool, reduce_motion: bool) -> (f32, f32) {
-    let p = timing::PRESS;
-    match (down, reduce_motion) {
-        (false, _) => (1.0, 1.0),
-        (true, false) => (p.scale as f32, p.opacity as f32),
-        (true, true) => (1.0, p.opacity as f32),
+//// Scale of a glyph while held (`down`) or released (Apple / Liquid Glass,
+/// `timing::GLYPH_PRESS`: it shrinks, no dim); no scaling on the fade path
+/// (the platter alone shows the press).
+fn press_look(down: bool, fade: bool) -> f32 {
+    if down && !fade {
+        timing::GLYPH_PRESS.scale as f32
+    } else {
+        1.0
     }
 }
 
@@ -530,48 +532,223 @@ fn pressable(c: layout::Control) -> bool {
     !matches!(c, layout::Control::Seek(_))
 }
 
+/// What a press needs to know besides up / down.
+#[derive(Clone, Copy)]
+struct PressCtx {
+    springs: Springs,
+    high_contrast: bool,
+    /// The pointer, in the button's parent coordinates (the glow starts there).
+    at: Option<(f32, f32)>,
+}
+
+/// The press platter and pointer glow behind a glyph (`timing::GLYPH_PRESS`):
+/// a white disc that grows in behind the glyph, and a radial glow that
+/// spreads from the pointer inside the control's circle, then fades.
+struct PressFx {
+    platter: SpriteVisual,
+    platter_clip: CompositionRoundedRectangleGeometry,
+    /// Clips the glow (its box) to the control's circle.
+    glow_clip: CompositionRoundedRectangleGeometry,
+    glow: SpriteVisual,
+    /// The glyph's point size (the platter is 1.6 × it).
+    pt: f32,
+}
+
+impl PressFx {
+    fn new(c: &Compositor, root: &ContainerVisual, pt: f32) -> Result<PressFx> {
+        let p = timing::GLYPH_PRESS;
+        let glow_box = c.CreateContainerVisual()?;
+        let glow_clip = c.CreateRoundedRectangleGeometry()?;
+        glow_box.SetClip(&c.CreateGeometricClipWithGeometry(&glow_clip)?)?;
+        let brush = c.CreateRadialGradientBrush()?;
+        for (o, a) in [(0.0, p.glow_alpha as f32), (1.0, 0.0)] {
+            brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(o, color((1.0, 1.0, 1.0, a)))?)?;
+        }
+        brush.SetEllipseCenter(Vector2 { X: 0.5, Y: 0.5 })?;
+        brush.SetEllipseRadius(Vector2 { X: 0.5, Y: 0.5 })?;
+        let glow = c.CreateSpriteVisual()?;
+        glow.SetBrush(&brush)?;
+        glow.SetOpacity(0.0)?;
+        glow_box.Children()?.InsertAtTop(&glow)?;
+        let platter = c.CreateSpriteVisual()?;
+        platter.SetBrush(&c.CreateColorBrushWithColor(color((1.0, 1.0, 1.0, p.platter_alpha as f32)))?)?;
+        let platter_clip = round_clip(c, &platter, (1.0, 1.0), 0.5)?;
+        platter.SetOpacity(0.0)?;
+        // Under the glyph: platter at the bottom, the glow above it.
+        let kids = root.Children()?;
+        kids.InsertAtBottom(&glow_box)?;
+        kids.InsertAtBottom(&platter)?;
+        Ok(PressFx { platter, platter_clip, glow_clip, glow, pt })
+    }
+
+    /// Fit the platter and the glow's circle to the glyph's box `r`.
+    fn set_frame(&self, r: Rect) -> Result<()> {
+        let d = timing::press_platter(r, self.pt);
+        self.platter.SetOffset(Vector3 { X: d.x, Y: d.y, Z: 0.0 })?;
+        self.platter.SetSize(Vector2 { X: d.w, Y: d.h })?;
+        self.platter.SetCenterPoint(Vector3 { X: d.w / 2.0, Y: d.h / 2.0, Z: 0.0 })?;
+        set_round(&self.platter_clip, (d.w, d.h), d.w / 2.0)?;
+        // The glow stays inside a circle a little wider than the platter.
+        let side = d.w * 1.25;
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        self.glow_clip.SetOffset(Vector2 { X: cx - side / 2.0, Y: cy - side / 2.0 })?;
+        set_round(&self.glow_clip, (side, side), side / 2.0)
+    }
+
+    fn press(&self, c: &Compositor, r: Rect, down: bool, x: &PressCtx, root_scale: f32) -> Result<()> {
+        let p = timing::GLYPH_PRESS;
+        let platter: Visual = self.platter.cast()?;
+        if !down {
+            motion::ease(c, &platter, "Opacity", 0.0, p.glow_fade, 0.0, Some(motion::CONTENT_EASE))?;
+            return motion::ease(c, &self.glow, "Opacity", 0.0, p.glow_fade, 0.0, Some(motion::CONTENT_EASE));
+        }
+        // The platter sits inside the scaled glyph root: undo its scale so
+        // the disc itself goes 0.8 → 1.
+        let k = 1.0 / root_scale.max(0.01);
+        if x.springs.fade {
+            for s in ["Scale.X", "Scale.Y"] {
+                motion::rest(&platter, s, k)?;
+            }
+            platter.SetScale(Vector3 { X: k, Y: k, Z: 1.0 })?;
+        } else {
+            let from = p.platter_scale_from as f32 * k;
+            platter.SetScale(Vector3 { X: from, Y: from, Z: 1.0 })?;
+            for s in ["Scale.X", "Scale.Y"] {
+                motion::stop(&platter, s)?;
+                motion::ease(c, &platter, s, k, p.down, 0.0, Some(motion::CONTENT_EASE))?;
+            }
+        }
+        motion::ease(c, &platter, "Opacity", 1.0, p.down, 0.0, Some(motion::CONTENT_EASE))?;
+        // The glow: not on the fade path, not under High Contrast (platter only).
+        if x.springs.fade || x.high_contrast || !x.springs.elastic {
+            return Ok(());
+        }
+        let (gx, gy) = polish::glow_center(x.at, r);
+        let radius = timing::press_glow_radius(r);
+        let g: Visual = self.glow.cast()?;
+        g.SetSize(Vector2 { X: 2.0 * radius, Y: 2.0 * radius })?;
+        g.SetOffset(Vector3 { X: gx - radius, Y: gy - radius, Z: 0.0 })?;
+        g.SetCenterPoint(Vector3 { X: radius, Y: radius, Z: 0.0 })?;
+        g.SetScale(Vector3 { X: 0.0, Y: 0.0, Z: 1.0 })?;
+        g.SetOpacity(1.0)?;
+        for s in ["Scale.X", "Scale.Y"] {
+            motion::stop(&g, s)?;
+            motion::ease(c, &g, s, 1.0, p.glow_grow, 0.0, Some(motion::CONTENT_EASE))?;
+        }
+        motion::ease(c, &g, "Opacity", 0.0, p.glow_fade, p.glow_grow, None)
+    }
+}
+
 /// A glyph button (media control, tab, gear). The label sits in a container
 /// of its own that carries the press feedback (Scale about the label's
-/// centre, and Opacity), so the label's Opacity stays free for the tab
-/// highlight and the two never fight.
+/// centre), so the label's Opacity stays free for the tab highlight and the
+/// two never fight. Glyph buttons ([`Button::glyph`]) get the Apple press
+/// ([`PressFx`]); a replaceable one (play / pause) a second label for the
+/// symbol "replace" effect.
 struct Button {
     root: ContainerVisual,
     label: TextSurface,
+    fx: Option<PressFx>,
+    /// The outgoing glyph of a replace ([`Button::replace`]).
+    alt: Option<TextSurface>,
+    frame: Cell<Rect>,
 }
 
 impl Button {
     fn new(c: &Compositor, parent: &ContainerVisual, label: TextSurface) -> Result<Button> {
         let root = container(c, parent)?;
         add(&root, label.visual())?;
-        Ok(Button { root, label })
+        Ok(Button { root, label, fx: None, alt: None, frame: Cell::new(Rect::default()) })
+    }
+
+    /// A glyph button of `pt` points with the platter and glow press; with
+    /// `alt` (a second label of the same style) it can [`Button::replace`].
+    fn glyph(c: &Compositor, parent: &ContainerVisual, label: TextSurface, pt: f32, alt: Option<TextSurface>) -> Result<Button> {
+        let mut b = Button::new(c, parent, label)?;
+        b.fx = Some(PressFx::new(c, &b.root, pt)?);
+        if let Some(a) = &alt {
+            add(&b.root, a.visual())?;
+        }
+        b.alt = alt;
+        Ok(b)
     }
 
     /// The label's frame (in the parent); the press scales about its centre.
     fn set_frame(&self, r: Rect) -> Result<()> {
+        self.frame.set(r);
         self.root.SetCenterPoint(Vector3 { X: r.x + r.w / 2.0, Y: r.y + r.h / 2.0, Z: 0.0 })?;
+        if let Some(fx) = &self.fx {
+            fx.set_frame(r)?;
+        }
+        for l in [Some(&self.label), self.alt.as_ref()].into_iter().flatten() {
+            l.visual().SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
+        }
+        if let Some(a) = &self.alt {
+            a.set_frame(r)?;
+        }
         self.label.set_frame(r)
     }
 
-    /// Press down (`PRESS.down` ease) or spring back (`Spring::SNAPPY`; a
-    /// short ease under reduce motion).
-    fn press(&self, c: &Compositor, down: bool, reduce_motion: bool) -> Result<()> {
-        let (scale, opacity) = press_look(down, reduce_motion);
-        let channels = [("Scale.X", scale), ("Scale.Y", scale), ("Opacity", opacity)];
-        if down || reduce_motion {
-            for (p, to) in channels {
+    /// Press down (the glyph shrinks to `GLYPH_PRESS.scale` over its `down`
+    /// ease, the platter grows in, the glow spreads from the pointer) or
+    /// spring back (`Springs::expand`; a short ease on the fade path).
+    fn press(&self, c: &Compositor, down: bool, x: &PressCtx) -> Result<()> {
+        let scale = press_look(down, x.springs.fade);
+        // An older dim (the previous press look) never sticks.
+        motion::stop(&self.root, "Opacity")?;
+        self.root.SetOpacity(1.0)?;
+        if down || x.springs.fade {
+            for p in ["Scale.X", "Scale.Y"] {
                 motion::stop(&self.root, p)?;
-                motion::ease(c, &self.root, p, to, timing::PRESS.down, 0.0, Some(motion::CONTENT_EASE))?;
+                motion::ease(c, &self.root, p, scale, timing::GLYPH_PRESS.down, 0.0, Some(motion::CONTENT_EASE))?;
             }
+        } else {
+            let anim = motion::natural_motion(c, x.springs.expand)?;
+            for p in ["Scale.X", "Scale.Y"] {
+                motion::spring_to(&self.root, p, scale, &anim)?;
+            }
+        }
+        match &self.fx {
+            Some(fx) => fx.press(c, self.frame.get(), down, x, timing::GLYPH_PRESS.scale as f32),
+            None => Ok(()),
+        }
+    }
+
+    /// Symbol "replace" (`SymbolEffect::Replace`, play ⇄ pause): the old
+    /// glyph shrinks to 0.6 and fades over 0.12 s while the new one springs
+    /// in from 0.6 (`Springs::expand`). A plain swap off screen; a
+    /// cross-fade on the fade path.
+    fn replace(&self, c: &Compositor, text: &str, springs: &Springs, on_screen: bool) -> Result<()> {
+        let old = self.label.text();
+        if old == text {
             return Ok(());
         }
-        let anim = motion::natural_motion(c, Spring::SNAPPY)?;
-        for (p, to) in channels {
-            motion::spring_to(&self.root, p, to, &anim)?;
+        let Some(alt) = self.alt.as_ref().filter(|_| on_screen && !old.is_empty()) else {
+            return self.label.set_text(text);
+        };
+        let t = dyn_style::symbol::SymbolEffect::Replace.timing();
+        alt.set_text(&old)?;
+        let (a, l): (Visual, Visual) = (alt.visual().cast()?, self.label.visual().cast()?);
+        self.label.set_text(text)?;
+        if springs.fade {
+            a.SetOpacity(1.0)?;
+            l.SetOpacity(0.0)?;
+            motion::ease(c, &a, "Opacity", 0.0, springs.fade_duration(), 0.0, None)?;
+            return motion::ease(c, &l, "Opacity", 1.0, springs.fade_duration(), 0.0, None);
         }
-        Ok(())
+        let small = t.scale as f32;
+        a.SetOpacity(1.0)?;
+        a.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+        l.SetOpacity(0.0)?;
+        for p in ["Scale.X", "Scale.Y"] {
+            motion::stop(&a, p)?;
+            motion::ease(c, &a, p, small, t.duration, 0.0, Some(motion::CONTENT_EASE))?;
+            motion::spring_from(c, &l, p, small, 0.0, 1.0, springs.expand, 0.0)?;
+        }
+        motion::ease(c, &a, "Opacity", t.opacity as f32, t.duration, 0.0, Some(motion::CONTENT_EASE))?;
+        motion::ease(c, &l, "Opacity", 1.0, t.duration, 0.0, Some(motion::CONTENT_EASE))
     }
 }
-
 /// Spring a visual's offset (whole pixels at rest) — or jump.
 fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&Natural>) -> Result<()> {
     let (x, y) = (snap(x, scale), snap(y, scale));
@@ -1517,7 +1694,7 @@ impl Views {
             let button = |symbol: &str, size: f32, tint: Rgba, parent: &ContainerVisual| -> Result<Button> {
                 let t = TextSurface::new(r, TextStyle::icon(size, tint))?;
                 t.set_text(&glyph_str(symbol))?;
-                Button::new(c, parent, t)
+                Button::glyph(c, parent, t, size, None)
             };
             let on = label(Label::Primary);
             let pt = layout::TAB_GLYPH_PT;
@@ -1553,7 +1730,13 @@ impl Views {
             let remaining = text(REMAINING, &media_root)?;
             let progress = Progress::new(c, &media_root)?;
             let prev = button("backward.fill", BUTTON_SMALL, label(Label::Primary), &media_root)?;
-            let toggle = button("play.fill", BUTTON_BIG, label(Label::Primary), &media_root)?;
+            let toggle = {
+                let style = TextStyle::icon(BUTTON_BIG, label(Label::Primary));
+                let t = TextSurface::new(r, style)?;
+                t.set_text(&glyph_str("play.fill"))?;
+                // Play ⇄ pause swap with the symbol "replace" effect.
+                Button::glyph(c, &media_root, t, BUTTON_BIG, Some(TextSurface::new(r, style)?))?
+            };
             let next = button("forward.fill", BUTTON_SMALL, label(Label::Primary), &media_root)?;
             let lyrics = crate::lyric_area::LyricArea::new(r, &media_root, LYRIC)?;
             let translation = CrossText::new(r, &media_root, TRANSLATION)?;
@@ -1771,6 +1954,19 @@ pub struct Island {
     neck_merging: Cell<bool>,
     /// Hover-reveal bands holding the pointer ([`Island::set_pointer`]).
     reveal: Cell<Bands>,
+    /// The motion budget: `motion.style`, Reduce Motion (animation effects
+    /// off) and Energy Saver ([`Island::resolve_springs`]). `reduce_motion`
+    /// mirrors its fade path.
+    springs: Cell<Springs>,
+    /// Windows animation effects are off (the system switch alone).
+    sys_reduce: Cell<bool>,
+    /// Energy Saver is on: no glint, specular, bounces or loops.
+    low_power: Cell<bool>,
+    /// The island's target size as of the last apply (axis stagger, specular).
+    shown_size: Cell<(f32, f32)>,
+    /// When the specular spot last moved (seconds since `t0`, ≤ 30 Hz).
+    spec_last: Cell<Option<f64>>,
+    t0: Instant,
     /// Last pointer position over the island (island DIPs), `None` when
     /// it left: the reveal is recomputed from it on a mode or page change.
     pointer: Cell<Option<(f32, f32)>>,
@@ -1812,13 +2008,20 @@ impl Island {
             shown_playing: Cell::new(None),
             shown_art_scale: Cell::new(None),
             mode_listener: RefCell::new(None),
-            reduce_motion: Cell::new(!crate::accessibility::animations_enabled()),
+            reduce_motion: Cell::new(false),
             high_contrast: Cell::new(false),
             cues: Cell::new(split::Cues::default()),
             neck_merging: Cell::new(false),
             reveal: Cell::new(Bands::default()),
             pointer: Cell::new(None),
+            springs: Cell::new(Springs::NATURAL),
+            sys_reduce: Cell::new(!crate::accessibility::animations_enabled()),
+            low_power: Cell::new(compose::energy_saver()),
+            shown_size: Cell::new((0.0, 0.0)),
+            spec_last: Cell::new(None),
+            t0: Instant::now(),
         };
+        island.resolve_springs();
         island.apply_contrast(crate::accessibility::high_contrast())?;
         island.layout_bubble_art()?;
         island.render_content()?;
@@ -1855,6 +2058,11 @@ impl Island {
         let mode = self.mode();
         let old_size = self.size_for(mode)?;
         let old = self.cfg.replace(cfg.clone());
+        if old.motion != cfg.motion {
+            self.resolve_springs();
+            self.update_marquee()?;
+            self.update_specular(self.pointer.get())?;
+        }
         // The glass was built for the launch settings: later changes fade.
         let launch = self.behaviour.get().is_none();
         if old.glass != cfg.glass {
@@ -2257,7 +2465,7 @@ impl Island {
             self.relayout_bubble()?;
         } else if privacy_changed {
             let place = self.placement(mode, self.size_for(mode)?);
-            self.layout_dots(mode, place, Some(Spring::SMOOTH))?;
+            self.layout_dots(mode, place, Some(self.springs.get().collapse))?;
         }
         let resting = self.resting_mode();
         if idle_changed && mode == Mode::Idle && resting == Mode::Idle {
@@ -2351,16 +2559,20 @@ impl Island {
         let offset = Vector2 { X: snap(rect.x, k), Y: snap(rect.y, k) };
         let radius = layout::radius_for(mode, size);
         let sz = Vector2 { X: size.0, Y: size.1 };
-        let how = animate.then(|| how_to_move(mode.spring(), self.reduce_motion.get()));
+        let springs = self.springs.get();
+        let how = animate.then(|| springs.mode_motion(mode));
         let spring = match how {
             Some(Motion::Spring(s)) => Some(s),
             _ => None,
         };
-        match spring {
-            Some(s) => self.glass.shape.set(sz, radius, offset, s)?,
+        let from = self.shown_size.replace(size);
+        // Width leads, height drips (shrinking: the height retracts first).
+        let plan = spring.map(|s| polish::axis_plan(s, from, size, springs.elastic));
+        match plan {
+            Some(p) => self.glass.shape.set(sz, radius, offset, p)?,
             None => self.glass.shape.jump(sz, radius, offset)?,
         }
-        if glint_fires(prev, mode, spring.is_some()) && self.glass.rim_on() && self.cfg.borrow().glass.glint {
+        if glint_fires(prev, mode, spring.is_some()) && springs.glint && self.glass.rim_on() && self.cfg.borrow().glass.glint {
             self.glass.sweep(size.0, radius.min(size.1 / 2.0))?;
         }
         self.update_rim()?;
@@ -2427,16 +2639,17 @@ impl Island {
         self.layout_bubble(mode, place, anim.as_ref(), animate)?;
         self.layout_dots(mode, place, spring)?;
         // The hit window covers the old and the new island while the shape springs.
-        crate::input::apply_zone(&self.panel, place.zone(k), spring);
+        crate::input::apply_zone(&self.panel, place.zone(k), plan.map(|p| p.settle_spring()));
         if prev != mode {
             self.mode_changed();
         }
         Ok(())
     }
 
-    /// Press feedback on `control` (held `down`, or released). Controls
+    /// Press feedback on `control` (held `down`, or released) with the
+    /// pointer at `at` (island DIPs; the glow starts there). Controls
     /// without feedback (the progress bar) are ignored.
-    pub fn press(&self, control: layout::Control, down: bool) -> Result<()> {
+    pub fn press(&self, control: layout::Control, down: bool, at: Option<(f32, f32)>) -> Result<()> {
         use layout::Control;
         if !pressable(control) {
             return Ok(());
@@ -2458,7 +2671,16 @@ impl Island {
                 None => return Ok(()),
             },
         };
-        button.press(self.compositor(), down, self.reduce_motion.get())
+        // The button's parent: the tab row sits at the pages' origin, the
+        // media page's controls one tab row lower.
+        let pages = pages_rect(self.shown_size.get());
+        let origin = match control {
+            Control::Tab(_) | Control::Gear | Control::Pin | Control::Output => (pages.x, pages.y),
+            _ => (pages.x, pages.y + TAB_ROW),
+        };
+        let at = at.map(|(x, y)| (x - origin.0, y - origin.1));
+        let ctx = PressCtx { springs: self.springs.get(), high_contrast: self.high_contrast.get(), at };
+        button.press(self.compositor(), down, &ctx)
     }
 
     /// After a DPI / display / work-area change: re-anchor the panel and, if
@@ -2479,15 +2701,11 @@ impl Island {
     /// (transparency effects, Energy Saver) and whether animation effects
     /// are on (reduce motion, used from the next transition on).
     pub fn refresh_material(&self) -> Result<()> {
-        let reduce = !crate::accessibility::animations_enabled();
-        if reduce && !self.reduce_motion.replace(reduce) {
-            // No neck under reduce motion: release it now (bubble round,
-            // nothing bound), not at the next split or merge.
-            self.neck_merging.set(false);
-            self.views.neck.set_on(false, &self.views.bubble.root);
-        }
-        self.reduce_motion.set(reduce);
+        self.sys_reduce.set(!crate::accessibility::animations_enabled());
+        self.low_power.set(compose::energy_saver());
+        self.resolve_springs();
         self.update_marquee()?;
+        self.update_eq()?;
         self.glass.set_translucent(compose::translucency_allowed())?;
         self.apply_contrast(crate::accessibility::high_contrast())
     }
@@ -2532,7 +2750,41 @@ impl Island {
     /// down (`timing::REVEAL`). Only while expanded.
     pub fn set_pointer(&self, p: Option<(f32, f32)>) -> Result<()> {
         self.pointer.set(p);
+        self.update_specular(p)?;
         self.refresh_reveal()
+    }
+
+    /// The motion budget for the current style, Reduce Motion and Energy
+    /// Saver (`dyn_style::springs_for`); the fade path is `reduce_motion`.
+    fn resolve_springs(&self) {
+        let s = springs_for(self.cfg.borrow().motion.style, self.sys_reduce.get(), self.low_power.get());
+        self.springs.set(s);
+        if s.fade && !self.reduce_motion.replace(true) {
+            // No neck on the fade path: release it now (bubble round,
+            // nothing bound), not at the next split or merge.
+            self.neck_merging.set(false);
+            self.views.neck.set_on(false, &self.views.bubble.root);
+        }
+        self.reduce_motion.set(s.fade);
+    }
+
+    /// The rim's specular spot follows the pointer `p` (island DIPs) while
+    /// it is over the island and the feature runs ([`polish::specular_on`]),
+    /// at most `SPECULAR.max_hz` moves a second; it fades out otherwise.
+    fn update_specular(&self, p: Option<(f32, f32)>) -> Result<()> {
+        let springs = self.springs.get();
+        let on = polish::specular_on(self.cfg.borrow().motion.specular, &springs, self.high_contrast.get(), self.glass.rim_on());
+        let w = self.shown_size.get().0;
+        let Some((x, _)) = p.filter(|_| on) else {
+            self.spec_last.set(None);
+            return self.glass.set_specular(None, w, None);
+        };
+        let now = self.t0.elapsed().as_secs_f64();
+        if !SPECULAR.due(self.spec_last.get(), now) {
+            return Ok(());
+        }
+        self.spec_last.set(Some(now));
+        self.glass.set_specular(Some(SPECULAR.spot_x(x, w)), w, Some(springs.interactive))
     }
 
     /// Reveal bands for the last pointer position and the current mode /
@@ -2581,7 +2833,8 @@ impl Island {
         let on = self.mode() == Mode::Expanded
             && self.page.get() == Page::Media
             && !self.suppressed.get()
-            && !self.reduce_motion.get();
+            && !self.reduce_motion.get()
+            && self.springs.get().loops;
         self.views.morph.title_expanded.set_scroll(on)
     }
 
@@ -2608,7 +2861,7 @@ impl Island {
         let anim = if self.reduce_motion.get() {
             None
         } else {
-            Some(motion::natural_motion(self.compositor(), Spring::SNAPPY)?)
+            Some(motion::natural_motion(self.compositor(), self.springs.get().expand)?)
         };
         p.place_track(self.scale(), anim.as_ref())
     }
@@ -2644,7 +2897,8 @@ impl Island {
     fn update_eq(&self) -> Result<()> {
         let d = self.display.borrow();
         let timer_only = d.timer_compact();
-        let on = self.mode() == Mode::Compact && d.playing && d.has_media && !timer_only;
+        // Energy Saver pauses the equalizer (a decorative loop).
+        let on = self.mode() == Mode::Compact && d.playing && d.has_media && !timer_only && self.springs.get().loops;
         let eq = &self.views.compact.eq;
         eq.set_style(self.compositor(), self.cfg.borrow().media.visualizer_style)?;
         eq.set_running(self.compositor(), on)
@@ -2714,7 +2968,7 @@ impl Island {
                 // glyphs are drawn at Primary and the unselected ones fade to
                 // their reveal opacity (dim unless the pointer is near).
                 let cap = layout::tab_capsule_rect(page as usize);
-                let cap_anim = match capsule_spring(animate, self.reduce_motion.get(), was_expanded) {
+                let cap_anim = match capsule_spring(animate, &self.springs.get(), was_expanded) {
                     Some(s) => Some(motion::natural_motion(self.compositor(), s)?),
                     None => None,
                 };
@@ -2891,7 +3145,7 @@ impl Island {
     fn relayout_bubble(&self) -> Result<()> {
         let mode = self.mode();
         let place = self.placement(mode, self.size_for(mode)?);
-        let spring = match how_to_move(mode.spring(), self.reduce_motion.get()) {
+        let spring = match self.springs.get().mode_motion(mode) {
             Motion::Spring(s) => Some(s),
             _ => None,
         };
@@ -3070,7 +3324,9 @@ impl Island {
         }
         v.extras.render(comp, &d, lang, self.media_page_h(), self.high_contrast.get())?;
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
-            e.toggle.label.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
+            let on_screen = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
+            let glyph = glyph_str(if d.playing { "pause.fill" } else { "play.fill" });
+            e.toggle.replace(comp, &glyph, &self.springs.get(), on_screen)?;
         }
         let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
         self.render_lyrics(&d, lyric_on)?;
@@ -3226,7 +3482,7 @@ impl Island {
                     a.fill.SetScale(Vector3 { X: level, Y: 1.0, Z: 1.0 })?;
                 } else {
                     // No overshoot: the bar never rebounds past the value.
-                    let anim = motion::natural_motion(c, Spring::SMOOTH)?;
+                    let anim = motion::natural_motion(c, self.springs.get().collapse.without_bounce())?;
                     motion::spring_to(&a.fill, "Scale.X", level, &anim)?;
                 }
             }
@@ -3251,7 +3507,8 @@ impl Island {
     /// None under reduce motion.
     fn attention(&self, on_screen: bool) -> Result<()> {
         let root = &self.views.activity.icon_root;
-        if self.reduce_motion.get() {
+        let springs = self.springs.get();
+        if !dyn_style::symbol::SymbolEffect::Bounce.allowed(&springs) {
             for p in ["Scale.X", "Scale.Y"] {
                 motion::rest(root, p, 1.0)?;
             }
@@ -3260,7 +3517,7 @@ impl Island {
         let t = timing::ATTENTION;
         let delay = if on_screen { 0.0 } else { timing::CONTENT.in_delay };
         for p in ["Scale.X", "Scale.Y"] {
-            motion::spring_from(self.compositor(), root, p, t.scale as f32, 0.0, 1.0, t.spring, delay)?;
+            motion::spring_from(self.compositor(), root, p, t.scale as f32, 0.0, 1.0, springs.pop, delay)?;
         }
         Ok(())
     }
@@ -3389,7 +3646,7 @@ mod tests {
 
     #[test]
     fn reduce_motion_cross_fades_without_visible_scaling() {
-        let how = Some(how_to_move(Spring::BOUNCY, true));
+        let how = Some(dyn_style::motion(Spring::BOUNCY, true));
         let d = timing::REDUCED_FADE;
         let inn = content_move(true, how);
         // Full size at once (it is still invisible), then fade in.
@@ -3428,12 +3685,12 @@ mod tests {
     }
 
     #[test]
-    fn press_dims_and_shrinks_then_restores() {
-        let p = timing::PRESS;
-        assert_eq!(press_look(true, false), (p.scale as f32, p.opacity as f32));
-        assert_eq!(press_look(true, true), (1.0, p.opacity as f32), "no scaling under reduce motion");
-        assert_eq!(press_look(false, false), (1.0, 1.0));
-        assert_eq!(press_look(false, true), (1.0, 1.0));
+    fn press_shrinks_without_dim_then_restores() {
+        let p = timing::GLYPH_PRESS;
+        assert_eq!(press_look(true, false), p.scale as f32);
+        assert_eq!(press_look(true, true), 1.0, "no scaling on the fade path");
+        assert_eq!(press_look(false, false), 1.0);
+        assert_eq!(press_look(false, true), 1.0);
     }
 
     #[test]
@@ -3505,11 +3762,13 @@ mod tests {
 
     #[test]
     fn tab_capsule_springs_only_when_animating_on_screen() {
-        assert_eq!(capsule_spring(true, false, true), Some(Spring::SNAPPY));
-        assert_eq!(capsule_spring(true, true, true), None);
-        assert_eq!(capsule_spring(false, false, true), None);
+        let n = Springs::NATURAL;
+        assert_eq!(capsule_spring(true, &n, true), Some(n.expand));
+        let off = springs_for(dyn_settings::MotionStyle::Off, false, false);
+        assert_eq!(capsule_spring(true, &off, true), None);
+        assert_eq!(capsule_spring(false, &n, true), None);
         // Expanding (page changed while collapsed): set at once, no slide.
-        assert_eq!(capsule_spring(true, false, false), None);
+        assert_eq!(capsule_spring(true, &n, false), None);
     }
 
     #[test]

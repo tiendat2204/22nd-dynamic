@@ -2,18 +2,27 @@
 //!
 //! ```text
 //! root (ContainerVisual, Scale = DPI factor, so everything below is in DIPs)
-//! ├── shadow (ShapeVisual; Offset springs with the island; faded by
-//! │           `glass.shadow`): nested black rounded rects a little larger
-//! │           than the island, each springing with it, stacking to a
-//! │           Gaussian falloff (`look::SHADOW`; see [`shadow_rings`])
+//! ├── shadow (ContainerVisual; Offset bound to the island's; faded by
+//! │   │       `glass.shadow`)
+//! │   ├── thin  (ShapeVisual: nested black rounded rects a little larger
+//! │   └── thick  than the island, stacking to a Gaussian falloff —
+//! │              `look::SHADOW_THIN` / `SHADOW_THICK`, see [`shadow_rings`];
+//! │              each ring's size / corner and both sets' opacities are
+//! │              expressions over the island, so the shadow deepens as the
+//! │              shape grows, on the shape's own springs)
 //! └── island (ContainerVisual; Offset + Size spring; Clip = rounded-rect geometry)
 //!     ├── backdrop (SpriteVisual: host backdrop brush = system acrylic blur,
 //!     │             or a solid fill when there is no blur)
 //!     ├── tint     (SpriteVisual: preset tint colour)
 //!     ├── dim      (SpriteVisual: black at the glass dim alpha)
 //!     ├── content  (ContainerVisual: the island's per-mode content, see island.rs)
-//!     ├── rim      (ShapeVisual: the same geometry stroked with a gradient,
+//!     ├── rim gain (ContainerVisual: opacity bound to the island's height,
+//!     │   │         `look::rim_for`: 10 % brighter on a card)
+//!     │   └── rim  (ShapeVisual: the same geometry stroked with a gradient,
 //!     │             `look::RIM` stops top → bottom, colour `look::rim_color`)
+//!     ├── specular (ShapeVisual: the same stroke with a radial spot whose
+//!     │             centre follows the pointer, `look::SPECULAR`: a property
+//!     │             set sprung per mouse event, ≤ 30 Hz)
 //!     ├── glint    (ShapeVisual clipped to the top edge: the same stroke with
 //!     │             a narrow tilted highlight that sweeps across once on expand
 //!     │             and when an activity pops in)
@@ -29,12 +38,12 @@
 //! The children size themselves to the island (`RelativeSizeAdjustment` 1,1),
 //! and the island clips them to its rounded rect, so a morph is just springs
 //! on the geometry's `Size` / `CornerRadius` and the island's `Offset` / `Size`
-//! — all run by DWM, no CPU per frame. The shadow rings spring the same
-//! channels (grown by their outsets) with the same spring, so the shadow
-//! never lags the shape: the spring is linear, a constant outset stays
-//! constant. Settings
+//! (per axis: width leads, height drips, [`crate::polish::axis_plan`]) — all
+//! run by DWM, no CPU per frame. The shadow rings are expressions over those
+//! channels (grown by their outsets), bound once at build, so the shadow
+//! never lags the shape and costs nothing per change. Settings
 //! changes (tint, dim, rim on/off and intensity, rim colour, shadow) fade over
-//! `timing::RIM_FADE` (`SHADOW.fade` for the shadow) instead of jumping.
+//! `timing::RIM_FADE` (`SHADOW_THIN.fade` for the shadow) instead of jumping.
 //!
 //! High Contrast ([`Glass::set_high_contrast`], see `crate::contrast`)
 //! overrides the settings without forgetting them: solid black fill, no
@@ -51,15 +60,17 @@ use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     AnimationDelayBehavior, CompositionBrush, CompositionColorBrush, CompositionColorGradientStop,
-    CompositionLinearGradientBrush, CompositionMappingMode, CompositionObject, CompositionRoundedRectangleGeometry,
-    Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
+    CompositionLinearGradientBrush, CompositionMappingMode, CompositionObject, CompositionPropertySet,
+    CompositionRadialGradientBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
+    ExpressionAnimation, ShapeVisual, SpriteVisual,
 };
 use windows_numerics::{Vector2, Vector3};
 
-use dyn_style::look::{GLINT, HC, RIM, SHADOW};
+use dyn_style::look::{self, ShadowSpec, GLINT, HC, RIM, SHADOW_THICK, SHADOW_THIN, SPECULAR};
 use dyn_style::{timing, GlassLook};
 
 use crate::motion::{self, Spring};
+use crate::polish::AxisPlan;
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -76,14 +87,6 @@ fn ease_color(c: &Compositor, target: &impl Interface, property: &str, to: Color
     target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &a)
 }
 
-/// Spring a visual's `Offset` / `Size` channels.
-fn spring_frame(v: &impl Interface, size: Vector2, offset: Vector2, anim: &motion::Natural) -> Result<()> {
-    motion::spring_to(v, "Size.X", size.X, anim)?;
-    motion::spring_to(v, "Size.Y", size.Y, anim)?;
-    motion::spring_to(v, "Offset.X", offset.X, anim)?;
-    motion::spring_to(v, "Offset.Y", offset.Y, anim)
-}
-
 /// Set a visual's `Offset` / `Size` at once (stopping their springs).
 fn jump_frame(v: &impl Interface, size: Vector2, offset: Vector2) -> Result<()> {
     motion::rest(v, "Size.X", size.X)?;
@@ -96,23 +99,24 @@ fn jump_frame(v: &impl Interface, size: Vector2, offset: Vector2) -> Result<()> 
 }
 
 /// The island's outline: a rounded rect that springs between modes, and the
-/// shadow rings that follow it.
+/// shadow rings that follow it (by expression).
 pub struct Shape {
     geometry: CompositionRoundedRectangleGeometry,
     island: ContainerVisual,
-    /// Holds the rings; its `Offset` is the island's less `SHADOW_SPREAD`.
-    shadow: ShapeVisual,
-    /// Ring geometries and their outsets (DIPs), see [`shadow_rings`].
-    rings: Vec<(CompositionRoundedRectangleGeometry, f32)>,
+    /// Holds the thin and thick ring sets; its `Offset` is bound to the island's.
+    shadow: ContainerVisual,
     compositor: Compositor,
 }
 
-/// Number of rings in the shadow (one per DIP of `SHADOW_SPREAD`).
-const SHADOW_RINGS: usize = 12;
-/// How far the shadow reaches past the island's edge (DIPs): 3 σ of the
-/// Gaussian, σ = `SHADOW.radius` / 2 (Core Animation's `shadowRadius` is
-/// about 2 σ).
-const SHADOW_SPREAD: f32 = 1.5 * SHADOW.radius as f32;
+/// Rings per shadow set (thin: one per DIP of its spread; thick: 2 DIPs each).
+const THIN_RINGS: usize = 9;
+const THICK_RINGS: usize = 18;
+
+/// How far a shadow reaches past the island's edge (DIPs): 3 σ of the
+/// Gaussian, σ = `radius` / 2 (Core Animation's `shadowRadius` is about 2 σ).
+fn spread(spec: &ShadowSpec) -> f32 {
+    1.5 * spec.radius as f32
+}
 
 /// Standard normal CDF (Abramowitz–Stegun 7.1.26, |error| < 1.5e-7).
 fn phi(x: f32) -> f32 {
@@ -124,12 +128,12 @@ fn phi(x: f32) -> f32 {
 }
 
 /// Shadow alpha `d` DIPs outside the edge of a large shape blurred with σ:
-/// `SHADOW.opacity` × (1 − Φ(d / σ)) (half the opacity at the edge).
-fn glow(d: f32, sigma: f32) -> f32 {
-    SHADOW.opacity as f32 * (1.0 - phi(d / sigma))
+/// `opacity` × (1 − Φ(d / σ)) (half the opacity at the edge).
+fn glow(d: f32, sigma: f32, opacity: f32) -> f32 {
+    opacity * (1.0 - phi(d / sigma))
 }
 
-/// The shadow as nested rounded rects: (outset, alpha) per ring, smallest
+/// A shadow as `n` nested rounded rects: (outset, alpha) per ring, smallest
 /// first. A ring is the island's shape grown by its outset; the rings
 /// stack (over the band between two outsets, every larger ring covers it),
 /// so each alpha is picked for the stack to match [`glow`] at the band's
@@ -137,11 +141,11 @@ fn glow(d: f32, sigma: f32) -> f32 {
 /// springing shape under a DPI scale (a `LayerVisual` `DropShadow` is cast
 /// and clipped in unscaled pixels: it sat off to the left), so the blur is
 /// built from shapes: plain fills, no seams between rings.
-fn shadow_rings() -> Vec<(f32, f32)> {
-    let sigma = SHADOW.radius as f32 / 2.0;
-    let step = SHADOW_SPREAD / SHADOW_RINGS as f32;
-    let target: Vec<f32> = (0..SHADOW_RINGS).map(|i| glow((i as f32 + 0.5) * step, sigma)).collect();
-    (0..SHADOW_RINGS)
+fn shadow_rings(spec: &ShadowSpec, n: usize) -> Vec<(f32, f32)> {
+    let sigma = spec.radius as f32 / 2.0;
+    let step = spread(spec) / n as f32;
+    let target: Vec<f32> = (0..n).map(|i| glow((i as f32 + 0.5) * step, sigma, spec.opacity as f32)).collect();
+    (0..n)
         .map(|i| {
             let outer = target.get(i + 1).copied().unwrap_or(0.0);
             (step * (i + 1) as f32, 1.0 - (1.0 - target[i]) / (1.0 - outer))
@@ -149,27 +153,44 @@ fn shadow_rings() -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// `look::thickness` of the island as an expression (0 capsule … 1 card):
+/// the shadow sets cross-fade and the rim brightens on the shape's springs.
+fn thickness_expr() -> String {
+    format!("Clamp((isl.Size.Y - {:.3}) / {:.3}, 0, 1)", look::THIN_H, look::THICK_H - look::THIN_H)
+}
+
+/// Rim gain over the card's rim alphas: 1 / gain on a capsule (the base
+/// `RIM`), 1 on a card (`rim_for`'s +10 %).
+fn rim_gain_expr() -> String {
+    let base = 1.0 / look::RIM_THICK_GAIN;
+    format!("{base:.5} + {:.5} * {}", 1.0 - base, thickness_expr())
+}
+
+/// Bind `property` of `target` to `expression` with the template `e`.
+fn bind(e: &ExpressionAnimation, target: &impl Interface, property: &str, expression: &str) -> Result<()> {
+    e.SetExpression(&HSTRING::from(expression))?;
+    target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), e)
+}
+
 impl Shape {
     /// Spring to `size` / `radius` at `offset` (top-left, DIPs inside the
-    /// panel). Interruptible: each channel starts from its on-screen value
-    /// and keeps its velocity.
-    pub fn set(&self, size: Vector2, radius: f32, offset: Vector2, spring: Spring) -> Result<()> {
+    /// panel), each axis on its own spring of `plan` (the corner follows the
+    /// height). Interruptible: each channel starts from its on-screen value
+    /// and keeps its velocity. The shadow follows by expression.
+    pub fn set(&self, size: Vector2, radius: f32, offset: Vector2, plan: AxisPlan) -> Result<()> {
         let r = radius.min(size.X / 2.0).min(size.Y / 2.0).max(0.0);
-        let anim = motion::natural_motion(&self.compositor, spring)?;
+        let c = &self.compositor;
         let g = &self.geometry;
-        motion::spring_to(g, "Size.X", size.X, &anim)?;
-        motion::spring_to(g, "Size.Y", size.Y, &anim)?;
-        motion::spring_to(g, "CornerRadius.X", r, &anim)?;
-        motion::spring_to(g, "CornerRadius.Y", r, &anim)?;
-        spring_frame(&self.island, size, offset, &anim)?;
-        for (g, o) in &self.rings {
-            motion::spring_to(g, "Size.X", size.X + 2.0 * o, &anim)?;
-            motion::spring_to(g, "Size.Y", size.Y + 2.0 * o, &anim)?;
-            motion::spring_to(g, "CornerRadius.X", r + o, &anim)?;
-            motion::spring_to(g, "CornerRadius.Y", r + o, &anim)?;
-        }
-        motion::spring_to(&self.shadow, "Offset.X", offset.X - SHADOW_SPREAD, &anim)?;
-        motion::spring_to(&self.shadow, "Offset.Y", offset.Y - SHADOW_SPREAD, &anim)
+        let (w, wd, h, hd) = (plan.w, plan.w_delay, plan.h, plan.h_delay);
+        motion::spring_after(c, g, "Size.X", size.X, w, wd)?;
+        motion::spring_after(c, g, "Size.Y", size.Y, h, hd)?;
+        motion::spring_after(c, g, "CornerRadius.X", r, h, hd)?;
+        motion::spring_after(c, g, "CornerRadius.Y", r, h, hd)?;
+        let i = &self.island;
+        motion::spring_after(c, i, "Size.X", size.X, w, wd)?;
+        motion::spring_after(c, i, "Offset.X", offset.X, w, wd)?;
+        motion::spring_after(c, i, "Size.Y", size.Y, h, hd)?;
+        motion::spring_after(c, i, "Offset.Y", offset.Y, h, hd)
     }
 
     /// The island's container (its `Offset` / `Size` spring with the shape):
@@ -188,33 +209,47 @@ impl Shape {
         motion::rest(g, "CornerRadius.Y", r)?;
         g.SetSize(size)?;
         g.SetCornerRadius(Vector2 { X: r, Y: r })?;
-        jump_frame(&self.island, size, offset)?;
-        for (g, o) in &self.rings {
-            let (w, h, rr) = (size.X + 2.0 * o, size.Y + 2.0 * o, r + o);
-            for (p, v) in [("Size.X", w), ("Size.Y", h), ("CornerRadius.X", rr), ("CornerRadius.Y", rr)] {
-                motion::rest(g, p, v)?;
-            }
-            g.SetSize(Vector2 { X: w, Y: h })?;
-            g.SetCornerRadius(Vector2 { X: rr, Y: rr })?;
-        }
-        let (x, y) = (offset.X - SHADOW_SPREAD, offset.Y - SHADOW_SPREAD);
-        motion::rest(&self.shadow, "Offset.X", x)?;
-        motion::rest(&self.shadow, "Offset.Y", y)?;
-        self.shadow.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })
+        jump_frame(&self.island, size, offset)
     }
+
+    /// One ring set for `spec` (`n` rings) in the shadow container: every
+    /// ring bound to the island's size and corner, the set's opacity bound
+    /// to `opacity` (an expression).
+    fn ring_set(&self, e: &ExpressionAnimation, spec: &ShadowSpec, n: usize, opacity: &str) -> Result<()> {
+        let c = &self.compositor;
+        let sp = spread(spec);
+        let v = c.CreateShapeVisual()?;
+        v.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        v.SetOffset(Vector3 { X: -sp, Y: -sp, Z: 0.0 })?;
+        for (o, alpha) in shadow_rings(spec, n) {
+            let g = c.CreateRoundedRectangleGeometry()?;
+            g.SetOffset(Vector2 { X: sp - o, Y: sp - o + spec.offset_y as f32 })?;
+            bind(e, &g, "Size", &format!("Vector2(isl.Size.X + {:.3}, isl.Size.Y + {:.3})", 2.0 * o, 2.0 * o))?;
+            bind(e, &g, "CornerRadius", &format!("Vector2(geo.CornerRadius.X + {o:.3}, geo.CornerRadius.Y + {o:.3})"))?;
+            let fill = c.CreateSpriteShapeWithGeometry(&g)?;
+            fill.SetFillBrush(&c.CreateColorBrushWithColor(color(0.0, 0.0, 0.0, alpha))?)?;
+            v.Shapes()?.Append(&fill)?;
+        }
+        bind(e, &v, "Opacity", opacity)?;
+        self.shadow.Children()?.InsertAtTop(&v)
+    }
+}
+
+/// Energy Saver (battery saver) is on: blur goes, and the motion budget
+/// drops the glint, the pointer specular, bounces and decorative loops.
+pub fn energy_saver() -> bool {
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `power` is a valid out-parameter.
+    unsafe { GetSystemPowerStatus(&mut power) }.is_ok() && power.SystemStatusFlag == 1
 }
 
 /// Is a blurred backdrop available right now? No when the user turned
 /// transparency effects off (`accessibility::transparency_enabled`), or
 /// Energy Saver is on (Windows drops blur then).
 pub fn translucency_allowed() -> bool {
-    let mut power = SYSTEM_POWER_STATUS::default();
-    // SAFETY: `power` is a valid out-parameter.
-    let saver = unsafe { GetSystemPowerStatus(&mut power) }.is_ok() && power.SystemStatusFlag == 1;
-    material_is_glass(crate::accessibility::transparency_enabled(), saver)
+    material_is_glass(crate::accessibility::transparency_enabled(), energy_saver())
 }
-
-/// Blurred glass only with transparency effects on and Energy Saver off.
+// Blurred glass only with transparency effects on and Energy Saver off.
 fn material_is_glass(transparency: bool, energy_saver: bool) -> bool {
     transparency && !energy_saver
 }
@@ -264,8 +299,15 @@ pub struct Glass {
     glint: ShapeVisual,
     glint_brush: CompositionLinearGradientBrush,
     rim: ShapeVisual,
-    /// One per `RIM.stops` entry, top first.
+    /// One per `RIM.stops` entry, top first (at the card's alphas,
+    /// [`rim_alphas`]; the gain container takes them down on a capsule).
     rim_stops: Vec<CompositionColorGradientStop>,
+    /// Pointer-following spot on the rim ([`Glass::set_specular`]).
+    specular: ShapeVisual,
+    specular_brush: CompositionRadialGradientBrush,
+    /// `x`: the spot's centre (island DIPs), sprung per pointer event.
+    spot: CompositionPropertySet,
+    specular_shown: Cell<bool>,
     /// Rim colour shown (sRGB, before the stop alphas).
     rim_rgb: Cell<(f64, f64, f64)>,
     /// Edge light switched on (its opacity fades, the visual stays).
@@ -296,6 +338,16 @@ pub struct Glass {
     _compositor: Compositor,
 }
 
+/// The rim's stop alphas at full thickness (`look::rim_for` of a card); the
+/// gain container scales them back to `RIM` on a capsule.
+fn rim_alphas() -> [(f64, f64); 4] {
+    look::rim_for((0.0, look::THICK_H)).stops
+}
+
+/// Specular spot fade in / out (seconds).
+const SPECULAR_FADE_IN: f64 = 0.15;
+const SPECULAR_FADE_OUT: f64 = 0.3;
+
 /// Rim opacity for the settings: the intensity, or 0 with the rim off.
 fn rim_opacity(look: &GlassLook) -> f32 {
     if look.rim_light {
@@ -306,7 +358,7 @@ fn rim_opacity(look: &GlassLook) -> f32 {
 }
 
 /// Opacity of the whole shadow with `glass.shadow` on / off (the rings
-/// carry `SHADOW.opacity`).
+/// carry the shadow's opacity).
 fn shadow_opacity(on: bool) -> f32 {
     if on {
         1.0
@@ -346,24 +398,15 @@ impl Glass {
 
         let geometry = compositor.CreateRoundedRectangleGeometry()?;
 
-        // Drop shadow (after the macOS shadow path: radius 8, 2 DIP down,
-        // 0.3): rings of the island's shape grown 1..`SHADOW_SPREAD` DIPs,
-        // shifted `SHADOW.offset_y` down, stacked to a Gaussian edge (see
-        // `shadow_rings`). They spring with the island; the island's opaque
-        // material covers their inner part, so only the soft edge shows. The
-        // visual is the panel's size from `SHADOW_SPREAD` up-left of the
-        // island, so every ring lies inside it.
-        let shadow_visual = compositor.CreateShapeVisual()?;
+        // Drop shadow (after the macOS shadow path): the thin set (r 6, 2 DIP
+        // down, 0.18) on a capsule, the thick one (r 24, 10 down, 0.35) on a
+        // card, cross-faded by the island's height (`look::shadow_for`). Each
+        // ring is the island's shape grown 1..spread DIPs, shifted down,
+        // stacked to a Gaussian edge (see `shadow_rings`), bound by
+        // expression to the island (below); the island's opaque material
+        // covers their inner part, so only the soft edge shows.
+        let shadow_visual = compositor.CreateContainerVisual()?;
         shadow_visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let mut rings = Vec::with_capacity(SHADOW_RINGS);
-        for (outset, alpha) in shadow_rings() {
-            let g = compositor.CreateRoundedRectangleGeometry()?;
-            g.SetOffset(Vector2 { X: SHADOW_SPREAD - outset, Y: SHADOW_SPREAD - outset + SHADOW.offset_y as f32 })?;
-            let fill = compositor.CreateSpriteShapeWithGeometry(&g)?;
-            fill.SetFillBrush(&compositor.CreateColorBrushWithColor(color(0.0, 0.0, 0.0, alpha))?)?;
-            shadow_visual.Shapes()?.Append(&fill)?;
-            rings.push((g, outset));
-        }
         shadow_visual.SetOpacity(shadow_opacity(shadow))?;
         root.Children()?.InsertAtTop(&shadow_visual)?;
 
@@ -395,17 +438,21 @@ impl Glass {
         island.Children()?.InsertAtTop(&content)?;
 
         // Rim (after app/src/island.rs `Rim`): hairline edge light, bright top
-        // edge fading down the sides, faint bottom lip (`RIM` stops). The
-        // stroke is 2 × `RIM.width` centred on the outline; the island clip
-        // keeps the inner half. White until the island shows media
-        // (`set_rim_color`).
+        // edge fading down the sides, faint bottom lip (`RIM` stops, at the
+        // card's +10 %; the gain container above it brings a capsule back to
+        // `RIM`). The stroke is 2 × `RIM.width` centred on the outline; the
+        // island clip keeps the inner half. White until the island shows
+        // media (`set_rim_color`).
+        let rim_gain = compositor.CreateContainerVisual()?;
+        rim_gain.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        island.Children()?.InsertAtTop(&rim_gain)?;
         let rim: ShapeVisual = compositor.CreateShapeVisual()?;
         rim.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let gradient = compositor.CreateLinearGradientBrush()?;
         gradient.SetStartPoint(Vector2 { X: 0.5, Y: 0.0 })?;
         gradient.SetEndPoint(Vector2 { X: 0.5, Y: 1.0 })?;
         let mut rim_stops = Vec::with_capacity(RIM.stops.len());
-        for (offset, alpha) in RIM.stops {
+        for (offset, alpha) in rim_alphas() {
             let stop = compositor.CreateColorGradientStopWithOffsetAndColor(offset as f32, color(1.0, 1.0, 1.0, alpha as f32))?;
             gradient.ColorStops()?.Append(&stop)?;
             rim_stops.push(stop);
@@ -415,7 +462,31 @@ impl Glass {
         stroke.SetStrokeThickness((2.0 * RIM.width) as f32)?;
         rim.Shapes()?.Append(&stroke)?;
         rim.SetOpacity(rim_opacity(look))?;
-        island.Children()?.InsertAtTop(&rim)?;
+        rim_gain.Children()?.InsertAtTop(&rim)?;
+
+        // Specular spot (Rex "Specular highlights", `look::SPECULAR`): the
+        // rim's stroke painted with a white radial spot whose centre is bound
+        // to `spot.x` on the top edge; shown while the pointer is over the
+        // island, the spot springing after it.
+        let spot = compositor.CreatePropertySet()?;
+        spot.InsertScalar(&HSTRING::from("x"), 0.0)?;
+        let specular_brush = compositor.CreateRadialGradientBrush()?;
+        specular_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+        for (offset, share) in SPECULAR.falloff {
+            let a = (SPECULAR.alpha * share) as f32;
+            let stop = compositor.CreateColorGradientStopWithOffsetAndColor(offset as f32, color(1.0, 1.0, 1.0, a))?;
+            specular_brush.ColorStops()?.Append(&stop)?;
+        }
+        let r0 = SPECULAR.min_radius;
+        specular_brush.SetEllipseRadius(Vector2 { X: r0, Y: r0 })?;
+        let specular: ShapeVisual = compositor.CreateShapeVisual()?;
+        specular.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let spec_stroke = compositor.CreateSpriteShapeWithGeometry(&geometry)?;
+        spec_stroke.SetStrokeBrush(&specular_brush)?;
+        spec_stroke.SetStrokeThickness((4.0 * RIM.width) as f32)?;
+        specular.Shapes()?.Append(&spec_stroke)?;
+        specular.SetOpacity(0.0)?;
+        island.Children()?.InsertAtTop(&specular)?;
 
         // Glint (after the macOS `Rim::sweep`): the same hairline stroke,
         // painted with a narrow white band (absolute gradient, transparent
@@ -457,14 +528,32 @@ impl Glass {
         overlay.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         root.Children()?.InsertAtTop(&overlay)?;
 
+        let shape = Shape { geometry, island, shadow: shadow_visual, compositor: compositor.clone() };
+        // Bound once, then left to DWM: the shadow sets (size, corner,
+        // cross-fade), the rim gain and the specular centre.
+        let e = compositor.CreateExpressionAnimation()?;
+        e.SetReferenceParameter(&HSTRING::from("isl"), &shape.island.cast::<CompositionObject>()?)?;
+        e.SetReferenceParameter(&HSTRING::from("geo"), &shape.geometry.cast::<CompositionObject>()?)?;
+        e.SetReferenceParameter(&HSTRING::from("spot"), &spot.cast::<CompositionObject>()?)?;
+        bind(&e, &shape.shadow, "Offset", "Vector3(isl.Offset.X, isl.Offset.Y, 0)")?;
+        let t = thickness_expr();
+        shape.ring_set(&e, &SHADOW_THIN, THIN_RINGS, &format!("1 - {t}"))?;
+        shape.ring_set(&e, &SHADOW_THICK, THICK_RINGS, &t)?;
+        bind(&e, &rim_gain, "Opacity", &rim_gain_expr())?;
+        bind(&e, &specular_brush, "EllipseCenter", "Vector2(spot.x, 0)")?;
+
         let glass = Glass {
-            shape: Shape { geometry, island, shadow: shadow_visual, rings, compositor: compositor.clone() },
+            shape,
             content,
             overlay,
             glint,
             glint_brush,
             rim,
             rim_stops,
+            specular,
+            specular_brush,
+            spot,
+            specular_shown: Cell::new(false),
             rim_rgb: Cell::new((1.0, 1.0, 1.0)),
             rim_light: Cell::new(look.rim_light),
             outline,
@@ -486,6 +575,37 @@ impl Glass {
         };
         glass.set_translucent(translucency_allowed())?;
         Ok(glass)
+    }
+
+    /// The pointer-following rim light (`look::SPECULAR`): `Some(x)` = the
+    /// pointer is over the island at `x` (island DIPs, clamped and
+    /// throttled by the caller): the spot fades in (placed there at once
+    /// when it was hidden) and springs to `x` on `spring` (`None`: jumps);
+    /// `None` = it left (or the feature is off): the spot fades out.
+    /// `width` (the island's) sizes the spot.
+    pub fn set_specular(&self, x: Option<f32>, width: f32, spring: Option<Spring>) -> Result<()> {
+        let c = &self._compositor;
+        let key = HSTRING::from("x");
+        let Some(x) = x else {
+            if self.specular_shown.replace(false) {
+                motion::ease(c, &self.specular, "Opacity", 0.0, SPECULAR_FADE_OUT, 0.0, None)?;
+            }
+            return Ok(());
+        };
+        let r = SPECULAR.radius(width);
+        self.specular_brush.SetEllipseRadius(Vector2 { X: r, Y: r })?;
+        if !self.specular_shown.replace(true) {
+            motion::rest(&self.spot, "x", x)?;
+            self.spot.InsertScalar(&key, x)?;
+            return motion::ease(c, &self.specular, "Opacity", 1.0, SPECULAR_FADE_IN, 0.0, None);
+        }
+        match spring {
+            Some(s) => motion::spring_to(&self.spot, "x", x, &motion::natural_motion(c, s)?),
+            None => {
+                motion::rest(&self.spot, "x", x)?;
+                self.spot.InsertScalar(&key, x)
+            }
+        }
     }
 
     /// DIP → pixel factor of the window's monitor.
@@ -579,7 +699,7 @@ impl Glass {
             return Ok(());
         }
         let (r, g, b) = (rgb.0 as f32, rgb.1 as f32, rgb.2 as f32);
-        for (stop, (_, alpha)) in self.rim_stops.iter().zip(RIM.stops) {
+        for (stop, (_, alpha)) in self.rim_stops.iter().zip(rim_alphas()) {
             let to = color(r, g, b, alpha as f32);
             if animate {
                 ease_color(&self._compositor, stop, "Color", to, timing::RIM_FADE)?;
@@ -597,7 +717,7 @@ impl Glass {
         self.shadow_wanted.set(on);
         let to = shadow_opacity(on && !self.high_contrast.get());
         if animate {
-            motion::ease(&self._compositor, &self.shape.shadow, "Opacity", to, SHADOW.fade, 0.0, None)
+            motion::ease(&self._compositor, &self.shape.shadow, "Opacity", to, SHADOW_THIN.fade, 0.0, None)
         } else {
             motion::stop(&self.shape.shadow, "Opacity")?;
             self.shape.shadow.SetOpacity(to)
@@ -672,6 +792,7 @@ impl Glass {
         if on {
             motion::stop(&self.glint, "Opacity")?;
             self.glint.SetOpacity(0.0)?;
+            self.set_specular(None, 0.0, None)?;
         }
         motion::stop(&self.shape.shadow, "Opacity")?;
         self.shape.shadow.SetOpacity(shadow_opacity(self.shadow_wanted.get() && !on))?;
@@ -719,26 +840,43 @@ mod tests {
 
     #[test]
     fn shadow_rings_follow_a_gaussian_falloff() {
-        let rings = shadow_rings();
-        assert_eq!(rings.len(), SHADOW_RINGS);
-        // Outsets ascend to the spread, alphas stay small.
-        assert!(rings.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!((rings.last().unwrap().0 - SHADOW_SPREAD).abs() < 1e-4);
-        assert!(rings.iter().all(|&(_, a)| a > 0.0 && a < SHADOW.opacity as f32));
-        // Stacked: just outside the edge about half the opacity (a blurred
-        // edge), fading monotonically to almost nothing at the spread.
-        let edge = stacked(&rings, 0.5);
-        assert!((edge - 0.5 * SHADOW.opacity as f32).abs() < 0.03, "{edge}");
-        let mut last = edge;
-        for d in 1..=SHADOW_SPREAD as usize {
-            let v = stacked(&rings, d as f32 - 0.5);
-            assert!(v <= last + 1e-6, "{d}: {v} > {last}");
-            last = v;
+        for (spec, n) in [(SHADOW_THIN, THIN_RINGS), (SHADOW_THICK, THICK_RINGS)] {
+            let rings = shadow_rings(&spec, n);
+            let (op, sp) = (spec.opacity as f32, spread(&spec));
+            assert_eq!(rings.len(), n);
+            // Outsets ascend to the spread, alphas stay small.
+            assert!(rings.windows(2).all(|w| w[0].0 < w[1].0));
+            assert!((rings.last().unwrap().0 - sp).abs() < 1e-4);
+            assert!(rings.iter().all(|&(_, a)| a > 0.0 && a < op));
+            // Stacked: just outside the edge about half the opacity (a blurred
+            // edge), fading monotonically to almost nothing at the spread.
+            let step = sp / n as f32;
+            let edge = stacked(&rings, step / 2.0);
+            assert!((edge - 0.5 * op).abs() < 0.05, "{edge}");
+            let mut last = edge;
+            for d in 1..=sp as usize {
+                let v = stacked(&rings, d as f32 - 0.5);
+                assert!(v <= last + 1e-6, "{d}: {v} > {last}");
+                last = v;
+            }
+            assert!(last < 0.01, "{last}");
+            // Mid-way it matches the Gaussian profile.
+            let sigma = spec.radius as f32 / 2.0;
+            let mid = ((n / 2) as f32 + 0.5) * step;
+            assert!((stacked(&rings, mid) - glow(mid, sigma, op)).abs() < 1e-3);
         }
-        assert!(last < 0.01, "{last}");
-        // Mid-way it matches the Gaussian profile.
-        let sigma = SHADOW.radius as f32 / 2.0;
-        assert!((stacked(&rings, 3.5) - glow(3.5, sigma)).abs() < 1e-3);
+        // The thick shadow reaches further and is darker at the edge.
+        assert!(spread(&SHADOW_THICK) > 3.0 * spread(&SHADOW_THIN));
+    }
+
+    #[test]
+    fn thickness_and_rim_gain_expressions_track_look() {
+        assert_eq!(thickness_expr(), "Clamp((isl.Size.Y - 36.000) / 48.000, 0, 1)");
+        assert!(rim_gain_expr().starts_with("0.90909 + 0.09091 * Clamp("), "{}", rim_gain_expr());
+        // The card alphas over the gain at a capsule give back `RIM`.
+        for ((_, card), (_, base)) in rim_alphas().iter().zip(RIM.stops) {
+            assert!((card / look::RIM_THICK_GAIN - base).abs() < 1e-9);
+        }
     }
 
     #[test]

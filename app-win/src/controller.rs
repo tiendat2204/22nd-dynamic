@@ -739,7 +739,7 @@ impl InputSink for Pointer {
         }
         let Some(c) = with_island(|i| i.control_at(p)).flatten() else { return false };
         STATE.with(|s| s.borrow_mut().pressed = Some(c));
-        show_press(c, true);
+        show_press(c, true, Some(p));
         // A press on the progress bar shows the knob and holds the fill
         // under the pointer; the seek is sent once, on release (macOS).
         if matches!(c, Control::Seek(_)) {
@@ -758,7 +758,7 @@ impl InputSink for Pointer {
             return;
         }
         let under = with_island(|i| i.control_at(p)).flatten();
-        show_press(pressed, holds_press(pressed, under));
+        show_press(pressed, holds_press(pressed, under), Some(p));
     }
 
     fn pointer_move(&self, p: Option<Point>) {
@@ -780,7 +780,7 @@ impl InputSink for Pointer {
             return;
         }
         let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) else { return };
-        show_press(pressed, false);
+        show_press(pressed, false, None);
         let now = with_island(|i| i.control_at(p)).flatten();
         match (pressed, now) {
             // Clicked or dragged along the bar: seek where it was let go.
@@ -810,7 +810,7 @@ impl InputSink for Pointer {
     fn pointer_cancel(&self) {
         STATE.with(|s| s.borrow_mut().banner_press = None);
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
-            show_press(pressed, false);
+            show_press(pressed, false, None);
             if let Control::Seek(_) = pressed {
                 end_scrub(None);
                 track_hover(false);
@@ -850,13 +850,14 @@ thread_local! {
     static PRESS_SHOWN: Cell<Option<Control>> = const { Cell::new(None) };
 }
 
-/// Draw `c` pressed (`down`) or released, if that changes anything.
-fn show_press(c: Control, down: bool) {
+/// Draw `c` pressed (`down`, the glow from the pointer `at`) or released,
+/// if that changes anything.
+fn show_press(c: Control, down: bool, at: Option<Point>) {
     let want = down.then_some(c);
     if PRESS_SHOWN.with(|s| s.replace(want)) == want {
         return;
     }
-    log_err("press", with_island(|i| i.press(c, down)).unwrap_or(Ok(())));
+    log_err("press", with_island(|i| i.press(c, down, at)).unwrap_or(Ok(())));
 }
 
 // ---------------------------------------------------------------- media

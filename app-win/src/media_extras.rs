@@ -62,7 +62,7 @@ impl MediaExtras {
         let button = |symbol: &str, size: f32, parent: &ContainerVisual| -> Result<Button> {
             let t = TextSurface::new(r, TextStyle::icon(size, label(Label::Secondary)))?;
             t.set_text(&glyph_str(symbol))?;
-            let b = Button::new(c, parent, t)?;
+            let b = Button::glyph(c, parent, t, size, None)?;
             b.root.SetIsVisible(false)?;
             Ok(b)
         };
