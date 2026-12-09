@@ -1,5 +1,5 @@
-//! Backends whose events the island shows later (the UI wave): downloads, system alerts and
-//! Keep Awake.
+//! Backends whose events the island shows later (the UI wave): downloads, system alerts,
+//! Keep Awake and the global hotkey.
 //! Started with the controller, configured from the settings, reported through the
 //! controller's sink as `dyn_core::Event`s. Everything here is off (no thread) while its
 //! setting is off.
@@ -14,7 +14,8 @@ use dyn_core::awake::KeepAwakeRequest;
 use dyn_core::notice::{self, NoticeHandle};
 use dyn_core::EventSink;
 use dyn_settings::Config;
-use dyn_win_system::{DownloadWatcher, KeepAwake};
+use dyn_core::hotkey::HotkeyAction;
+use dyn_win_system::{DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
     sink: EventSink,
@@ -25,6 +26,8 @@ struct Backends {
     /// Keep Awake (actions `keep-awake`, `keep-awake:<minutes>`, `keep-awake:on|off`); not
     /// persisted: it ends with the app.
     awake: KeepAwake,
+    /// `island.hotkey`: the registered shortcut and the text it came from.
+    hotkey: Option<(String, GlobalHotkey)>,
 }
 
 thread_local! {
@@ -36,7 +39,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()) }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None }));
     sink
 }
 
@@ -46,6 +49,18 @@ pub fn apply(cfg: &Config) {
         let mut b = b.borrow_mut();
         let Some(b) = b.as_mut() else { return };
         b.notices.lock().unwrap_or_else(|e| e.into_inner()).set_kinds(cfg.system.notice_kinds());
+        if b.hotkey.as_ref().map(|h| h.0.as_str()) != Some(cfg.island.hotkey.as_str()) {
+            // Unregister first: the same combination may be registered again.
+            b.hotkey = None;
+            if let Some(hk) = cfg.island.hotkey() {
+                match GlobalHotkey::register(hk, HotkeyAction::ToggleIsland, b.sink.clone()) {
+                    Ok(g) => b.hotkey = Some((cfg.island.hotkey.clone(), g)),
+                    Err(e) => eprintln!("22nd Dynamic: shortcut {}: {e}", cfg.island.hotkey),
+                }
+            } else if !cfg.island.hotkey.is_empty() {
+                eprintln!("22nd Dynamic: shortcut {:?} is not valid", cfg.island.hotkey);
+            }
+        }
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
         }

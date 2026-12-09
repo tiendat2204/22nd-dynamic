@@ -353,7 +353,8 @@ fn handle(ev: Event) {
         // download activity).
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_)
         | Event::Notice(_)
-        | Event::KeepAwake(_) => {}
+        | Event::KeepAwake(_)
+        | Event::Hotkey(_) => {}
     }
 }
 

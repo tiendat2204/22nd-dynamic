@@ -154,6 +154,9 @@ pub struct Island {
     pub keep_expanded: bool,
     /// Overall size multiplier of the island.
     pub scale: f64,
+    /// Global shortcut that opens / closes the island (`"Alt+Win+I"`, `"⌥⌘I"`, …; see
+    /// `dyn_core::hotkey`); empty = none.
+    pub hotkey: String,
     pub show_clock: bool,
     /// 24-hour clock ("21:30"); off = 12-hour ("9:30 PM").
     pub clock_24h: bool,
@@ -170,6 +173,22 @@ pub struct Island {
     pub fake_notch: bool,
 }
 
+impl Island {
+    /// The global shortcut, if one is set and valid.
+    pub fn hotkey(&self) -> Option<dyn_core::hotkey::Hotkey> {
+        dyn_core::hotkey::Hotkey::parse(&self.hotkey).ok()
+    }
+
+    /// Studio switch: on puts the platform default back when none is set; off clears it.
+    pub fn set_hotkey_enabled(&mut self, on: bool) {
+        if !on {
+            self.hotkey.clear();
+        } else if self.hotkey().is_none() {
+            self.hotkey = dyn_core::hotkey::default_text().to_string();
+        }
+    }
+}
+
 impl Default for Island {
     fn default() -> Self {
         Island {
@@ -177,6 +196,7 @@ impl Default for Island {
             hover_delay_ms: 90,
             keep_expanded: false,
             scale: 1.0,
+            hotkey: dyn_core::hotkey::default_text().to_string(),
             show_clock: true,
             clock_24h: true,
             show_battery: true,
@@ -598,6 +618,7 @@ impl Config {
         let i = &mut self.island;
         i.hover_delay_ms = i.hover_delay_ms.min(Self::HOVER_DELAY_MAX_MS);
         i.scale = clampf(i.scale, Self::SCALE_RANGE.0, Self::SCALE_RANGE.1, 1.0);
+        i.hotkey = i.hotkey.trim().to_string();
 
         let l = &mut self.lyrics;
         l.pill_lines = l.pill_lines.clamp(1, 3);
@@ -792,6 +813,23 @@ mod tests {
         let mut d = c.clone();
         d.clamp();
         assert_eq!(c, d);
+    }
+
+    #[test]
+    fn hotkey_defaults_per_platform_and_switches() {
+        let mut i = Island::default();
+        let hk = i.hotkey().expect("default parses");
+        assert_eq!(hk.label_windows(), "Alt+Win+I");
+        i.set_hotkey_enabled(false);
+        assert_eq!((i.hotkey.as_str(), i.hotkey()), ("", None));
+        i.set_hotkey_enabled(true);
+        assert_eq!(i.hotkey(), Some(hk));
+        i.hotkey = "Ctrl+Shift+Space".into();
+        i.set_hotkey_enabled(true);
+        assert_eq!(i.hotkey, "Ctrl+Shift+Space", "a custom shortcut is kept");
+        let c = Config::from_json(r#"{"island":{"hotkey":"  ⌃⌥K "}}"#);
+        assert_eq!(c.island.hotkey, "⌃⌥K");
+        assert!(c.island.hotkey().is_some());
     }
 
     #[test]

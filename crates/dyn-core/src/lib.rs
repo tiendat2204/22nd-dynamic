@@ -10,6 +10,7 @@ pub mod activity;
 pub mod awake;
 pub mod clock;
 pub mod download;
+pub mod hotkey;
 pub mod input;
 pub mod notice;
 pub mod paths;
@@ -61,6 +62,8 @@ pub enum Event {
     Notice(notice::SysNotice),
     /// Keep Awake turned on / off (or its time ran out).
     KeepAwake(awake::KeepAwakeState),
+    /// The global hotkey was pressed.
+    Hotkey(hotkey::HotkeyAction),
 }
 
 // ---------------------------------------------------------------- notifications

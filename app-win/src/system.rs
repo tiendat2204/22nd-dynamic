@@ -194,7 +194,8 @@ impl SystemState {
             | Event::Notification(_)
             | Event::Download(_)
             | Event::Notice(_)
-            | Event::KeepAwake(_) => {
+            | Event::KeepAwake(_)
+            | Event::Hotkey(_) => {
                 Reaction::default()
             }
         }

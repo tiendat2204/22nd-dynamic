@@ -24,6 +24,7 @@ mod cf;
 mod downloads;
 mod ffi;
 mod fullscreen;
+mod hotkey;
 mod load;
 mod power;
 mod runloop;
@@ -36,6 +37,7 @@ pub use bluetooth::BluetoothStatus;
 pub use camera::camera_in_use;
 pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::{is_fullscreen_app_active, is_fullscreen_for_pid};
+pub use hotkey::GlobalHotkey;
 pub use power::read_power_state;
 
 use dyn_core::EventSink;

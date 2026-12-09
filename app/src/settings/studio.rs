@@ -1026,6 +1026,9 @@ fn island_page(p: &mut Page) {
         |c| c.island.keep_expanded,
         |c, v| c.island.keep_expanded = v,
     );
+    p.toggle(t("island.hotkey"), Some(t("island.hotkey.desc")), |c| c.island.hotkey().is_some(), |c, v| {
+        c.island.set_hotkey_enabled(v)
+    });
     let (lo, hi) = Config::SCALE_RANGE;
     p.number(
         t("island.scale"),
