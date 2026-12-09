@@ -311,7 +311,9 @@ pub fn hud_activity(h: HudState) -> Activity {
     };
     Activity {
         icon: icon.into(),
-        text: String::new(),
+        // Not drawn (the bar replaces the text); tells a screen reader a
+        // mute from volume 0 (`live::speech`).
+        text: if h.muted { crate::live::MUTED.into() } else { String::new() },
         level: Some(if h.muted { 0.0 } else { h.level }),
         tint: (1.0, 1.0, 1.0),
         id: 0,
@@ -489,6 +491,7 @@ mod tests {
         // Muted: slash icon and an empty bar, whatever the stored level.
         let m = hud_activity(HudState { kind: HudKind::Volume, level: 0.62, muted: true });
         assert_eq!((m.icon.as_str(), m.level), ("speaker.slash.fill", Some(0.0)));
+        assert_eq!(m.text, crate::live::MUTED, "spoken, not drawn");
         let b = hud_activity(HudState { kind: HudKind::Brightness, level: 0.3, muted: false });
         assert_eq!(b.icon, "sun.max.fill");
         let k = hud_activity(HudState { kind: HudKind::KeyboardBacklight, level: 0.3, muted: false });

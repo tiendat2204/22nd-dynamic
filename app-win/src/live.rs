@@ -13,6 +13,10 @@
 
 use dyn_style::timing::ROLL;
 
+/// Text of a muted volume HUD (hidden behind its bar): what tells a mute
+/// from volume 0 for a screen reader.
+pub const MUTED: &str = "Muted";
+
 /// An activity's kind: the SF Symbol family of its icon (`speaker`, `sun`,
 /// `light`, `battery`, `airpods`, …). A mute keeps `speaker`.
 pub fn kind(icon: &str) -> &str {
@@ -66,7 +70,8 @@ pub fn percent(level: f32) -> u32 {
 }
 
 /// What a screen reader announces for an activity (UIA live region / name):
-/// "Volume 62%", "Volume muted", "Brightness 40%", "Charging, 85%", or the
+/// "Volume 62%", "Volume muted" (only when muted: [`MUTED`]; volume 0 is
+/// "Volume 0%"), "Brightness 40%", "Charging, 85%", or the
 /// activity's own text ("AirPods, 80%").
 pub fn speech(icon: &str, text: &str, level: Option<f32>) -> String {
     let pct = level.map(percent);
@@ -75,7 +80,7 @@ pub fn speech(icon: &str, text: &str, level: Option<f32>) -> String {
         None => name.to_string(),
     };
     match kind(icon) {
-        "speaker" if icon.contains("slash") || pct == Some(0) => "Volume muted".into(),
+        "speaker" if text == MUTED => "Volume muted".into(),
         "speaker" => named("Volume"),
         "sun" => named("Brightness"),
         "light" => named("Keyboard brightness"),
@@ -153,8 +158,8 @@ mod tests {
     #[test]
     fn speech_names_the_purpose() {
         assert_eq!(speech("speaker.wave.2.fill", "", Some(0.62)), "Volume 62%");
-        assert_eq!(speech("speaker.slash.fill", "", Some(0.0)), "Volume muted");
-        assert_eq!(speech("speaker.wave.1.fill", "", Some(0.0)), "Volume muted");
+        assert_eq!(speech("speaker.slash.fill", MUTED, Some(0.0)), "Volume muted");
+        assert_eq!(speech("speaker.slash.fill", "", Some(0.0)), "Volume 0%", "volume 0, not muted");
         assert_eq!(speech("sun.max.fill", "", Some(0.4)), "Brightness 40%");
         assert_eq!(speech("light.max", "", Some(1.0)), "Keyboard brightness 100%");
         assert_eq!(speech("battery.75.bolt", "85%", Some(0.85)), "Charging, 85%");

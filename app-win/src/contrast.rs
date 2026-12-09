@@ -31,11 +31,11 @@ pub fn alpha(a: f32, high_contrast: bool) -> f32 {
     }
     let a = a.clamp(0.0, 1.0);
     // (normal, high contrast) knots, ascending.
-    let mut knots = [(0.0f32, 0.0f32); 6];
+    let mut knots = [(0.0f32, 0.0f32); Label::ALL.len() + 2];
     for (i, l) in Label::ALL.iter().rev().enumerate() {
         knots[i + 1] = (l.alpha() as f32, l.high_contrast() as f32);
     }
-    knots[5] = (1.0, 1.0);
+    knots[Label::ALL.len() + 1] = (1.0, 1.0);
     for w in knots.windows(2) {
         let ((x0, y0), (x1, y1)) = (w[0], w[1]);
         if a <= x1 {

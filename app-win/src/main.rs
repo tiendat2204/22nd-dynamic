@@ -183,6 +183,8 @@ fn run() -> windows::core::Result<()> {
     let cfg = settings::load();
 
     let panel = Panel::create()?;
+    // Screen readers: activities are announced on the hit window's element.
+    uia::init(panel.hit_hwnd());
     let glass = compose::Glass::new(panel.hwnd(), &dyn_style::GlassLook::from_settings(&cfg.glass), cfg.glass.shadow)?;
     let island = Rc::new(Island::new(panel, glass)?);
     island.apply_settings(&cfg)?;

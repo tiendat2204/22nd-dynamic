@@ -1518,6 +1518,9 @@ pub struct Island {
     high_contrast: Cell<bool>,
     /// Hover-reveal bands holding the pointer ([`Island::set_pointer`]).
     reveal: Cell<Bands>,
+    /// Last pointer position over the island (island DIPs), `None` when
+    /// it left: the reveal is recomputed from it on a mode or page change.
+    pointer: Cell<Option<(f32, f32)>>,
 }
 
 impl Island {
@@ -1558,6 +1561,7 @@ impl Island {
             reduce_motion: Cell::new(!crate::accessibility::animations_enabled()),
             high_contrast: Cell::new(false),
             reveal: Cell::new(Bands::default()),
+            pointer: Cell::new(None),
         };
         island.apply_contrast(crate::accessibility::high_contrast())?;
         island.layout_bubble_art()?;
@@ -1927,6 +1931,8 @@ impl Island {
         if self.mode() == Mode::Expanded {
             self.apply(Mode::Expanded, true)?;
         }
+        // The shelf header band exists only on the Shelf page.
+        self.refresh_reveal()?;
         if prev != page {
             self.mode_changed();
         }
@@ -2002,10 +2008,9 @@ impl Island {
         }
         self.update_eq()?;
         self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
-        if mode != Mode::Expanded && self.reveal.replace(Bands::default()) != Bands::default() {
-            // Leaving: the controls go back to rest with the content.
-            self.paint_reveal(true)?;
-        }
+        // Expanding, leaving or a new page: the reveal follows where the
+        // pointer is now (leaving: back to rest with the content).
+        self.refresh_reveal()?;
         let progress = &self.views.expanded.progress;
         if mode == Mode::Expanded && self.page.get() == Page::Media {
             progress.arm(c)?;
@@ -2097,6 +2102,14 @@ impl Island {
     /// (`None`): the secondary controls in its band fade up, the others back
     /// down (`timing::REVEAL`). Only while expanded.
     pub fn set_pointer(&self, p: Option<(f32, f32)>) -> Result<()> {
+        self.pointer.set(p);
+        self.refresh_reveal()
+    }
+
+    /// Reveal bands for the last pointer position and the current mode /
+    /// page; repaint (fading) if they changed.
+    fn refresh_reveal(&self) -> Result<()> {
+        let p = self.pointer.get();
         let bands = if self.mode() == Mode::Expanded {
             let size = self.size_for(Mode::Expanded)?;
             reveal::bands(p, pages_rect(size), self.page.get(), crate::pages::Pages::clear_rect())
@@ -2464,9 +2477,9 @@ impl Island {
             m.art_expanded.set_scale(comp, scale, self.reduce_motion.get())?;
         }
         self.update_rim()?;
-        self.render_activity()?;
+        // The name first: an announcement may make a client read it.
         self.update_accessible_name();
-        Ok(())
+        self.render_activity()
     }
 
     /// The island's accessible name ([`live::island_name`], [`crate::uia`]).
