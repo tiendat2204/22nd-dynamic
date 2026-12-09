@@ -32,7 +32,7 @@ use std::time::Instant;
 
 use dyn_settings::{Config, Transition};
 use dyn_style::text::{self as tokens, TextRole};
-use dyn_style::look::{rim_color, LYRIC_ACCENT_MIX};
+use dyn_style::look::{self, accent_on_dark, rim_color, Label, LYRIC_ACCENT_MIX};
 use dyn_style::{motion as how_to_move, timing, GlassLook, Motion};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Color;
@@ -48,7 +48,7 @@ use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput,
 pub use crate::layout::{Mode, Page};
 use crate::motion::{self, secs, Natural, Spring};
 use crate::placement;
-use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
+use crate::render::{label, HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface};
 use crate::transition::{self, Leg, OpacityCurve};
 use crate::window::Panel;
 
@@ -101,49 +101,116 @@ pub struct Display {
 
 /// A shared text role (`dyn_style::text`) as a DirectWrite style.
 const fn token(role: TextRole) -> TextStyle {
-    let s = tokens::style(role);
-    if s.mono_digits {
-        TextStyle::mono(s.size as f32, s.alpha as f32)
-    } else {
-        let weight = match s.weight {
-            tokens::Weight::Regular => Weight::Regular,
-            tokens::Weight::Medium => Weight::Medium,
-            tokens::Weight::Semibold => Weight::Semibold,
-        };
-        TextStyle::text(s.size as f32, weight, s.alpha as f32)
-    }
+    TextStyle::from_token(tokens::style(role))
 }
+
+const fn rgb_const((r, g, b): (f64, f64, f64)) -> Rgba {
+    (r as f32, g as f32, b as f32, 1.0)
+}
+
+/// Dark-mode system colours (timer wing and glyph, privacy dots).
+const SYSTEM_ORANGE: Rgba = rgb_const(look::SYSTEM_ORANGE);
+const SYSTEM_GREEN: Rgba = rgb_const(look::SYSTEM_GREEN);
 
 const IDLE_CLOCK: TextStyle = token(TextRole::Clock).align(HAlign::Center);
 const COMPACT_TEXT: TextStyle = token(TextRole::Compact);
-const TIMER_ORANGE: Rgba = (
-    dyn_style::look::TIMER_ORANGE.0 as f32,
-    dyn_style::look::TIMER_ORANGE.1 as f32,
-    dyn_style::look::TIMER_ORANGE.2 as f32,
-    1.0,
-);
+/// Timer countdown on the compact right wing: the mono times style, orange.
 const COMPACT_WING: TextStyle = {
-    let mut s = TextStyle::mono(11.0, 0.95).align(HAlign::Right);
-    s.color = TIMER_ORANGE;
+    let mut s = token(TextRole::Times).align(HAlign::Right);
+    s.color = SYSTEM_ORANGE;
     s
 };
 const TITLE: TextStyle = token(TextRole::Title);
 const ARTIST: TextStyle = token(TextRole::Artist);
-const SOURCE: TextStyle = token(TextRole::Source).align(HAlign::Right);
-const ELAPSED: TextStyle = token(TextRole::Times);
-const REMAINING: TextStyle = token(TextRole::Times).align(HAlign::Right);
+/// Caps eyebrow above the title, left-aligned with it.
+const SOURCE: TextStyle = token(TextRole::Source);
+/// Elapsed ends `TIME_GAP` before the track, remaining starts after it.
+const ELAPSED: TextStyle = token(TextRole::Times).align(HAlign::Right);
+const REMAINING: TextStyle = token(TextRole::Times).align(HAlign::Left);
 const LYRIC: TextStyle = token(TextRole::Lyric).align(HAlign::Center);
 const ACTIVITY_TEXT: TextStyle = token(TextRole::Activity).align(HAlign::Right);
-const WHITE: fn(f32) -> Rgba = |a| (1.0, 1.0, 1.0, a);
-/// Media buttons: SF Symbol sizes 18 / 24 / 18 pt, white 0.95.
+/// Mono level value ("62") after the activity level bar.
+const ACTIVITY_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Right);
+/// Media buttons: SF Symbol sizes 18 / 24 / 18 pt, Primary.
 const BUTTON_SMALL: f32 = 18.0;
 const BUTTON_BIG: f32 = 24.0;
-/// Tab row glyphs (13 pt): selected 0.95, others 0.38, gear 0.45.
-const TAB_GLYPH: f32 = 13.0;
-const TAB_ON: f32 = 0.95;
-const TAB_OFF: f32 = 0.38;
+/// Tab row glyphs: selected Primary, others Tertiary (the label is drawn
+/// at Primary and its opacity fades to the ratio); gear Tertiary.
+const TAB_ON: f32 = Label::Primary.alpha() as f32;
+const TAB_OFF: f32 = Label::Tertiary.alpha() as f32;
 /// Activity icon: SF Symbol 14 pt; Segoe glyphs draw smaller per em, so 16.
 const ACTIVITY_GLYPH: f32 = 16.0;
+/// Extra width given to a text box sized from a measurement, so rounding
+/// (pixel snapping of the clip) never wraps or trims what was measured.
+const MEASURE_SLACK: f32 = 1.0;
+
+/// Width of a text box for text measured `measured` DIPs wide.
+fn fit_width(measured: f32) -> f32 {
+    if measured > 0.0 {
+        measured + MEASURE_SLACK
+    } else {
+        0.0
+    }
+}
+
+/// A time label rect widened to fit `text_w`, growing away from the track
+/// (elapsed to the left, remaining to the right) so the gap stays put.
+fn fit_time(r: Rect, text_w: f32, grow_left: bool) -> Rect {
+    let w = r.w.max(fit_width(text_w));
+    let x = if grow_left { r.right() - w } else { r.x };
+    Rect::new(x, r.y, w, r.h)
+}
+
+/// Progress fill: the artwork accent made legible on the dark glass (white
+/// without one) while playing; Secondary white while paused.
+fn fill_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
+    if playing {
+        rgb_a(accent_on_dark(accent.unwrap_or((1.0, 1.0, 1.0))), Label::Primary.alpha() as f32)
+    } else {
+        label(Label::Secondary)
+    }
+}
+
+/// Equalizer bars: tinted like the fill while playing, Tertiary at rest.
+fn eq_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
+    if playing {
+        fill_tint(accent, true)
+    } else {
+        label(Label::Tertiary)
+    }
+}
+
+/// Lyric line: white with a share of the legible accent, Primary.
+fn lyric_tint(accent: Option<(f64, f64, f64)>) -> Rgba {
+    let (r, g, b) = accent.map_or((1.0, 1.0, 1.0), accent_on_dark);
+    let mix = |x: f64| (x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX)) as f32;
+    (mix(r), mix(g), mix(b), Label::Primary.alpha() as f32)
+}
+
+/// Artwork scale: paused media rests a little smaller (Apple Music).
+fn art_scale(has_media: bool, playing: bool) -> f32 {
+    if has_media && !playing {
+        look::PAUSED.art_scale as f32
+    } else {
+        1.0
+    }
+}
+
+/// Equalizer bar scale at rest: `PAUSED.eq_rest_h` of the bar height.
+fn eq_rest_scale() -> f32 {
+    (look::PAUSED.eq_rest_h as f32 / layout::eq_bar(0).h).min(1.0)
+}
+
+/// The selected-tab capsule springs (SNAPPY) between tabs, or jumps when not
+/// animating or under reduce motion.
+fn capsule_spring(animate: bool, reduce_motion: bool) -> Option<Spring> {
+    (animate && !reduce_motion).then_some(Spring::SNAPPY)
+}
+
+/// The activity level as its value label ("62").
+fn level_text(level: f32) -> String {
+    format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32)
+}
 
 fn color((r, g, b, a): Rgba) -> Color {
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -392,7 +459,8 @@ fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&Natur
 // ---------------------------------------------------------------- artwork
 
 /// Album art with a placeholder glyph: rounded container, a placeholder
-/// (faint background + music note / timer glyph) and the image on top when
+/// (Quaternary tile + a Tertiary music note / timer glyph at
+/// `layout::PLACEHOLDER_GLYPH_RATIO` of the tile) and the image on top when
 /// there is one. The placeholder's own container carries its visibility, so
 /// a label redraw (DPI change) can't bring it back over the image.
 struct Artwork {
@@ -400,32 +468,53 @@ struct Artwork {
     clip: CompositionRoundedRectangleGeometry,
     placeholder: ContainerVisual,
     glyph: TextSurface,
+    /// Glyph colour (Tertiary, or the timer orange).
+    tint: Cell<Rgba>,
     image: ImageSurface,
 }
 
 impl Artwork {
-    fn new(r: &Renderer, parent: &ContainerVisual, glyph_size: f32, glyph_alpha: f32, bg: Rgba) -> Result<Artwork> {
+    fn new(r: &Renderer, parent: &ContainerVisual, tile: Rgba) -> Result<Artwork> {
         let c = r.compositor();
         let root = container(c, parent)?;
         let clip = round_clip(c, &root, (1.0, 1.0), 0.0)?;
         let placeholder = container(c, &root)?;
         placeholder.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let (bg, _) = solid(c, &placeholder, bg)?;
+        let (bg, _) = solid(c, &placeholder, tile)?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let glyph = TextSurface::new(r, TextStyle::icon(glyph_size, WHITE(glyph_alpha)))?;
+        let tint = label(Label::Tertiary);
+        // Sized for the tile by `set_frame`.
+        let glyph = TextSurface::new(r, TextStyle::icon(1.0, tint))?;
         glyph.set_text(&glyph_str("music.note"))?;
         add(&placeholder, glyph.visual())?;
         let image = ImageSurface::new(r)?;
         add(&root, image.visual())?;
-        Ok(Artwork { root, clip, placeholder, glyph, image })
+        Ok(Artwork { root, clip, placeholder, glyph, tint: Cell::new(tint), image })
     }
 
+    /// Frame and corner radius; the glyph is sized for the tile and the
+    /// paused scale works about the centre.
     fn set_frame(&self, r: Rect, radius: f32, scale: f32, anim: Option<&Natural>) -> Result<()> {
         frame(&self.root, r, scale, anim)?;
+        self.root.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
         set_round(&self.clip, (r.w, r.h), radius)?;
         let local = Rect::new(0.0, 0.0, r.w, r.h);
+        self.glyph.set_style(TextStyle::icon(layout::placeholder_glyph(r.w.min(r.h)), self.tint.get()))?;
         self.glyph.set_frame(local)?;
         self.image.set_frame(local, radius)
+    }
+
+    /// Spring to `to` (paused / playing); at once under reduce motion.
+    fn set_scale(&self, c: &Compositor, to: f32, reduce_motion: bool) -> Result<()> {
+        if reduce_motion {
+            for p in ["Scale.X", "Scale.Y"] {
+                motion::rest(&self.root, p, to)?;
+            }
+            return self.root.SetScale(Vector3 { X: to, Y: to, Z: 1.0 });
+        }
+        let anim = motion::natural_motion(c, Spring::SMOOTH)?;
+        motion::spring_to(&self.root, "Scale.X", to, &anim)?;
+        motion::spring_to(&self.root, "Scale.Y", to, &anim)
     }
 
     /// Image bytes (or none → glyph). `show_image` false keeps the glyph
@@ -437,6 +526,7 @@ impl Artwork {
     }
 
     fn set_glyph(&self, symbol: &str, tint: Rgba) -> Result<()> {
+        self.tint.set(tint);
         self.glyph.set_text(&glyph_str(symbol))?;
         self.glyph.set_color(tint)
     }
@@ -576,6 +666,7 @@ fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_cu
 struct Equalizer {
     root: ContainerVisual,
     bars: Vec<SpriteVisual>,
+    brushes: Vec<CompositionColorBrush>,
     running: Cell<bool>,
 }
 
@@ -583,18 +674,28 @@ impl Equalizer {
     fn new(c: &Compositor, parent: &ContainerVisual) -> Result<Equalizer> {
         let root = container(c, parent)?;
         let mut bars = Vec::new();
+        let mut brushes = Vec::new();
+        let rest = eq_rest_scale();
         for i in 0..4 {
             let r = layout::eq_bar(i);
-            let (bar, _) = solid(c, &root, WHITE(0.9))?;
+            let (bar, brush) = solid(c, &root, label(Label::Tertiary))?;
             bar.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
             bar.SetSize(Vector2 { X: r.w, Y: r.h })?;
             // Grow from the bottom.
             bar.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h, Z: 0.0 })?;
-            bar.SetScale(Vector3 { X: 1.0, Y: 0.3, Z: 1.0 })?;
-            round_clip(c, &bar, (r.w, r.h), 1.25)?;
+            bar.SetScale(Vector3 { X: 1.0, Y: rest, Z: 1.0 })?;
+            round_clip(c, &bar, (r.w, r.h), r.w / 2.0)?;
             bars.push(bar);
+            brushes.push(brush);
         }
-        Ok(Equalizer { root, bars, running: Cell::new(false) })
+        Ok(Equalizer { root, bars, brushes, running: Cell::new(false) })
+    }
+
+    fn set_tint(&self, tint: Rgba) -> Result<()> {
+        for b in &self.brushes {
+            b.SetColor(color(tint))?;
+        }
+        Ok(())
     }
 
     /// Looping bars (compositor keyframes) while `on`; at rest otherwise, so
@@ -615,7 +716,7 @@ impl Equalizer {
                 bar.StartAnimation(&HSTRING::from("Scale.Y"), &a)?;
             } else {
                 motion::stop(bar, "Scale.Y")?;
-                bar.SetScale(Vector3 { X: 1.0, Y: 0.3, Z: 1.0 })?;
+                bar.SetScale(Vector3 { X: 1.0, Y: eq_rest_scale(), Z: 1.0 })?;
             }
         }
         Ok(())
@@ -648,10 +749,10 @@ impl Progress {
     fn new(c: &Compositor, parent: &ContainerVisual) -> Result<Progress> {
         let track = container(c, parent)?;
         let r = media::TRACK;
-        round_clip(c, &track, (r.w, r.h), 2.0)?;
-        let (bg, _) = solid(c, &track, WHITE(0.16))?;
+        round_clip(c, &track, (r.w, r.h), layout::track_radius(false))?;
+        let (bg, _) = solid(c, &track, label(Label::Quaternary))?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let (fill, fill_brush) = solid(c, &track, WHITE(0.92))?;
+        let (fill, fill_brush) = solid(c, &track, fill_tint(None, true))?;
         fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
         Ok(Progress { track, fill, fill_brush, anchor: RefCell::new(None), armed: Cell::new(false) })
@@ -753,6 +854,8 @@ struct ExpandedView {
     /// Tab row + pages.
     root: ContainerVisual,
     _tabbar: ContainerVisual,
+    /// Neutral capsule behind the selected tab.
+    capsule: SpriteVisual,
     tabs: [Button; 3],
     gear: Button,
     media: ContainerVisual,
@@ -776,6 +879,8 @@ struct ActivityView {
     root: ContainerVisual,
     icon: TextSurface,
     text: TextSurface,
+    /// Mono level value after the bar.
+    value: TextSurface,
     track: ContainerVisual,
     track_clip: CompositionRoundedRectangleGeometry,
     fill: SpriteVisual,
@@ -830,7 +935,7 @@ impl Views {
 
         let compact = {
             let root = container(c, content)?;
-            let art = Artwork::new(r, &root, 12.0, 0.8, WHITE(0.08))?;
+            let art = Artwork::new(r, &root, label(Label::Quaternary))?;
             let eq = Equalizer::new(c, &root)?;
             let text_s = CrossText::new(r, &root, COMPACT_TEXT)?;
             let wing = text(COMPACT_WING, &root)?;
@@ -840,35 +945,44 @@ impl Views {
         let expanded = {
             let root = container(c, content)?;
             let tabbar = container(c, &root)?;
+            // Below the glyphs; placed on the selected tab by `layout_content`.
+            let (capsule, _) = solid(c, &tabbar, (1.0, 1.0, 1.0, look::TAB_CAPSULE_WHITE as f32))?;
+            let (cw, ch) = layout::TAB_CAPSULE;
+            capsule.SetSize(Vector2 { X: cw, Y: ch })?;
+            round_clip(c, &capsule, (cw, ch), layout::TAB_CAPSULE_RADIUS)?;
+            let cap0 = layout::tab_capsule_rect(0);
+            capsule.SetOffset(Vector3 { X: cap0.x, Y: cap0.y, Z: 0.0 })?;
             let button = |symbol: &str, size: f32, tint: Rgba, parent: &ContainerVisual| -> Result<Button> {
                 let t = TextSurface::new(r, TextStyle::icon(size, tint))?;
                 t.set_text(&glyph_str(symbol))?;
                 Button::new(c, parent, t)
             };
+            let on = label(Label::Primary);
+            let pt = layout::TAB_GLYPH_PT;
             let tabs = [
-                button("music.note", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
-                button("tray.full.fill", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
-                button("timer", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
+                button("music.note", pt[0], on, &tabbar)?,
+                button("tray.full.fill", pt[1], on, &tabbar)?,
+                button("timer", pt[2], on, &tabbar)?,
             ];
             for (n, t) in tabs.iter().enumerate() {
                 t.set_frame(layout::tab_rect(n))?;
                 t.label.visual().SetOpacity(if n == 0 { 1.0 } else { TAB_OFF / TAB_ON })?;
             }
-            let gear = button("gearshape.fill", TAB_GLYPH, WHITE(0.45), &tabbar)?;
+            let gear = button("gearshape.fill", layout::GEAR_GLYPH_PT, label(Label::Tertiary), &tabbar)?;
             gear.set_frame(layout::gear_rect())?;
 
             let media_root = container(c, &root)?;
             media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
-            let art = Artwork::new(r, &media_root, 26.0, 0.7, WHITE(0.08))?;
+            let art = Artwork::new(r, &media_root, label(Label::Quaternary))?;
             let title = text(TITLE, &media_root)?;
             let artist = text(ARTIST, &media_root)?;
             let source = text(SOURCE, &media_root)?;
             let elapsed = text(ELAPSED, &media_root)?;
             let remaining = text(REMAINING, &media_root)?;
             let progress = Progress::new(c, &media_root)?;
-            let prev = button("backward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
-            let toggle = button("play.fill", BUTTON_BIG, WHITE(0.95), &media_root)?;
-            let next = button("forward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
+            let prev = button("backward.fill", BUTTON_SMALL, label(Label::Primary), &media_root)?;
+            let toggle = button("play.fill", BUTTON_BIG, label(Label::Primary), &media_root)?;
+            let next = button("forward.fill", BUTTON_SMALL, label(Label::Primary), &media_root)?;
             let lyric = CrossText::new(r, &media_root, LYRIC)?;
 
             let page = || -> Result<ContainerVisual> {
@@ -882,6 +996,7 @@ impl Views {
             ExpandedView {
                 root,
                 _tabbar: tabbar,
+                capsule,
                 tabs,
                 gear,
                 media: media_root,
@@ -905,16 +1020,28 @@ impl Views {
 
         let activity = {
             let root = container(c, content)?;
-            let icon_s = icon("speaker.wave.2.fill", ACTIVITY_GLYPH, WHITE(0.95), &root)?;
+            let icon_s = icon("speaker.wave.2.fill", ACTIVITY_GLYPH, label(Label::Primary), &root)?;
             let text_s = text(ACTIVITY_TEXT, &root)?;
+            let value = text(ACTIVITY_VALUE, &root)?;
             let track = container(c, &root)?;
-            let track_clip = round_clip(c, &track, (1.0, 5.0), 2.5)?;
-            let (bg, _) = solid(c, &track, WHITE(0.18))?;
+            // Resized (with fully round caps) by `layout_content`.
+            let track_clip = round_clip(c, &track, (1.0, 1.0), 0.5)?;
+            let (bg, _) = solid(c, &track, label(Label::Quaternary))?;
             bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-            let (fill, fill_brush) = solid(c, &track, WHITE(1.0))?;
+            let (fill, fill_brush) = solid(c, &track, label(Label::Primary))?;
             fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
-            ActivityView { root, icon: icon_s, text: text_s, track, track_clip, fill, fill_brush, level: Cell::new(None) }
+            ActivityView {
+                root,
+                icon: icon_s,
+                text: text_s,
+                value,
+                track,
+                track_clip,
+                fill,
+                fill_brush,
+                level: Cell::new(None),
+            }
         };
 
         let bubble = {
@@ -925,7 +1052,7 @@ impl Views {
             let (bg, _) = solid(c, &root, (0.0, 0.0, 0.0, 0.92))?;
             bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             // Framed for the current scale by `Island::layout_bubble_art`.
-            let art = Artwork::new(r, &root, 11.0, 0.85, (0.0, 0.0, 0.0, 0.0))?;
+            let art = Artwork::new(r, &root, label(Label::Quaternary))?;
             // 1 DIP border (white 0.16), like the macOS layer border.
             let rim = c.CreateShapeVisual()?;
             rim.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
@@ -933,7 +1060,7 @@ impl Views {
             circle.SetCenter(Vector2 { X: BUBBLE / 2.0, Y: BUBBLE / 2.0 })?;
             circle.SetRadius(Vector2 { X: BUBBLE / 2.0 - 0.5, Y: BUBBLE / 2.0 - 0.5 })?;
             let stroke = c.CreateSpriteShapeWithGeometry(&circle)?;
-            stroke.SetStrokeBrush(&c.CreateColorBrushWithColor(color(WHITE(0.16)))?)?;
+            stroke.SetStrokeBrush(&c.CreateColorBrushWithColor(color((1.0, 1.0, 1.0, 0.16)))?)?;
             stroke.SetStrokeThickness(1.0)?;
             rim.Shapes()?.Append(&stroke)?;
             add(&root, &rim)?;
@@ -949,8 +1076,8 @@ impl Views {
                 round_clip(c, &d, (6.0, 6.0), 3.0)?;
                 Ok(d)
             };
-            let cam = dot((0.2, 0.84, 0.35, 1.0))?;
-            let mic = dot((1.0, 0.62, 0.04, 1.0))?;
+            let cam = dot(SYSTEM_GREEN)?;
+            let mic = dot(SYSTEM_ORANGE)?;
             DotsView { root, cam, mic }
         };
 
@@ -993,6 +1120,8 @@ pub struct Island {
     suppressed: Cell<bool>,
     suppress_gen: Cell<u64>,
     shown_playing: Cell<Option<bool>>,
+    /// Artwork scale last applied (paused media rests smaller).
+    shown_art_scale: Cell<Option<f32>>,
     /// Told when the mode or the expanded page changed ([`Island::on_mode_change`]).
     mode_listener: RefCell<Option<Box<dyn Fn()>>>,
     /// Windows animation effects are off ([`crate::accessibility`]): springs
@@ -1031,6 +1160,7 @@ impl Island {
             suppressed: Cell::new(false),
             suppress_gen: Cell::new(0),
             shown_playing: Cell::new(None),
+            shown_art_scale: Cell::new(None),
             mode_listener: RefCell::new(None),
             reduce_motion: Cell::new(!crate::accessibility::animations_enabled()),
         };
@@ -1263,7 +1393,9 @@ impl Island {
             return Ok(None);
         }
         let l = self.cfg.borrow().lyrics.clone();
-        let text_w = self.renderer.measure(&self.compact_text(), &COMPACT_TEXT)?;
+        // Measured with the exact style the label is drawn with (alignment and
+        // line count don't change the width), plus slack for pixel snapping.
+        let text_w = fit_width(self.renderer.measure(&self.compact_text(), &COMPACT_TEXT)?);
         Ok(Some(LyricPill { text_w, lines: l.pill_lines.clamp(1, 3), width: l.pill_width, icon: l.show_icon }))
     }
 
@@ -1522,7 +1654,7 @@ impl Island {
                 let pill = self.pill()?;
                 let r = layout::compact_rects(size, pill);
                 let c = &v.compact;
-                c.art.set_frame(r.art, 6.0, k, anim)?;
+                c.art.set_frame(r.art, layout::COMPACT_ART_RADIUS, k, anim)?;
                 c.art.root.SetIsVisible(r.show_art)?;
                 frame(&c.eq.root, r.eq, k, anim)?;
                 c.wing.set_frame(r.wing)?;
@@ -1546,8 +1678,7 @@ impl Island {
                 e.title.set_frame(media::TITLE)?;
                 e.artist.set_frame(media::ARTIST)?;
                 e.source.set_frame(media::SOURCE)?;
-                e.elapsed.set_frame(media::ELAPSED)?;
-                e.remaining.set_frame(media::REMAINING)?;
+                self.layout_times()?;
                 frame(&e.progress.track, media::TRACK, k, anim)?;
                 e.prev.set_frame(media::PREV)?;
                 e.toggle.set_frame(media::TOGGLE)?;
@@ -1555,8 +1686,14 @@ impl Island {
                 e.lyric.set_frame(media::LYRIC, k, anim)?;
                 e.lyric.root.SetIsVisible(lyric_row)?;
                 // Page visibility is faded by `set_page`.
-                // Tab highlight: the glyphs are drawn at TAB_ON; the
-                // unselected ones fade to TAB_OFF.
+                // Tab highlight: the capsule moves to the selected tab; the
+                // glyphs are drawn at TAB_ON and the unselected ones fade to TAB_OFF.
+                let cap = layout::tab_capsule_rect(page as usize);
+                let cap_anim = match capsule_spring(animate, self.reduce_motion.get()) {
+                    Some(s) => Some(motion::natural_motion(self.compositor(), s)?),
+                    None => None,
+                };
+                move_to(&e.capsule, cap.x, cap.y, k, cap_anim.as_ref())?;
                 for (n, t) in e.tabs.iter().enumerate() {
                     let to = if n == page as usize { 1.0 } else { TAB_OFF / TAB_ON };
                     fade(self.compositor(), t.label.visual(), to, timing::RIM_FADE, 0.0, animate)?;
@@ -1567,12 +1704,24 @@ impl Island {
                 let a = &v.activity;
                 a.icon.set_frame(r.icon)?;
                 a.text.set_frame(r.text)?;
+                a.value.set_frame(r.value)?;
                 frame(&a.track, r.track, k, anim)?;
-                set_round(&a.track_clip, (r.track.w, r.track.h), 2.5)?;
+                // Fully round caps.
+                set_round(&a.track_clip, (r.track.w, r.track.h), r.track.h / 2.0)?;
                 self.render_activity()?;
             }
         }
         Ok(())
+    }
+
+    /// Elapsed / remaining time labels: their rects, widened away from the
+    /// track if the current text doesn't fit.
+    fn layout_times(&self) -> Result<()> {
+        let e = &self.views.expanded;
+        let elapsed_w = self.renderer.measure(&e.elapsed.text(), &ELAPSED)?;
+        let remaining_w = self.renderer.measure(&e.remaining.text(), &REMAINING)?;
+        e.elapsed.set_frame(fit_time(media::ELAPSED, elapsed_w, true))?;
+        e.remaining.set_frame(fit_time(media::REMAINING, remaining_w, false))
     }
 
     /// Split the media activity into a bubble beside the island while a
@@ -1644,10 +1793,11 @@ impl Island {
         c.wing.visual().SetIsVisible(timer_only)?;
         c.wing.set_text(d.timer.as_deref().unwrap_or(""))?;
         if timer_only {
-            c.art.set_glyph("timer", TIMER_ORANGE)?;
+            c.art.set_glyph("timer", SYSTEM_ORANGE)?;
         } else {
-            c.art.set_glyph("music.note", WHITE(0.8))?;
+            c.art.set_glyph("music.note", label(Label::Tertiary))?;
         }
+        c.eq.set_tint(eq_tint(d.accent, d.playing))?;
         self.render_artwork()?;
 
         let e = &v.expanded;
@@ -1657,15 +1807,20 @@ impl Island {
         e.source.set_text(&d.source)?;
         e.elapsed.set_text(&layout::fmt_time(d.position))?;
         e.remaining.set_text(&format!("-{}", layout::fmt_time((d.duration - d.position).max(0.0))))?;
+        self.layout_times()?;
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             e.toggle.label.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
         }
         let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
         e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
-        let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
-        e.progress.fill_brush.SetColor(color(rgb_a((r, g, b), 0.95)))?;
-        let mix = |x: f64| (x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX)) as f32;
-        e.lyric.set_color((mix(r), mix(g), mix(b), 0.95))?;
+        e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing)))?;
+        e.lyric.set_color(lyric_tint(d.accent))?;
+        let scale = art_scale(d.has_media, d.playing);
+        if self.shown_art_scale.replace(Some(scale)) != Some(scale) {
+            let reduce = self.reduce_motion.get();
+            c.art.set_scale(comp, scale, reduce)?;
+            e.art.set_scale(comp, scale, reduce)?;
+        }
         self.update_rim()?;
         self.render_activity()
     }
@@ -1690,6 +1845,7 @@ impl Island {
         let has_level = act.level.is_some();
         // A level bar replaces the text (an empty label hides itself).
         a.text.set_text(if has_level { "" } else { &act.text })?;
+        a.value.set_text(&act.level.map(level_text).unwrap_or_default())?;
         a.track.SetIsVisible(has_level)?;
         if let Some(level) = act.level {
             a.fill_brush.SetColor(color(tint))?;
@@ -1796,6 +1952,88 @@ mod tests {
         assert_eq!(press_look(true, true), (1.0, p.opacity as f32), "no scaling under reduce motion");
         assert_eq!(press_look(false, false), (1.0, 1.0));
         assert_eq!(press_look(false, true), (1.0, 1.0));
+    }
+
+    #[test]
+    fn measured_text_gets_slack_never_less() {
+        assert_eq!(fit_width(0.0), 0.0);
+        assert_eq!(fit_width(120.0), 120.0 + MEASURE_SLACK);
+        const { assert!(MEASURE_SLACK > 0.0 && MEASURE_SLACK <= 1.0) };
+    }
+
+    #[test]
+    fn time_labels_grow_away_from_the_track() {
+        // Fits: the token rect as is.
+        assert_eq!(fit_time(media::ELAPSED, 30.0, true), media::ELAPSED);
+        assert_eq!(fit_time(media::REMAINING, 30.0, false), media::REMAINING);
+        // Too wide: elapsed keeps its right edge, remaining its left edge.
+        let e = fit_time(media::ELAPSED, 50.0, true);
+        assert_eq!(e.right(), media::ELAPSED.right());
+        assert!(e.w >= 50.0);
+        let r = fit_time(media::REMAINING, 50.0, false);
+        assert_eq!(r.x, media::REMAINING.x);
+        assert!(r.w >= 50.0);
+    }
+
+    #[test]
+    fn time_labels_align_towards_the_track() {
+        assert_eq!(ELAPSED.align, HAlign::Right);
+        assert_eq!(REMAINING.align, HAlign::Left);
+        assert_eq!(SOURCE.align, HAlign::Left);
+        const { assert!(SOURCE.caps && SOURCE.tracking > 0.0) };
+    }
+
+    #[test]
+    fn fill_and_eq_follow_play_state() {
+        let black = Some((0.0, 0.0, 0.0));
+        let playing = fill_tint(black, true);
+        // A black cover still gives a visible fill.
+        assert!(playing.0.max(playing.1).max(playing.2) >= 0.6, "{playing:?}");
+        assert_eq!(playing.3, Label::Primary.alpha() as f32);
+        assert_eq!(fill_tint(black, false), label(Label::Secondary));
+        assert_eq!(fill_tint(None, true), (1.0, 1.0, 1.0, Label::Primary.alpha() as f32));
+        assert_eq!(eq_tint(black, true), playing);
+        assert_eq!(eq_tint(black, false), label(Label::Tertiary));
+    }
+
+    #[test]
+    fn lyric_tint_is_white_without_accent() {
+        assert_eq!(lyric_tint(None), (1.0, 1.0, 1.0, Label::Primary.alpha() as f32));
+    }
+
+    #[test]
+    fn paused_media_art_rests_smaller() {
+        assert_eq!(art_scale(true, false), look::PAUSED.art_scale as f32);
+        assert_eq!(art_scale(true, true), 1.0);
+        assert_eq!(art_scale(false, false), 1.0, "timer-only / nothing playing");
+    }
+
+    #[test]
+    fn eq_rests_at_three_points() {
+        let h = layout::eq_bar(0).h * eq_rest_scale();
+        assert!((h - 3.0).abs() < 1e-4, "{h}");
+    }
+
+    #[test]
+    fn tab_capsule_springs_only_when_animating() {
+        assert_eq!(capsule_spring(true, false), Some(Spring::SNAPPY));
+        assert_eq!(capsule_spring(true, true), None);
+        assert_eq!(capsule_spring(false, false), None);
+    }
+
+    #[test]
+    fn level_value_is_a_rounded_percentage() {
+        assert_eq!(level_text(0.62), "62");
+        assert_eq!(level_text(1.0), "100");
+        assert_eq!(level_text(-1.0), "0");
+        assert_eq!(level_text(0.005), "1");
+    }
+
+    #[test]
+    fn wing_is_system_orange_times() {
+        assert_eq!(COMPACT_WING.color, rgb_const(look::SYSTEM_ORANGE));
+        const { assert!(COMPACT_WING.tabular) };
+        assert_eq!(COMPACT_WING.size, token(TextRole::Times).size);
     }
 
     #[test]

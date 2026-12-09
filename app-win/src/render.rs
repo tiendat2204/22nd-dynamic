@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTextLayout1,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -72,6 +73,9 @@ use windows::Win32::System::WinRT::Composition::{
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
+
+use dyn_style::look::Label;
+use dyn_style::text as tokens;
 
 use crate::layout::{snap, Rect};
 
@@ -115,6 +119,10 @@ pub struct TextStyle {
     pub lines: u8,
     /// Tabular (monospaced) digits — the macOS `monospacedDigitSystemFont`.
     pub tabular: bool,
+    /// Letter spacing in DIPs added after each character (`dyn_style::text::tracking`).
+    pub tracking: f32,
+    /// Drawn (and measured) in upper case.
+    pub caps: bool,
 }
 
 impl TextStyle {
@@ -128,6 +136,8 @@ impl TextStyle {
             align: HAlign::Left,
             lines: 1,
             tabular: false,
+            tracking: 0.0,
+            caps: false,
         }
     }
 
@@ -148,12 +158,48 @@ impl TextStyle {
             align: HAlign::Center,
             lines: 1,
             tabular: false,
+            tracking: 0.0,
+            caps: false,
         }
     }
 
     pub const fn align(mut self, align: HAlign) -> TextStyle {
         self.align = align;
         self
+    }
+}
+
+/// White at a [`Label`] ramp alpha (every text and glyph on the island).
+pub const fn label(l: Label) -> Rgba {
+    (1.0, 1.0, 1.0, l.alpha() as f32)
+}
+
+impl TextStyle {
+    /// A shared `dyn_style::text` style as a DirectWrite style: size, weight,
+    /// ramp alpha, tabular digits, tracking and caps.
+    pub const fn from_token(s: tokens::TextStyle) -> TextStyle {
+        let mut t = if s.mono_digits {
+            TextStyle::mono(s.size as f32, s.alpha as f32)
+        } else {
+            let weight = match s.weight {
+                tokens::Weight::Regular => Weight::Regular,
+                tokens::Weight::Medium => Weight::Medium,
+                tokens::Weight::Semibold => Weight::Semibold,
+            };
+            TextStyle::text(s.size as f32, weight, s.alpha as f32)
+        };
+        t.tracking = s.tracking as f32;
+        t.caps = s.caps;
+        t
+    }
+}
+
+/// The text as drawn: upper-cased for a caps style.
+pub fn display_text(text: &str, caps: bool) -> std::borrow::Cow<'_, str> {
+    if caps {
+        std::borrow::Cow::Owned(text.to_uppercase())
+    } else {
+        std::borrow::Cow::Borrowed(text)
     }
 }
 
@@ -422,11 +468,23 @@ impl Renderer {
         }
     }
 
+    /// The one text layout both drawing and [`Renderer::measure`] use, so a
+    /// box sized from a measurement fits what is drawn (caps, tracking,
+    /// tabular digits included).
     fn layout(&self, text: &str, style: &TextStyle, w: f32, h: f32) -> Result<IDWriteTextLayout> {
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let wide: Vec<u16> = display_text(text, style.caps).encode_utf16().collect();
         let format = self.format(style)?;
         unsafe {
             let layout = self.0.dwrite.CreateTextLayout(&wide, &format, w.max(0.0), h.max(0.0))?;
+            if style.tracking != 0.0 {
+                let l1: IDWriteTextLayout1 = layout.cast()?;
+                l1.SetCharacterSpacing(
+                    0.0,
+                    style.tracking,
+                    0.0,
+                    DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 },
+                )?;
+            }
             if style.tabular {
                 let typography = self.0.dwrite.CreateTypography()?;
                 typography.AddFontFeature(DWRITE_FONT_FEATURE {
@@ -830,6 +888,24 @@ impl ImageSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_styles_carry_tracking_and_caps() {
+        let caps = TextStyle::from_token(tokens::CAPS);
+        assert!(caps.caps);
+        assert_eq!(caps.tracking, 0.5);
+        assert_eq!(caps.color.3, Label::Tertiary.alpha() as f32);
+        assert_eq!(caps.weight, Weight::Semibold);
+        let times = TextStyle::from_token(tokens::style(tokens::TextRole::Times));
+        assert!(times.tabular && !times.caps);
+        assert_eq!(times.tracking, 0.0);
+    }
+
+    #[test]
+    fn caps_upper_case_only_when_asked() {
+        assert_eq!(display_text("Spotify", true), "SPOTIFY");
+        assert_eq!(display_text("Spotify", false), "Spotify");
+    }
 
     #[test]
     fn device_lost_codes() {
