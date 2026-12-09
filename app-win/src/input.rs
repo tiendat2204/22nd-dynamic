@@ -214,6 +214,14 @@ impl Hover {
     }
 }
 
+/// The two-stage hover's first stage: entering the resting island bulges it
+/// ([`dyn_core::gesture::PEEK_SCALE`]) until it opens (the hover delay or a
+/// click) or the pointer leaves. Not when hovering opens it at once, nor
+/// on the open card. With "Open on hover" off it only bulges (a click opens).
+pub fn peeks(s: InputState) -> bool {
+    matches!(s.mode, Mode::Idle | Mode::Compact | Mode::Activity) && !(s.hover_open && s.hover_delay_ms == 0)
+}
+
 // ===================================================================== login
 
 /// What to do with the Run-key entry: `Some(on)` = call `set_start_with_windows(on)`.
@@ -352,6 +360,9 @@ mod win {
         fn right_click(&self) {}
         /// Scroll over the island: signed volume steps (+ = up).
         fn scroll_steps(&self, steps: i32);
+        /// The two-stage hover's bulge on (the pointer came onto the resting
+        /// island, [`peeks`]) or off (it left). Opening replaces it.
+        fn peek(&self, _on: bool) {}
 
         /// Left button pressed on the island at `p`. Return true when a control
         /// takes it (a button, a tab, the progress bar): no open-on-click then,
@@ -685,6 +696,9 @@ mod win {
         if !auto_hide_on() {
             sink.hover(true);
         }
+        if peeks(s) {
+            sink.peek(true);
+        }
         run(hwnd, sink, action);
     }
 
@@ -703,6 +717,7 @@ mod win {
         if !auto_hide_on() {
             sink.hover(false);
         }
+        sink.peek(false);
         run(hwnd, sink, action);
     }
 
@@ -1229,6 +1244,18 @@ mod tests {
 
     fn st(mode: Mode) -> InputState {
         InputState { mode, hover_open: true, hover_delay_ms: 90, keep_expanded: false }
+    }
+
+    #[test]
+    fn the_resting_island_peeks_before_it_opens() {
+        assert!(peeks(st(Mode::Compact)));
+        assert!(peeks(st(Mode::Idle)));
+        assert!(peeks(st(Mode::Activity)));
+        assert!(!peeks(st(Mode::Expanded)));
+        // Opening at once leaves no time for a first stage.
+        assert!(!peeks(InputState { hover_delay_ms: 0, ..st(Mode::Compact) }));
+        // Hover-open off: the peek is all hovering does.
+        assert!(peeks(InputState { hover_open: false, hover_delay_ms: 0, ..st(Mode::Compact) }));
     }
 
     #[test]

@@ -746,6 +746,10 @@ impl InputSink for Pointer {
         }
     }
 
+    fn peek(&self, on: bool) {
+        log_err("peek", with_island(|i| i.peek(on)).unwrap_or(Ok(())));
+    }
+
     fn scroll_steps(&self, steps: i32) {
         // Over the open output picker the wheel scrolls its rows (wheel up = list up).
         if with_island(|i| i.picker_open()).unwrap_or(false) {

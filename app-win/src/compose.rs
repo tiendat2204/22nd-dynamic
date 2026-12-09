@@ -193,24 +193,25 @@ impl Shape {
         motion::spring_after(c, i, "Offset.Y", offset.Y, h, hd)
     }
 
-    /// Scale the island (and its shadow) to `k` about its centre, `size`
-    /// (the island's target size): the press swell. Springs on `spring`;
-    /// jumps without one.
-    pub fn swell(&self, k: f32, size: Vector2, spring: Option<Spring>) -> Result<()> {
-        let centre = Vector3 { X: size.X / 2.0, Y: size.Y / 2.0, Z: 0.0 };
+    /// Scale the island (and its shadow) by `sx` / `sy` about the point
+    /// `anchor` of its width (0 left, 0.5 centre, 1 right) at mid-height,
+    /// `size` being the island's target size: the press swell, the hover
+    /// peek and a swipe's stretch. Springs on `spring`; jumps without one.
+    pub fn deform(&self, sx: f32, sy: f32, anchor: f32, size: Vector2, spring: Option<Spring>) -> Result<()> {
+        let centre = Vector3 { X: size.X * anchor, Y: size.Y / 2.0, Z: 0.0 };
         let shadow: ContainerVisual = self.shadow.clone();
         for v in [&self.island, &shadow] {
             v.SetCenterPoint(centre)?;
             match spring {
                 Some(s) => {
                     let anim = motion::natural_motion(&self.compositor, s)?;
-                    motion::spring_to(v, "Scale.X", k, &anim)?;
-                    motion::spring_to(v, "Scale.Y", k, &anim)?;
+                    motion::spring_to(v, "Scale.X", sx, &anim)?;
+                    motion::spring_to(v, "Scale.Y", sy, &anim)?;
                 }
                 None => {
-                    motion::rest(v, "Scale.X", k)?;
-                    motion::rest(v, "Scale.Y", k)?;
-                    v.SetScale(Vector3 { X: k, Y: k, Z: 1.0 })?;
+                    motion::rest(v, "Scale.X", sx)?;
+                    motion::rest(v, "Scale.Y", sy)?;
+                    v.SetScale(Vector3 { X: sx, Y: sy, Z: 1.0 })?;
                 }
             }
         }
