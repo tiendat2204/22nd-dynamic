@@ -207,6 +207,14 @@ fn capsule_spring(animate: bool, reduce_motion: bool) -> Option<Spring> {
     (animate && !reduce_motion).then_some(Spring::SNAPPY)
 }
 
+/// Placeholder glyph size for a `tile`: the shared ratio, but never below
+/// the 10 pt minimum (the 20 DIP bubble would get 9).
+const MIN_GLYPH_PT: f32 = 10.0;
+
+fn placeholder_pt(tile: f32) -> f32 {
+    layout::placeholder_glyph(tile).max(MIN_GLYPH_PT)
+}
+
 /// The activity level as its value label ("62").
 fn level_text(level: f32) -> String {
     format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32)
@@ -499,7 +507,7 @@ impl Artwork {
         self.root.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
         set_round(&self.clip, (r.w, r.h), radius)?;
         let local = Rect::new(0.0, 0.0, r.w, r.h);
-        self.glyph.set_style(TextStyle::icon(layout::placeholder_glyph(r.w.min(r.h)), self.tint.get()))?;
+        self.glyph.set_style(TextStyle::icon(placeholder_pt(r.w.min(r.h)), self.tint.get()))?;
         self.glyph.set_frame(local)?;
         self.image.set_frame(local, radius)
     }
@@ -2019,6 +2027,14 @@ mod tests {
         assert_eq!(capsule_spring(true, false), Some(Spring::SNAPPY));
         assert_eq!(capsule_spring(true, true), None);
         assert_eq!(capsule_spring(false, false), None);
+    }
+
+    #[test]
+    fn placeholder_glyph_never_below_ten_points() {
+        assert_eq!(placeholder_pt(64.0), 28.0);
+        assert_eq!(placeholder_pt(22.0), 10.0);
+        assert_eq!(placeholder_pt(BUBBLE - 10.0), 10.0);
+        assert_eq!(placeholder_pt(0.0), MIN_GLYPH_PT);
     }
 
     #[test]

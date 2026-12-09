@@ -347,7 +347,7 @@ impl ShelfPage {
         let remove = container(c, &root)?;
         remove.SetIsVisible(false)?;
         let remove_bg = Rounded::new(c, &remove, lay::REMOVE, lay::REMOVE.w / 2.0, white(0.22), k)?;
-        let x = TextSurface::new(&self.r, TextStyle::icon(9.0, label(Label::Primary)))?;
+        let x = TextSurface::new(&self.r, TextStyle::icon(10.0, label(Label::Primary)))?;
         add(&remove, x.visual())?;
         x.set_frame(lay::REMOVE)?;
         x.set_text(glyph::CLOSE)?;
