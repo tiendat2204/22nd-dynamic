@@ -287,6 +287,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("shelf.clear", "Clear", "Xóa", "清空"),
     ("shelf.item", "1 item", "1 mục", "1 项"),
     ("shelf.items", "{n} items", "{n} mục", "{n} 项"),
+    ("shelf.share", "Share…", "Chia sẻ…", "共享…"),
+    ("shelf.show_in_folder", "Show in folder", "Hiện trong thư mục", "在文件夹中显示"),
     ("timer.focusing", "Focusing", "Đang tập trung", "专注中"),
     ("timer.paused", "Paused", "Tạm dừng", "已暂停"),
     ("timer.done", "Done", "Xong", "完成"),

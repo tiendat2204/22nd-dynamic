@@ -19,6 +19,15 @@ pub fn clear(lang: Language) -> &'static str {
     t_in(lang, "shelf.clear")
 }
 
+/// The tile's right-click menu: "Share…", "Show in folder".
+pub fn share(lang: Language) -> &'static str {
+    t_in(lang, "shelf.share")
+}
+
+pub fn show_in_folder(lang: Language) -> &'static str {
+    t_in(lang, "shelf.show_in_folder")
+}
+
 /// Item count under the title: empty for none, "1 item", "N items".
 pub fn count_label(lang: Language, n: usize) -> String {
     match n {
