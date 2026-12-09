@@ -55,7 +55,7 @@
 //! Marquee: the expanded title's scroll is off whenever the island isn't
 //! expanded on the Media page, so a collapse stops it at once; an expand
 //! (re)starts it, and its first `MARQUEE.dwell` (1.5 s, `DelayTime` on the
-//! compositor) outlasts the morph ([`settle`], tested), so it only moves
+//! compositor) outlasts the morph (`dyn_style::morph::settle`, tested), so it only moves
 //! once the title is at rest — no timer needed.
 
 use dyn_style::layout::{media, CompactRects, Mode, Page, Rect, TAB_ROW};
@@ -63,44 +63,9 @@ use dyn_style::{timing, Motion};
 #[cfg(test)]
 use dyn_style::Spring;
 
-/// One channel of a content transition: go to `to` over `duration` after
-/// `delay` (seconds). Duration 0 = set at once (after `delay`, if any).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Step {
-    pub to: f32,
-    pub duration: f64,
-    pub delay: f64,
-}
-
-impl Step {
-    pub const fn now(to: f32) -> Step {
-        Step { to, duration: 0.0, delay: 0.0 }
-    }
-}
-
-/// Which view of a shared element: the compact or the expanded one (slot index).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot {
-    Compact = 0,
-    Expanded = 1,
-}
-
-/// The shared elements.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Element {
-    Art,
-    Title,
-}
-
-/// The slot `mode` lays the shared elements out for; `None` = the morph
-/// layer is off (Idle, Activity).
-pub fn slot_for(mode: Mode) -> Option<Slot> {
-    match mode {
-        Mode::Compact => Some(Slot::Compact),
-        Mode::Expanded => Some(Slot::Expanded),
-        Mode::Idle | Mode::Activity => None,
-    }
-}
+// The scalar decisions shared with macOS (slots, FLIP scales and corners,
+// the content lag, the shared fade, the settle time) are `dyn_style::morph`.
+pub use dyn_style::morph::{flip, lag, slot_corners, slot_for, slot_scales, Element, Slot, Step, SHARED_FADE};
 
 /// What the compact pill shows in the shared places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,20 +121,6 @@ pub fn change(prev: Mode, mode: Mode, how: Option<Motion>) -> Change {
         (Some(a), Some(b), _) if a == b => Change::Relayout,
         (_, _, Some(Motion::Spring(_))) => Change::Morph,
         (_, _, Some(Motion::Fade { duration })) => Change::CrossFade(duration),
-    }
-}
-
-/// Cross-fade of the two title sizes and fade-out of the outgoing artwork
-/// during a shared morph: the bulk of the spring's travel.
-pub const SHARED_FADE: f64 = timing::CONTENT.in_duration;
-
-/// Content follows the container by `MORPH_CONTENT_LAG` when it starts from
-/// rest; a reversal mid-flight starts at once.
-pub fn lag(moving: bool) -> f64 {
-    if moving {
-        0.0
-    } else {
-        timing::MORPH_CONTENT_LAG
     }
 }
 
@@ -247,38 +198,6 @@ pub fn outgoing_on_top(change: Change) -> bool {
     matches!(change, Change::Morph | Change::CrossFade(_))
 }
 
-/// Resting scale of each slot when `cfg`'s view is the reference: both views
-/// then cover the same rect. `refs` = native size of each view (artwork side,
-/// font size).
-pub fn slot_scales(refs: [f32; 2], cfg: Slot) -> [f32; 2] {
-    let r = refs[cfg as usize];
-    let k = |v: f32| if v > 0.0 { r / v } else { 1.0 };
-    [k(refs[0]), k(refs[1])]
-}
-
-/// Corner radius of view `slot` (in its own units) when `cfg`'s view, of
-/// radius `radius`, is the reference: the same corner-to-side ratio, so
-/// coinciding tiles have coinciding corners.
-pub fn corner(radius: f32, refs: [f32; 2], cfg: Slot, slot: usize) -> f32 {
-    let r = refs[cfg as usize];
-    if r > 0.0 {
-        radius / r * refs[slot]
-    } else {
-        radius
-    }
-}
-
-/// FLIP re-base of the wrapper's Scale when its reference changes from
-/// `ref_old` to `ref_new`: the same on-screen size and growth rate, in the
-/// new reference. `(scale, velocity)` → `(scale, velocity)`.
-pub fn flip(scale: f64, velocity: f64, ref_old: f32, ref_new: f32) -> (f32, f32) {
-    if ref_old <= 0.0 || ref_new <= 0.0 {
-        return (1.0, 0.0);
-    }
-    let k = f64::from(ref_old) / f64::from(ref_new);
-    ((scale * k) as f32, (velocity * k) as f32)
-}
-
 /// Where a view is (and how big) per slot, in island DIPs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Places {
@@ -328,18 +247,6 @@ pub fn stay_offset(old: (f32, f32), new: (f32, f32)) -> (f32, f32) {
     (old.0 - new.0, old.1 - new.1)
 }
 
-/// ζω·t for which a spring of damping ζ ≤ 1 has settled (≤ 1 % left,
-/// critical damping needs ~6.6).
-#[cfg(test)]
-const SETTLE_RADIANS: f64 = 7.0;
-
-/// Seconds until a morph on `spring` has settled (lag included); the
-/// marquee's dwell must outlast it (checked by the tests).
-#[cfg(test)]
-fn settle(spring: Spring) -> f64 {
-    timing::MORPH_CONTENT_LAG + SETTLE_RADIANS / (spring.omega() * spring.zeta().min(1.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,14 +257,6 @@ mod tests {
     }
 
     const SHOWS: CompactShows = CompactShows { art_tile: true, media_art: true, title: true };
-
-    #[test]
-    fn only_compact_and_expanded_use_the_layer() {
-        assert_eq!(slot_for(Mode::Compact), Some(Slot::Compact));
-        assert_eq!(slot_for(Mode::Expanded), Some(Slot::Expanded));
-        assert_eq!(slot_for(Mode::Idle), None);
-        assert_eq!(slot_for(Mode::Activity), None);
-    }
 
     #[test]
     fn compact_expanded_springs_morph_and_reduce_motion_cross_fades() {
@@ -493,53 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn content_lags_only_from_rest() {
-        assert_eq!(lag(false), timing::MORPH_CONTENT_LAG);
-        assert_eq!(lag(true), 0.0);
-    }
-
-    #[test]
-    fn slots_cover_the_same_rect() {
-        let refs = [22.0, 64.0];
-        assert_eq!(slot_scales(refs, Slot::Compact), [1.0, 22.0 / 64.0]);
-        assert_eq!(slot_scales(refs, Slot::Expanded), [64.0 / 22.0, 1.0]);
-        for cfg in [Slot::Compact, Slot::Expanded] {
-            let s = slot_scales(refs, cfg);
-            assert!((s[0] * refs[0] - s[1] * refs[1]).abs() < 1e-4);
-        }
-        assert_eq!(slot_scales([0.0, 15.0], Slot::Expanded), [1.0, 1.0]);
-    }
-
-    #[test]
-    fn tiles_share_the_corner_ratio_of_the_reference() {
-        let refs = [22.0, 64.0];
-        assert_eq!(corner(7.0, refs, Slot::Compact, 0), 7.0);
-        assert!((corner(7.0, refs, Slot::Compact, 1) - 7.0 * 64.0 / 22.0).abs() < 1e-4);
-        assert_eq!(corner(14.0, refs, Slot::Expanded, 1), 14.0);
-        assert!((corner(14.0, refs, Slot::Expanded, 0) - 14.0 * 22.0 / 64.0).abs() < 1e-4);
-        // On screen (slot scale x own corner) both tiles show the same corner.
-        for cfg in [Slot::Compact, Slot::Expanded] {
-            let s = slot_scales(refs, cfg);
-            let r = if cfg == Slot::Compact { 7.0 } else { 14.0 };
-            assert!((s[0] * corner(r, refs, cfg, 0) - s[1] * corner(r, refs, cfg, 1)).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn flip_keeps_the_on_screen_size_and_rate() {
-        // Compact (22) → expanded (64): the wrapper starts at 22/64 and grows to 1.
-        let (s, v) = flip(1.0, 0.0, 22.0, 64.0);
-        assert!((s - 22.0 / 64.0).abs() < 1e-6 && v == 0.0);
-        // Interrupted at 60 % growing at 2/s (expanded reference) → compact reference.
-        let (s, v) = flip(0.6, 2.0, 64.0, 22.0);
-        assert!((s * 22.0 - 0.6 * 64.0).abs() < 1e-4);
-        assert!((v * 22.0 - 2.0 * 64.0).abs() < 1e-3);
-        // Same reference: unchanged.
-        assert_eq!(flip(0.8, -1.0, 15.0, 15.0), (0.8, -1.0));
-        assert_eq!(flip(0.8, -1.0, 0.0, 15.0), (1.0, 0.0));
-    }
-
-    #[test]
     fn places_go_from_the_compact_rects_to_the_media_page() {
         let compact_size = size(Mode::Compact);
         let expanded_size = size(Mode::Expanded);
@@ -564,19 +416,5 @@ mod tests {
     fn text_sits_centred_on_its_anchor() {
         let l = text_local(Rect::new(40.0, 10.0, 200.0, 16.0));
         assert_eq!(l, Rect::new(0.0, -8.0, 200.0, 16.0));
-    }
-
-    #[test]
-    fn marquee_waits_for_the_spring_to_settle() {
-        for s in [Spring::SMOOTH, Spring::SNAPPY] {
-            let t = settle(s);
-            assert!(t > timing::MORPH_CONTENT_LAG + s.duration * 0.8, "{s:?} {t}");
-            assert!(t < 1.0, "{s:?} {t}");
-            // Within 1 % of the travel by then.
-            let (pos, _) = s.state_at(t - timing::MORPH_CONTENT_LAG, 0.0, 1.0, 0.0);
-            assert!((1.0 - pos).abs() < 0.01, "{s:?} {pos}");
-            // The restarted marquee is still dwelling then.
-            assert!(t < timing::MARQUEE.dwell, "{s:?} {t}");
-        }
     }
 }

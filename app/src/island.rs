@@ -42,26 +42,9 @@ use crate::morph::{self, Action, Element, Slot};
 use crate::motion::{self, ContentTransition, Spring};
 use crate::screen::Geometry;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// Nothing to show. Notch: hidden inside the notch. Other displays: small clock pill.
-    Idle,
-    /// A live activity shown beside the notch (leading + trailing).
-    Compact,
-    /// Hovered / opened: the full activity view.
-    Expanded,
-    /// A transient activity (HUD, charging, Bluetooth…) — wider compact with a bounce.
-    /// If media is playing it splits off into the minimal bubble beside the island.
-    Activity,
-}
-
-/// Pages of the expanded island (tab row at the top).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    Media,
-    Shelf,
-    Timer,
-}
+/// Island modes and expanded pages: the shared `dyn_style::layout` ones
+/// (Idle, Compact, Expanded, Activity; Media, Shelf, Timer).
+pub use dyn_style::layout::{Mode, Page};
 
 /// A transient live activity.
 #[derive(Clone, Debug, PartialEq)]
@@ -2215,7 +2198,7 @@ impl Island {
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         a.text.setStringValue(&NSString::from_str(&act.text));
         if let Some(level) = act.level {
-            a.value.setStringValue(&NSString::from_str(&level_value(level)));
+            a.value.setStringValue(&NSString::from_str(&tokens::level_value(level)));
             let tw = a.track.frame().size;
             let fl = layer(&a.fill);
             fl.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
@@ -3217,11 +3200,6 @@ fn tab_row_on_screen(hidden: bool, opacity: f32) -> bool {
     !hidden && opacity > 0.01
 }
 
-/// Level as the whole-percent value shown beside the activity bar ("62").
-fn level_value(level: f32) -> String {
-    format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32)
-}
-
 /// Progress fill: the legible accent (white Primary without one) while
 /// playing; Secondary white while paused.
 fn fill_color(playing: bool, accent: Option<(f64, f64, f64)>) -> Retained<NSColor> {
@@ -3584,14 +3562,6 @@ mod tests {
         assert!(tab_row_on_screen(false, 1.0));
         assert!(!tab_row_on_screen(true, 1.0), "hidden after a collapse");
         assert!(!tab_row_on_screen(false, 0.0), "faded out, about to hide");
-    }
-
-    #[test]
-    fn level_value_is_a_whole_clamped_percent() {
-        assert_eq!(level_value(0.62), "62");
-        assert_eq!(level_value(0.625), "63");
-        assert_eq!(level_value(1.4), "100");
-        assert_eq!(level_value(-0.2), "0");
     }
 
     #[test]

@@ -74,9 +74,25 @@ pub const fn style(role: TextRole) -> TextStyle {
     }
 }
 
+/// An activity level (0..=1: volume, brightness, battery) as the whole-percent
+/// value shown beside its bar ("62"), clamped.
+pub fn level_value(level: f32) -> String {
+    format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_value_is_a_whole_clamped_percent() {
+        assert_eq!(level_value(0.62), "62");
+        assert_eq!(level_value(0.625), "63");
+        assert_eq!(level_value(1.0), "100");
+        assert_eq!(level_value(1.4), "100");
+        assert_eq!(level_value(-0.2), "0");
+        assert_eq!(level_value(0.005), "1");
+    }
 
     use crate::look::Label;
 

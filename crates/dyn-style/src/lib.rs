@@ -1,11 +1,14 @@
 //! Design tokens shared by the macOS and Windows apps: springs and their
 //! maths, animation timings, text roles, rim / glint / shadow specs, island
-//! layout and the glass look. Pure — no platform types — so it is unit-tested
+//! layout, the glass look, and the pure long-title (marquee) and
+//! shared-element morph decisions. Pure — no platform types — so it is unit-tested
 //! on every host and both apps stay visually in step.
 
 pub mod glass;
 pub mod layout;
 pub mod look;
+pub mod marquee;
+pub mod morph;
 pub mod spring;
 pub mod text;
 pub mod timing;

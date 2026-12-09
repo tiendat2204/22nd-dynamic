@@ -18,67 +18,14 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, NSRect, NSString};
 use objc2_quartz_core::{CAGradientLayer, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction};
 
-use dyn_style::timing::{Marquee, MARQUEE};
+use dyn_style::marquee::{fade_locations, fade_share, overflows, plan as marquee_plan, Order, Plan as MarqueePlan};
+use dyn_style::timing::MARQUEE;
 
 use crate::motion;
 
 // ---------------------------------------------------------------- pure
-
-/// Text `text_w` points wide overflows a box `box_w` wide (half a point of
-/// slack, so a box sized to its text never fades from rounding).
-pub fn overflows(text_w: f64, box_w: f64) -> bool {
-    box_w > 0.0 && text_w > box_w + 0.5
-}
-
-/// One marquee loop: rest `dwell`, then scroll `distance` points (the title
-/// plus the gap, so its repeat lands where it started) in `scroll` seconds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MarqueePlan {
-    pub dwell: f64,
-    pub distance: f64,
-    pub scroll: f64,
-    /// Seconds the leading-edge fade takes to come in (and go out again).
-    pub ramp: f64,
-}
-
-impl MarqueePlan {
-    /// Seconds per loop.
-    pub fn period(&self) -> f64 {
-        self.dwell + self.scroll
-    }
-
-    /// Key times (0..1) of the leading-edge fade: hard edge while resting,
-    /// ramps in as the scroll starts, out as the repeat arrives.
-    pub fn fade_key_times(&self) -> [f64; 5] {
-        let p = self.period();
-        let fade_in = (self.dwell + self.ramp) / p;
-        [0.0, self.dwell / p, fade_in, ((p - self.ramp) / p).max(fade_in), 1.0]
-    }
-}
-
-/// The marquee for a `text_w` title in a `box_w` box, or `None` when it fits.
-pub fn marquee_plan(text_w: f64, box_w: f64, m: Marquee) -> Option<MarqueePlan> {
-    if !overflows(text_w, box_w) || m.speed <= 0.0 {
-        return None;
-    }
-    let distance = text_w + m.gap;
-    let scroll = distance / m.speed;
-    // The leading fade comes in over the time the first `fade` points take
-    // to scroll past, never more than half the scroll.
-    let ramp = (m.fade / m.speed).min(scroll / 2.0);
-    Some(MarqueePlan { dwell: m.dwell, distance, scroll, ramp })
-}
-
-/// Width of an edge fade as a share of a `box_w` box (at most half of it).
-pub fn fade_share(fade: f64, box_w: f64) -> f64 {
-    if box_w <= 0.0 { 0.0 } else { (fade / box_w).clamp(0.0, 0.5) }
-}
-
-/// Mask gradient locations for a box: `[0, leading, 1 − trailing, 1]`
-/// (clear → opaque → opaque → clear).
-pub fn fade_locations(leading: f64, trailing: f64) -> [f64; 4] {
-    [0.0, leading, 1.0 - trailing, 1.0]
-}
+// Overflow, the loop plan and the fade shares are `dyn_style::marquee`
+// (one rule with Windows); what's here is macOS-only.
 
 /// Widest title snapshot (points) the marquee scrolls; wider stays faded.
 pub const MAX_TILE: f64 = 4096.0;
@@ -179,7 +126,7 @@ pub fn trailing_fade(label: &NSTextField, text_w: CGFloat) {
     let lines = label.stringValue().to_string().lines().count();
     let leading = label.alignment() == NSTextAlignment::Left || label.alignment() == NSTextAlignment::Natural;
     let on = fade_allowed(lines, leading) && overflows(text_w, w);
-    set_mask(&l, on.then_some(fade_share(MARQUEE.fade, w)), 0.0);
+    set_mask(&l, on.then_some(fade_share(MARQUEE.fade, w, false)), 0.0);
 }
 
 /// Give `to` the same edge fade `from` has now (none → none), at `to`'s
@@ -299,7 +246,8 @@ impl TitleMarquee {
         if let Some(m) = bl.mask() {
             m.removeAnimationForKey(&NSString::from_str(KEY_FADE));
         }
-        let fade = fade_share(MARQUEE.fade, size.width);
+        // Both ends fade while scrolling, the trailing end only otherwise.
+        let fade = fade_share(MARQUEE.fade, size.width, look == Look::Scroll);
         let plan = marquee_plan(text_w, size.width, MARQUEE).filter(|_| look == Look::Scroll);
         motion::no_actions(|| {
             self.label.setFrame(NSRect::new(CGPoint::ZERO, size));
@@ -391,12 +339,16 @@ impl TitleMarquee {
             a
         };
         let dx = -p.distance;
-        let scroll = keyed("transform.translation.x", vec![num(0.0), num(0.0), num(dx)], &[0.0, p.dwell / p.period(), 1.0]);
+        let (start, end) = p.scroll_span(Order::DwellFirst);
+        let scroll = keyed("transform.translation.x", vec![num(0.0), num(0.0), num(dx)], &[0.0, start, end]);
         strip.addAnimation_forKey(&scroll, Some(&NSString::from_str(KEY_SCROLL)));
-        let rest = Retained::into_super(Retained::into_super(numbers(&fade_locations(0.0, fade))));
-        let lead = Retained::into_super(Retained::into_super(numbers(&fade_locations(fade, fade))));
-        let values = vec![rest.clone(), rest.clone(), lead.clone(), lead, rest];
-        let edge = keyed("locations", values, &p.fade_key_times());
+        let keys = p.leading_keys(Order::DwellFirst);
+        let values = keys
+            .iter()
+            .map(|&(_, on)| Retained::into_super(Retained::into_super(numbers(&fade_locations(on * fade, fade)))))
+            .collect();
+        let times: Vec<f64> = keys.iter().map(|&(t, _)| t).collect();
+        let edge = keyed("locations", values, &times);
         mask.addAnimation_forKey(&edge, Some(&NSString::from_str(KEY_FADE)));
     }
 }
@@ -404,50 +356,6 @@ impl TitleMarquee {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn overflow_needs_more_than_half_a_point() {
-        assert!(!overflows(100.0, 100.0));
-        assert!(!overflows(100.4, 100.0));
-        assert!(overflows(101.0, 100.0));
-        assert!(!overflows(5.0, 290.0)); // one character
-        assert!(overflows(1600.0, 290.0)); // 200 characters
-        // A box that is not laid out yet never fades.
-        assert!(!overflows(50.0, 0.0));
-    }
-
-    #[test]
-    fn no_marquee_when_the_title_fits() {
-        assert_eq!(marquee_plan(200.0, 290.0, MARQUEE), None);
-        assert_eq!(marquee_plan(290.0, 290.0, MARQUEE), None);
-    }
-
-    #[test]
-    fn marquee_scrolls_title_plus_gap_at_speed_after_the_dwell() {
-        // 336 pt title: 336 + 24 = 360 pt at 30 pt/s = 12 s, after 1.5 s.
-        let p = marquee_plan(336.0, 290.0, MARQUEE).unwrap();
-        assert_eq!(p.distance, 360.0);
-        assert_eq!(p.scroll, 12.0);
-        assert_eq!(p.dwell, 1.5);
-        assert_eq!(p.period(), 13.5);
-        // Leading fade ramps over the time 20 pt take to pass.
-        assert!((p.ramp - 20.0 / 30.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn fade_key_times_rest_then_ramp_in_and_out() {
-        let p = marquee_plan(336.0, 290.0, MARQUEE).unwrap();
-        let t = p.fade_key_times();
-        assert_eq!(t[0], 0.0);
-        assert!((t[1] - 1.5 / 13.5).abs() < 1e-9);
-        assert!(t.windows(2).all(|w| w[0] <= w[1]), "{t:?}");
-        assert_eq!(t[4], 1.0);
-        // A barely overflowing title still ramps within its scroll.
-        let short = Marquee { gap: 0.0, ..MARQUEE };
-        let p = marquee_plan(10.0, 9.0, short).unwrap();
-        assert!(p.ramp <= p.scroll / 2.0);
-        assert!(p.fade_key_times().windows(2).all(|w| w[0] <= w[1]));
-    }
 
     #[test]
     fn looks() {
@@ -487,16 +395,5 @@ mod tests {
         assert!(fade_allowed(1, true));
         assert!(fade_allowed(3, true));
         assert!(!fade_allowed(2, false));
-    }
-
-    #[test]
-    fn fade_mask_locations() {
-        let f = fade_share(MARQUEE.fade, 200.0);
-        assert_eq!(f, 0.1);
-        assert_eq!(fade_locations(0.0, f), [0.0, 0.0, 0.9, 1.0]);
-        assert_eq!(fade_locations(f, f), [0.0, 0.1, 0.9, 1.0]);
-        // A tiny box never crosses its fades.
-        assert_eq!(fade_share(20.0, 10.0), 0.5);
-        assert_eq!(fade_share(20.0, 0.0), 0.0);
     }
 }

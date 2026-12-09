@@ -637,7 +637,7 @@ impl Redraw for TextInner {
         if visible {
             let (w, h) = (state.frame.w, state.frame.h);
             let surface_w = match look {
-                Look::Scroll(p) => p.surface_w,
+                Look::Scroll(p) => p.surface_w() as f32,
                 Look::Plain | Look::Fade => w,
             };
             fit_surface(&self.surface, &self.sprite, surface_w, h, scale, &self.pixels)?;
@@ -677,8 +677,9 @@ impl TextInner {
         let aligned = style;
         style.align = HAlign::Left;
         if let Look::Scroll(p) = look {
-            let layout = r.layout_with(&state.text, &style, p.surface_w - p.distance, h, false)?;
-            return Ok(vec![(layout.clone(), 0.0, 0.0), (layout, p.distance, 0.0)]);
+            let distance = p.distance as f32;
+            let layout = r.layout_with(&state.text, &style, p.surface_w() as f32 - distance, h, false)?;
+            return Ok(vec![(layout.clone(), 0.0, 0.0), (layout, distance, 0.0)]);
         }
         let lines: Vec<&str> = state.text.split('\n').collect();
         let all = r.layout_with(&state.text, &style, w, h, false)?;
@@ -774,16 +775,17 @@ impl TextInner {
     }
 }
 
-/// The marquee loop: rest `delay` (`DelayTime`), scroll one copy left, rest
+/// The marquee loop: rest `dwell` (`DelayTime`), scroll one copy left, rest
 /// at the end frame (identical to the start), repeat forever.
 fn scroll_animation(c: &Compositor, p: &Plan) -> Result<windows::UI::Composition::ScalarKeyFrameAnimation> {
     let linear = c.CreateLinearEasingFunction()?;
     let a = c.CreateScalarKeyFrameAnimation()?;
     a.InsertKeyFrameWithEasingFunction(0.0, 0.0, &linear)?;
-    a.InsertKeyFrameWithEasingFunction(p.scroll_end(), -p.distance, &linear)?;
-    a.InsertKeyFrameWithEasingFunction(1.0, -p.distance, &linear)?;
-    a.SetDuration(crate::motion::secs(p.period))?;
-    a.SetDelayTime(crate::motion::secs(p.delay))?;
+    let distance = p.distance as f32;
+    a.InsertKeyFrameWithEasingFunction(marquee::scroll_end(p), -distance, &linear)?;
+    a.InsertKeyFrameWithEasingFunction(1.0, -distance, &linear)?;
+    a.SetDuration(crate::motion::secs(p.period()))?;
+    a.SetDelayTime(crate::motion::secs(p.dwell))?;
     a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
     Ok(a)
 }
@@ -796,8 +798,8 @@ fn leading_animation(c: &Compositor, p: &Plan, width: f32) -> Result<windows::UI
     for (progress, share) in marquee::leading_keys(p) {
         a.InsertKeyFrameWithEasingFunction(progress, share * width, &linear)?;
     }
-    a.SetDuration(crate::motion::secs(p.period))?;
-    a.SetDelayTime(crate::motion::secs(p.delay))?;
+    a.SetDuration(crate::motion::secs(p.period()))?;
+    a.SetDelayTime(crate::motion::secs(p.dwell))?;
     a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
     Ok(a)
 }

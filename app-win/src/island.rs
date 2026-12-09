@@ -204,11 +204,6 @@ fn placeholder_pt(tile: f32) -> f32 {
     layout::placeholder_glyph(tile)
 }
 
-/// The activity level as its value label ("62").
-fn level_text(level: f32) -> String {
-    format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32)
-}
-
 fn color((r, g, b, a): Rgba) -> Color {
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color { A: c(a), R: c(r), G: c(g), B: c(b) }
@@ -776,7 +771,8 @@ impl SharedMotion {
                 motion::spring_after(c, w, "Offset.X", anchor.0, s, lag)?;
                 motion::spring_after(c, w, "Offset.Y", anchor.1, s, lag)?;
                 let (pos, vel) = motion::state(w, "Scale.X")?.unwrap_or((1.0, 0.0));
-                let (from, v0) = morph::flip(pos, vel, ref_old, ref_new);
+                let (from, v0) = morph::flip(pos, vel, f64::from(ref_old), f64::from(ref_new));
+                let (from, v0) = (from as f32, v0 as f32);
                 for p in ["Scale.X", "Scale.Y"] {
                     motion::spring_from(c, w, p, from, v0, 1.0, s, lag)?;
                 }
@@ -789,7 +785,7 @@ impl SharedMotion {
                 w.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
             }
         }
-        let scales = morph::slot_scales(t.places.refs, t.cfg);
+        let scales = morph::slot_scales(t.places.refs.map(f64::from), t.cfg).map(|s| s as f32);
         let kids = w.Children()?;
         let mut stays = [None; 2];
         for (i, slot) in self.slots.iter().enumerate() {
@@ -2151,8 +2147,10 @@ impl Island {
         // Both tiles keep the reference's corner-to-side ratio (they cover
         // the same rect), so the corner eases 7 -> 14 as the tile grows.
         let radii = [layout::COMPACT_ART_RADIUS, media::ART_RADIUS];
+        let scales = morph::slot_scales(art.refs.map(f64::from), cfg);
+        let corners = morph::slot_corners(f64::from(radii[cfg as usize]), scales);
         for (i, a) in [&m.art_compact, &m.art_expanded].into_iter().enumerate() {
-            let r = morph::corner(radii[cfg as usize], art.refs, cfg, i);
+            let r = corners[i] as f32;
             let travels = morph::travels(change, morph::shared(Element::Art, page, shows));
             match (placed.stays[i], travels, spring) {
                 // Fading out in place at its old scale: keep its corner too.
@@ -2298,7 +2296,7 @@ impl Island {
         let has_level = act.level.is_some();
         // A level bar replaces the text (an empty label hides itself).
         a.text.set_text(if has_level { "" } else { &act.text })?;
-        a.value.set_text(&act.level.map(level_text).unwrap_or_default())?;
+        a.value.set_text(&act.level.map(tokens::level_value).unwrap_or_default())?;
         a.track.SetIsVisible(has_level)?;
         if let Some(level) = act.level {
             a.fill_brush.SetColor(color(tint))?;
@@ -2491,14 +2489,6 @@ mod tests {
         assert_eq!(placeholder_pt(22.0), 10.0);
         assert_eq!(placeholder_pt(BUBBLE - 10.0), 10.0);
         assert_eq!(placeholder_pt(0.0), layout::MIN_GLYPH_PT);
-    }
-
-    #[test]
-    fn level_value_is_a_rounded_percentage() {
-        assert_eq!(level_text(0.62), "62");
-        assert_eq!(level_text(1.0), "100");
-        assert_eq!(level_text(-1.0), "0");
-        assert_eq!(level_text(0.005), "1");
     }
 
     #[test]
