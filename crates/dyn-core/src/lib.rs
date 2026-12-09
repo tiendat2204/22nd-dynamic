@@ -140,13 +140,28 @@ pub enum MediaCommand {
 
 // ---------------------------------------------------------------- lyrics
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LyricLine {
     /// Start time in seconds from track start.
     pub start: f64,
     pub text: String,
     /// Optional translation / romanization line (bilingual sources).
     pub translation: Option<String>,
+    /// Per-word (or per-syllable) timings, sorted by `start`; empty when the
+    /// source only has line timing. Concatenating the word texts and collapsing
+    /// whitespace gives `text`; a word's text keeps its trailing space, if any.
+    pub words: Vec<LyricWord>,
+}
+
+/// One timed word / syllable of a [`LyricLine`] (karaoke sources: NetEase YRC,
+/// enhanced LRC `<mm:ss.xx>` tags, word-timed TTML).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LyricWord {
+    /// Seconds from track start.
+    pub start: f64,
+    /// Seconds from track start; `>= start`.
+    pub end: f64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -259,7 +274,7 @@ mod tests {
     use super::*;
 
     fn l(start: f64) -> LyricLine {
-        LyricLine { start, text: String::new(), translation: None }
+        LyricLine { start, ..Default::default() }
     }
 
     #[test]
