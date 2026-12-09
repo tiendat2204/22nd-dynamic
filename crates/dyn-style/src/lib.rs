@@ -10,6 +10,7 @@ pub mod look;
 pub mod marquee;
 pub mod morph;
 pub mod pin;
+pub mod position;
 pub mod speech;
 pub mod split;
 pub mod spring;

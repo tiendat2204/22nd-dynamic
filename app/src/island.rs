@@ -86,8 +86,6 @@ const PANEL: NSSize = NSSize { width: tok_layout::PANEL.0 as CGFloat, height: to
 const TAB_ROW: CGFloat = tok_layout::TAB_ROW as CGFloat;
 /// Diameter of the minimal bubble.
 const BUBBLE: CGFloat = tok_layout::BUBBLE as CGFloat;
-/// Gap between the screen top and a floating (non-notch) island.
-const FLOAT_GAP: CGFloat = tok_layout::FLOAT_GAP as CGFloat;
 /// Notch Mac, expanded: island width, the tab row's distance from the screen
 /// top, and the island height beyond tab row + page (that top pad plus 10 pt
 /// under the page) — the page height itself follows content (`page_h`).
@@ -115,6 +113,14 @@ pub struct Display {
     pub lyric: Option<String>,
     /// Lyrics exist for this track (expanded view gets a lyric row).
     pub has_lyrics: bool,
+    /// The current line's translation (`lyrics.show_translation`), under the
+    /// expanded lyric.
+    pub translation: Option<String>,
+    /// The lyric row has a translation line (setting on, bilingual lyrics):
+    /// the media page is one row taller for the whole track.
+    pub has_translation: bool,
+    /// This track's own lyric offset (s), on the expanded nudge [− value +].
+    pub track_offset: f64,
     pub clock: String,
     pub activity: Option<Activity>,
     /// Accent for the progress bar and lyric highlight (album-art tint).
@@ -138,6 +144,8 @@ pub struct Display {
 
 pub struct Island {
     geo: Cell<Geometry>,
+    /// How the floating island is pinned in the panel (the position setting, `crate::dock`).
+    anchor: Cell<dyn_style::position::Anchor>,
     panel: Retained<NSPanel>,
     host: Retained<HostView>,
     /// Unclipped parent of `body` that carries the drop shadow.
@@ -224,6 +232,7 @@ pub struct Island {
     dot_cam: Retained<CALayer>,
     dot_mic: Retained<CALayer>,
     shown_lyric: RefCell<String>,
+    shown_translation: RefCell<String>,
     shown_playing: Cell<Option<bool>>,
     mode: Cell<Mode>,
     display: RefCell<Display>,
@@ -240,8 +249,11 @@ pub struct Island {
     hover_inside: Cell<bool>,
     /// Cancels a pending fullscreen hide.
     suppress_gen: Cell<u64>,
-    /// Hidden for a fullscreen app ([`Island::set_suppressed`]).
+    /// Hidden for any reason (a fullscreen app, the status menu's "Hide island"): [`Island::sync_hidden`].
     suppressed: Cell<bool>,
+    /// Why it is hidden: a fullscreen app, the status menu's "Hide island"
+    /// (this session only). Hidden while either holds.
+    hidden_for: Cell<(bool, bool)>,
     /// Bumped by every `apply`; a pending glass trim only runs if still current.
     apply_gen: Cell<u64>,
     /// W4 shared-element morph (see `morph`): host-space layer in the
@@ -267,6 +279,11 @@ pub struct Island {
 
 thread_local! {
     static ISLAND: RefCell<Option<std::rc::Rc<Island>>> = const { RefCell::new(None) };
+}
+
+/// Shift is held for this event (drag without magnetic snap).
+fn shift_held(e: &NSEvent) -> bool {
+    e.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift)
 }
 
 /// Access the island from AppKit callbacks.
@@ -349,6 +366,10 @@ define_class!(
             if e.clickCount() == 2 {
                 self.fire("activate-source");
             } else if e.clickCount() == 1 {
+                // Press-and-drag moves the floating island; a click then opens it on release.
+                if with(|i| i.drag_begin()).unwrap_or(false) {
+                    return;
+                }
                 // Click opens the island (the only way when "Open on hover" is off).
                 with(|i| i.open_on_click());
             }
@@ -364,11 +385,17 @@ define_class!(
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, e: &NSEvent) {
+            if with(|i| i.drag_move(e)).unwrap_or(false) {
+                return;
+            }
             with(|i| i.seek_from_event(e));
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _e: &NSEvent) {
+        fn mouse_up(&self, e: &NSEvent) {
+            if with(|i| i.drag_end(e)).flatten() == Some(false) {
+                with(|i| i.open_on_click());
+            }
             with(|i| i.commit_seek());
         }
 
@@ -393,6 +420,12 @@ define_class!(
             // The setting is the state: persisted, and the island follows it (`pin_changed`).
             crate::settings::update(|c| c.island.keep_expanded = !c.island.keep_expanded);
         }
+        #[unsafe(method(actionLyricsEarlier:))]
+        fn action_lyrics_earlier(&self, _s: Option<&AnyObject>) { self.fire("lyrics-earlier"); }
+        #[unsafe(method(actionLyricsLater:))]
+        fn action_lyrics_later(&self, _s: Option<&AnyObject>) { self.fire("lyrics-later"); }
+        #[unsafe(method(actionLyricsReset:))]
+        fn action_lyrics_reset(&self, _s: Option<&AnyObject>) { self.fire("lyrics-offset-reset"); }
 
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool { true }
@@ -703,6 +736,20 @@ fn symbol_button(_mtm: MainThreadMarker, name: &str, points: CGFloat, target: &H
     b
 }
 
+/// Borderless text button with press feedback: the nudge's readout, in the
+/// mono times style.
+fn title_button(title: &str, target: &HostView, action: Sel) -> Retained<NSButton> {
+    let b: Retained<PressButton> = unsafe {
+        msg_send![<PressButton as objc2::ClassType>::class(), buttonWithTitle: &*NSString::from_str(title), target: target, action: action]
+    };
+    let b: Retained<NSButton> = Retained::into_super(b);
+    b.setBordered(false);
+    let size = tokens::style(TextRole::Times).size;
+    b.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(size, unsafe { NSFontWeightMedium })));
+    b.setContentTintColor(Some(&ramp(Label::Secondary)));
+    b
+}
+
 /// Borderless image button with press feedback (scale 0.92, spring back),
 /// shared with the widgets (timer controls).
 pub(crate) fn press_button(img: &NSImage, target: &NSView, action: Sel) -> Retained<NSButton> {
@@ -969,19 +1016,20 @@ struct ExpandedView {
     marquee: crate::marquee::TitleMarquee,
     toggle: Retained<NSButton>,
     lyric: Retained<NSTextField>,
+    /// The current line's translation, under the lyric.
+    translation: Retained<NSTextField>,
+    /// Per-track lyric offset nudge: earlier (−), the readout (resets), later (+).
+    nudge: [Retained<NSButton>; 3],
     /// Times, track and transport: hidden on the shorter "Not playing" page.
     playback_rows: [Retained<NSView>; 6],
 }
 
 // ---------------------------------------------------------------- island
 
-/// Panel frame: centred at the top of the island's screen.
+/// Panel frame: where the position setting docks it on the island's screen
+/// (centred at the top of a notch screen).
 fn panel_frame(geo: &Geometry) -> NSRect {
-    let sf = geo.frame;
-    NSRect::new(
-        NSPoint::new(sf.origin.x + (sf.size.width - PANEL.width) / 2.0, sf.origin.y + sf.size.height - PANEL.height),
-        PANEL,
-    )
+    crate::dock::frame(geo, PANEL).0
 }
 
 impl Island {
@@ -1017,6 +1065,7 @@ impl Island {
         } else {
             objc2_app_kit::NSWindowSharingType::ReadOnly
         });
+        self.redock();
         self.apply_scale();
         self.render_content();
         self.apply(self.mode(), false);
@@ -1058,7 +1107,9 @@ impl Island {
     /// Move to another display (or the same one with a new resolution).
     pub fn set_geometry(&self, geo: Geometry) {
         self.geo.set(geo);
-        self.panel.setFrame_display(panel_frame(&geo), true);
+        let (frame, anchor) = crate::dock::frame(&geo, PANEL);
+        self.anchor.set(anchor);
+        self.panel.setFrame_display(frame, true);
         self.apply_scale();
         self.apply(self.mode(), false);
     }
@@ -1228,6 +1279,14 @@ impl Island {
             layer(&root).addSublayer(&knob);
             let lyric = role_label(mtm, TextRole::Lyric);
             lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+            let translation = role_label(mtm, TextRole::Artist);
+            translation.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+            translation.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            let nudge = [
+                symbol_button(mtm, "minus", 12.0, &host, sel!(actionLyricsEarlier:)),
+                title_button("0.0s", &host, sel!(actionLyricsReset:)),
+                symbol_button(mtm, "plus", 12.0, &host, sel!(actionLyricsLater:)),
+            ];
 
             let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
             let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
@@ -1238,6 +1297,8 @@ impl Island {
                 set_label(&toggle, ax::PLAY);
                 set_label(&next, ax::NEXT);
                 set_decorative(&art);
+                set_label(&nudge[0], crate::settings::t("lyrics.nudge.earlier"));
+                set_label(&nudge[2], crate::settings::t("lyrics.nudge.later"));
             }
 
             // Fixed layout inside the expanded page (`EXPANDED`, origin bottom-left).
@@ -1245,8 +1306,13 @@ impl Island {
             let r = |rect| flip(rect, crate::widgets::EXPANDED.height);
             let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::TITLE));
 
-            for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &prev, &toggle, &next] {
+            for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &translation, &prev, &toggle, &next] {
                 root.addSubview(v);
+            }
+            for (b, rect) in nudge.iter().zip([m::NUDGE_EARLIER, m::NUDGE_VALUE, m::NUDGE_LATER]) {
+                root.addSubview(b);
+                b.setFrame(r(rect));
+                b.setHidden(true);
             }
 
             art.setFrame(r(m::ART));
@@ -1262,6 +1328,9 @@ impl Island {
             // origin is shifted down when lyrics exist (see layout_content).
             lyric.setFrame(r(m::LYRIC));
             lyric.setWantsLayer(true);
+            translation.setFrame(r(m::TRANSLATION));
+            translation.setWantsLayer(true);
+            translation.setHidden(true);
 
             body.addSubview(&root);
             let playback_rows = [
@@ -1272,7 +1341,7 @@ impl Island {
                 Retained::into_super(Retained::into_super(toggle.clone())),
                 Retained::into_super(Retained::into_super(next.clone())),
             ];
-            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric, playback_rows }
+            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric, translation, nudge, playback_rows }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -1477,6 +1546,7 @@ impl Island {
 
         Island {
             geo: Cell::new(geo),
+            anchor: Cell::new(crate::dock::frame(&geo, PANEL).1),
             panel,
             host,
             lift,
@@ -1526,6 +1596,7 @@ impl Island {
             dot_cam,
             dot_mic,
             shown_lyric: RefCell::new(String::new()),
+            shown_translation: RefCell::new(String::new()),
             shown_playing: Cell::new(None),
             mode: Cell::new(Mode::Idle),
             display: RefCell::new(Display::default()),
@@ -1537,6 +1608,7 @@ impl Island {
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
             suppressed: Cell::new(false),
+            hidden_for: Cell::new((false, false)),
             apply_gen: Cell::new(0),
             morph,
             ghosts,
@@ -1557,15 +1629,86 @@ impl Island {
         let space = self.space();
         let notch = self.geo.get().has_notch();
         let tucked = self.tucked(mode);
-        let top = if notch {
-            space.height
-        } else if tucked {
+        if notch {
+            return NSRect::new(NSPoint::new((space.width - size.width) / 2.0, space.height - size.height), size);
+        }
+        // Pinned where the position setting docks it (top-left maths, flipped).
+        let anchor = self.anchor.get();
+        let sp = (space.width as f32, space.height as f32);
+        let top = if tucked {
             // Auto-hide at top edge: only a 4 pt sliver stays on screen; hovering it opens.
             space.height + size.height - 4.0
         } else {
-            space.height - FLOAT_GAP
+            space.height - CGFloat::from(anchor.island_y(sp, size.height as f32))
         };
-        NSRect::new(NSPoint::new((space.width - size.width) / 2.0, top - size.height), size)
+        NSRect::new(NSPoint::new(CGFloat::from(anchor.island_x(sp, size.width as f32)), top - size.height), size)
+    }
+
+    /// The panel hangs from the screen's top edge (a top preset): auto-hide and
+    /// the hover zones reaching up to the edge apply.
+    fn at_top_edge(&self) -> bool {
+        let a = self.anchor.get();
+        a.top_edge && !a.up
+    }
+
+    /// Re-dock the panel where the position setting says (a notch screen keeps
+    /// it centred). The setting may name another screen: re-detect it.
+    fn redock(&self) {
+        let mut geo = self.geo.get();
+        if !geo.has_notch() {
+            if let Some(mtm) = MainThreadMarker::new() {
+                geo = crate::screen::detect(mtm, false, crate::settings::read(|c| c.position.monitor));
+                self.geo.set(geo);
+            }
+        }
+        let (frame, anchor) = crate::dock::frame(&geo, PANEL);
+        self.anchor.set(anchor);
+        self.panel.setFrame_display(frame, true);
+    }
+
+    /// The island's rect on screen (global points).
+    fn island_on_screen(&self) -> NSRect {
+        let r = self.rect_for(self.mode());
+        let s = self.scale();
+        let o = self.panel.frame().origin;
+        NSRect::new(
+            NSPoint::new(o.x + r.origin.x * s, o.y + r.origin.y * s),
+            NSSize::new(r.size.width * s, r.size.height * s),
+        )
+    }
+
+    /// A press on the island no control took: arm a drag (floating pill only,
+    /// unless the position is locked). The click then waits for the release.
+    fn drag_begin(&self) -> bool {
+        !self.geo.get().has_notch() && crate::dock::begin(self.island_on_screen(), self.panel.frame().origin)
+    }
+
+    /// The pointer moved with the button down: the island follows an armed
+    /// press past the slop. Returns whether the event was the drag's.
+    fn drag_move(&self, e: &NSEvent) -> bool {
+        match crate::dock::moved(shift_held(e)) {
+            crate::dock::Moved::NotArmed => false,
+            crate::dock::Moved::Slop => true,
+            crate::dock::Moved::To(origin) => {
+                // No hover open on the way.
+                self.hover_gen.set(self.hover_gen.get() + 1);
+                self.panel.setFrameOrigin(origin);
+                true
+            }
+        }
+    }
+
+    /// The button was released: `Some(false)` = an armed press that never
+    /// moved (a click), `Some(true)` = dropped (saved and re-docked).
+    fn drag_end(&self, e: &NSEvent) -> Option<bool> {
+        let dropped = crate::dock::end(self.panel.frame().origin, shift_held(e))?;
+        if dropped {
+            // Also when the setting did not change (dropped back onto its preset).
+            self.redock();
+            self.apply_scale();
+            self.apply(self.mode(), false);
+        }
+        Some(dropped)
     }
 
     /// Auto-hide at top edge (as DynamicRust): the floating pill tucks up while
@@ -1573,6 +1716,7 @@ impl Island {
     /// island always show.
     fn tucked(&self, mode: Mode) -> bool {
         !self.geo.get().has_notch()
+            && self.at_top_edge()
             && matches!(mode, Mode::Idle | Mode::Compact)
             && !self.hover_inside.get()
             && crate::settings::read(|c| c.island.auto_hide_top_edge)
@@ -1637,7 +1781,8 @@ impl Island {
         self.lift.setFrame(full);
         // File drops are caught near the island only (the old 260 pt band).
         let band = 260.0_f64.min(space.height);
-        self.catcher.setFrame(NSRect::new(NSPoint::new(0.0, space.height - band), NSSize::new(space.width, band)));
+        let y = if self.anchor.get().up { 0.0 } else { space.height - band };
+        self.catcher.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(space.width, band)));
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
@@ -1675,6 +1820,7 @@ impl Island {
             has_media: d.has_media,
             lyrics: d.has_lyrics,
             shelf_count: self.shelf.count(),
+            translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
         }
     }
@@ -2504,9 +2650,9 @@ impl Island {
                 // `page_height` of them (a lyric row hangs below, a shorter page
                 // stops early) through each page root's bounds origin.
                 let page = self.page.get();
-                let (has_media, lyrics) = {
+                let (has_media, lyrics, translation) = {
                     let d = self.display.borrow();
-                    (d.has_media, d.has_lyrics)
+                    (d.has_media, d.has_lyrics, d.has_translation)
                 };
                 let top_pad = if self.geo.get().has_notch() { NOTCH_TOP_PAD } else { 4.0 };
                 let f = expanded_frames(size, self.page_h(), top_pad);
@@ -2518,7 +2664,12 @@ impl Island {
                     v.setFrame(self.align(f.page));
                     v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
                 }
-                self.expanded.lyric.setHidden(!(has_media && lyrics && page == Page::Media));
+                let lyric_row = has_media && lyrics && page == Page::Media;
+                self.expanded.lyric.setHidden(!lyric_row);
+                self.expanded.translation.setHidden(!(lyric_row && translation));
+                for b in &self.expanded.nudge {
+                    b.setHidden(!lyric_row);
+                }
                 for v in &self.expanded.playback_rows {
                     v.setHidden(!has_media);
                 }
@@ -2584,9 +2735,11 @@ impl Island {
             let h = 16.0;
             r = NSRect::new(NSPoint::new(r.origin.x + r.size.width / 2.0 - w / 2.0, self.space().height - h), NSSize::new(w, h));
         } else if mode != Mode::Expanded {
-            // Generous hot zone around the resting island, reaching the screen top.
-            r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, self.space().height - r.origin.y + 6.0));
-        } else {
+            // Generous hot zone around the resting island, reaching the screen top
+            // (docked lower: just around the island).
+            let top = if self.at_top_edge() { self.space().height } else { r.origin.y + r.size.height + 6.0 };
+            r = NSRect::new(NSPoint::new(r.origin.x - 8.0, r.origin.y - 6.0), NSSize::new(r.size.width + 16.0, top - r.origin.y + 6.0));
+        } else if self.at_top_edge() {
             r.size.height = self.space().height - r.origin.y;
         }
         let area = unsafe {
@@ -2948,6 +3101,20 @@ impl Island {
             e.lyric.setStringValue(&ns(&lyric));
             *self.shown_lyric.borrow_mut() = lyric;
         }
+        let translation = d.translation.clone().unwrap_or_default();
+        if *self.shown_translation.borrow() != translation {
+            push_transition(&e.translation);
+            e.translation.setStringValue(&ns(&translation));
+            *self.shown_translation.borrow_mut() = translation;
+        }
+        // The nudge readout; a set offset reads brighter than the resting 0.0s.
+        let offset = dyn_settings::Lyrics::offset_label(d.track_offset);
+        if e.nudge[1].title().to_string() != offset {
+            e.nudge[1].setTitle(&ns(&offset));
+            let set = d.track_offset.abs() >= 0.05;
+            e.nudge[1].setContentTintColor(Some(&ramp(if set { Label::Primary } else { Label::Secondary })));
+            crate::accessibility::set_label(&e.nudge[1], &format!("{} {offset}", crate::settings::t("lyrics.nudge")));
+        }
         motion::fade_background(&e.fill, &rgba(contrast_rgba(dyn_style::look::progress_fill(d.accent, d.playing), high)).CGColor(), timing::RIM_FADE);
         let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
@@ -3231,6 +3398,29 @@ impl Island {
 
     /// Hide the island while a fullscreen app is frontmost (fades out/in).
     pub fn set_suppressed(&self, hide: bool) {
+        let (fullscreen, user) = self.hidden_for.get();
+        self.hidden_for.set((hide, user));
+        if (fullscreen || user) != (hide || user) {
+            self.sync_hidden(hide || user);
+        }
+    }
+
+    /// The status menu's "Hide island" / "Show island": off screen like for a
+    /// fullscreen app, until shown again or relaunch.
+    pub fn set_user_hidden(&self, hide: bool) {
+        let (fullscreen, user) = self.hidden_for.get();
+        self.hidden_for.set((fullscreen, hide));
+        if (fullscreen || user) != (fullscreen || hide) {
+            self.sync_hidden(fullscreen || hide);
+        }
+    }
+
+    /// Hidden from the status menu ([`Island::set_user_hidden`]).
+    pub fn user_hidden(&self) -> bool {
+        self.hidden_for.get().1
+    }
+
+    fn sync_hidden(&self, hide: bool) {
         // Never set `ignoresMouseEvents = false` explicitly: that makes the whole
         // panel (transparent areas too) swallow clicks. Fade, then take the panel
         // off screen; bring it back with orderFront.
@@ -4407,7 +4597,7 @@ mod tests {
         // of the spring, floating and notch.
         use tok_layout::page_heights as ph;
         let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
-        let heights = [ph::MEDIA, ph::MEDIA_LYRICS, ph::NOT_PLAYING, ph::SHELF_EMPTY, ph::SHELF, ph::TIMER].map(CGFloat::from);
+        let heights = [ph::MEDIA, ph::MEDIA_LYRICS, ph::MEDIA_TRANSLATION, ph::NOT_PLAYING, ph::SHELF_EMPTY, ph::SHELF, ph::TIMER].map(CGFloat::from);
         for (pad, top_pad) in [(4.0, 4.0), (NOTCH_EXPANDED_PAD, NOTCH_TOP_PAD)] {
             for h0 in heights {
                 for h1 in heights {

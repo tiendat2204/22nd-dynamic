@@ -155,6 +155,8 @@ pub struct Island {
     /// Overall size multiplier of the island.
     pub scale: f64,
     pub show_clock: bool,
+    /// 24-hour clock ("21:30"); off = 12-hour ("9:30 PM").
+    pub clock_24h: bool,
     pub show_battery: bool,
     pub show_cpu_ram: bool,
     /// Camera / microphone in-use dots.
@@ -176,6 +178,7 @@ impl Default for Island {
             keep_expanded: false,
             scale: 1.0,
             show_clock: true,
+            clock_24h: true,
             show_battery: true,
             show_cpu_ram: false,
             privacy_dots: true,
@@ -184,6 +187,19 @@ impl Default for Island {
             auto_hide_top_edge: false,
             fake_notch: false,
         }
+    }
+}
+
+/// The idle clock at `hour`:`minute` (local time): "21:30" (24-hour) or
+/// "9:30 PM" (12-hour).
+pub fn format_clock(hour: u32, minute: u32, h24: bool) -> String {
+    let (h, m) = (hour % 24, minute % 60);
+    if h24 {
+        format!("{h:02}:{m:02}")
+    } else {
+        let suffix = if h >= 12 { "PM" } else { "AM" };
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        format!("{h12}:{m:02} {suffix}")
     }
 }
 
@@ -241,8 +257,12 @@ pub struct Lyrics {
     /// (and `auto_bluetooth_offset` is on): Bluetooth audio lags.
     pub bluetooth_offset_s: f64,
     pub auto_bluetooth_offset: bool,
-    /// Extra offset per track, keyed by [`track_key`].
+    /// Extra offset per track, keyed by [`track_key`] (set with the island's
+    /// [− offset +] nudge, see [`Lyrics::nudge_track_offset`]).
     pub per_track_offsets: BTreeMap<String, f64>,
+    /// Show a line's translation (NetEase bilingual lyrics) under it in the
+    /// expanded lyric row.
+    pub show_translation: bool,
 }
 
 impl Default for Lyrics {
@@ -259,6 +279,7 @@ impl Default for Lyrics {
             bluetooth_offset_s: Lyrics::DEFAULT_BLUETOOTH_OFFSET_S,
             auto_bluetooth_offset: true,
             per_track_offsets: BTreeMap::new(),
+            show_translation: false,
         }
     }
 }
@@ -266,6 +287,62 @@ impl Default for Lyrics {
 impl Lyrics {
     pub const OFFSET_RANGE: (f64, f64) = (-5.0, 5.0);
     pub const DEFAULT_BLUETOOTH_OFFSET_S: f64 = 0.22;
+    /// One press of the island's per-track nudge.
+    pub const NUDGE_STEP_S: f64 = 0.1;
+    /// Most per-track offsets kept; nudging a new track past it drops the
+    /// first (alphabetical) entry.
+    pub const MAX_PER_TRACK: usize = 200;
+
+    /// The per-track offset of a track (0 when none is set).
+    pub fn track_offset(&self, artist: &str, title: &str) -> f64 {
+        self.per_track_offsets.get(&track_key(artist, title)).copied().unwrap_or(0.0)
+    }
+
+    /// Move a track's own offset by `delta` seconds (rounded to 0.1 s, clamped
+    /// to [`Lyrics::OFFSET_RANGE`]; back at 0 the entry goes) and return it.
+    pub fn nudge_track_offset(&mut self, artist: &str, title: &str, delta: f64) -> f64 {
+        let key = track_key(artist, title);
+        let current = self.per_track_offsets.get(&key).copied().unwrap_or(0.0);
+        let (lo, hi) = Self::OFFSET_RANGE;
+        let next = ((current + delta) * 10.0).round() / 10.0;
+        let next = if next.is_finite() { next.clamp(lo, hi) } else if delta > 0.0 { hi } else { lo };
+        if next.abs() < 0.05 {
+            self.per_track_offsets.remove(&key);
+            return 0.0;
+        }
+        if !self.per_track_offsets.contains_key(&key) && self.per_track_offsets.len() >= Self::MAX_PER_TRACK {
+            if let Some(first) = self.per_track_offsets.keys().next().cloned() {
+                self.per_track_offsets.remove(&first);
+            }
+        }
+        self.per_track_offsets.insert(key, next);
+        next
+    }
+
+    /// The nudge's readout: "0.0s", "+0.3s", "−1.2s" (a true minus sign).
+    pub fn offset_label(v: f64) -> String {
+        let v = (v * 10.0).round() / 10.0;
+        if v.abs() < 0.05 {
+            "0.0s".to_string()
+        } else if v > 0.0 {
+            format!("+{v:.1}s")
+        } else {
+            format!("\u{2212}{:.1}s", -v)
+        }
+    }
+
+    /// The translation to show under `line` (the active line), if the setting
+    /// is on and it adds something: not blank, not a repeat of the line, not
+    /// under an instrumental break.
+    pub fn translation_of(&self, line: Option<&dyn_core::LyricLine>) -> Option<String> {
+        if !self.show_translation {
+            return None;
+        }
+        let line = line?;
+        let text = line.text.trim();
+        let tr = line.translation.as_deref()?.trim();
+        (!text.is_empty() && !tr.is_empty() && !tr.eq_ignore_ascii_case(text)).then(|| tr.to_string())
+    }
 
     /// Total lyric offset for a track (positive = later): the Bluetooth offset
     /// replaces the global one while on Bluetooth; the per-track one is added.
@@ -358,6 +435,78 @@ impl Default for System {
     }
 }
 
+// ------------------------------------------------------------------ position
+
+/// Where the island docks (no-notch displays; a notch Mac keeps it in the notch).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dock {
+    #[default]
+    TopCenter,
+    TopLeft,
+    TopRight,
+    /// Wherever it was dropped: [`Position::custom`] on [`Position::monitor`].
+    Custom,
+}
+
+impl Dock {
+    pub const ALL: [Dock; 4] = [Self::TopCenter, Self::TopLeft, Self::TopRight, Self::Custom];
+
+    /// i18n key of the preset's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::TopCenter => "position.top_center",
+            Self::TopLeft => "position.top_left",
+            Self::TopRight => "position.top_right",
+            Self::Custom => "position.custom",
+        }
+    }
+}
+
+/// The island's place on screen: a preset at the top of a display, or a spot it
+/// was dragged to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Position {
+    pub dock: Dock,
+    /// Extra gap below the top edge for the top presets, DIPs.
+    pub top_offset: f64,
+    /// Sideways shift of the top presets, DIPs (+ = right).
+    pub horizontal_offset: f64,
+    /// [`Dock::Custom`]: the island's anchor point (its left edge / centre / right
+    /// edge, top or bottom edge, by where it sits) in DIPs from the top-left of
+    /// the display's area (the work area on Windows, the screen frame on macOS).
+    pub custom: Option<[f64; 2]>,
+    /// A point on the chosen display (virtual-screen pixels on Windows, global
+    /// points on macOS); `None` = the primary display.
+    pub monitor: Option<[i32; 2]>,
+    /// No dragging.
+    pub lock: bool,
+    /// Snap to the top centre, corners and edges while dragging.
+    pub magnetic_snap: bool,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Position {
+            dock: Dock::TopCenter,
+            top_offset: 0.0,
+            horizontal_offset: 0.0,
+            custom: None,
+            monitor: None,
+            lock: false,
+            magnetic_snap: true,
+        }
+    }
+}
+
+impl Position {
+    pub const TOP_OFFSET_RANGE: (f64, f64) = (0.0, 60.0);
+    pub const H_OFFSET_RANGE: (f64, f64) = (-300.0, 300.0);
+    /// Custom anchors stay within this many DIPs of the area's origin.
+    pub const CUSTOM_MAX: f64 = 16384.0;
+}
+
 // ------------------------------------------------------------------ root
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -370,6 +519,7 @@ pub struct Config {
     pub lyrics: Lyrics,
     pub media: Media,
     pub system: System,
+    pub position: Position,
 }
 
 impl Default for Config {
@@ -382,6 +532,7 @@ impl Default for Config {
             lyrics: Lyrics::default(),
             media: Media::default(),
             system: System::default(),
+            position: Position::default(),
         }
     }
 }
@@ -399,6 +550,14 @@ impl Config {
     pub const HOVER_DELAY_MAX_MS: u32 = 600;
     pub const SCALE_RANGE: (f64, f64) = (0.85, 1.25);
     pub const SPEED_RANGE: (f64, f64) = (0.3, 2.5);
+
+    /// "Reset to defaults": every setting back to its default except the
+    /// language.
+    pub fn reset_keeping_language(&self) -> Config {
+        let mut c = Config::default();
+        c.system.language = self.system.language;
+        c
+    }
 
     /// Force every value into its valid range.
     pub fn clamp(&mut self) {
@@ -428,6 +587,13 @@ impl Config {
         }
         // A zero per-track offset carries no information.
         l.per_track_offsets.retain(|_, v| *v != 0.0);
+
+        let p = &mut self.position;
+        let (lo, hi) = Position::TOP_OFFSET_RANGE;
+        p.top_offset = clampf(p.top_offset, lo, hi, 0.0);
+        let (lo, hi) = Position::H_OFFSET_RANGE;
+        p.horizontal_offset = clampf(p.horizontal_offset, lo, hi, 0.0);
+        p.custom = p.custom.filter(|c| c.iter().all(|v| v.is_finite())).map(|c| c.map(|v| v.clamp(0.0, Position::CUSTOM_MAX)));
     }
 
     /// Parse leniently (see module docs) and clamp.
@@ -793,10 +959,142 @@ mod tests {
     }
 
     #[test]
+    fn nudge_steps_rounds_and_clamps_per_track() {
+        let mut l = Lyrics::default();
+        assert_eq!(l.track_offset("M83", "Midnight City"), 0.0);
+        // Steps of 0.1 s without float drift.
+        for _ in 0..3 {
+            l.nudge_track_offset("M83", "Midnight City", Lyrics::NUDGE_STEP_S);
+        }
+        assert_eq!(l.track_offset("m83", "midnight city"), 0.3);
+        assert_eq!(l.per_track_offsets.get(&track_key("M83", "Midnight City")), Some(&0.3));
+        assert_eq!(l.nudge_track_offset("M83", "Midnight City", -0.45), -0.2);
+        // Back to zero removes the entry.
+        assert_eq!(l.nudge_track_offset("M83", "Midnight City", 0.2), 0.0);
+        assert!(l.per_track_offsets.is_empty());
+        // Clamped to the offset range.
+        assert_eq!(l.nudge_track_offset("a", "b", 99.0), Lyrics::OFFSET_RANGE.1);
+        assert_eq!(l.nudge_track_offset("a", "b", -99.0), Lyrics::OFFSET_RANGE.0);
+        assert_eq!(l.nudge_track_offset("a", "b", f64::NAN), Lyrics::OFFSET_RANGE.0);
+        // The total offset follows.
+        assert_eq!(l.offset_for("a", "b", false), -5.0);
+    }
+
+    #[test]
+    fn nudge_keeps_the_table_bounded() {
+        let mut l = Lyrics::default();
+        for n in 0..Lyrics::MAX_PER_TRACK + 5 {
+            l.nudge_track_offset("artist", &format!("song {n:03}"), 0.1);
+        }
+        assert_eq!(l.per_track_offsets.len(), Lyrics::MAX_PER_TRACK);
+        // The newest entry is kept.
+        assert_eq!(l.track_offset("artist", &format!("song {:03}", Lyrics::MAX_PER_TRACK + 4)), 0.1);
+        // Changing an existing entry evicts nothing.
+        let before = l.per_track_offsets.len();
+        l.nudge_track_offset("artist", &format!("song {:03}", Lyrics::MAX_PER_TRACK + 4), 0.1);
+        assert_eq!(l.per_track_offsets.len(), before);
+    }
+
+    #[test]
+    fn offset_labels() {
+        assert_eq!(Lyrics::offset_label(0.0), "0.0s");
+        assert_eq!(Lyrics::offset_label(0.3), "+0.3s");
+        assert_eq!(Lyrics::offset_label(-1.2), "\u{2212}1.2s");
+        assert_eq!(Lyrics::offset_label(-0.04), "0.0s");
+    }
+
+    #[test]
+    fn clock_formats() {
+        assert_eq!(format_clock(9, 5, true), "09:05");
+        assert_eq!(format_clock(21, 30, true), "21:30");
+        assert_eq!(format_clock(0, 7, false), "12:07 AM");
+        assert_eq!(format_clock(12, 0, false), "12:00 PM");
+        assert_eq!(format_clock(21, 30, false), "9:30 PM");
+        assert_eq!(format_clock(11, 59, false), "11:59 AM");
+        assert!(Island::default().clock_24h);
+    }
+
+    #[test]
+    fn translation_selection() {
+        let line = |text: &str, tr: Option<&str>| dyn_core::LyricLine { start: 0.0, text: text.into(), translation: tr.map(Into::into), ..Default::default() };
+        let mut l = Lyrics::default();
+        assert!(!l.show_translation);
+        let a = line("你好", Some("hello"));
+        assert_eq!(l.translation_of(Some(&a)), None, "off by default");
+        l.show_translation = true;
+        assert_eq!(l.translation_of(Some(&a)).as_deref(), Some("hello"));
+        assert_eq!(l.translation_of(None), None);
+        assert_eq!(l.translation_of(Some(&line("x", None))), None);
+        assert_eq!(l.translation_of(Some(&line("x", Some("  ")))), None);
+        // A translation that only repeats the line is not shown.
+        assert_eq!(l.translation_of(Some(&line("Hello", Some(" hello ")))), None);
+        // No translation under an instrumental break.
+        assert_eq!(l.translation_of(Some(&line(" ", Some("hi")))), None);
+        assert_eq!(l.translation_of(Some(&line("a", Some(" b ")))).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn reset_keeps_only_the_language() {
+        let mut c = Config::default();
+        c.system.language = Language::Zh;
+        c.accent = Accent::Red;
+        c.island.clock_24h = false;
+        c.lyrics.per_track_offsets.insert("a — b".into(), 1.0);
+        let r = c.reset_keeping_language();
+        assert_eq!(r.system.language, Language::Zh);
+        assert_eq!(Config { system: System { language: Language::En, ..r.system.clone() }, ..r }, Config::default());
+    }
+
+    #[test]
     fn language_from_tag() {
         assert_eq!(Language::from_tag("vi-VN"), Language::Vi);
         assert_eq!(Language::from_tag("zh-Hans-CN"), Language::Zh);
         assert_eq!(Language::from_tag("en-US"), Language::En);
         assert_eq!(Language::from_tag("fr"), Language::En);
+    }
+    #[test]
+    fn position_defaults_keep_the_island_top_centre() {
+        let p = Position::default();
+        assert_eq!(p.dock, Dock::TopCenter);
+        assert_eq!((p.top_offset, p.horizontal_offset), (0.0, 0.0));
+        assert_eq!((p.custom, p.monitor), (None, None));
+        assert!(!p.lock && p.magnetic_snap);
+        assert_eq!(Config::default().position, p);
+    }
+
+    #[test]
+    fn position_round_trips_and_clamps() {
+        let c = Config {
+            position: Position {
+                dock: Dock::Custom,
+                top_offset: 12.0,
+                horizontal_offset: -40.0,
+                custom: Some([311.5, 902.0]),
+                monitor: Some([-960, 540]),
+                lock: true,
+                magnetic_snap: false,
+            },
+            ..Default::default()
+        };
+        assert_eq!(Config::from_json(&c.to_json()), c);
+
+        let json = r#"{"position": {"dock": "top_left", "top_offset": 500, "horizontal_offset": -9000,
+            "custom": [1e12, -5], "monitor": [1, 2], "lock": true}}"#;
+        let c = Config::from_json(json);
+        assert_eq!(c.position.dock, Dock::TopLeft);
+        assert_eq!(c.position.top_offset, Position::TOP_OFFSET_RANGE.1);
+        assert_eq!(c.position.horizontal_offset, Position::H_OFFSET_RANGE.0);
+        assert_eq!(c.position.custom, Some([Position::CUSTOM_MAX, 0.0]));
+        assert_eq!(c.position.monitor, Some([1, 2]));
+        assert!(c.position.lock && c.position.magnetic_snap);
+
+        // A bad dock name costs only the dock; a non-finite custom point is dropped.
+        let c = Config::from_json(r#"{"position": {"dock": "taskbar_left", "top_offset": 8}}"#);
+        assert_eq!((c.position.dock, c.position.top_offset), (Dock::TopCenter, 8.0));
+        let mut c = Config::default();
+        c.position.custom = Some([f64::NAN, 3.0]);
+        c.position.top_offset = f64::INFINITY;
+        c.clamp();
+        assert_eq!((c.position.custom, c.position.top_offset), (None, 0.0));
     }
 }

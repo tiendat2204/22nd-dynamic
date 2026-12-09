@@ -110,6 +110,14 @@ pub struct Display {
     pub lyric_next: Vec<String>,
     /// Lyrics exist for this track (expanded view gets a lyric row).
     pub has_lyrics: bool,
+    /// The current line's translation (`lyrics.show_translation`), under the
+    /// expanded lyric.
+    pub translation: Option<String>,
+    /// The lyric row has a translation line (setting on, bilingual lyrics):
+    /// the media page is one row taller for the whole track.
+    pub has_translation: bool,
+    /// This track's own lyric offset (s), on the expanded nudge [− value +].
+    pub track_offset: f64,
     pub clock: String,
     /// The attached activity (the island's activity presentation).
     pub activity: Option<Activity>,
@@ -201,6 +209,11 @@ const SOURCE: TextStyle = token(TextRole::Source);
 const ELAPSED: TextStyle = token(TextRole::Times).align(HAlign::Right);
 const REMAINING: TextStyle = token(TextRole::Times).align(HAlign::Left);
 const LYRIC: TextStyle = token(TextRole::Lyric).align(HAlign::Center);
+/// The translation line under the expanded lyric.
+const TRANSLATION: TextStyle = token(TextRole::Artist).align(HAlign::Center);
+/// The nudge's − / + and its readout.
+const NUDGE_SIGN: TextStyle = token(TextRole::Title).align(HAlign::Center);
+const NUDGE_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Center);
 const ACTIVITY_TEXT: TextStyle = token(TextRole::Activity).align(HAlign::Right);
 /// Mono level value ("62") after the activity level bar.
 const ACTIVITY_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Right);
@@ -367,9 +380,14 @@ fn pages_rect(size: (f32, f32)) -> Rect {
 
 /// A control of the expanded island that works now: "Not playing" has no
 /// transport or progress bar (they are hidden and the page is shorter).
-fn live_control(c: layout::Control, has_media: bool) -> bool {
+fn live_control(c: layout::Control, has_media: bool, has_lyrics: bool) -> bool {
     use layout::Control;
-    has_media || matches!(c, Control::Tab(_) | Control::Gear | Control::Pin)
+    match c {
+        Control::Tab(_) | Control::Gear | Control::Pin => true,
+        // The nudge shows only with the lyric row.
+        Control::NudgeEarlier | Control::NudgeReset | Control::NudgeLater => has_media && has_lyrics,
+        _ => has_media,
+    }
 }
 
 /// How the lyric row fades when it comes (`on`) or goes with the expanded
@@ -1294,6 +1312,13 @@ struct ExpandedView {
     toggle: Button,
     next: Button,
     lyric: CrossText,
+    /// The current line's translation, under the lyric.
+    translation: CrossText,
+    /// Per-track lyric offset nudge [− value +] (with the lyric row).
+    nudge: ContainerVisual,
+    nudge_earlier: Button,
+    nudge_value: Button,
+    nudge_later: Button,
     /// Page containers of the Shelf, Timer and System Monitor ([`crate::pages`] fills them).
     shelf: ContainerVisual,
     timer: ContainerVisual,
@@ -1557,6 +1582,18 @@ impl Views {
             let toggle = button("play.fill", BUTTON_BIG, label(Label::Primary), &media_root)?;
             let next = button("forward.fill", BUTTON_SMALL, label(Label::Primary), &media_root)?;
             let lyric = CrossText::new(r, &media_root, LYRIC)?;
+            let translation = CrossText::new(r, &media_root, TRANSLATION)?;
+            translation.root.SetOpacity(0.0)?;
+            let nudge = container(c, &media_root)?;
+            nudge.SetOpacity(0.0)?;
+            let text_button = |style: TextStyle, s: &str| -> Result<Button> {
+                let t = TextSurface::new(r, style)?;
+                t.set_text(s)?;
+                Button::new(c, &nudge, t)
+            };
+            let nudge_earlier = text_button(NUDGE_SIGN, "\u{2212}")?;
+            let nudge_value = text_button(NUDGE_VALUE, "0.0s")?;
+            let nudge_later = text_button(NUDGE_SIGN, "+")?;
 
             let page = || -> Result<ContainerVisual> {
                 let p = container(c, &root)?;
@@ -1585,6 +1622,11 @@ impl Views {
                 toggle,
                 next,
                 lyric,
+                translation,
+                nudge,
+                nudge_earlier,
+                nudge_value,
+                nudge_later,
                 shelf,
                 timer,
                 system,
@@ -1728,6 +1770,9 @@ pub struct Island {
     /// lets a later show cancel a pending hide.
     suppressed: Cell<bool>,
     suppress_gen: Cell<u64>,
+    /// Why it is hidden: a fullscreen app, the tray's "Hide island" (this
+    /// session only). Hidden while either holds.
+    hidden_for: Cell<(bool, bool)>,
     shown_playing: Cell<Option<bool>>,
     /// Artwork scale last applied (paused media rests smaller).
     shown_art_scale: Cell<Option<f32>>,
@@ -1784,6 +1829,7 @@ impl Island {
             behaviour: Cell::new(None),
             suppressed: Cell::new(false),
             suppress_gen: Cell::new(0),
+            hidden_for: Cell::new((false, false)),
             shown_playing: Cell::new(None),
             shown_art_scale: Cell::new(None),
             mode_listener: RefCell::new(None),
@@ -1841,7 +1887,10 @@ impl Island {
         let behaviour = crate::input::Behaviour::from_config(cfg);
         let prev = self.behaviour.replace(Some(behaviour));
         let applied = crate::input::apply_settings(&self.panel, prev.as_ref(), &behaviour);
-        if applied.relayout || prev.is_none() {
+        // Position (or Size, which moves a left / right docked panel): re-dock.
+        self.panel.set_dock(cfg.position, placement::clamp_scale(cfg.island.scale));
+        let docked = !crate::dock::dragging() && self.panel.anchor();
+        if applied.relayout || prev.is_none() || docked {
             // Size changed: the whole island is drawn at the new pixel scale.
             self.rescale()?;
         }
@@ -1853,7 +1902,9 @@ impl Island {
             self.views.pages.set_language(cfg.system.language)?;
         }
         self.render_content()?;
-        if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
+        if docked {
+            self.apply(mode, false)?;
+        } else if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
             self.apply(mode, true)?;
         }
         if launch || old.island.keep_expanded != cfg.island.keep_expanded {
@@ -1892,6 +1943,27 @@ impl Island {
     /// fade, then take both windows off screen so nothing is hit-tested or drawn
     /// (macOS `set_suppressed`).
     pub fn set_suppressed(self: &Rc<Self>, hide: bool) -> Result<()> {
+        let (_, user) = self.hidden_for.get();
+        self.hidden_for.set((hide, user));
+        self.sync_hidden()
+    }
+
+    /// The tray's "Hide island" / "Show island": hidden like for a fullscreen
+    /// app (off screen, no hit-testing), until shown again or relaunch.
+    pub fn set_user_hidden(self: &Rc<Self>, hide: bool) -> Result<()> {
+        let (fullscreen, _) = self.hidden_for.get();
+        self.hidden_for.set((fullscreen, hide));
+        self.sync_hidden()
+    }
+
+    /// Hidden from the tray ([`Island::set_user_hidden`]).
+    pub fn user_hidden(&self) -> bool {
+        self.hidden_for.get().1
+    }
+
+    fn sync_hidden(self: &Rc<Self>) -> Result<()> {
+        let (fullscreen, user) = self.hidden_for.get();
+        let hide = fullscreen || user;
         if self.suppressed.replace(hide) == hide {
             return Ok(());
         }
@@ -1924,7 +1996,7 @@ impl Island {
         let resting = self.resting_mode();
         resting == Mode::Idle
             && !self.suppressed.get()
-            && !placement::is_tucked(resting, self.hover_inside.get(), self.cfg.borrow().island.auto_hide_top_edge)
+            && !placement::is_tucked(resting, self.hover_inside.get(), self.auto_hide())
     }
 
     /// The configured text transition for a label, or `None` (swap) while
@@ -1973,15 +2045,17 @@ impl Island {
         placement::pixel_scale(self.panel.scale(), placement::clamp_scale(self.cfg.borrow().island.scale))
     }
 
-    /// Where the island and its hit zone sit for `mode` at `size`.
+    /// Where the island and its hit zone sit for `mode` at `size`, pinned in
+    /// the panel where the position setting docks it.
     fn placement(&self, mode: Mode, size: (f32, f32)) -> placement::Placement {
         let c = self.cfg.borrow();
-        placement::place(
+        placement::place_at(
             size,
             mode,
             self.hover_inside.get(),
             c.island.auto_hide_top_edge,
             placement::clamp_scale(c.island.scale),
+            &self.panel.island_anchor(),
         )
     }
 
@@ -1989,6 +2063,12 @@ impl Island {
     /// fullscreen app): the controller samples CPU / RAM only then (and for the idle pill).
     pub fn system_page_visible(&self) -> bool {
         !self.suppressed.get() && dyn_style::sysmon::system_page_visible(self.mode(), self.page.get())
+    }
+
+    /// Auto-hide at the top edge is on and applies: the panel hangs from the top edge.
+    fn auto_hide(&self) -> bool {
+        let a = self.panel.island_anchor();
+        self.cfg.borrow().island.auto_hide_top_edge && a.top_edge && !a.up
     }
 
     /// The mode and hover settings, for the input layer.
@@ -2022,7 +2102,8 @@ impl Island {
         }
         let size = self.size_for(Mode::Expanded).ok()?;
         let control = layout::control_at(p, pages_rect(size), self.page.get());
-        control.filter(|&c| live_control(c, self.display.borrow().has_media))
+        let d = self.display.borrow();
+        control.filter(|&c| live_control(c, d.has_media, d.has_lyrics))
     }
 
     // ------------------------------------------------------------ sizes
@@ -2075,6 +2156,7 @@ impl Island {
             has_media: d.has_media,
             lyrics: d.has_lyrics,
             shelf_count: self.views.pages.shelf_count(),
+            translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
         }
     }
@@ -2316,6 +2398,9 @@ impl Island {
             Control::Prev => &e.prev,
             Control::Toggle => &e.toggle,
             Control::Next => &e.next,
+            Control::NudgeEarlier => &e.nudge_earlier,
+            Control::NudgeReset => &e.nudge_value,
+            Control::NudgeLater => &e.nudge_later,
             Control::Seek(_) => return Ok(()),
         };
         button.press(self.compositor(), down, self.reduce_motion.get())
@@ -2324,6 +2409,10 @@ impl Island {
     /// After a DPI / display / work-area change: re-anchor the panel and, if
     /// that moved or resized it, lay everything out again at the new scale.
     pub fn relayout(&self) -> Result<()> {
+        // Mid-drag the panel follows the pointer; the drop re-docks.
+        if crate::dock::dragging() {
+            return Ok(());
+        }
         if self.panel.anchor() {
             self.rescale()?;
             self.apply(self.mode(), false)?;
@@ -2521,9 +2610,10 @@ impl Island {
             }
             Mode::Expanded => {
                 let page = self.page.get();
-                let lyric_row = {
+                let (lyric_row, translation_row) = {
                     let d = self.display.borrow();
-                    d.has_lyrics && d.has_media && page == Page::Media
+                    let row = d.has_lyrics && d.has_media && page == Page::Media;
+                    (row, row && d.has_translation)
                 };
                 let e = &v.expanded;
                 frame(&e.root, pages_rect(size), k, anim)?;
@@ -2540,6 +2630,15 @@ impl Island {
                 // grown under it (`lyric_row_fade`).
                 let (to, duration, delay) = lyric_row_fade(lyric_row);
                 fade(self.compositor(), &e.lyric.root, to, duration, delay, animate && !self.reduce_motion.get())?;
+                // The nudge comes and goes with the lyric row; the translation
+                // line with its own row under it.
+                e.nudge_earlier.set_frame(media::NUDGE_EARLIER)?;
+                e.nudge_value.set_frame(media::NUDGE_VALUE)?;
+                e.nudge_later.set_frame(media::NUDGE_LATER)?;
+                fade(self.compositor(), &e.nudge, to, duration, delay, animate && !self.reduce_motion.get())?;
+                e.translation.set_frame(media::TRANSLATION, k, anim)?;
+                let (to, duration, delay) = lyric_row_fade(translation_row);
+                fade(self.compositor(), &e.translation.root, to, duration, delay, animate && !self.reduce_motion.get())?;
                 // Page visibility is faded by `set_page`.
                 // Tab highlight: the capsule moves to the selected tab; the
                 // glyphs are drawn at Primary and the unselected ones fade to
@@ -2841,6 +2940,11 @@ impl Island {
         e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, self.high_contrast.get())))?;
         e.lyric.set_color(lyric_tint(d.accent))?;
         v.pages.set_system(&d.monitor, d.accent)?;
+        e.translation.set_text(comp, d.translation.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
+        e.nudge_value.label.set_text(&dyn_settings::Lyrics::offset_label(d.track_offset))?;
+        // A set offset reads brighter than the resting 0.0s.
+        let set = d.track_offset.abs() >= 0.05;
+        e.nudge_value.label.set_color(label(if set { Label::Primary } else { Label::Secondary }))?;
         // Paused media's expanded artwork rests a little smaller (macOS
         // too); the compact tile stays full size.
         let scale = look::expanded_art_scale(d.has_media, d.playing) as f32;
@@ -3013,7 +3117,7 @@ mod tests {
     #[test]
     fn pages_follow_the_content_height() {
         use layout::{page_heights, size_for, PageState};
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, battery: false };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false };
         let size = |page, s| size_for(Mode::Expanded, &SizeInput { page, page_state: Some(s), ..SizeInput::default() });
         for (page, s, h) in [
             (Page::Media, st(true, false, 0), page_heights::MEDIA),
@@ -3041,11 +3145,17 @@ mod tests {
     fn not_playing_keeps_only_the_tab_row_live() {
         use layout::Control;
         for c in [Control::Prev, Control::Toggle, Control::Next, Control::Seek(0.5)] {
-            assert!(live_control(c, true));
-            assert!(!live_control(c, false), "{c:?}");
+            assert!(live_control(c, true, false));
+            assert!(!live_control(c, false, false), "{c:?}");
         }
         for c in [Control::Tab(Page::Shelf), Control::Gear, Control::Pin] {
-            assert!(live_control(c, false));
+            assert!(live_control(c, false, false));
+        }
+        // The lyric nudge only with lyrics (and media).
+        for c in [Control::NudgeEarlier, Control::NudgeReset, Control::NudgeLater] {
+            assert!(live_control(c, true, true));
+            assert!(!live_control(c, true, false), "{c:?}");
+            assert!(!live_control(c, false, true), "{c:?}");
         }
         // "Not playing" is too short for the transport: it would be clipped.
         let not_playing = layout::page_heights::NOT_PLAYING;

@@ -18,6 +18,8 @@ use island::{Display, Island};
 #[derive(Debug, Default)]
 struct Ivars {
     status: OnceCell<Retained<NSStatusItem>>,
+    /// "Hide island" / "Show island" (re-titled on each toggle).
+    visibility: OnceCell<Retained<NSMenuItem>>,
 }
 
 define_class!(
@@ -45,7 +47,7 @@ define_class!(
                 return;
             }
 
-            let geo = screen::detect(mtm, fake_notch);
+            let geo = screen::detect(mtm, fake_notch, cfg.position.monitor);
             let island = Island::install(mtm, geo);
             *island.host().ivars().on_action.borrow_mut() = Some(Box::new(move |name: &str| match name {
                 "settings" => settings::open_studio(mtm),
@@ -70,6 +72,15 @@ define_class!(
             }
             settings::subscribe(Box::new(move |c| {
                 island::with(|i| i.apply_settings(c));
+                // 12 / 24-hour clock switched: re-format now.
+                let clock = clock_string();
+                island::with(|i| {
+                    let mut d = i.display_snapshot();
+                    if d.clock != clock {
+                        d.clock = clock;
+                        i.set_display(d);
+                    }
+                });
                 if !demo {
                     controller::on_settings(c);
                 }
@@ -91,6 +102,10 @@ define_class!(
                     duration: 243.0,
                     lyric: Some("We're in the city, it's the dark city".into()),
                     has_lyrics: true,
+                    track_offset: settings::read(|c| c.lyrics.track_offset("M83", "Midnight City")),
+                    // With "Show translation" on, the demo line is bilingual.
+                    translation: settings::read(|c| c.lyrics.show_translation).then(|| "我们在城市里，这是黑暗之城".into()),
+                    has_translation: settings::read(|c| c.lyrics.show_translation),
                     clock: clock_string(),
                     accent: Some((0.98, 0.45, 0.62)),
                     ..Default::default()
@@ -174,6 +189,20 @@ define_class!(
         fn open_settings(&self, _sender: Option<&AnyObject>) {
             settings::open_studio(self.mtm());
         }
+
+        /// Status menu › Hide island / Show island (this session only).
+        #[unsafe(method(toggleIsland:))]
+        fn toggle_island(&self, _sender: Option<&AnyObject>) {
+            let hidden = island::with(|i| {
+                let hide = !i.user_hidden();
+                i.set_user_hidden(hide);
+                hide
+            })
+            .unwrap_or(false);
+            if let Some(item) = self.ivars().visibility.get() {
+                item.setTitle(&NSString::from_str(visibility_title(hidden)));
+            }
+        }
     }
 );
 
@@ -203,6 +232,17 @@ impl AppDelegate {
         };
         unsafe { studio.setTarget(Some(self)) };
         menu.addItem(&studio);
+        let visibility = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(visibility_title(false)),
+                Some(sel!(toggleIsland:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { visibility.setTarget(Some(self)) };
+        menu.addItem(&visibility);
+        let _ = self.ivars().visibility.set(visibility);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -216,6 +256,11 @@ impl AppDelegate {
         item.setMenu(Some(&menu));
         let _ = self.ivars().status.set(item);
     }
+}
+
+/// The status menu's visibility item: what choosing it does next.
+fn visibility_title(hidden: bool) -> &'static str {
+    settings::t(if hidden { "menu.show_island" } else { "menu.hide_island" })
 }
 
 /// `--demo-split`: step `n` shows (odd) or merges (even) a charging bubble
@@ -246,7 +291,8 @@ fn clock_string() -> String {
         libc_time::time(&mut t);
         libc_time::localtime_r(&t, tm.as_mut_ptr());
         let tm = tm.assume_init();
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        let h24 = settings::read(|c| c.island.clock_24h);
+        dyn_settings::format_clock(tm.tm_hour.clamp(0, 23) as u32, tm.tm_min.clamp(0, 59) as u32, h24)
     }
 }
 
@@ -308,7 +354,7 @@ fn observe_screen_changes(fake_notch_arg: bool) {
             }
             let Some(mtm) = MainThreadMarker::new() else { return };
             let fake = fake_notch_arg || settings::read(|c| c.island.fake_notch);
-            let geo = screen::detect(mtm, fake);
+            let geo = screen::detect(mtm, fake, settings::read(|c| c.position.monitor));
             island::with(|i| i.set_geometry(geo));
         });
     });

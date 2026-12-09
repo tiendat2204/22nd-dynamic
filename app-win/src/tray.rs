@@ -1,6 +1,7 @@
 //! The notification-area icon: a left click opens the Studio, a right click
-//! opens a small menu (Studio…, Open on hover, Web Browsing Mode, Lyrics,
-//! Quit 22nd Dynamic).
+//! opens a small menu (Studio…, Hide / Show island, Open on hover, Web
+//! Browsing Mode, Lyrics, Quit 22nd Dynamic). Hiding the island lasts for the
+//! session only (not saved), like DynamicRust's tray toggle.
 //!
 //! * The icon is the executable's own (resource id 1, `res/app.ico`).
 //! * It uses `NOTIFYICON_VERSION_4`, so the keyboard (Enter / the menu key on
@@ -45,12 +46,15 @@ pub const ID_HOVER: u32 = 2;
 pub const ID_WEB: u32 = 3;
 pub const ID_LYRICS: u32 = 4;
 pub const ID_QUIT: u32 = 5;
+pub const ID_VISIBLE: u32 = 6;
 
-/// The tray menu for the current settings, in the settings' language.
-pub fn menu_items(cfg: &Config) -> Vec<Item> {
+/// The tray menu for the current settings, in the settings' language;
+/// `hidden`: the island is hidden from this menu (the item shows it again).
+pub fn menu_items(cfg: &Config, hidden: bool) -> Vec<Item> {
     let lang = cfg.system.language;
     vec![
         Item::new(ID_STUDIO, format!("{}…", t_in(lang, "studio.title")), false),
+        Item::new(ID_VISIBLE, t_in(lang, if hidden { "menu.show_island" } else { "menu.hide_island" }), false),
         Item::separator(),
         Item::new(ID_HOVER, t_in(lang, "island.hover_open"), cfg.island.hover_open),
         Item::new(ID_WEB, t_in(lang, "media.web_browsing_mode"), cfg.media.web_browsing_mode),
@@ -131,10 +135,12 @@ fn add(hwnd: HWND) {
 }
 
 fn show_menu(hwnd: HWND, at: POINT) {
-    let items = menu_items(&settings::current());
+    let hidden = crate::controller::island_hidden();
+    let items = menu_items(&settings::current(), hidden);
     // No borrow of any app state is held while the menu runs its loop.
     match popup_menu(hwnd, &items, at, Place::Above) {
         Some(ID_STUDIO) => settings::open_studio(None),
+        Some(ID_VISIBLE) => crate::controller::set_island_hidden(!hidden),
         Some(ID_QUIT) => unsafe { PostQuitMessage(0) },
         Some(id) => {
             if let Some(edit) = toggle_edit(id) {
@@ -294,15 +300,19 @@ mod tests {
 
     #[test]
     fn menu_has_the_documented_rows() {
-        let items = menu_items(&cfg());
+        let items = menu_items(&cfg(), false);
         let ids: Vec<u32> = items.iter().map(|i| i.id).collect();
-        assert_eq!(ids, [ID_STUDIO, 0, ID_HOVER, ID_WEB, ID_LYRICS, 0, ID_QUIT]);
-        assert!(items[1].separator && items[5].separator);
+        assert_eq!(ids, [ID_STUDIO, ID_VISIBLE, 0, ID_HOVER, ID_WEB, ID_LYRICS, 0, ID_QUIT]);
+        assert!(items[2].separator && items[6].separator);
         assert_eq!(items[0].text, "Studio…");
-        assert_eq!(items[2].text, "Open on hover");
-        assert_eq!(items[3].text, "Web Browsing Mode");
-        assert_eq!(items[4].text, "Lyrics");
-        assert_eq!(items[6].text, "Quit 22nd Dynamic");
+        assert_eq!(items[1].text, "Hide island");
+        assert_eq!(items[3].text, "Open on hover");
+        assert_eq!(items[4].text, "Web Browsing Mode");
+        assert_eq!(items[5].text, "Lyrics");
+        assert_eq!(items[7].text, "Quit 22nd Dynamic");
+        // Hidden: the same item shows it again.
+        assert_eq!(menu_items(&cfg(), true)[1].text, "Show island");
+        assert!(!menu_items(&cfg(), true)[1].checked);
     }
 
     #[test]
@@ -311,7 +321,7 @@ mod tests {
         c.island.hover_open = true;
         c.media.web_browsing_mode = false;
         c.lyrics.enabled = true;
-        let items = menu_items(&c);
+        let items = menu_items(&c, false);
         let checked = |id| items.iter().find(|i| i.id == id).unwrap().checked;
         assert!(checked(ID_HOVER));
         assert!(!checked(ID_WEB));
@@ -323,13 +333,15 @@ mod tests {
     fn menu_is_localized() {
         let mut c = cfg();
         c.system.language = Language::Vi;
-        let items = menu_items(&c);
+        let items = menu_items(&c, false);
         assert_eq!(items[0].text, "Studio…");
-        assert_eq!(items[2].text, "Mở khi di chuột");
-        assert_eq!(items[4].text, "Lời bài hát");
-        assert_eq!(items[6].text, "Thoát 22nd Dynamic");
+        assert_eq!(items[1].text, "Ẩn đảo");
+        assert_eq!(items[3].text, "Mở khi di chuột");
+        assert_eq!(items[5].text, "Lời bài hát");
+        assert_eq!(items[7].text, "Thoát 22nd Dynamic");
         c.system.language = Language::Zh;
-        assert_eq!(menu_items(&c)[6].text, "退出 22nd Dynamic");
+        assert_eq!(menu_items(&c, true)[1].text, "显示灵动岛");
+        assert_eq!(menu_items(&c, false)[7].text, "退出 22nd Dynamic");
     }
 
     #[test]
@@ -349,6 +361,7 @@ mod tests {
         }
         assert!(toggle_edit(ID_STUDIO).is_none());
         assert!(toggle_edit(ID_QUIT).is_none());
+        assert!(toggle_edit(ID_VISIBLE).is_none(), "session only, not a setting");
     }
 
     #[test]

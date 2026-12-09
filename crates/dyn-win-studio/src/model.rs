@@ -5,7 +5,7 @@
 //! No Win32 here: the window builds controls from this description, and the
 //! tests below exercise every getter / setter against a [`Config`].
 
-use dyn_settings::config::{Align, Config, GlassPreset, Language, Lyrics, PillWidth, Transition};
+use dyn_settings::config::{Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, Transition};
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
@@ -34,6 +34,21 @@ pub enum Control {
     Accent,
     /// "Clear" button for the per-track lyric offsets.
     ClearOffsets { label: &'static str },
+    /// "Reset…" button: asks first ([`ResetConfirm`]), then every setting
+    /// but the language goes back to its default.
+    Reset { label: &'static str, confirm: ResetConfirm },
+}
+
+/// The confirm step of [`Control::Reset`], in the page's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetConfirm {
+    pub question: &'static str,
+    pub detail: &'static str,
+}
+
+/// What "Reset to defaults" does to `c`.
+pub fn reset(c: &mut Config) {
+    *c = c.reset_keeping_language();
 }
 
 /// The grey line under a row's title.
@@ -230,6 +245,8 @@ fn island(lang: Language) -> Vec<Group> {
             Some(t("island.group.show")),
             vec![
                 toggle(t("island.show_clock"), Desc::None, |c| c.island.show_clock, |c, v| c.island.show_clock = v),
+                toggle(t("island.clock_24h"), text(t("island.clock_24h.desc")), |c| c.island.clock_24h, |c, v| c.island.clock_24h = v)
+                    .when(|c| c.island.show_clock),
                 toggle(t("island.show_battery"), Desc::None, |c| c.island.show_battery, |c, v| c.island.show_battery = v),
                 toggle(t("island.show_cpu_ram"), Desc::None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v),
                 toggle(t("island.privacy_dots"), Desc::None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v),
@@ -258,8 +275,54 @@ fn island(lang: Language) -> Vec<Group> {
                 ),
             ],
         ),
+        position(lang),
         // No "Developer › Fake notch" group: Windows has no notch to simulate.
     ]
+}
+
+/// Island › Position: the dock presets, their offsets, lock and magnetic snap.
+fn position(lang: Language) -> Group {
+    let t = |key: &'static str| tr(lang, key);
+    let docks = Dock::ALL.iter().map(|d| t(d.key())).collect();
+    let preset = |c: &Config| c.position.dock != Dock::Custom;
+    let (top_lo, top_hi) = Position::TOP_OFFSET_RANGE;
+    let (h_lo, h_hi) = Position::H_OFFSET_RANGE;
+    group(
+        Some(t("island.group.position")),
+        vec![
+            choice(
+                t("position.dock"),
+                text(t("position.dock.desc")),
+                docks,
+                |c| Dock::ALL.iter().position(|d| *d == c.position.dock).unwrap_or(0),
+                |c, i| c.position.dock = Dock::ALL[i.min(Dock::ALL.len() - 1)],
+            ),
+            number(
+                t("position.top_offset"),
+                Desc::None,
+                NumSpec { min: top_lo, max: top_hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+                |c| c.position.top_offset,
+                |c, v| c.position.top_offset = v,
+            )
+            .when(preset),
+            number(
+                t("position.horizontal_offset"),
+                Desc::None,
+                NumSpec { min: h_lo, max: h_hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+                |c| c.position.horizontal_offset,
+                |c, v| c.position.horizontal_offset = v,
+            )
+            .when(preset),
+            toggle(t("position.lock"), text(t("position.lock.desc")), |c| c.position.lock, |c, v| c.position.lock = v),
+            toggle(
+                t("position.magnetic_snap"),
+                text(t("position.magnetic_snap.desc")),
+                |c| c.position.magnetic_snap,
+                |c, v| c.position.magnetic_snap = v,
+            )
+            .when(|c| !c.position.lock),
+        ],
+    )
 }
 
 fn lyrics(lang: Language) -> Vec<Group> {
@@ -270,7 +333,16 @@ fn lyrics(lang: Language) -> Vec<Group> {
     vec![
         group(
             None,
-            vec![toggle(t("lyrics.enabled"), Desc::None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v)],
+            vec![
+                toggle(t("lyrics.enabled"), Desc::None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v),
+                toggle(
+                    t("lyrics.show_translation"),
+                    text(t("lyrics.show_translation.desc")),
+                    |c| c.lyrics.show_translation,
+                    |c, v| c.lyrics.show_translation = v,
+                )
+                .when(|c| c.lyrics.enabled),
+            ],
         ),
         group(
             Some(t("lyrics.group.pill")),
@@ -431,6 +503,14 @@ fn system(lang: Language) -> Vec<Group> {
                     |c| Language::ALL.iter().position(|l| *l == c.system.language).unwrap_or(0),
                     |c, i| c.system.language = Language::ALL[i.min(Language::ALL.len() - 1)],
                 ),
+                Row::new(
+                    t("system.reset"),
+                    text(t("system.reset.desc")),
+                    Control::Reset {
+                        label: t("system.reset.button"),
+                        confirm: ResetConfirm { question: t("system.reset.confirm"), detail: t("system.reset.confirm.desc") },
+                    },
+                ),
             ],
         ),
     ]
@@ -513,10 +593,10 @@ mod tests {
         // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
-        assert_eq!(shape(Section::Island), [4, 4, 3]);
-        assert_eq!(shape(Section::Lyrics), [1, 5, 2, 4]);
+        assert_eq!(shape(Section::Island), [4, 5, 3, 5]);
+        assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
-        assert_eq!(shape(Section::System), [2, 2]);
+        assert_eq!(shape(Section::System), [2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -538,7 +618,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 19);
+        assert_eq!(n, 23);
     }
 
     #[test]
@@ -563,7 +643,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 8);
+        assert_eq!(n, 10);
     }
 
     #[test]
@@ -581,7 +661,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 6);
+        assert_eq!(n, 7);
     }
 
     #[test]
@@ -675,6 +755,9 @@ mod tests {
         c.island.hover_open = false;
         assert!(!enabled(&island, "Hover delay", &c));
         assert!(enabled(&island, "Size", &c));
+        assert!(enabled(&island, "24-hour clock", &c));
+        c.island.show_clock = false;
+        assert!(!enabled(&island, "24-hour clock", &c));
 
         let lyrics = en(Section::Lyrics);
         let mut c = Config::default();
@@ -688,6 +771,10 @@ mod tests {
         c.lyrics.auto_bluetooth_offset = false;
         assert!(!enabled(&lyrics, "Bluetooth offset", &c));
         assert!(!enabled(&lyrics, "Per-track offsets", &c));
+        assert!(enabled(&lyrics, "Show translation", &c));
+        c.lyrics.enabled = false;
+        assert!(!enabled(&lyrics, "Show translation", &c));
+        c.lyrics.enabled = true;
         c.lyrics.per_track_offsets.insert("a — b".into(), 0.5);
         assert!(enabled(&lyrics, "Per-track offsets", &c));
     }
@@ -705,6 +792,23 @@ mod tests {
         c.lyrics.per_track_offsets.insert("c — d".into(), -0.5);
         assert_eq!(text(&c, Language::En), "2 tracks adjusted");
         assert_eq!(text(&c, Language::Vi), "Đã chỉnh 2 bài");
+    }
+
+    #[test]
+    fn reset_row_asks_then_keeps_only_the_language() {
+        let p = page(Section::System, Language::Vi);
+        let row = find(&p, "Khôi phục mặc định");
+        let Control::Reset { label, confirm } = row.control else { panic!("reset button") };
+        assert_eq!(label, "Khôi phục…");
+        assert_eq!(confirm.question, "Khôi phục mọi cài đặt về mặc định?");
+        let mut c = Config::default();
+        c.system.language = Language::Vi;
+        c.glass.dim = 0.9;
+        c.island.clock_24h = false;
+        c.system.launch_at_login = true;
+        reset(&mut c);
+        assert_eq!(c.system.language, Language::Vi);
+        assert_eq!(Config { system: dyn_settings::System { language: Language::En, ..c.system.clone() }, ..c }, Config::default());
     }
 
     #[test]
