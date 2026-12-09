@@ -18,7 +18,7 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
-    NSFontWeightMedium, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
+    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
     NSEventPhase, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
     NSStatusWindowLevel, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
@@ -30,6 +30,10 @@ use objc2_quartz_core::{
     kCACornerCurveContinuous, kCAMediaTimingFunctionEaseInEaseOut, CABasicAnimation,
     CACornerMask, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction,
 };
+
+use dyn_style::look::{GLINT, RIM, SHADOW};
+use dyn_style::text::{self as tokens, TextRole};
+use dyn_style::{layout as tok_layout, timing};
 
 use crate::motion::{self, Spring};
 use crate::screen::Geometry;
@@ -72,15 +76,15 @@ pub struct Activity {
 
 /// Panel big enough for the expanded island; the transparent rest lets clicks through.
 /// Tall enough for the expanded island at the largest Size (1.25×).
-const PANEL: NSSize = NSSize { width: 640.0, height: 330.0 };
+const PANEL: NSSize = NSSize { width: tok_layout::PANEL.0 as CGFloat, height: tok_layout::PANEL.1 as CGFloat };
 /// Height of the tab row on top of the expanded island.
-const TAB_ROW: CGFloat = 28.0;
+const TAB_ROW: CGFloat = tok_layout::TAB_ROW as CGFloat;
 /// Extra height of the expanded island when a lyric row is shown.
-const LYRIC_ROW: CGFloat = 28.0;
+const LYRIC_ROW: CGFloat = tok_layout::LYRIC_ROW as CGFloat;
 /// Diameter of the minimal bubble.
-const BUBBLE: CGFloat = 30.0;
+const BUBBLE: CGFloat = tok_layout::BUBBLE as CGFloat;
 /// Gap between the screen top and a floating (non-notch) island.
-const FLOAT_GAP: CGFloat = 6.0;
+const FLOAT_GAP: CGFloat = tok_layout::FLOAT_GAP as CGFloat;
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
 
@@ -308,6 +312,27 @@ fn label(mtm: MainThreadMarker, size: CGFloat, weight: CGFloat, alpha: f64) -> R
     t
 }
 
+/// `weight` as an AppKit font weight.
+fn ns_weight(weight: tokens::Weight) -> CGFloat {
+    unsafe {
+        match weight {
+            tokens::Weight::Regular => NSFontWeightRegular,
+            tokens::Weight::Medium => NSFontWeightMedium,
+            tokens::Weight::Semibold => NSFontWeightSemibold,
+        }
+    }
+}
+
+/// A label styled by a shared text role (`dyn_style::text`).
+fn role_label(mtm: MainThreadMarker, role: TextRole) -> Retained<NSTextField> {
+    let s = tokens::style(role);
+    if s.mono_digits {
+        mono_label(mtm, s.size, s.alpha)
+    } else {
+        label(mtm, s.size, ns_weight(s.weight), s.alpha)
+    }
+}
+
 fn mono_label(mtm: MainThreadMarker, size: CGFloat, alpha: f64) -> Retained<NSTextField> {
     let t = label(mtm, size, unsafe { NSFontWeightMedium }, alpha);
     t.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(size, unsafe { NSFontWeightMedium })));
@@ -345,19 +370,12 @@ impl Rim {
         // Edge light: bright top edge, fading down the sides, faint bottom lip.
         let edge = CAGradientLayer::new();
         edge.setAutoresizingMask(objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable);
-        let stops = [
-            color(1.0, 1.0, 1.0, 0.10),
-            color(1.0, 1.0, 1.0, 0.05),
-            color(1.0, 1.0, 1.0, 0.18),
-            color(1.0, 1.0, 1.0, 0.55),
-        ];
+        // `RIM.stops` run top → bottom; AppKit layers are not flipped, so reverse them.
+        let (rr, rg, rb) = dyn_style::look::rim_color(None, false);
+        let stops: Vec<_> = RIM.stops.iter().rev().map(|&(_, alpha)| color(rr, rg, rb, alpha)).collect();
         set_gradient_colors(&edge, &stops);
-        edge.setLocations(Some(&NSArray::from_retained_slice(&[
-            NSNumber::new_f64(0.0),
-            NSNumber::new_f64(0.45),
-            NSNumber::new_f64(0.80),
-            NSNumber::new_f64(1.0),
-        ])));
+        let locations: Vec<_> = RIM.stops.iter().rev().map(|&(pos, _)| NSNumber::new_f64(1.0 - pos)).collect();
+        edge.setLocations(Some(&NSArray::from_retained_slice(&locations)));
         // AppKit layers are not flipped: y=0 is bottom, so start at bottom, end at top.
         edge.setStartPoint(CGPoint::new(0.5, 0.0));
         edge.setEndPoint(CGPoint::new(0.5, 1.0));
@@ -367,7 +385,7 @@ impl Rim {
         let glint = CAGradientLayer::new();
         set_gradient_colors(&glint, &[
             color(1.0, 1.0, 1.0, 0.0),
-            color(1.0, 1.0, 1.0, 0.95),
+            color(1.0, 1.0, 1.0, GLINT.peak),
             color(1.0, 1.0, 1.0, 0.0),
         ]);
         glint.setStartPoint(CGPoint::new(0.0, 0.5));
@@ -377,7 +395,7 @@ impl Rim {
 
         // Mask = hairline border of the island shape → only the rim is visible.
         let mask = CALayer::new();
-        mask.setBorderWidth(1.0);
+        mask.setBorderWidth(RIM.width);
         mask.setBorderColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
         mask.setCornerCurve(unsafe { kCACornerCurveContinuous });
         unsafe { container.setMask(Some(&mask)) };
@@ -405,12 +423,12 @@ impl Rim {
     }
 
     fn set_visible(&self, on: bool) {
-        motion::fade(&self.container, if on { 1.0 } else { 0.0 }, 0.25, if on { 0.05 } else { 0.0 });
+        motion::fade(&self.container, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, if on { timing::RIM_FADE_DELAY } else { 0.0 });
     }
 
     /// Sweep the glint across the island once.
     fn sweep(&self, bounds: CGRect) {
-        let w = (bounds.size.width * 0.35).max(60.0);
+        let w = (bounds.size.width * GLINT.band_ratio).max(GLINT.band_min);
         self.glint.setFrame(CGRect::new(CGPoint::new(-w, 0.0), CGSize::new(w, bounds.size.height)));
         let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position.x")));
         unsafe {
@@ -418,8 +436,8 @@ impl Rim {
             anim.setToValue(Some(&NSNumber::new_f64(bounds.size.width + w / 2.0)));
             anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
         }
-        anim.setDuration(0.9);
-        anim.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + 0.12);
+        anim.setDuration(GLINT.duration);
+        anim.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + GLINT.delay);
         unsafe { anim.setFillMode(objc2_quartz_core::kCAFillModeBoth) };
         self.glint.addAnimation_forKey(&anim, Some(&NSString::from_str("sweep")));
 
@@ -436,8 +454,8 @@ impl Rim {
                 Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(0.0)))),
             ])));
         }
-        kf.setDuration(0.9);
-        kf.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + 0.12);
+        kf.setDuration(GLINT.duration);
+        kf.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + GLINT.delay);
         self.glint.addAnimation_forKey(&kf, Some(&NSString::from_str("sweepFade")));
     }
 }
@@ -610,7 +628,7 @@ impl Island {
 
         // Content ---------------------------------------------------------
         let idle = layer_view(mtm, NSRect::ZERO);
-        let idle_clock = mono_label(mtm, 12.0, 0.9);
+        let idle_clock = role_label(mtm, TextRole::Clock);
         idle_clock.setAlignment(objc2_app_kit::NSTextAlignment::Center);
         idle_clock.setTag(1);
         idle.addSubview(&idle_clock);
@@ -629,14 +647,14 @@ impl Island {
             root.addSubview(&art);
             let eq = build_eq(mtm);
             root.addSubview(&eq);
-            let text = label(mtm, 12.0, unsafe { NSFontWeightMedium }, 0.9);
+            let text = role_label(mtm, TextRole::Compact);
             root.addSubview(&text);
             let wing = mono_label(mtm, 11.0, 0.95);
             wing.setTextColor(Some(&color(1.0, 0.7, 0.25, 1.0)));
             wing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             wing.setHidden(true);
             root.addSubview(&wing);
-            let lyric = label(mtm, 12.0, unsafe { NSFontWeightMedium }, 0.9);
+            let lyric = role_label(mtm, TextRole::Compact);
             lyric.setHidden(true);
             root.addSubview(&lyric);
             body.addSubview(&root);
@@ -656,12 +674,12 @@ impl Island {
             al.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.08).CGColor()));
             root.addSubview(&art);
 
-            let title = label(mtm, 15.0, unsafe { NSFontWeightSemibold }, 0.96);
-            let artist = label(mtm, 13.0, unsafe { NSFontWeightMedium }, 0.6);
-            let source = label(mtm, 11.0, unsafe { NSFontWeightMedium }, 0.45);
+            let title = role_label(mtm, TextRole::Title);
+            let artist = role_label(mtm, TextRole::Artist);
+            let source = role_label(mtm, TextRole::Source);
             source.setAlignment(objc2_app_kit::NSTextAlignment::Right);
-            let elapsed = mono_label(mtm, 11.0, 0.55);
-            let remaining = mono_label(mtm, 11.0, 0.55);
+            let elapsed = role_label(mtm, TextRole::Times);
+            let remaining = role_label(mtm, TextRole::Times);
             remaining.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let track = layer_view(mtm, NSRect::ZERO);
             layer(&track).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.16).CGColor()));
@@ -670,7 +688,7 @@ impl Island {
             layer(&fill).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.92).CGColor()));
             layer(&fill).setCornerRadius(2.0);
             track.addSubview(&fill);
-            let lyric = label(mtm, 13.0, unsafe { NSFontWeightSemibold }, 0.85);
+            let lyric = role_label(mtm, TextRole::Lyric);
             lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
 
             let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
@@ -736,7 +754,7 @@ impl Island {
             let root = layer_view(mtm, NSRect::ZERO);
             let icon = NSImageView::imageViewWithImage(&symbol("speaker.wave.2.fill", 14.0).unwrap(), mtm);
             icon.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.95)));
-            let text = label(mtm, 12.0, unsafe { NSFontWeightSemibold }, 0.95);
+            let text = role_label(mtm, TextRole::Activity);
             text.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let track = layer_view(mtm, NSRect::ZERO);
             layer(&track).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.18).CGColor()));
@@ -883,9 +901,9 @@ impl Island {
         let l = layer(&self.lift);
         // Re-set every time: AppKit manages a backing layer's shadow properties.
         l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
-        l.setShadowRadius(8.0);
-        l.setShadowOffset(CGSize::new(0.0, -2.0));
-        l.setShadowOpacity(if on { 0.3 } else { 0.0 });
+        l.setShadowRadius(SHADOW.radius);
+        l.setShadowOffset(CGSize::new(0.0, -SHADOW.offset_y));
+        l.setShadowOpacity(if on { SHADOW.opacity as f32 } else { 0.0 });
         let r = radius.min(frame.size.width / 2.0).min(frame.size.height / 2.0);
         let path = unsafe { objc2_core_graphics::CGPath::with_rounded_rect(frame, r, r, std::ptr::null()) };
         motion::spring_shadow_path(&l, spring, &path);
@@ -1126,7 +1144,7 @@ impl Island {
         // Material: notch compact/idle = pure black (merges with the hardware notch);
         // everything else = glass.
         let black = self.geo.get().has_notch() && mode != Mode::Expanded;
-        motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, 0.22, if black { 0.12 } else { 0.0 });
+        motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
         let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
         // Shadow only under glass (the notch-black island merges with the bezel).
         self.layout_shadow(frame, radius, spring, shadow_on && !black && !self.tucked(mode));
@@ -1147,7 +1165,7 @@ impl Island {
         for (v, m) in views {
             let on = m == mode;
             v.setHidden(false);
-            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { 0.28 } else { 0.10 }, if on && animate { 0.10 } else { 0.0 });
+            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { timing::CONTENT_IN } else { timing::CONTENT_OUT }, if on && animate { timing::CONTENT_IN_DELAY } else { 0.0 });
         }
         // Hide inactive views after the fade so they never catch clicks.
         let token = mode;
@@ -1232,7 +1250,7 @@ impl Island {
         self.dot_cam.setHidden(!cam);
         self.dot_mic.setFrame(CGRect::new(CGPoint::new(if cam { 10.0 } else { 0.0 }, 0.0), CGSize::new(6.0, 6.0)));
         self.dot_mic.setHidden(!mic);
-        motion::fade(&dl, if show { 1.0 } else { 0.0 }, 0.2, 0.0);
+        motion::fade(&dl, if show { 1.0 } else { 0.0 }, timing::DOTS, 0.0);
     }
 
     /// Split the media activity into a bubble beside the island while a
@@ -1249,7 +1267,7 @@ impl Island {
         });
         self.bubble_art.setFrame(NSRect::new(NSPoint::new(5.0, 5.0), NSSize::new(BUBBLE - 10.0, BUBBLE - 10.0)));
         layer(&self.bubble_art).setCornerRadius((BUBBLE - 10.0) / 2.0);
-        motion::fade(&bl, if show { 1.0 } else { 0.0 }, if show { 0.25 } else { 0.18 }, if show { 0.06 } else { 0.0 });
+        motion::fade(&bl, if show { 1.0 } else { 0.0 }, if show { timing::BUBBLE_IN } else { timing::BUBBLE_OUT }, if show { timing::BUBBLE_IN_DELAY } else { 0.0 });
     }
 
     fn layout_content(&self, mode: Mode, size: NSSize) {
@@ -1481,10 +1499,10 @@ impl Island {
             if on {
                 v.setHidden(false);
             }
-            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { 0.22 } else { 0.08 }, if on && prev != page { 0.06 } else { 0.0 });
+            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { timing::PAGE_IN } else { timing::PAGE_OUT }, if on && prev != page { timing::PAGE_IN_DELAY } else { 0.0 });
         }
         let token = page;
-        dispatch_after(0.12, move || {
+        dispatch_after(timing::PAGE_HIDE_DELAY, move || {
             with(|i| {
                 if i.page.get() == token {
                     let views: [(&NSView, Page); 3] = [(&i.expanded.root, Page::Media), (&i.shelf, Page::Shelf), (&i.timer, Page::Timer)];
@@ -1598,7 +1616,7 @@ impl Island {
         // off screen; bring it back with orderFront.
         let gen = self.suppress_gen.get() + 1;
         self.suppress_gen.set(gen);
-        motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, 0.2, 0.0);
+        motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, timing::SUSPEND, 0.0);
         if hide {
             dispatch_after(0.22, move || {
                 with(|i| {
@@ -1651,7 +1669,7 @@ fn push_transition(v: &NSView) {
         }
         t.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
     }
-    t.setDuration(0.32 / speed.max(0.1));
+    t.setDuration(timing::text_transition(speed));
     l.addAnimation_forKey(&t, Some(&NSString::from_str("text")));
 }
 
@@ -1692,7 +1710,7 @@ fn build_eq(mtm: MainThreadMarker) -> Retained<NSView> {
 
 fn set_eq_running(v: &NSView, on: bool) {
     let Some(bars) = (unsafe { layer(v).sublayers() }) else { return };
-    let durations = [0.42, 0.55, 0.37, 0.61];
+    let durations = timing::EQ_PERIODS;
     for (i, bar) in bars.iter().enumerate() {
         let key = NSString::from_str("eq");
         if on {

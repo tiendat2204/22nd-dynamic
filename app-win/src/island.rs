@@ -29,6 +29,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use dyn_settings::{Config, Transition};
+use dyn_style::text::{self as tokens, TextRole};
+use dyn_style::{timing, GlassLook};
 use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
 use windows::UI::Color;
@@ -39,7 +41,6 @@ use windows::UI::Composition::{
 use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Glass};
-use crate::defaults::GlassLook;
 use crate::icons::glyph_str;
 use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
@@ -96,21 +97,41 @@ pub struct Display {
 
 // ---------------------------------------------------------------- styles (macOS fonts / alphas)
 
-const IDLE_CLOCK: TextStyle = TextStyle::mono(12.0, 0.9).align(HAlign::Center);
-const COMPACT_TEXT: TextStyle = TextStyle::text(12.0, Weight::Medium, 0.9);
-const TIMER_ORANGE: Rgba = (1.0, 0.7, 0.25, 1.0);
+/// A shared text role (`dyn_style::text`) as a DirectWrite style.
+const fn token(role: TextRole) -> TextStyle {
+    let s = tokens::style(role);
+    if s.mono_digits {
+        TextStyle::mono(s.size as f32, s.alpha as f32)
+    } else {
+        let weight = match s.weight {
+            tokens::Weight::Regular => Weight::Regular,
+            tokens::Weight::Medium => Weight::Medium,
+            tokens::Weight::Semibold => Weight::Semibold,
+        };
+        TextStyle::text(s.size as f32, weight, s.alpha as f32)
+    }
+}
+
+const IDLE_CLOCK: TextStyle = token(TextRole::Clock).align(HAlign::Center);
+const COMPACT_TEXT: TextStyle = token(TextRole::Compact);
+const TIMER_ORANGE: Rgba = (
+    dyn_style::look::TIMER_ORANGE.0 as f32,
+    dyn_style::look::TIMER_ORANGE.1 as f32,
+    dyn_style::look::TIMER_ORANGE.2 as f32,
+    1.0,
+);
 const COMPACT_WING: TextStyle = {
     let mut s = TextStyle::mono(11.0, 0.95).align(HAlign::Right);
     s.color = TIMER_ORANGE;
     s
 };
-const TITLE: TextStyle = TextStyle::text(15.0, Weight::Semibold, 0.96);
-const ARTIST: TextStyle = TextStyle::text(13.0, Weight::Medium, 0.6);
-const SOURCE: TextStyle = TextStyle::text(11.0, Weight::Medium, 0.45).align(HAlign::Right);
-const ELAPSED: TextStyle = TextStyle::mono(11.0, 0.55);
-const REMAINING: TextStyle = TextStyle::mono(11.0, 0.55).align(HAlign::Right);
-const LYRIC: TextStyle = TextStyle::text(13.0, Weight::Semibold, 0.85).align(HAlign::Center);
-const ACTIVITY_TEXT: TextStyle = TextStyle::text(12.0, Weight::Semibold, 0.95).align(HAlign::Right);
+const TITLE: TextStyle = token(TextRole::Title);
+const ARTIST: TextStyle = token(TextRole::Artist);
+const SOURCE: TextStyle = token(TextRole::Source).align(HAlign::Right);
+const ELAPSED: TextStyle = token(TextRole::Times);
+const REMAINING: TextStyle = token(TextRole::Times).align(HAlign::Right);
+const LYRIC: TextStyle = token(TextRole::Lyric).align(HAlign::Center);
+const ACTIVITY_TEXT: TextStyle = token(TextRole::Activity).align(HAlign::Right);
 const WHITE: fn(f32) -> Rgba = |a| (1.0, 1.0, 1.0, a);
 /// Media buttons: SF Symbol sizes 18 / 24 / 18 pt, white 0.95.
 const BUTTON_SMALL: f32 = 18.0;
@@ -903,7 +924,7 @@ impl Island {
         crate::input::set_suppressed(&self.panel, hide);
         let root = self.glass.root();
         if hide {
-            fade(self.compositor(), root, 0.0, 0.2, 0.0, true)?;
+            fade(self.compositor(), root, 0.0, timing::SUSPEND, 0.0, true)?;
             let weak = Rc::downgrade(self);
             crate::ui::dispatch_after(0.22, move || {
                 if let Some(island) = weak.upgrade() {
@@ -914,7 +935,7 @@ impl Island {
             });
         } else {
             self.panel.show();
-            fade(self.compositor(), root, 1.0, 0.2, 0.0, true)?;
+            fade(self.compositor(), root, 1.0, timing::SUSPEND, 0.0, true)?;
         }
         Ok(())
     }
@@ -935,7 +956,7 @@ impl Island {
             return None;
         }
         let cfg = self.cfg.borrow();
-        Some((cfg.lyrics.transition, transition::duration(cfg.lyrics.transition_speed)))
+        Some((cfg.lyrics.transition, dyn_style::timing::text_transition(cfg.lyrics.transition_speed)))
     }
 
     /// The bubble's artwork, framed for the current DPI scale.
@@ -1160,7 +1181,7 @@ impl Island {
         let c = self.compositor();
         for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer)] {
             let on = p == page;
-            fade(c, v, if on { 1.0 } else { 0.0 }, if on { 0.22 } else { 0.08 }, if on && prev != page { 0.06 } else { 0.0 }, true)?;
+            fade(c, v, if on { 1.0 } else { 0.0 }, if on { timing::PAGE_IN } else { timing::PAGE_OUT }, if on && prev != page { timing::PAGE_IN_DELAY } else { 0.0 }, true)?;
         }
         if self.mode() == Mode::Expanded {
             self.apply(Mode::Expanded, true)?;
@@ -1197,7 +1218,7 @@ impl Island {
         let c = self.compositor();
         for (v, m) in self.views.roots() {
             let on = m == mode;
-            fade(c, v, if on { 1.0 } else { 0.0 }, if on { 0.28 } else { 0.10 }, if on && animate { 0.10 } else { 0.0 }, animate)?;
+            fade(c, v, if on { 1.0 } else { 0.0 }, if on { timing::CONTENT_IN } else { timing::CONTENT_OUT }, if on && animate { timing::CONTENT_IN_DELAY } else { 0.0 }, animate)?;
         }
         self.update_eq()?;
         self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
@@ -1323,7 +1344,7 @@ impl Island {
         let r = layout::bubble_rect(island, show);
         let b = &self.views.bubble;
         move_to(&b.root, r.x, r.y, self.scale(), spring)?;
-        let (dur, delay) = if show { (0.25, 0.06) } else { (0.18, 0.0) };
+        let (dur, delay) = if show { (timing::BUBBLE_IN, timing::BUBBLE_IN_DELAY) } else { (timing::BUBBLE_OUT, 0.0) };
         fade(self.compositor(), &b.root, if show { 1.0 } else { 0.0 }, dur, delay, animate)
     }
 
@@ -1346,7 +1367,7 @@ impl Island {
         d.cam.SetIsVisible(cam)?;
         d.mic.SetOffset(Vector3 { X: if cam { 10.0 } else { 0.0 }, Y: 0.0, Z: 0.0 })?;
         d.mic.SetIsVisible(mic)?;
-        fade(c, &d.root, if show { 1.0 } else { 0.0 }, 0.2, 0.0, spring.is_some())
+        fade(c, &d.root, if show { 1.0 } else { 0.0 }, timing::DOTS, 0.0, spring.is_some())
     }
 
     // ------------------------------------------------------------ content

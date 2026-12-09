@@ -18,31 +18,18 @@ use objc2_quartz_core::{
     CATransaction, kCAMediaTimingFunctionEaseInEaseOut,
 };
 
-/// A spring described like SwiftUI: how long it feels and how much it bounces.
-#[derive(Clone, Copy, Debug)]
-pub struct Spring {
-    pub duration: f64,
-    pub bounce: f64,
-}
+pub use dyn_style::Spring;
 
-impl Spring {
-    /// SwiftUI `.smooth` — no overshoot. Used for collapsing.
-    pub const SMOOTH: Spring = Spring { duration: 0.5, bounce: 0.0 };
-    /// SwiftUI `.snappy` — quick with a small overshoot. Used for expanding.
-    pub const SNAPPY: Spring = Spring { duration: 0.5, bounce: 0.15 };
-    /// SwiftUI `.bouncy` — playful, used for transient activities (charging, HUD).
-    pub const BOUNCY: Spring = Spring { duration: 0.5, bounce: 0.3 };
-
-    fn make(&self, key: &str) -> Retained<CASpringAnimation> {
-        let anim = CASpringAnimation::initWithPerceptualDuration_bounce(
-            CASpringAnimation::alloc(),
-            self.duration,
-            self.bounce,
-        );
-        anim.setKeyPath(Some(&NSString::from_str(key)));
-        anim.setDuration(anim.settlingDuration());
-        anim
-    }
+/// A `CASpringAnimation` for `key` with `spring`'s perceptual duration and bounce.
+fn ca_spring(spring: Spring, key: &str) -> Retained<CASpringAnimation> {
+    let anim = CASpringAnimation::initWithPerceptualDuration_bounce(
+        CASpringAnimation::alloc(),
+        spring.duration,
+        spring.bounce,
+    );
+    anim.setKeyPath(Some(&NSString::from_str(key)));
+    anim.setDuration(anim.settlingDuration());
+    anim
 }
 
 /// Which value of a layer we animate.
@@ -73,7 +60,7 @@ fn presentation(layer: &CALayer) -> Retained<CALayer> {
 }
 
 fn add(layer: &CALayer, spring: Spring, key: &str, from: Val, to: Val) {
-    let anim = spring.make(key);
+    let anim = ca_spring(spring, key);
     unsafe {
         anim.setFromValue(Some(&from.object()));
         anim.setToValue(Some(&to.object()));
@@ -115,7 +102,7 @@ pub fn spring_shadow_path(layer: &CALayer, spring: Spring, path: &objc2_core_gra
     layer.setShadowPath(Some(path));
     CATransaction::commit();
     let Some(from) = from else { return };
-    let anim = spring.make("shadowPath");
+    let anim = ca_spring(spring, "shadowPath");
     // SAFETY: CGPath is a CF type, toll-free bridged to an Objective-C object.
     unsafe {
         let f = &*(&*from as *const objc2_core_graphics::CGPath as *const AnyObject);

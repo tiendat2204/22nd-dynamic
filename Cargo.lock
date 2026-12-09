@@ -16,6 +16,7 @@ dependencies = [
  "dyn-lyrics",
  "dyn-media",
  "dyn-settings",
+ "dyn-style",
  "dyn-widgets",
  "dyn-win-media",
  "dyn-win-studio",
@@ -146,6 +147,13 @@ dependencies = [
  "dyn-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "dyn-style"
+version = "0.1.0"
+dependencies = [
+ "dyn-settings",
 ]
 
 [[package]]
@@ -918,6 +926,7 @@ dependencies = [
  "dyn-mac-system",
  "dyn-media",
  "dyn-settings",
+ "dyn-style",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

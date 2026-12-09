@@ -37,7 +37,9 @@ use windows::UI::Composition::{
 };
 use windows_numerics::{Vector2, Vector3};
 
-use crate::defaults::{GlassLook, SOLID};
+use dyn_style::look::{GLINT, RIM};
+use dyn_style::GlassLook;
+
 use crate::motion::{self, Spring};
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
@@ -162,7 +164,7 @@ impl Glass {
         };
 
         let host: Option<CompositionBrush> = compositor.CreateHostBackdropBrush().ok().and_then(|b| b.cast().ok());
-        let (sr, sg, sb) = SOLID;
+        let (sr, sg, sb) = dyn_style::look::SOLID_FALLBACK;
         let solid: CompositionBrush = compositor.CreateColorBrushWithColor(color(sr, sg, sb, 1.0))?.cast()?;
         let backdrop = fill(host.as_ref().unwrap_or(&solid))?;
 
@@ -184,8 +186,8 @@ impl Glass {
         let gradient = compositor.CreateLinearGradientBrush()?;
         gradient.SetStartPoint(Vector2 { X: 0.5, Y: 0.0 })?;
         gradient.SetEndPoint(Vector2 { X: 0.5, Y: 1.0 })?;
-        for (offset, alpha) in [(0.0, 0.55), (0.20, 0.18), (0.55, 0.05), (1.0, 0.10)] {
-            let stop = compositor.CreateColorGradientStopWithOffsetAndColor(offset, color(1.0, 1.0, 1.0, alpha))?;
+        for (offset, alpha) in RIM.stops {
+            let stop = compositor.CreateColorGradientStopWithOffsetAndColor(offset as f32, color(1.0, 1.0, 1.0, alpha as f32))?;
             gradient.ColorStops()?.Append(&stop)?;
         }
         let stroke = compositor.CreateSpriteShapeWithGeometry(&geometry)?;
@@ -204,7 +206,7 @@ impl Glass {
         glint.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let glint_brush = compositor.CreateLinearGradientBrush()?;
         glint_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
-        for (offset, alpha) in [(0.0, 0.0), (0.5, 0.95), (1.0, 0.0)] {
+        for (offset, alpha) in [(0.0, 0.0), (0.5, GLINT.peak as f32), (1.0, 0.0)] {
             let stop = compositor.CreateColorGradientStopWithOffsetAndColor(offset, color(1.0, 1.0, 1.0, alpha))?;
             glint_brush.ColorStops()?.Append(&stop)?;
         }
@@ -269,8 +271,8 @@ impl Glass {
         let b = &self.glint_brush;
         b.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         b.SetEndPoint(Vector2 { X: band, Y: 0.0 })?;
-        let delay = TimeSpan { Duration: 1_200_000 }; // 0.12 s
-        let duration = TimeSpan { Duration: 9_000_000 }; // 0.9 s
+        let delay = TimeSpan { Duration: (GLINT.delay * 1e7).round() as i64 }; // 0.12 s
+        let duration = TimeSpan { Duration: (GLINT.duration * 1e7).round() as i64 }; // 0.9 s
         let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
         let travel = c.CreateScalarKeyFrameAnimation()?;
         travel.InsertKeyFrame(0.0, -band)?;

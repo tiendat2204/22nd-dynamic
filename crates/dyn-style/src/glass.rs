@@ -52,28 +52,22 @@ impl GlassLook {
             glint: glass.glint,
         }
     }
-
-    /// Fraction of black over the blur for a black tint: `1 − (1 − tint α)(1 − dim)`.
-    #[cfg(test)]
-    pub fn darkening(&self) -> f32 {
-        1.0 - (1.0 - self.tint.3) * (1.0 - self.dim)
-    }
 }
 
-/// The default look (`Config::default().glass`: Liquid preset).
-#[cfg(test)]
-pub fn glass() -> GlassLook {
-    GlassLook::from_settings(&dyn_settings::Config::default().glass)
+/// Fraction of black over the blur for a black tint: `1 − (1 − tint α)(1 − dim)`.
+pub fn darkening(look: &GlassLook) -> f32 {
+    1.0 - (1.0 - look.tint.3) * (1.0 - look.dim)
 }
 
-/// Opaque fill used when there is no blurred backdrop (transparency effects
-/// off, Energy Saver on, or the host backdrop brush unavailable).
-pub const SOLID: (f32, f32, f32) = (0.08, 0.08, 0.09);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use dyn_settings::GlassPreset;
+
+    fn glass() -> GlassLook {
+        GlassLook::from_settings(&Glass::default())
+    }
 
     #[test]
     fn default_is_liquid() {
@@ -89,8 +83,13 @@ mod tests {
     #[test]
     fn liquid_reads_like_the_macos_dim() {
         // ≈ the 0.40 dim over the blur, not the ~0.82 of tint 0.70 + dim 0.40 at full alpha.
-        let d = glass().darkening();
+        let d = darkening(&glass());
         assert!((0.45..0.50).contains(&d), "darkening {d}");
+    }
+
+    #[test]
+    fn liquid_darkening_floor() {
+        assert!(darkening(&GlassLook::from_settings(&Glass::default())) >= 0.45);
     }
 
     #[test]

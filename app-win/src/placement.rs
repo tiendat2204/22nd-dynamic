@@ -282,8 +282,8 @@ const SETTLE_MAX_S: f64 = 5.0;
 /// response of the mass-spring the compositor runs ([`crate::motion`]):
 /// `ω = 2π / duration`, damping ratio `ζ` from the bounce.
 pub fn spring_residual(spring: Spring, t: f64) -> f64 {
-    let w = 2.0 * std::f64::consts::PI / spring.duration.max(0.001);
-    let z = f64::from(spring.damping_ratio());
+    let w = spring.omega();
+    let z = spring.zeta();
     if (z - 1.0).abs() < 1e-6 {
         (1.0 + w * t) * (-w * t).exp()
     } else if z < 1.0 {

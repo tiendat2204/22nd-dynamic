@@ -2,11 +2,11 @@
 //! `app/src/island.rs`, in DIPs with a **top-left** origin (AppKit's frames
 //! are bottom-left; every rect here is the macOS one flipped).
 //!
-//! No Windows types: everything here is unit-tested.
+//! No platform types: everything here is unit-tested.
 
 use dyn_settings::PillWidth;
 
-use crate::motion::Spring;
+use crate::Spring;
 
 /// Panel (window) size in DIPs — the macOS `PANEL`.
 pub const PANEL: (f32, f32) = (640.0, 330.0);
@@ -225,7 +225,7 @@ pub fn eq_bar(i: usize) -> Rect {
 }
 
 /// Loop period of each equalizer bar (macOS `set_eq_running`).
-pub const EQ_DURATIONS: [f64; 4] = [0.42, 0.55, 0.37, 0.61];
+pub const EQ_DURATIONS: [f64; 4] = crate::timing::EQ_PERIODS;
 
 /// The expanded island's pages container (tab row + page), inside the island.
 pub fn pages_rect(size: (f32, f32), lyric_row: bool) -> Rect {

@@ -21,6 +21,7 @@ embed-resource = "3"
 # `cargo check --workspace` keeps working there.
 [target.'cfg(windows)'.dependencies]
 dyn-settings = { path = "../crates/dyn-settings" }
+dyn-style = { path = "../crates/dyn-style" }
 dyn-lyrics = { path = "../crates/dyn-lyrics" }
 dyn-media = { path = "../crates/dyn-media" }
 dyn-widgets = { path = "../crates/dyn-widgets" }

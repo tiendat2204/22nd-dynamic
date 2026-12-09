@@ -29,7 +29,10 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CALayer};
 
 /// Size of the expanded island content every widget is laid out for.
-pub const EXPANDED: NSSize = NSSize { width: 420.0, height: 178.0 };
+pub const EXPANDED: NSSize = NSSize {
+    width: dyn_style::layout::EXPANDED.0 as f64,
+    height: dyn_style::layout::EXPANDED.1 as f64,
+};
 
 // ---------------------------------------------------------------- helpers
 // Small equivalents of the private helpers in `island.rs`.

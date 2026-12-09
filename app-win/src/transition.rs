@@ -9,20 +9,11 @@
 //! | Wipe | `kCATransitionMoveIn` from the right | new text moves in from the right *over* the old one, which stays fully visible underneath and is hidden when the move ends |
 //! | Instant | no animation | swap |
 //!
-//! Duration `0.32 s / transition_speed` (speed floored at 0.1), ease-in-out,
+//! Duration `dyn_style::timing::text_transition(speed)` (0.32 s / speed, floored at 0.1), ease-in-out,
 //! as on macOS. The incoming text is always drawn above the outgoing one.
 //! Pure: no Windows types.
 
 use dyn_settings::Transition;
-
-/// macOS duration at speed 1.
-pub const BASE_SECS: f64 = 0.32;
-
-/// Transition length for a speed multiplier (1 = normal, higher = faster).
-pub fn duration(speed: f64) -> f64 {
-    let speed = if speed.is_finite() { speed } else { 1.0 };
-    BASE_SECS / speed.max(0.1)
-}
 
 /// How a leg's opacity goes from its first to its last value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,17 +52,6 @@ pub fn legs(kind: Transition, w: f32, h: f32) -> Option<(Leg, Leg)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn duration_follows_speed() {
-        assert_eq!(duration(1.0), 0.32);
-        assert_eq!(duration(2.0), 0.16);
-        assert!((duration(0.5) - 0.64).abs() < 1e-12);
-        // Floored like macOS (0.32 / max(speed, 0.1)).
-        assert!((duration(0.0) - 3.2).abs() < 1e-12);
-        assert!((duration(-4.0) - 3.2).abs() < 1e-12);
-        assert_eq!(duration(f64::NAN), 0.32);
-    }
 
     #[test]
     fn instant_does_not_animate() {

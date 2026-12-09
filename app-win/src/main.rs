@@ -27,8 +27,6 @@ mod compose;
 #[cfg(windows)]
 mod controller;
 #[cfg(windows)]
-mod defaults;
-#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod island;
@@ -37,7 +35,7 @@ mod input;
 #[cfg(all(windows, test))]
 mod key_lint;
 #[cfg(windows)]
-mod layout;
+pub use dyn_style::layout;
 #[cfg(windows)]
 mod log;
 #[cfg(windows)]
@@ -171,7 +169,7 @@ fn run() -> windows::core::Result<()> {
     let cfg = settings::load();
 
     let panel = Panel::create()?;
-    let glass = compose::Glass::new(panel.hwnd(), &defaults::GlassLook::from_settings(&cfg.glass))?;
+    let glass = compose::Glass::new(panel.hwnd(), &dyn_style::GlassLook::from_settings(&cfg.glass))?;
     let island = Rc::new(Island::new(panel, glass)?);
     island.apply_settings(&cfg)?;
     let started = Instant::now();

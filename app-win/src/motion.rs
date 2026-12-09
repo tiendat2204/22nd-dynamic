@@ -44,38 +44,21 @@
 //! has no way to box a `Vector2` into the `IReference<Vector2>` that
 //! `SpringVector2NaturalMotionAnimation::SetFinalValue` needs.
 
-use std::f64::consts::PI;
-
 use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
 use windows::UI::Composition::{CompositionObject, Compositor, SpringScalarNaturalMotionAnimation};
 
-/// A spring described like SwiftUI: how long it feels and how much it bounces.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Spring {
-    pub duration: f64,
-    pub bounce: f64,
+pub use dyn_style::Spring;
+
+/// NaturalMotion `Period`: the time constant `d / 2π` (`1 / ω`), in 100 ns ticks.
+pub fn period(spring: Spring) -> TimeSpan {
+    TimeSpan { Duration: (1e7 / spring.omega()).round() as i64 }
 }
 
-impl Spring {
-    /// SwiftUI `.smooth` — no overshoot. Used for collapsing.
-    pub const SMOOTH: Spring = Spring { duration: 0.5, bounce: 0.0 };
-    /// SwiftUI `.snappy` — quick with a small overshoot. Used for expanding.
-    pub const SNAPPY: Spring = Spring { duration: 0.5, bounce: 0.15 };
-    /// SwiftUI `.bouncy` — playful, used for transient activities (charging, HUD).
-    pub const BOUNCY: Spring = Spring { duration: 0.5, bounce: 0.3 };
-
-    /// NaturalMotion `Period`: the time constant `d / 2π`, in 100 ns ticks.
-    pub fn period(self) -> TimeSpan {
-        let secs = self.duration.max(0.001) / (2.0 * PI);
-        TimeSpan { Duration: (secs * 1e7).round() as i64 }
-    }
-
-    /// NaturalMotion `DampingRatio`: `1 − b` (`1 / (1 + b)` for negative bounce).
-    pub fn damping_ratio(self) -> f32 {
-        let b = self.bounce.clamp(-0.95, 0.95);
-        (if b >= 0.0 { 1.0 - b } else { 1.0 / (1.0 + b) }) as f32
-    }
+/// NaturalMotion `DampingRatio`: `1 − b` (`1 / (1 + b)` for negative bounce),
+/// with the bounce clamped to ±0.95.
+pub fn damping_ratio(spring: Spring) -> f32 {
+    Spring { bounce: spring.bounce.clamp(-0.95, 0.95), ..spring }.zeta() as f32
 }
 
 /// A scalar spring animation configured for `spring`. Set its final value with
@@ -83,8 +66,8 @@ impl Spring {
 /// animation is a template, copied by `StartAnimation`).
 pub fn natural_motion(compositor: &Compositor, spring: Spring) -> Result<SpringScalarNaturalMotionAnimation> {
     let a = compositor.CreateSpringScalarAnimation()?;
-    a.SetPeriod(spring.period())?;
-    a.SetDampingRatio(spring.damping_ratio())?;
+    a.SetPeriod(period(spring))?;
+    a.SetDampingRatio(damping_ratio(spring))?;
     Ok(a)
 }
 
@@ -123,15 +106,15 @@ mod tests {
     #[test]
     fn period_is_time_constant() {
         // 0.5 / 2π s = 79.577 ms = 795 775 ticks.
-        assert_eq!(Spring::SMOOTH.period().Duration, 795_775);
+        assert_eq!(period(Spring::SMOOTH).Duration, 795_775);
     }
 
     #[test]
     fn damping_from_bounce() {
-        assert_eq!(Spring::SMOOTH.damping_ratio(), 1.0);
-        assert!((Spring::SNAPPY.damping_ratio() - 0.85).abs() < 1e-6);
-        assert!((Spring::BOUNCY.damping_ratio() - 0.7).abs() < 1e-6);
+        assert_eq!(damping_ratio(Spring::SMOOTH), 1.0);
+        assert!((damping_ratio(Spring::SNAPPY) - 0.85).abs() < 1e-6);
+        assert!((damping_ratio(Spring::BOUNCY) - 0.7).abs() < 1e-6);
         // Negative bounce = overdamped.
-        assert!((Spring { duration: 0.5, bounce: -0.5 }.damping_ratio() - 2.0).abs() < 1e-6);
+        assert!((damping_ratio(Spring { duration: 0.5, bounce: -0.5 }) - 2.0).abs() < 1e-6);
     }
 }

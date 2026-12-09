@@ -1,0 +1,15 @@
+//! Design tokens shared by the macOS and Windows apps: springs and their
+//! maths, animation timings, text roles, rim / glint / shadow specs, island
+//! layout and the glass look. Pure — no platform types — so it is unit-tested
+//! on every host and both apps stay visually in step.
+
+pub mod glass;
+pub mod layout;
+pub mod look;
+pub mod spring;
+pub mod text;
+pub mod timing;
+
+pub use glass::{darkening, GlassLook, TINT_ALPHA_SCALE};
+pub use spring::{motion, Motion, Spring, SpringTrack};
+pub use text::{TextRole, TextStyle, Weight};
