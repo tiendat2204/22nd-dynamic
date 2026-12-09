@@ -1,5 +1,5 @@
 //! Prints HUD events for ~5 seconds without swallowing them.
-//! Press volume / brightness keys while it runs.
+//! Press volume / brightness keys (or Caps Lock) while it runs.
 #[cfg(target_os = "macos")]
 use dyn_core::{Event, HudKind};
 #[cfg(target_os = "macos")]
@@ -19,7 +19,7 @@ fn main() {
         accessibility_trusted(false),
         input_monitoring_granted()
     );
-    for kind in [HudKind::Volume, HudKind::Brightness, HudKind::KeyboardBacklight] {
+    for kind in [HudKind::Volume, HudKind::Brightness, HudKind::KeyboardBacklight, HudKind::CapsLock] {
         println!("{kind:?}: {:?}", read_level(kind));
     }
     let sink = Arc::new(|e: Event| {
@@ -29,6 +29,7 @@ fn main() {
     });
     match HudInterceptor::start(sink, false) {
         Ok(hud) => {
+            hud.set_caps_lock_hud(true);
             println!("tap running (can swallow: {}); press HUD keys…", hud.can_swallow());
             std::thread::sleep(Duration::from_secs(5));
             drop(hud);

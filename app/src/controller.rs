@@ -260,8 +260,8 @@ fn handle(ev: Event) {
             STATE.with(|s| s.borrow_mut().load = Some(l));
             refresh();
         }
-        // Notification banners are Windows-only for now.
-        Event::Notification(_) => {}
+        // Wired by the UI wave (device banner, visualizer bars, notification banners).
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
     }
 }
 
@@ -520,6 +520,8 @@ fn on_bluetooth(b: BluetoothEvent) {
 
 fn on_hud(h: HudState) {
     let icon = match h.kind {
+        // Lock-key HUDs get their own glyph in the UI wave; until then they show nothing.
+        HudKind::CapsLock | HudKind::NumLock => return,
         // Slashed only when actually muted (VoiceOver: "Volume muted");
         // volume 0 is the wave symbol filled to 0 ("Volume 0%").
         HudKind::Volume if h.muted => "speaker.slash.fill",
@@ -532,7 +534,7 @@ fn on_hud(h: HudState) {
     let kind = match h.kind {
         HudKind::Volume => Kind::Volume,
         HudKind::Brightness => Kind::Brightness,
-        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+        HudKind::KeyboardBacklight | HudKind::CapsLock | HudKind::NumLock => Kind::KeyboardBacklight,
     };
     show_activity(
         kind,

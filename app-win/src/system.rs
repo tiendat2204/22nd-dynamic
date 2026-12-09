@@ -168,6 +168,8 @@ impl SystemState {
                 Reaction { audio_route_changed: was != a.default_is_bluetooth(), ..Default::default() }
             }
             Event::Bluetooth(b) => self.on_bluetooth(b),
+            // Lock-key HUDs get their own glyph in the UI wave; until then they show nothing.
+            Event::Hud(h) if h.kind.is_lock_key() => Reaction::default(),
             Event::Hud(h) => self.push(hud_kind(h.kind), hud_activity(*h)),
             Event::Fullscreen(on) => {
                 self.fullscreen = *on;
@@ -185,7 +187,9 @@ impl SystemState {
                 self.load = Some(*l);
                 Reaction { refresh: true, ..Default::default() }
             }
-            Event::NowPlaying(_) | Event::Lyrics(_) | Event::Notification(_) => Reaction::default(),
+            Event::NowPlaying(_) | Event::Lyrics(_) | Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {
+                Reaction::default()
+            }
         }
     }
 
@@ -331,7 +335,8 @@ pub fn hud_kind(k: HudKind) -> Kind {
     match k {
         HudKind::Volume => Kind::Volume,
         HudKind::Brightness => Kind::Brightness,
-        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+        // Not pushed yet (see `handle`); a HUD-slot kind keeps the mapping total.
+        HudKind::KeyboardBacklight | HudKind::CapsLock | HudKind::NumLock => Kind::KeyboardBacklight,
     }
 }
 
@@ -341,6 +346,8 @@ pub fn hud_activity(h: HudState) -> Activity {
         HudKind::Volume => volume_icon(h.level, h.muted),
         HudKind::Brightness => "sun.max.fill",
         HudKind::KeyboardBacklight => "light.max",
+        HudKind::CapsLock => "capslock.fill",
+        HudKind::NumLock => "number.square.fill",
     };
     Activity {
         icon: icon.into(),

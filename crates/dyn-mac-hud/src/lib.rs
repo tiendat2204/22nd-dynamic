@@ -12,6 +12,11 @@
 //! backlight on a Mac without one, an output device without volume control)
 //! are always passed through and never reported.
 //!
+//! The same tap also watches `flagsChanged` for Caps Lock and, while enabled
+//! ([`HudInterceptor::set_caps_lock_hud`]), reports
+//! [`HudKind::CapsLock`](dyn_core::HudKind::CapsLock) on/off (listen-only:
+//! those events are never swallowed). Macs have no Num Lock.
+//!
 //! Requires Accessibility permission (see [`accessibility_trusted`]); with only
 //! Input Monitoring a listen-only tap is used and nothing can be swallowed.
 
@@ -104,6 +109,12 @@ pub fn read_level(kind: dyn_core::HudKind) -> Option<dyn_core::HudState> {
         Volume => volume::read(),
         Brightness => brightness::DisplayServices::load()?.read(),
         KeyboardBacklight => keyboard::KeyboardBacklight::load()?.read(),
+        CapsLock => Some(dyn_core::HudState {
+            kind: CapsLock,
+            level: if tap::caps_lock_now() { 1.0 } else { 0.0 },
+            muted: false,
+        }),
+        NumLock => None,
     }
 }
 
@@ -128,6 +139,7 @@ impl HudInterceptor {
 
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let s = shared.clone();
+        let tap_sink = sink.clone();
         let worker = std::thread::Builder::new()
             .name("dyn-mac-hud-worker".into())
             .spawn(move || tap::run_worker(job_rx, s, sink, ready_tx))
@@ -139,7 +151,7 @@ impl HudInterceptor {
         let s = shared.clone();
         let tap_thread = match std::thread::Builder::new()
             .name("dyn-mac-hud-tap".into())
-            .spawn(move || tap::run_tap(s, job_tx, swallow, started_tx))
+            .spawn(move || tap::run_tap(s, job_tx, tap_sink, swallow, started_tx))
         {
             Ok(t) => t,
             Err(e) => {
@@ -174,6 +186,13 @@ impl HudInterceptor {
     /// (see [`can_swallow`](Self::can_swallow)).
     pub fn set_swallow(&self, on: bool) {
         self.shared.swallow.store(on, Relaxed);
+    }
+
+    /// Turns the Caps Lock HUD on / off (default off). When on, every Caps Lock
+    /// toggle emits `Event::Hud` with [`HudKind::CapsLock`](dyn_core::HudKind::CapsLock),
+    /// `level` 1.0 = on / 0.0 = off. The key itself is never swallowed.
+    pub fn set_caps_lock_hud(&self, on: bool) {
+        self.shared.caps_lock_hud.store(on, Relaxed);
     }
 
     /// Whether the tap may drop events (`false` = listen-only, Input Monitoring only).

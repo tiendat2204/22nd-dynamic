@@ -7,7 +7,7 @@
 //!   refreshed on every hit) are evicted first
 //! - writes are atomic (temp file + rename)
 
-use dyn_core::LyricLine;
+use dyn_core::{LyricLine, LyricWord};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,9 @@ pub const FOUND_TTL: Duration = Duration::from_secs(14 * 24 * 3600);
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(3 * 24 * 3600);
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 
-const FORMAT_VERSION: u32 = 1;
+/// v2: word timings, video-id keys, MV / speed-edit retiming. Older entries
+/// read as misses and are refetched (no migration).
+const FORMAT_VERSION: u32 = 2;
 
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
@@ -45,6 +47,9 @@ struct Line {
     t: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tr: Option<String>,
+    /// Word timings as `[start, end, text]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    w: Vec<(f64, f64, String)>,
 }
 
 pub struct DiskCache {
@@ -86,7 +91,12 @@ impl DiskCache {
             lines: entry
                 .lines
                 .into_iter()
-                .map(|l| LyricLine { start: l.s, text: l.t, translation: l.tr })
+                .map(|l| LyricLine {
+                    start: l.s,
+                    text: l.t,
+                    translation: l.tr,
+                    words: l.w.into_iter().map(|(start, end, text)| LyricWord { start, end, text }).collect(),
+                })
                 .collect(),
         })
     }
@@ -102,7 +112,12 @@ impl DiskCache {
             provider: provider.to_string(),
             lines: lines
                 .iter()
-                .map(|l| Line { s: l.start, t: l.text.clone(), tr: l.translation.clone() })
+                .map(|l| Line {
+                    s: l.start,
+                    t: l.text.clone(),
+                    tr: l.translation.clone(),
+                    w: l.words.iter().map(|w| (w.start, w.end, w.text.clone())).collect(),
+                })
                 .collect(),
         };
         let json = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
@@ -187,7 +202,7 @@ mod tests {
     }
 
     fn line(s: f64, t: &str) -> LyricLine {
-        LyricLine { start: s, text: t.into(), translation: Some(format!("tr {t}")) }
+        LyricLine { start: s, text: t.into(), translation: Some(format!("tr {t}")), words: Vec::new() }
     }
 
     const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -196,7 +211,12 @@ mod tests {
     fn roundtrip() {
         let (_d, _c, cache) = setup();
         assert_eq!(cache.get("k"), None);
-        let lines = vec![line(1.5, "a"), LyricLine { start: 3.0, text: "b".into(), translation: None }];
+        let lines = vec![line(1.5, "a"), LyricLine {
+            start: 3.0,
+            text: "b".into(),
+            words: vec![LyricWord { start: 3.0, end: 3.5, text: "b".into() }],
+            ..Default::default()
+        }];
         cache.put("k", "lrclib", &lines).unwrap();
         assert_eq!(cache.get("k"), Some(CacheHit { lines, fresh: true }));
         assert_eq!(cache.get("other"), None);
@@ -231,6 +251,15 @@ mod tests {
         clock.advance(4 * DAY);
         cache.put("k", "netease", &[line(1.0, "a")]).unwrap();
         assert!(cache.get("k").unwrap().fresh);
+    }
+
+    #[test]
+    fn old_format_is_a_miss() {
+        let (_d, _c, cache) = setup();
+        cache.put("k", "lrclib", &[line(1.0, "a")]).unwrap();
+        let old = fs::read_to_string(cache.path("k")).unwrap().replace(r#""v":2"#, r#""v":1"#);
+        fs::write(cache.path("k"), old).unwrap();
+        assert_eq!(cache.get("k"), None);
     }
 
     #[test]

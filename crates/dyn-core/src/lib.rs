@@ -41,8 +41,13 @@ pub enum Event {
     Bluetooth(BluetoothEvent),
     /// Frontmost app entered / left fullscreen on the island's screen.
     Fullscreen(bool),
-    /// A system HUD key was handled (volume, brightness, keyboard backlight).
+    /// A system HUD key was handled (volume, brightness, keyboard backlight, Caps / Num Lock).
     Hud(HudState),
+    /// A removable device (USB) was plugged in or removed.
+    Device(DeviceEvent),
+    /// Audio spectrum of what is playing: five bands (bass .. treble), each 0.0..=1.0.
+    /// Only sent while the visualizer backend is active, at most ~30 times a second.
+    Spectrum([f32; 5]),
     /// Another app posted a notification (a Windows toast, or a browser tab's
     /// unread count went up). Windows only for now.
     Notification(Banner),
@@ -89,12 +94,23 @@ pub enum HudKind {
     Volume,
     Brightness,
     KeyboardBacklight,
+    /// Caps Lock toggled: `level` 1.0 = on, 0.0 = off.
+    CapsLock,
+    /// Num Lock toggled (Windows only): `level` 1.0 = on, 0.0 = off.
+    NumLock,
+}
+
+impl HudKind {
+    /// Caps / Num Lock: an on/off state rather than a level bar.
+    pub fn is_lock_key(self) -> bool {
+        matches!(self, HudKind::CapsLock | HudKind::NumLock)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudState {
     pub kind: HudKind,
-    /// 0.0..=1.0 after the change.
+    /// 0.0..=1.0 after the change (lock keys: 1.0 = on, 0.0 = off).
     pub level: f32,
     /// Volume only: output is muted.
     pub muted: bool,
@@ -161,13 +177,28 @@ pub enum MediaCommand {
 
 // ---------------------------------------------------------------- lyrics
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LyricLine {
     /// Start time in seconds from track start.
     pub start: f64,
     pub text: String,
     /// Optional translation / romanization line (bilingual sources).
     pub translation: Option<String>,
+    /// Per-word (or per-syllable) timings, sorted by `start`; empty when the
+    /// source only has line timing. Concatenating the word texts and collapsing
+    /// whitespace gives `text`; a word's text keeps its trailing space, if any.
+    pub words: Vec<LyricWord>,
+}
+
+/// One timed word / syllable of a [`LyricLine`] (karaoke sources: NetEase YRC,
+/// enhanced LRC `<mm:ss.xx>` tags, word-timed TTML).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LyricWord {
+    /// Seconds from track start.
+    pub start: f64,
+    /// Seconds from track start; `>= start`.
+    pub end: f64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -261,12 +292,26 @@ pub struct BluetoothEvent {
     pub battery: Option<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Usb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceEvent {
+    /// Friendly name (e.g. "SanDisk Cruzer Blade", "USB Receiver").
+    pub name: String,
+    pub kind: DeviceKind,
+    /// `true` = plugged in, `false` = removed.
+    pub connected: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn l(start: f64) -> LyricLine {
-        LyricLine { start, text: String::new(), translation: None }
+        LyricLine { start, ..Default::default() }
     }
 
     #[test]

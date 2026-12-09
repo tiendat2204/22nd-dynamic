@@ -9,11 +9,18 @@
 
 use crate::audio::{self, Attached, ComGuard, DeviceClient};
 use crate::bluetooth::diff_connections;
+use crate::brightness::{brightness_hud, read_laptop_brightness};
+use crate::devices::device_name;
+use crate::huds::{self, HudWindow, Signals};
+use crate::lockkeys::LockKeys;
 use crate::load::LoadSampler;
 use crate::power::{self, PowerWatcher};
 use crate::privacy::{self, ConsentRegWatcher};
-use dyn_core::{AudioState, Event, EventSink, HudKind, HudState, PowerState, PrivacyState};
-use std::collections::BTreeSet;
+use dyn_core::{
+    AudioState, DeviceEvent, DeviceKind, Event, EventSink, HudKind, HudState, PowerState,
+    PrivacyState,
+};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +37,9 @@ pub(crate) const LOAD_INTERVAL: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(150);
 /// The battery driver updates the charging flag a moment after the AC/DC notification.
 const POWER_RECHECK: Duration = Duration::from_millis(1200);
+/// USB arrivals / removals right after resume are internal devices re-enumerating, not the
+/// user plugging something in.
+const DEVICE_QUIET_AFTER_RESUME: Duration = Duration::from_secs(5);
 /// How often to retry ConsentStore keys that could not be opened (only while some are missing).
 const PRIVACY_KEY_RETRY: Duration = Duration::from_secs(60);
 
@@ -39,6 +49,8 @@ pub(crate) enum Msg {
     /// Device added / removed / state changed, or the default output changed.
     Devices,
     SetLoad(bool),
+    /// Brightness / Caps & Num Lock / USB device sources on or off.
+    SetSystemHuds(bool),
     Stop,
 }
 
@@ -80,11 +92,12 @@ struct Dirty {
     devices: bool,
     privacy: bool,
     power: bool,
+    brightness: bool,
 }
 
 impl Dirty {
     fn any(&self) -> bool {
-        self.devices || self.privacy || self.power
+        self.devices || self.privacy || self.power || self.brightness
     }
 }
 
@@ -102,6 +115,13 @@ struct Worker {
     sampler: LoadSampler,
     reg_watcher: Option<ConsentRegWatcher>,
     power_watcher: Option<PowerWatcher>,
+    /// Present only while system HUDs are on.
+    hud_window: Option<HudWindow>,
+    lock_keys: LockKeys,
+    last_brightness: Option<u8>,
+    /// USB instance id → name seen at arrival (the node may be gone at removal).
+    usb_names: HashMap<String, String>,
+    devices_quiet_until: Option<Instant>,
 }
 
 impl Worker {
@@ -124,6 +144,68 @@ impl Worker {
             sampler: LoadSampler::new(),
             reg_watcher: None,
             power_watcher: None,
+            hud_window: None,
+            lock_keys: LockKeys::default(),
+            last_brightness: None,
+            usb_names: HashMap::new(),
+            devices_quiet_until: None,
+        }
+    }
+
+    fn set_system_huds(&mut self, on: bool) {
+        if on == self.hud_window.is_some() {
+            return;
+        }
+        if !on {
+            self.hud_window = None;
+            self.lock_keys = LockKeys::default();
+            self.last_brightness = None;
+            self.usb_names.clear();
+            return;
+        }
+        // Baselines first, so enabling never shows a HUD by itself.
+        let (caps, num) = huds::read_lock_keys();
+        self.lock_keys.observe(caps, num);
+        self.last_brightness = read_laptop_brightness();
+        self.hud_window = HudWindow::new(self.last_brightness.is_some());
+    }
+
+    /// Turns what the HUD window recorded into events (brightness goes through the settle
+    /// delay: a slider drag fires many notifications).
+    fn on_hud_signals(&mut self, sig: Signals, now: Instant, dirty: &mut Dirty) {
+        if self.hud_window.is_none() {
+            return;
+        }
+        if sig.lock_keys {
+            let (caps, num) = huds::read_lock_keys();
+            for h in self.lock_keys.observe(caps, num) {
+                self.emit(Event::Hud(h));
+            }
+        }
+        if sig.brightness {
+            dirty.brightness = true;
+        }
+        let quiet = self.devices_quiet_until.is_some_and(|t| now < t);
+        for (id, connected) in sig.devices {
+            let name = if connected {
+                let n = device_name(&id);
+                self.usb_names.insert(id, n.clone());
+                n
+            } else {
+                self.usb_names.remove(&id).unwrap_or_else(|| device_name(&id))
+            };
+            if !quiet {
+                self.emit(Event::Device(DeviceEvent { name, kind: DeviceKind::Usb, connected }));
+            }
+        }
+    }
+
+    fn refresh_brightness(&mut self) {
+        if self.hud_window.is_none() {
+            return;
+        }
+        if let Some(h) = brightness_hud(&mut self.last_brightness, read_laptop_brightness()) {
+            self.emit(Event::Hud(h));
         }
     }
 
@@ -230,6 +312,7 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        self.hud_window = None;
         self.attached = None;
         if let (Some(en), Some(c)) = (&self.enumerator, &self.dev_client) {
             // SAFETY: unregisters the client registered in `start`.
@@ -325,7 +408,9 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
             w.attached = None;
             dirty.devices = true;
             dirty.privacy = true;
+            w.devices_quiet_until = Some(Instant::now() + DEVICE_QUIET_AFTER_RESUME);
         }
+        w.on_hud_signals(huds::take_signals(), Instant::now(), &mut dirty);
 
         while let Ok(m) = rx.try_recv() {
             match m {
@@ -338,6 +423,7 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
                     }
                 }
                 Msg::SetLoad(false) => next_load = None,
+                Msg::SetSystemHuds(on) => w.set_system_huds(on),
                 Msg::Stop => break 'outer,
             }
         }
@@ -356,6 +442,9 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
                 // Any privacy event is a good moment to retry keys that failed to open.
                 w.retry_privacy_keys();
                 w.refresh_privacy();
+            }
+            if d.brightness {
+                w.refresh_brightness();
             }
             if d.power {
                 w.refresh_power();
@@ -456,6 +545,67 @@ mod tests {
         w.on_volume(3, 1.7, false, false);
         let ev = events.lock().unwrap();
         assert!(matches!(&ev[1], Event::Hud(h) if h.level == 1.0));
+    }
+
+    fn signals(lock_keys: bool, devices: &[(&str, bool)]) -> Signals {
+        Signals {
+            lock_keys,
+            brightness: false,
+            devices: devices.iter().map(|(id, c)| (id.to_string(), *c)).collect(),
+        }
+    }
+
+    #[test]
+    fn hud_signals_are_ignored_while_off() {
+        let (mut w, events) = worker(0.3, false);
+        let mut dirty = Dirty::default();
+        let sig = signals(true, &[(r"USB\VID_FFFE&PID_0001\X", true)]);
+        w.on_hud_signals(sig, Instant::now(), &mut dirty);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn usb_arrival_and_removal_use_the_same_name() {
+        let (mut w, events) = worker(0.3, false);
+        w.set_system_huds(true);
+        let id = r"USB\VID_FFFE&PID_0001\NOPE";
+        let mut dirty = Dirty::default();
+        w.on_hud_signals(signals(false, &[(id, true)]), Instant::now(), &mut dirty);
+        w.usb_names.insert(id.to_string(), "Cached Name".into()); // as if renamed meanwhile
+        w.on_hud_signals(signals(false, &[(id, false)]), Instant::now(), &mut dirty);
+        let ev = events.lock().unwrap();
+        assert!(matches!(&ev[0], Event::Device(d)
+            if d.connected && d.name == "USB device (FFFE:0001)" && d.kind == DeviceKind::Usb));
+        assert!(matches!(&ev[1], Event::Device(d) if !d.connected && d.name == "Cached Name"));
+        assert!(w.usb_names.is_empty());
+    }
+
+    #[test]
+    fn usb_events_are_quiet_right_after_resume() {
+        let (mut w, events) = worker(0.3, false);
+        w.set_system_huds(true);
+        let now = Instant::now();
+        w.devices_quiet_until = Some(now + Duration::from_secs(5));
+        let mut dirty = Dirty::default();
+        let id = r"USB\VID_FFFE&PID_0001\Q";
+        w.on_hud_signals(signals(false, &[(id, true)]), now, &mut dirty);
+        assert!(events.lock().unwrap().is_empty());
+        let later = now + Duration::from_secs(6);
+        w.on_hud_signals(signals(false, &[(id, false)]), later, &mut dirty);
+        assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn enabling_huds_sets_baselines_without_events() {
+        let (mut w, events) = worker(0.3, false);
+        w.set_system_huds(true);
+        let mut dirty = Dirty::default();
+        // Unchanged lock state: nothing to report.
+        w.on_hud_signals(signals(true, &[]), Instant::now(), &mut dirty);
+        w.refresh_brightness();
+        assert!(events.lock().unwrap().is_empty());
+        w.set_system_huds(false);
+        assert!(w.hud_window.is_none() && w.last_brightness.is_none());
     }
 
     #[test]
