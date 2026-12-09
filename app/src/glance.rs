@@ -249,9 +249,65 @@ pub fn awake_key(on: bool, timed: bool) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------- weather
+
+use dyn_core::weather::{TempUnit, WeatherNow};
+
+/// The latest weather and the city text it was fetched for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherSeen {
+    pub city: String,
+    pub now: WeatherNow,
+}
+
+/// `seen` still answers the settings: the glance on, the same city (as
+/// typed, trimmed) and unit. A changed city or unit waits for its fetch.
+pub fn weather_current<'a>(seen: Option<&'a WeatherSeen>, enabled: bool, city: &str, unit: TempUnit) -> Option<&'a WeatherNow> {
+    seen.filter(|s| enabled && s.city.trim() == city.trim() && !city.trim().is_empty() && s.now.unit == unit).map(|s| &s.now)
+}
+
+/// The idle pill's weather: SF Symbol and "24°".
+pub fn idle_weather(w: &WeatherNow) -> (String, String) {
+    (w.condition.sf_symbol(w.is_day).to_string(), w.temp_label())
+}
+
+/// The System page's weather row: "24°C · Partly Cloudy · H:26° L:18° · Hanoi"
+/// (`condition`: the condition's name in the UI language).
+pub fn weather_line(w: &WeatherNow, condition: &str) -> String {
+    let temp = format!("{}{}", w.temp.round() as i32, w.unit.suffix());
+    let mut parts = vec![temp, condition.to_string(), w.range_label()];
+    if !w.city.trim().is_empty() {
+        parts.push(w.city.trim().to_string());
+    }
+    parts.join(" · ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hanoi(unit: TempUnit) -> WeatherNow {
+        use dyn_core::weather::WeatherCondition;
+        WeatherNow { temp: 23.6, code: 2, condition: WeatherCondition::PartlyCloudy, high: 26.2, low: 18.4, city: "Hanoi".into(), unit, is_day: false }
+    }
+
+    #[test]
+    fn weather_reads_for_the_pill_and_the_row() {
+        let w = hanoi(TempUnit::Celsius);
+        assert_eq!(idle_weather(&w), ("cloud.moon.fill".to_string(), "24°".to_string()));
+        assert_eq!(weather_line(&w, "Partly Cloudy"), "24°C · Partly Cloudy · H:26° L:18° · Hanoi");
+    }
+
+    #[test]
+    fn weather_waits_for_a_new_city_or_unit() {
+        let seen = WeatherSeen { city: "hanoi".into(), now: hanoi(TempUnit::Celsius) };
+        assert!(weather_current(Some(&seen), true, " hanoi ", TempUnit::Celsius).is_some());
+        assert!(weather_current(Some(&seen), false, "hanoi", TempUnit::Celsius).is_none(), "off");
+        assert!(weather_current(Some(&seen), true, "Paris", TempUnit::Celsius).is_none(), "new city");
+        assert!(weather_current(Some(&seen), true, "hanoi", TempUnit::Fahrenheit).is_none(), "new unit");
+        assert!(weather_current(None, true, "hanoi", TempUnit::Celsius).is_none());
+        assert!(weather_current(Some(&seen), true, "", TempUnit::Celsius).is_none());
+    }
 
     #[test]
     fn idle_line_centres_cup_text_and_weather() {

@@ -1313,6 +1313,9 @@ fn system_page(p: &mut Page) {
         |c, i| c.weather.units = crate::settings::config::TempUnit::ALL[i.min(1)],
     );
     p.enable_when(|c| c.weather.enabled, vec![units_row]);
+    if let Some(desc) = p.row(t("weather.now"), Some(""), None) {
+        p.studio.bind(Binding::Text { get: |_| weather_status_text(), view: desc });
+    }
 
     p.card(Some(t("system.group.general")));
     p.toggle_with(
@@ -1387,6 +1390,21 @@ fn keep_awake_row(p: &mut Page) {
     box_v.addSubview(&sw);
     if let Some(desc) = p.row(t("system.keep_awake"), Some(""), Some(&box_v)) {
         p.studio.bind(Binding::Text { get: |_| keep_awake_text(), view: desc });
+    }
+}
+
+/// The weather row: the latest reading, or why there is none.
+fn weather_status_text() -> String {
+    let (enabled, city) = super::read(|c| (c.weather.enabled, c.weather.city.trim().to_string()));
+    if !enabled {
+        return t("weather.off").to_string();
+    }
+    if city.is_empty() {
+        return t("weather.city.none").to_string();
+    }
+    match crate::controller::weather_now() {
+        Some(w) => crate::glance::weather_line(&w, t(w.condition.key())),
+        None => t("weather.waiting").to_string(),
     }
 }
 

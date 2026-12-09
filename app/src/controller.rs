@@ -93,6 +93,8 @@ struct State {
     downloads: crate::glance::DownloadBoard,
     download_entry: Option<(u64, crate::glance::DownloadShown)>,
     last_download: Option<PathBuf>,
+    /// The latest weather (`weather.*`) and the city it was asked for.
+    weather: Option<crate::glance::WeatherSeen>,
 }
 
 thread_local! {
@@ -309,9 +311,15 @@ fn handle(ev: Event) {
             refresh();
             crate::settings::refresh_studio();
         }
+        // The idle pill's glance and the System page's weather row.
+        Event::Weather(w) => {
+            let city = crate::settings::read(|c| c.weather.city.clone());
+            STATE.with(|s| s.borrow_mut().weather = Some(crate::glance::WeatherSeen { city, now: w }));
+            refresh();
+            crate::settings::refresh_studio();
+        }
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_)
-        | Event::Hotkey(_)
-        | Event::Weather(_) => {}
+        | Event::Hotkey(_) => {}
     }
 }
 
@@ -937,7 +945,10 @@ pub fn refresh() {
     });
     let (lyric_next, outputs) = lyric_next;
     let peek = STATE.with(|s| s.borrow().peek.clone());
-    let idle_glance = crate::glance::IdleGlance { awake: crate::backends::keep_awake().on, weather: None };
+    let idle_glance = crate::glance::IdleGlance {
+        awake: crate::backends::keep_awake().on,
+        weather: weather_now().as_ref().map(crate::glance::idle_weather),
+    };
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
         d.peek = peek;
@@ -986,6 +997,13 @@ pub fn refresh() {
         i.set_display(d);
     });
     update_load_sampling();
+}
+
+/// The latest weather, while it still answers the settings (on, same city
+/// and unit; `glance::weather_current`).
+pub fn weather_now() -> Option<dyn_core::weather::WeatherNow> {
+    let (enabled, city, unit) = crate::settings::read(|c| (c.weather.enabled, c.weather.city.clone(), c.weather.units));
+    STATE.with(|s| crate::glance::weather_current(s.borrow().weather.as_ref(), enabled, &city, unit).cloned())
 }
 
 /// What the island draws for the arbiter's answer.
