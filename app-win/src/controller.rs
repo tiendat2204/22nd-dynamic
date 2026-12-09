@@ -680,8 +680,10 @@ impl InputSink for Pointer {
     }
 
     fn hover(&self, inside: bool) {
-        // A due banner under the pointer stays (`banner::GRACE_SECS` at a time).
-        STATE.with(|s| s.borrow_mut().sys.set_hovered(inside));
+        // A due banner under the pointer stays (`banner::GRACE_SECS` at a
+        // time); an alert card's dwell pauses.
+        STATE.with(|s| s.borrow_mut().sys.at(now_s()).set_hovered(inside));
+        arm_expiry();
         log_err("hover", with_island(|i| i.set_hover_inside(inside)).unwrap_or(Ok(())));
         // Auto-hide may have tucked / revealed the idle pill.
         sync_load_sampling();
@@ -739,7 +741,7 @@ impl InputSink for Pointer {
         }
         let Some(c) = with_island(|i| i.control_at(p)).flatten() else { return false };
         STATE.with(|s| s.borrow_mut().pressed = Some(c));
-        show_press(c, true);
+        show_press(c, true, Some(p));
         // A press on the progress bar shows the knob and holds the fill
         // under the pointer; the seek is sent once, on release (macOS).
         if matches!(c, Control::Seek(_)) {
@@ -758,7 +760,7 @@ impl InputSink for Pointer {
             return;
         }
         let under = with_island(|i| i.control_at(p)).flatten();
-        show_press(pressed, holds_press(pressed, under));
+        show_press(pressed, holds_press(pressed, under), Some(p));
     }
 
     fn pointer_move(&self, p: Option<Point>) {
@@ -780,7 +782,7 @@ impl InputSink for Pointer {
             return;
         }
         let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) else { return };
-        show_press(pressed, false);
+        show_press(pressed, false, None);
         let now = with_island(|i| i.control_at(p)).flatten();
         match (pressed, now) {
             // Clicked or dragged along the bar: seek where it was let go.
@@ -796,21 +798,28 @@ impl InputSink for Pointer {
     }
 
     fn drag_begin(&self) -> bool {
-        with_island(|i| crate::dock::begin(i)).unwrap_or(false)
+        let armed = with_island(|i| crate::dock::begin(i)).unwrap_or(false);
+        if armed {
+            island_press(true);
+        }
+        armed
     }
 
     fn drag_move(&self, dx: i32, dy: i32, free: bool) {
+        // A drag is not a hold (the swell stays while it is carried).
+        ISLAND_HOLD.with(|h| h.set((h.get().0, false)));
         with_island(|i| crate::dock::moved(i, dx, dy, free));
     }
 
     fn drag_end(&self, free: bool) -> bool {
+        island_press(false);
         with_island(|i| crate::dock::end(i, free)).unwrap_or(false)
     }
 
     fn pointer_cancel(&self) {
         STATE.with(|s| s.borrow_mut().banner_press = None);
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
-            show_press(pressed, false);
+            show_press(pressed, false, None);
             if let Control::Seek(_) = pressed {
                 end_scrub(None);
                 track_hover(false);
@@ -848,15 +857,44 @@ fn holds_press(pressed: Control, under: Option<Control>) -> bool {
 thread_local! {
     /// The control drawn pressed, so a drag only animates on a change.
     static PRESS_SHOWN: Cell<Option<Control>> = const { Cell::new(None) };
+    /// The island press: (generation, held and not moved). A hold of
+    /// `ISLAND_PRESS.hold` on a resting island opens it.
+    static ISLAND_HOLD: Cell<(u64, bool)> = const { Cell::new((0, false)) };
 }
 
-/// Draw `c` pressed (`down`) or released, if that changes anything.
-fn show_press(c: Control, down: bool) {
+/// The island itself went down (`true`, no control under the pointer) or
+/// was let go / dragged away: swell or settle, and arm the hold.
+fn island_press(down: bool) {
+    let (gen, _) = ISLAND_HOLD.with(|h| h.get());
+    let gen = gen.wrapping_add(1);
+    ISLAND_HOLD.with(|h| h.set((gen, down)));
+    log_err("swell", with_island(|i| i.swell(down)).unwrap_or(Ok(())));
+    if !down {
+        return;
+    }
+    let state = with_island(|i| i.input_state());
+    if !state.is_some_and(|s| crate::polish::hold_expands(s.mode, s.hover_open)) {
+        return;
+    }
+    crate::ui::dispatch_after(dyn_style::timing::ISLAND_PRESS.hold, move || {
+        if ISLAND_HOLD.with(|h| h.get()) != (gen, true) {
+            return;
+        }
+        // Held: open now (the release then finds it open), settling the swell.
+        ISLAND_HOLD.with(|h| h.set((gen, false)));
+        log_err("swell", with_island(|i| i.swell(false)).unwrap_or(Ok(())));
+        log_err("hold", with_island(|i| if i.mode() != Mode::Expanded { i.apply(Mode::Expanded, true) } else { Ok(()) }).unwrap_or(Ok(())));
+    });
+}
+
+/// Draw `c` pressed (`down`, the glow from the pointer `at`) or released,
+/// if that changes anything.
+fn show_press(c: Control, down: bool, at: Option<Point>) {
     let want = down.then_some(c);
     if PRESS_SHOWN.with(|s| s.replace(want)) == want {
         return;
     }
-    log_err("press", with_island(|i| i.press(c, down)).unwrap_or(Ok(())));
+    log_err("press", with_island(|i| i.press(c, down, at)).unwrap_or(Ok(())));
 }
 
 // ---------------------------------------------------------------- media

@@ -145,6 +145,9 @@ pub struct SystemState {
     banner_entry: Option<u64>,
     /// The pointer is over the island (a due banner stays).
     hovered: bool,
+    /// The alert card on show: its arbiter entry and dwell (paused while
+    /// hovered, `dyn_style::alert`).
+    alert: Option<(u64, dyn_style::alert::Dwell)>,
 }
 
 impl SystemState {
@@ -291,7 +294,21 @@ impl SystemState {
     /// through here too). Every push gets a fresh id (an identical HUD, volume already at
     /// 100%, is re-shown); a push of the same slot replaces the previous one.
     pub fn push(&mut self, kind: Kind, a: Activity) -> Reaction {
-        let p = self.arbiter.push(kind, a, self.now);
+        // Alert-worthy events show as the alert card for its dwell.
+        let alert = crate::polish::alert_for(&a.icon, &a.text).is_some();
+        let p = if alert {
+            self.arbiter.push_for(kind, a, self.now, dyn_style::alert::DWELL)
+        } else {
+            self.arbiter.push(kind, a, self.now)
+        };
+        if alert {
+            let mut dwell = dyn_style::alert::Dwell::start(self.now, dyn_style::alert::DWELL);
+            if self.hovered {
+                dwell.pause(self.now);
+                self.arbiter.set_deadline(p.id, f64::MAX);
+            }
+            self.alert = Some((p.id, dwell));
+        }
         if p.arrival {
             self.arrival = Some(p.id);
         }
@@ -320,9 +337,20 @@ impl SystemState {
         self.sync_banner(ch)
     }
 
-    /// The pointer entered / left the island: a due banner under it stays.
+    /// The pointer entered / left the island at the clock: a due banner
+    /// under it stays, an alert card's dwell pauses (and runs on after).
+    /// Re-arm the expiry after it.
     pub fn set_hovered(&mut self, on: bool) {
         self.hovered = on;
+        let now = self.now;
+        let Some((id, mut dwell)) = self.alert else { return };
+        if on {
+            dwell.pause(now);
+        } else {
+            dwell.resume(now);
+        }
+        let live = self.arbiter.set_deadline(id, dwell.deadline().unwrap_or(f64::MAX));
+        self.alert = live.then_some((id, dwell));
     }
 
     /// The banner on the island (or in the bubble under a HUD), if any.
@@ -908,7 +936,7 @@ mod tests {
         assert!(s.expire(1.2 + HUD_SECS) && s.activity().is_none());
         s.at(5.0).handle(&usb("Kingston", true));
         assert_eq!(s.activity().unwrap().text, "Kingston connected");
-        assert_eq!(s.next_deadline(), Some(5.0 + ACTIVITY_SECS));
+        assert_eq!(s.next_deadline(), Some(5.0 + dyn_style::alert::DWELL), "an alert card");
         s.at(6.0).handle(&Event::Hud(HudState { kind: HudKind::Brightness, level: 0.4, muted: false }));
         assert_eq!(s.activity().unwrap().level, Some(0.4), "brightness: an alert over the device");
     }
@@ -1063,6 +1091,26 @@ mod tests {
     }
 
     #[test]
+    fn an_alert_dwells_and_hover_pauses_it() {
+        use dyn_style::alert::DWELL;
+        let mut s = state();
+        let done = crate::pages::focus_done_activity(Language::En, 0);
+        s.at(2.0).push(Kind::FocusDone, done);
+        assert_eq!(s.next_deadline(), Some(2.0 + DWELL), "the card's dwell");
+        // Hovered after 1 s: held as long as the pointer stays.
+        s.at(3.0).set_hovered(true);
+        assert!(!s.expire(2.0 + DWELL + 10.0) && s.activity().is_some());
+        // Left 10 s later: the remaining 2.5 s run from there.
+        s.at(13.0).set_hovered(false);
+        assert_eq!(s.next_deadline(), Some(13.0 + DWELL - 1.0));
+        assert!(s.expire(13.0 + DWELL));
+        assert!(s.activity().is_none());
+        // A HUD is not an alert: its own duration.
+        s.at(20.0).push(Kind::Volume, hud_activity(HudState { kind: HudKind::Volume, level: 0.5, muted: false }));
+        assert_eq!(s.next_deadline(), Some(20.0 + HUD_SECS));
+    }
+
+    #[test]
     fn controller_activities_go_through_the_arbiter() {
         let mut s = state();
         let done = Activity {
@@ -1074,7 +1122,8 @@ mod tests {
         };
         let r = s.at(2.0).push(Kind::FocusDone, done);
         assert!(r.refresh && r.rearm);
-        assert_eq!(s.next_deadline(), Some(2.0 + FOCUS_DONE_SECS));
+        let _ = FOCUS_DONE_SECS;
+        assert_eq!(s.next_deadline(), Some(2.0 + dyn_style::alert::DWELL), "an alert card");
         assert_eq!(s.activity().unwrap().text, "Done");
         assert_ne!(s.activity().unwrap().id, 0, "the id is assigned by the arbiter");
     }
@@ -1220,7 +1269,7 @@ mod tests {
         let mut s = state();
         let r = s.handle(&Event::Bluetooth(bt("AirPods", true, Some(90))));
         assert!(r.rearm);
-        assert_eq!(s.next_deadline(), Some(ACTIVITY_SECS));
+        assert_eq!(s.next_deadline(), Some(dyn_style::alert::DWELL), "an alert card");
         assert_eq!(s.activity().unwrap().text, "AirPods · 90%");
         let mut s = with(|c| c.bluetooth_activity = false);
         let r = s.handle(&Event::Bluetooth(bt("AirPods", true, None)));
