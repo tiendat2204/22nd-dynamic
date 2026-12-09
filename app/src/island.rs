@@ -158,6 +158,14 @@ pub struct Island {
     page: Cell<Page>,
     /// Progress-bar drag in flight: (track identity, position) to seek to on mouse-up.
     pending_seek: RefCell<Option<(String, f64)>>,
+    /// Pointer over the progress track (its own tracking area) / scrubbing it:
+    /// either keeps the track at its hover height.
+    track_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    track_hover: Cell<bool>,
+    scrubbing: Cell<bool>,
+    /// Released scrub: (position, when). Until the player reports it, the
+    /// island keeps showing it instead of the stale position (no rubber band).
+    seek_hold: Cell<Option<(f64, std::time::Instant)>>,
     /// Where the progress fill's running animation started from.
     progress: Progress,
     bubble: Retained<NSView>,
@@ -216,13 +224,13 @@ define_class!(
 
     impl HostView {
         #[unsafe(method(mouseEntered:))]
-        fn mouse_entered(&self, _e: &NSEvent) {
-            with(|i| i.hover(true));
+        fn mouse_entered(&self, e: &NSEvent) {
+            with(|i| if i.is_track_area(e) { i.set_track_hover(true) } else { i.hover(true) });
         }
 
         #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _e: &NSEvent) {
-            with(|i| i.hover(false));
+        fn mouse_exited(&self, e: &NSEvent) {
+            with(|i| if i.is_track_area(e) { i.set_track_hover(false) } else { i.hover(false) });
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -758,6 +766,10 @@ struct ExpandedView {
     /// Progress fill: a plain sublayer of `track` anchored at its left edge,
     /// so its width animates linearly (see [`Island::sync_progress`]).
     fill: Retained<CALayer>,
+    /// Scrub knob on the fill's end, shown only while dragging.
+    knob: Retained<CALayer>,
+    /// Box around `title`: trailing fade / marquee while it overflows.
+    marquee: crate::marquee::TitleMarquee,
     toggle: Retained<NSButton>,
     lyric: Retained<NSTextField>,
 }
@@ -932,6 +944,7 @@ impl Island {
             let eq = build_eq(mtm);
             root.addSubview(&eq);
             let text = role_label(mtm, TextRole::Compact);
+            crate::marquee::clip_text(&text);
             root.addSubview(&text);
             let wing = mono_label(mtm, 11.0, Label::Primary.alpha());
             wing.setTextColor(Some(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0)));
@@ -939,6 +952,7 @@ impl Island {
             wing.setHidden(true);
             root.addSubview(&wing);
             let lyric = role_label(mtm, TextRole::Compact);
+            crate::marquee::clip_text(&lyric);
             lyric.setHidden(true);
             root.addSubview(&lyric);
             clip.addSubview(&root);
@@ -961,9 +975,11 @@ impl Island {
             let title = role_label(mtm, TextRole::Title);
             let artist = role_label(mtm, TextRole::Artist);
             let source = role_label(mtm, TextRole::Source);
+            // Times hug the track: elapsed ends, remaining starts `TIME_GAP` from it.
             let elapsed = role_label(mtm, TextRole::Times);
+            elapsed.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let remaining = role_label(mtm, TextRole::Times);
-            remaining.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            remaining.setAlignment(objc2_app_kit::NSTextAlignment::Left);
             let track = layer_view(mtm, NSRect::ZERO);
             layer(&track).setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
             layer(&track).setCornerRadius(CGFloat::from(tok_layout::track_radius(false)));
@@ -973,6 +989,15 @@ impl Island {
             fill.setBackgroundColor(Some(&ramp(Label::Primary).CGColor()));
             fill.setCornerRadius(CGFloat::from(tok_layout::track_radius(false)));
             layer(&track).addSublayer(&fill);
+            let knob = CALayer::new();
+            let kd = CGFloat::from(tok_layout::KNOB);
+            knob.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(kd, kd)));
+            knob.setCornerRadius(kd / 2.0);
+            knob.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 1.0).CGColor()));
+            knob.setOpacity(0.0);
+            // On the page, above the track (whose view clips its sublayers).
+            knob.setZPosition(10.0);
+            layer(&root).addSublayer(&knob);
             let lyric = role_label(mtm, TextRole::Lyric);
             lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
 
@@ -980,19 +1005,20 @@ impl Island {
             let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
             let next = symbol_button(mtm, "forward.fill", 18.0, &host, sel!(actionNext:));
 
-            for v in [&*title as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &prev, &toggle, &next] {
-                root.addSubview(v);
-            }
-
             // Fixed layout inside the expanded page (`EXPANDED`, origin bottom-left).
             use tok_layout::media as m;
             let r = |rect| flip(rect, crate::widgets::EXPANDED.height);
+            let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::TITLE));
+
+            for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &prev, &toggle, &next] {
+                root.addSubview(v);
+            }
+
             art.setFrame(r(m::ART));
-            title.setFrame(r(m::TITLE));
             artist.setFrame(r(m::ARTIST));
             source.setFrame(r(m::SOURCE));
             elapsed.setFrame(r(m::ELAPSED));
-            track.setFrame(r(m::TRACK));
+            track.setFrame(track_frame(false));
             remaining.setFrame(r(m::REMAINING));
             prev.setFrame(r(m::PREV));
             toggle.setFrame(r(m::TOGGLE));
@@ -1003,7 +1029,7 @@ impl Island {
             lyric.setWantsLayer(true);
 
             body.addSubview(&root);
-            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, toggle, lyric }
+            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -1146,6 +1172,10 @@ impl Island {
             timer,
             page: Cell::new(Page::Media),
             pending_seek: RefCell::new(None),
+            track_area: RefCell::new(None),
+            track_hover: Cell::new(false),
+            scrubbing: Cell::new(false),
+            seek_hold: Cell::new(None),
             progress: Progress::default(),
             bubble,
             bubble_art,
@@ -1422,7 +1452,15 @@ impl Island {
         self.display.borrow().clone()
     }
 
-    pub fn set_display(&self, d: Display) {
+    pub fn set_display(&self, mut d: Display) {
+        if let Some((target, at)) = self.seek_hold.get() {
+            let same_track = track_identity(&d) == track_identity(&self.display.borrow());
+            let rate = if d.rate.is_finite() && d.rate > 0.0 { d.rate } else { 1.0 };
+            match held_position(d.position, target, at.elapsed().as_secs_f64(), d.playing, rate).filter(|_| same_track) {
+                Some(p) => d.position = p,
+                None => self.seek_hold.set(None),
+            }
+        }
         let (old_activity, old_lyrics, old_privacy, old_idle) = {
             let o = self.display.borrow();
             (o.activity.clone(), o.has_lyrics, o.privacy, idle_text(&o))
@@ -1648,10 +1686,15 @@ impl Island {
                     ] {
                         v.setHidden(m != token);
                     }
+                    // Collapsed: the marquee stops once the content has faded.
+                    i.update_title();
                 }
             });
         };
         dispatch_after(motion::secs(HIDE_AFTER), hide);
+        if mode == Mode::Expanded {
+            self.update_title();
+        }
 
         self.layout_bubble(mode, frame, spring);
         self.layout_dots(mode, frame, spring);
@@ -1771,6 +1814,7 @@ impl Island {
                 self.compact.art.setHidden(!rects.show_art);
                 self.set_compact_text_mode(lyric_pill.then_some(rects.lines));
                 self.compact.text.setFrame(r(rects.text));
+                self.update_text_fades();
             }
             Mode::Expanded => {
                 // Center the fixed `EXPANDED` (420×178) layout inside the island; a lyric row
@@ -1876,6 +1920,109 @@ impl Island {
         };
         self.host.addTrackingArea(&area);
         *self.tracking.borrow_mut() = Some(area);
+        self.update_track_area(mode);
+    }
+
+    /// The progress track's own hover area (expanded media page only), with
+    /// the same generous slop as the seek hit test.
+    fn update_track_area(&self, mode: Mode) {
+        if let Some(old) = self.track_area.borrow_mut().take() {
+            self.host.removeTrackingArea(&old);
+        }
+        if mode != Mode::Expanded || self.page.get() != Page::Media {
+            self.set_track_hover(false);
+            return;
+        }
+        let t = &self.expanded.track;
+        let local = t.bounds();
+        let slop = NSRect::new(NSPoint::new(-6.0, -8.0), NSSize::new(local.size.width + 12.0, local.size.height + 16.0));
+        let r = t.convertRect_toView(slop, Some(&self.host));
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                r,
+                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+                Some(&self.host),
+                None,
+            )
+        };
+        self.host.addTrackingArea(&area);
+        *self.track_area.borrow_mut() = Some(area);
+        // A new area sends no "entered" for a pointer already inside it.
+        let p = self.host.convertPoint_fromView(self.panel.mouseLocationOutsideOfEventStream(), None);
+        self.set_track_hover(shape_hit(p, r));
+    }
+
+    fn is_track_area(&self, e: &NSEvent) -> bool {
+        let area = e.trackingArea();
+        area.is_some() && self.track_area.borrow().as_deref().map(|a| a as *const NSTrackingArea) == area.as_deref().map(|a| a as *const NSTrackingArea)
+    }
+
+    fn set_track_hover(&self, on: bool) {
+        self.track_hover.set(on);
+        self.layout_track();
+    }
+
+    /// Track at rest (4 pt) or hovered / scrubbed (7 pt), springing about its
+    /// centre with `SNAPPY` (Reduce Motion: instant); the fill follows.
+    fn layout_track(&self) {
+        let grow = self.track_hover.get() || self.scrubbing.get();
+        let frame = track_frame(grow);
+        let t = &self.expanded.track;
+        if t.frame() == frame {
+            return;
+        }
+        let tl = layer(t);
+        let radius = CGFloat::from(tok_layout::track_radius(grow));
+        let fill = &self.expanded.fill;
+        let from_h = unsafe { fill.presentationLayer() }.map_or(fill.bounds().size.height, |p| p.bounds().size.height);
+        if crate::accessibility::reduce_motion() {
+            motion::no_actions(|| {
+                tl.removeAllAnimations();
+                t.setFrame(frame);
+                tl.setCornerRadius(radius);
+            });
+        } else {
+            motion::spring_change(&tl, Spring::SNAPPY, || {
+                t.setFrame(frame);
+                tl.setCornerRadius(radius);
+            });
+        }
+        motion::no_actions(|| {
+            let b = fill.bounds();
+            fill.setBounds(CGRect::new(b.origin, CGSize::new(b.size.width, frame.size.height)));
+            fill.setCornerRadius(radius);
+        });
+        motion::spring_scalar(fill, Spring::SNAPPY, "bounds.size.height", from_h, frame.size.height);
+    }
+
+    /// Knob on the fill's end while scrubbing (`at` = fraction), hidden after.
+    fn show_knob(&self, at: Option<f64>) {
+        let k = &self.expanded.knob;
+        if let Some(f) = at {
+            // The track grows about its centre, so the knob's y never moves.
+            let t = self.expanded.track.frame();
+            motion::no_actions(|| k.setPosition(CGPoint::new(t.origin.x + t.size.width * f, t.origin.y + t.size.height / 2.0)));
+        }
+        let to = if at.is_some() { 1.0 } else { 0.0 };
+        if (k.opacity() - to).abs() > 1e-3 {
+            motion::fade(k, to, timing::PRESS.down, 0.0);
+        }
+    }
+
+    /// Compact text / lyric pill / notch lyric: trailing fade while overflowing.
+    fn update_text_fades(&self) {
+        // Same measure as the pill sizing (`label_width`), so a pill sized
+        // to its text never fades.
+        for t in [&self.compact.text, &self.compact.lyric] {
+            crate::marquee::trailing_fade(t, label_width(t));
+        }
+    }
+
+    /// Expanded title: fit, faded or scrolling (only while the media page shows).
+    fn update_title(&self) {
+        let shown = self.mode() == Mode::Expanded && self.page.get() == Page::Media && !self.pages.isHidden();
+        self.expanded.marquee.update(shown);
     }
 
     // ------------------------------------------------------------ content
@@ -1895,14 +2042,20 @@ impl Island {
             Some(l) => l.to_string(),
             None => d.title.clone(),
         };
+        let mut faded_text_changed = false;
         if self.compact.text.stringValue().to_string() != compact_text {
             push_transition(&self.compact.text);
             self.compact.text.setStringValue(&ns(&compact_text));
+            faded_text_changed = true;
         }
         let notch_lyric = d.lyric.as_deref().filter(|l| !l.trim().is_empty()).unwrap_or(&d.title);
         if self.compact.lyric.stringValue().to_string() != notch_lyric {
             push_transition(&self.compact.lyric);
             self.compact.lyric.setStringValue(&ns(notch_lyric));
+            faded_text_changed = true;
+        }
+        if faded_text_changed {
+            self.update_text_fades();
         }
         // Playing: bars dance in the legible accent. Paused: they rest low in Tertiary.
         let accent = d.accent.map(dyn_style::look::accent_on_dark);
@@ -1927,6 +2080,7 @@ impl Island {
 
         let e = &self.expanded;
         e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
+        self.update_title();
         e.artist.setStringValue(&ns(&d.artist));
         set_role_text(&e.source, TextRole::Source, &d.source);
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
@@ -2050,6 +2204,7 @@ impl Island {
                     for (v, p) in views {
                         v.setHidden(p != token);
                     }
+                    i.update_title();
                 }
             });
         });
@@ -2113,6 +2268,10 @@ impl Island {
         }
         let frac = (p.x / size.width).clamp(0.0, 1.0);
         let secs = frac * duration;
+        if !self.scrubbing.replace(true) {
+            self.layout_track();
+        }
+        self.show_knob(Some(frac));
         let track = {
             let mut d = self.display.borrow_mut();
             d.position = secs;
@@ -2132,12 +2291,17 @@ impl Island {
     }
 
     fn commit_seek(&self) {
+        if self.scrubbing.replace(false) {
+            self.show_knob(None);
+            self.layout_track();
+        }
         let Some((track, secs)) = self.pending_seek.borrow_mut().take() else { return };
         // The track changed mid-drag: that position belongs to the old track.
         if track != track_identity(&self.display.borrow()) {
             return;
         }
         self.host.fire(&format!("seek:{secs:.3}"));
+        self.seek_hold.set(Some((secs, std::time::Instant::now())));
     }
 
     fn collapse_when_mouse_leaves(&self) {
@@ -2332,6 +2496,25 @@ fn pin_top_centre(rect: NSRect, from: NSSize, to: NSSize) -> NSRect {
 /// screen now. A running fill animates on from there; the model must not jump
 /// ahead to the end, or a snapshot of the layer tree (the Reduce Motion
 /// cross-fade) shows a full bar.
+/// Seconds a released scrub is held against stale playback reports.
+const SEEK_HOLD: f64 = 2.0;
+/// An observed position this close to the held one means the seek landed.
+const SEEK_LANDED: f64 = 1.0;
+
+/// Position to show after a scrub released at `target` `elapsed` seconds ago
+/// while the player reports `observed`: the target, run on at `rate` while
+/// playing — or `None` once the player has caught up (or the hold expired).
+fn held_position(observed: f64, target: f64, elapsed: f64, playing: bool, rate: f64) -> Option<f64> {
+    let expected = target + if playing { elapsed.max(0.0) * rate } else { 0.0 };
+    ((observed - expected).abs() > SEEK_LANDED && elapsed < SEEK_HOLD).then_some(expected)
+}
+
+/// Progress track frame in the expanded media page (bottom-left origin), at
+/// rest or hovered: grows about its centre.
+fn track_frame(hover: bool) -> NSRect {
+    flip(tok_layout::track_rect(hover), crate::widgets::EXPANDED.height)
+}
+
 fn fill_model(plan: ProgressPlan) -> f32 {
     match plan {
         ProgressPlan::Still(f) | ProgressPlan::Run { from: f, .. } => f,
@@ -2639,6 +2822,37 @@ mod tests {
         assert!(!shape_hit(NSPoint::new(150.0, 50.0), shape));
         // Before the first `apply`: nothing.
         assert!(!shape_hit(NSPoint::new(0.0, 0.0), NSRect::ZERO));
+    }
+
+    #[test]
+    fn released_scrub_holds_until_the_player_catches_up() {
+        // Stale report (still at 30 s) right after releasing at 120 s: hold.
+        assert_eq!(held_position(30.0, 120.0, 0.0, true, 1.0), Some(120.0));
+        assert_eq!(held_position(30.5, 120.0, 0.5, true, 1.0), Some(120.5));
+        assert_eq!(held_position(30.0, 120.0, 0.5, false, 1.0), Some(120.0));
+        // The player reports the new position: release the hold.
+        assert_eq!(held_position(120.6, 120.0, 0.5, true, 1.0), None);
+        // Never held forever.
+        assert_eq!(held_position(30.0, 120.0, SEEK_HOLD, true, 1.0), None);
+    }
+
+    #[test]
+    fn hover_track_grows_about_its_centre_in_the_page() {
+        let h = crate::widgets::EXPANDED.height;
+        let rest = track_frame(false);
+        let hover = track_frame(true);
+        assert_eq!(rest, flip(tok_layout::media::TRACK, h));
+        assert_eq!((rest.size.height, hover.size.height), (4.0, 7.0));
+        assert_eq!(rest.origin.x, hover.origin.x);
+        assert_eq!(rest.size.width, hover.size.width);
+        let mid = |r: NSRect| r.origin.y + r.size.height / 2.0;
+        assert_eq!(mid(rest), mid(hover));
+        // Times hug the track by `TIME_GAP` on both sides.
+        let gap = f64::from(tok_layout::media::TIME_GAP);
+        let el = flip(tok_layout::media::ELAPSED, h);
+        let rem = flip(tok_layout::media::REMAINING, h);
+        assert_eq!(hover.origin.x - (el.origin.x + el.size.width), gap);
+        assert_eq!(rem.origin.x - (hover.origin.x + hover.size.width), gap);
     }
 
     #[test]

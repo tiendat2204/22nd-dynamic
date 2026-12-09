@@ -12,6 +12,8 @@ mod controller;
 #[cfg(target_os = "macos")]
 mod island;
 #[cfg(target_os = "macos")]
+mod marquee;
+#[cfg(target_os = "macos")]
 mod motion;
 #[cfg(target_os = "macos")]
 mod screen;

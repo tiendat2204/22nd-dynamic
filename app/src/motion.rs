@@ -333,6 +333,18 @@ pub fn spring_change(layer: &CALayer, spring: Spring, apply: impl FnOnce()) {
     group.spring(spring);
 }
 
+/// Spring one scalar `key` path of `layer` (e.g. `bounds.size.height`, which
+/// leaves a running `bounds.size.width` animation alone) from `from` to `to`.
+/// The caller sets the model value. Reduce Motion: no animation (instant).
+pub fn spring_scalar(layer: &CALayer, spring: Spring, key: &str, from: f64, to: f64) {
+    let ns_key = NSString::from_str(key);
+    if crate::accessibility::reduce_motion() || (from - to).abs() < 1e-6 {
+        layer.removeAnimationForKey(&ns_key);
+        return;
+    }
+    add(layer, slowed(spring), 0.0, key, Val::Num(from), Val::Num(to));
+}
+
 /// Set a layer's `shadowPath` and spring it from the on-screen path with
 /// `velocity` (the shape's — see [`Group::spring`]), so the shadow follows the
 /// shape (a path-less shadow would re-render the whole subtree offscreen on
