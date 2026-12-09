@@ -15,10 +15,11 @@
 //!   all mouse input, across processes;
 //! - a content-less `WS_EX_NOREDIRECTIONBITMAP` window, owned by the panel (so
 //!   always just above it), covers exactly the island's rect
-//!   ([`Panel::set_hit_rect`]) and receives the island's mouse input. It
+//!   ([`HitWindow::set_rect`]) and receives the island's mouse input. It
 //!   draws nothing; a window is hit-tested by its rect, not its pixels.
 
 use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{
@@ -172,19 +173,82 @@ pub fn run_loop() {
 /// The island's top-level window. Dropping it destroys both windows.
 pub struct Panel {
     hwnd: HWND,
-    /// Takes the island's mouse input; owned by `hwnd`.
-    hit: HWND,
+    /// Takes the island's mouse input; owned by `hwnd`. Shared (weakly) with the
+    /// one-shot that settles the hit rect after a spring ([`Panel::hit_window`]).
+    hit: Rc<HitWindow>,
     /// DIP → pixel factor of the monitor the panel sits on.
     scale: Cell<f32>,
-    /// Panel's top-left on screen, pixels.
-    origin: Cell<POINT>,
     /// Panel's size, pixels.
     size: Cell<(i32, i32)>,
-    /// The hit window's shape (width, height, corner radius), pixels: the region is
-    /// only rebuilt when it changes.
-    hit_shape: Cell<(i32, i32, i32)>,
     /// Energy Saver changes are posted to the panel (`WM_POWERBROADCAST`); unregistered on drop.
     power_notify: Option<HPOWERNOTIFY>,
+}
+
+/// The invisible window over the island that takes its mouse input, and what
+/// placing it needs. Lives as long as the [`Panel`] (which destroys it).
+pub struct HitWindow {
+    hwnd: HWND,
+    /// The panel's top-left on screen, pixels (hit rects are panel-relative).
+    origin: Cell<POINT>,
+    /// The window's shape (width, height, corner radius), pixels: the region is
+    /// only rebuilt when it changes.
+    shape: Cell<(i32, i32, i32)>,
+}
+
+/// `DYN_DEBUG` set: log hit-window placements to stderr (release builds too).
+fn debug_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DYN_DEBUG").is_some())
+}
+
+impl HitWindow {
+    /// The island's rect in panel (client) pixels, with its corner radius. Only this
+    /// rounded rect takes clicks; everything else on the panel, the corners
+    /// included, passes them to the window below.
+    pub fn set_rect(&self, rect: RECT, corner: i32) {
+        let o = self.origin.get();
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        if debug_on() {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() % 1_000_000);
+            eprintln!(
+                "t={ms:06} hit: ({}, {})-({}, {}) {w}x{h} corner {corner}",
+                rect.left, rect.top, rect.right, rect.bottom
+            );
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                o.x + rect.left,
+                o.y + rect.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
+        if self.shape.replace((w, h, corner)) != (w, h, corner) {
+            self.cut(w, h, corner);
+        }
+    }
+
+    /// Cut the window to a rounded rect (none = the plain rect, for an empty or
+    /// square window).
+    fn cut(&self, w: i32, h: i32, corner: i32) {
+        unsafe {
+            let region = (w > 0 && h > 0 && corner > 0).then(|| {
+                // GDI leaves out the right and bottom edge of a round-rect region.
+                CreateRoundRectRgn(0, 0, w + 1, h + 1, corner * 2, corner * 2)
+            });
+            // On success the window owns the region; on failure it is ours to free.
+            if SetWindowRgn(self.hwnd, region, false) == 0 {
+                if let Some(r) = region {
+                    let _ = DeleteObject(r.into());
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Panel {
@@ -193,7 +257,7 @@ impl Drop for Panel {
             if let Some(n) = self.power_notify.take() {
                 let _ = UnregisterPowerSettingNotification(n);
             }
-            let _ = DestroyWindow(self.hit);
+            let _ = DestroyWindow(self.hit.hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -247,11 +311,9 @@ impl Panel {
             let hit = create(hinstance, common, w!("22ndDynamic.IslandHit"), hit_proc, Some(hwnd))?;
             let panel = Panel {
                 hwnd,
-                hit,
+                hit: Rc::new(HitWindow { hwnd: hit, origin: Cell::new(POINT::default()), shape: Cell::new((0, 0, 0)) }),
                 scale: Cell::new(1.0),
-                origin: Cell::new(POINT::default()),
                 size: Cell::new((0, 0)),
-                hit_shape: Cell::new((0, 0, 0)),
                 // Windows drops the blur while Energy Saver is on: tell us when it flips.
                 // Unavailable = the next settings change still re-checks the material.
                 power_notify: RegisterPowerSettingNotification(
@@ -272,7 +334,7 @@ impl Panel {
 
     /// The hit window (the island's rect; takes its mouse input).
     pub fn hit_hwnd(&self) -> HWND {
-        self.hit
+        self.hit.hwnd
     }
 
     /// DIP → pixel factor (1.0 at 96 DPI).
@@ -288,14 +350,14 @@ impl Panel {
     pub fn show(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(self.hit, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(self.hit.hwnd, SW_SHOWNOACTIVATE);
         }
     }
 
     /// Take both windows off screen (fullscreen auto-hide); [`Panel::show`] brings them back.
     pub fn hide(&self) {
         unsafe {
-            let _ = ShowWindow(self.hit, SW_HIDE);
+            let _ = ShowWindow(self.hit.hwnd, SW_HIDE);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
@@ -319,9 +381,9 @@ impl Panel {
             let h = (PANEL.1 * scale).round() as i32;
             let work = info.rcWork;
             let origin = POINT { x: work.left + (work.right - work.left - w) / 2, y: work.top };
-            let changed = scale != self.scale.get() || origin != self.origin.get() || (w, h) != self.size.get();
+            let changed = scale != self.scale.get() || origin != self.hit.origin.get() || (w, h) != self.size.get();
             self.scale.set(scale);
-            self.origin.set(origin);
+            self.hit.origin.set(origin);
             self.size.set((w, h));
             let _ = SetWindowPos(
                 self.hwnd,
@@ -336,43 +398,10 @@ impl Panel {
         }
     }
 
-    /// The island's rect in panel (client) pixels, with its corner radius. Only this
-    /// rounded rect takes clicks; everything else on the panel, the corners
-    /// included, passes them to the window below.
-    pub fn set_hit_rect(&self, rect: RECT, corner: i32) {
-        let o = self.origin.get();
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        unsafe {
-            let _ = SetWindowPos(
-                self.hit,
-                None,
-                o.x + rect.left,
-                o.y + rect.top,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-            );
-        }
-        if self.hit_shape.replace((w, h, corner)) != (w, h, corner) {
-            self.shape_hit_window(w, h, corner);
-        }
-    }
-
-    /// Cut the hit window to a rounded rect (none = the plain rect, for an empty or
-    /// square window).
-    fn shape_hit_window(&self, w: i32, h: i32, corner: i32) {
-        unsafe {
-            let region = (w > 0 && h > 0 && corner > 0).then(|| {
-                // GDI leaves out the right and bottom edge of a round-rect region.
-                CreateRoundRectRgn(0, 0, w + 1, h + 1, corner * 2, corner * 2)
-            });
-            // On success the window owns the region; on failure it is ours to free.
-            if SetWindowRgn(self.hit, region, false) == 0 {
-                if let Some(r) = region {
-                    let _ = DeleteObject(r.into());
-                }
-            }
-        }
+    /// The hit window, to place it ([`HitWindow::set_rect`]), also later from a
+    /// one-shot timer without holding the panel: it is gone once the panel is.
+    pub fn hit_window(&self) -> Weak<HitWindow> {
+        Rc::downgrade(&self.hit)
     }
 
     /// Fire [`PanelEvent::Timer`]`(id)` once, after `ms` milliseconds.
@@ -482,7 +511,7 @@ mod tests {
     fn hit_window_is_cut_to_the_islands_rounded_corners() {
         let panel = Panel::create().expect("panel");
         // The expanded card at 100 %: 420 x 216 px, 36 px corners.
-        panel.set_hit_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 36);
+        panel.hit.set_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 36);
         // The whole straight run of every edge takes clicks ...
         for (x, y) in [(210, 0), (210, 215), (0, 100), (419, 100), (36, 36), (210, 108)] {
             assert_eq!(region_has(&panel, x, y), Some(true), "({x}, {y})");
@@ -520,13 +549,13 @@ mod tests {
     #[test]
     fn square_or_empty_hit_window_has_no_region() {
         let panel = Panel::create().expect("panel");
-        panel.set_hit_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 36);
+        panel.hit.set_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 36);
         assert!(region_has(&panel, 10, 100).is_some());
-        panel.set_hit_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 0);
+        panel.hit.set_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 0);
         assert_eq!(region_has(&panel, 0, 0), None, "no corner: the plain rect");
-        panel.set_hit_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 36);
+        panel.hit.set_rect(RECT { left: 100, top: 10, right: 520, bottom: 226 }, 36);
         // Tucked: nothing to hit.
-        panel.set_hit_rect(RECT { left: 100, top: 0, right: 100, bottom: 0 }, 17);
+        panel.hit.set_rect(RECT { left: 100, top: 0, right: 100, bottom: 0 }, 17);
         assert_eq!(region_has(&panel, 0, 0), None);
     }
 }
