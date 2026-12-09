@@ -292,10 +292,14 @@ pub fn gear_rect() -> Rect {
 /// Placeholder (no artwork) symbol size as a share of its tile.
 pub const PLACEHOLDER_GLYPH_RATIO: f32 = 0.44;
 
+/// Nothing in the island is drawn smaller than this (text or glyph), points.
+pub const MIN_GLYPH_PT: f32 = 10.0;
+
 /// Placeholder symbol point size for a `tile`-sized artwork tile, whole points
-/// (64 → 28, 22 → 10).
+/// (64 → 28, 22 → 10), never below [`MIN_GLYPH_PT`] (the 20 pt bubble tile
+/// would get 9).
 pub fn placeholder_glyph(tile: f32) -> f32 {
-    (tile * PLACEHOLDER_GLYPH_RATIO).round()
+    (tile * PLACEHOLDER_GLYPH_RATIO).round().max(MIN_GLYPH_PT)
 }
 
 /// Progress track height at rest and while hovered (spring between them).
@@ -403,6 +407,10 @@ pub struct ActivityRects {
     pub value: Rect,
 }
 
+/// Width of the activity level value: three 12 pt mono digits ("100", about
+/// 27–28 pt with the label insets) plus slack.
+pub const ACTIVITY_VALUE_W: f32 = 30.0;
+
 /// Activity content (macOS `layout_content`, `Mode::Activity`, floating).
 pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
     let (w, h) = size;
@@ -410,14 +418,16 @@ pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
     let right_x = w - wing + 6.0;
     let right_w = wing - 18.0;
     let icon = Rect::new(12.0, (h - 18.0) / 2.0, 22.0, 18.0);
-    // The bar runs from just after the icon to the value label.
+    // The bar runs from just after the icon to the value label, which ends
+    // on the text's right edge and fits "100".
+    let value_x = w - 12.0 - ACTIVITY_VALUE_W;
     let track_x = icon.right() + 12.0;
-    let track_end = w - 44.0;
+    let track_end = value_x - 8.0;
     ActivityRects {
         icon,
         text: Rect::new(right_x - 20.0, (h - 16.0) / 2.0, right_w + 20.0, 16.0),
         track: Rect::new(track_x, (h - 5.0) / 2.0, track_end - track_x, 5.0),
-        value: Rect::new(track_end + 8.0, (h - 16.0) / 2.0, 24.0, 16.0),
+        value: Rect::new(value_x, (h - 16.0) / 2.0, ACTIVITY_VALUE_W, 16.0),
     }
 }
 
@@ -705,13 +715,15 @@ mod tests {
     fn activity_rects_floating() {
         let a = activity_rects((290.0, 36.0));
         assert_eq!(a.icon, Rect::new(12.0, 9.0, 22.0, 18.0));
-        // Level bar: icon.right + 12 → w − 44.
-        assert_eq!(a.track, Rect::new(46.0, 15.5, 200.0, 5.0));
+        // Level bar: icon.right + 12 → 8 before the value.
+        assert_eq!(a.track, Rect::new(46.0, 15.5, 194.0, 5.0));
         assert_eq!(a.track.x, a.icon.right() + 12.0);
-        assert_eq!(a.track.right(), 290.0 - 44.0);
+        assert_eq!(a.track.right(), 290.0 - 50.0);
         assert_eq!(a.text.right(), 290.0 - 12.0);
         // Mono value ("62") right of the bar, ending with the text.
-        assert_eq!(a.value, Rect::new(254.0, 10.0, 24.0, 16.0));
+        assert_eq!(a.value, Rect::new(248.0, 10.0, 30.0, 16.0));
+        // Room for "100": three 12 pt monospaced digits (~9.5 pt each with insets).
+        assert!(a.value.w >= 3.0 * 9.5);
         assert_eq!(a.value.x - a.track.right(), 8.0);
         assert_eq!(a.value.right(), a.text.right());
     }
@@ -780,6 +792,9 @@ mod tests {
         assert_eq!(PLACEHOLDER_GLYPH_RATIO, 0.44);
         assert_eq!(placeholder_glyph(64.0), 28.0);
         assert_eq!(placeholder_glyph(22.0), 10.0);
+        // Floored: the bubble's 20 pt tile and degenerate tiles.
+        assert_eq!(placeholder_glyph(20.0), MIN_GLYPH_PT);
+        assert_eq!(placeholder_glyph(0.0), MIN_GLYPH_PT);
     }
 
     #[test]

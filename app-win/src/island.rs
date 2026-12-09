@@ -207,12 +207,10 @@ fn capsule_spring(animate: bool, reduce_motion: bool) -> Option<Spring> {
     (animate && !reduce_motion).then_some(Spring::SNAPPY)
 }
 
-/// Placeholder glyph size for a `tile`: the shared ratio, but never below
-/// the 10 pt minimum (the 20 DIP bubble would get 9).
-const MIN_GLYPH_PT: f32 = 10.0;
-
+/// Placeholder glyph size for a `tile`: the shared ratio, floored at
+/// `layout::MIN_GLYPH_PT` (the 20 DIP bubble would get 9).
 fn placeholder_pt(tile: f32) -> f32 {
-    layout::placeholder_glyph(tile).max(MIN_GLYPH_PT)
+    layout::placeholder_glyph(tile)
 }
 
 /// The activity level as its value label ("62").
@@ -2245,7 +2243,7 @@ mod tests {
         assert_eq!(placeholder_pt(64.0), 28.0);
         assert_eq!(placeholder_pt(22.0), 10.0);
         assert_eq!(placeholder_pt(BUBBLE - 10.0), 10.0);
-        assert_eq!(placeholder_pt(0.0), MIN_GLYPH_PT);
+        assert_eq!(placeholder_pt(0.0), layout::MIN_GLYPH_PT);
     }
 
     #[test]

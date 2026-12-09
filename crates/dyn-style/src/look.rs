@@ -95,9 +95,6 @@ impl Label {
 pub const SYSTEM_ORANGE: (f64, f64, f64) = (1.0, 0.624, 0.039);
 /// Dark-mode system green (status, privacy dot).
 pub const SYSTEM_GREEN: (f64, f64, f64) = (0.188, 0.82, 0.345);
-/// Focus-timer / wing text orange: the system orange. Kept as an alias until
-/// the apps name [`SYSTEM_ORANGE`] directly.
-pub const TIMER_ORANGE: (f64, f64, f64) = SYSTEM_ORANGE;
 
 /// White alpha of the neutral capsule behind the selected tab.
 pub const TAB_CAPSULE_WHITE: f64 = 0.12;
@@ -223,8 +220,6 @@ mod tests {
     fn system_colours() {
         assert_eq!(SYSTEM_ORANGE, (1.0, 0.624, 0.039));
         assert_eq!(SYSTEM_GREEN, (0.188, 0.82, 0.345));
-        // The old timer orange is now the system orange.
-        assert_eq!(TIMER_ORANGE, SYSTEM_ORANGE);
         assert_eq!(TAB_CAPSULE_WHITE, 0.12);
     }
 

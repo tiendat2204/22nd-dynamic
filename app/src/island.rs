@@ -2207,13 +2207,10 @@ const COMPACT_ART_TILE: f32 = 22.0;
 const BUBBLE_ART_TILE: f32 = 20.0;
 
 /// The no-artwork placeholder: `music.note` at about 44 % of a `tile`-sized
-/// tile, never below the 10 pt floor (the 20 pt bubble tile would give 9).
+/// tile, never below `layout::MIN_GLYPH_PT` (the 20 pt bubble tile would give 9).
 fn placeholder(tile: f32) -> Option<Retained<NSImage>> {
-    symbol("music.note", CGFloat::from(tok_layout::placeholder_glyph(tile).max(MIN_GLYPH_PT)))
+    symbol("music.note", CGFloat::from(tok_layout::placeholder_glyph(tile)))
 }
-
-/// Nothing in the island is drawn smaller than this (text or glyph).
-const MIN_GLYPH_PT: f32 = 10.0;
 
 /// Show `image` in an artwork view (scaled to fill), or the placeholder glyph
 /// at its own size (never scaled up to the tile edge).
