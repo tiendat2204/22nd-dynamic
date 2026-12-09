@@ -1180,7 +1180,7 @@ impl Island {
         // while the shape is still bigger. Instead it covers both the on-screen
         // and the target shape (plus room for overshoot) while the spring runs;
         // the body clips it to the shape. It is trimmed to the shape once settled.
-        let glass = if animate { glass_cover(shown, frame.size) } else { frame.size };
+        let glass = glass_size(shown, frame.size, self.glass.frame().size, animate);
         let gen = self.apply_gen.get() + 1;
         self.apply_gen.set(gen);
         motion::no_actions(|| {
@@ -1205,7 +1205,7 @@ impl Island {
         }
         let velocity = group.spring(spring);
         if glass != frame.size {
-            dispatch_after(motion::settle_secs(spring), move || {
+            dispatch_after(motion::settle_secs(spring, velocity), move || {
                 with(|i| {
                     if i.apply_gen.get() == gen {
                         motion::no_actions(|| i.glass.setFrame(bounds));
@@ -1710,6 +1710,19 @@ impl Island {
     }
 }
 
+/// Glass size for a move from `shown` to `target`, given the glass size now
+/// (`current`). While animating it never shrinks: a spring retargeted
+/// mid-flight keeps its velocity and may still travel past `shown` towards the
+/// old target, which the current (earlier) cover already contains. Only the
+/// settle trim shrinks the glass.
+fn glass_size(shown: NSSize, target: NSSize, current: NSSize, animate: bool) -> NSSize {
+    if !animate {
+        return target;
+    }
+    let cover = glass_cover(shown, target);
+    NSSize::new(cover.width.max(current.width), cover.height.max(current.height))
+}
+
 /// Glass size that covers a shape springing from `shown` to `target` (body
 /// coordinates, anchored bottom-left like the body's bounds), with room for
 /// the spring's overshoot.
@@ -1835,4 +1848,43 @@ pub fn dispatch_after(secs: f64, f: impl FnOnce() + 'static) {
         let f = f;
         (f.0)()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dyn_style::SpringTrack;
+
+    /// Highest value a track reaches from `start` on (sampled every ms for 3 s).
+    fn peak(track: &SpringTrack) -> f64 {
+        (0..3000).map(|i| track.state(track.start + f64::from(i) / 1000.0).0).fold(f64::MIN, f64::max)
+    }
+
+    #[test]
+    fn glass_never_shrinks_in_flight() {
+        let big = NSSize::new(478.0, 300.0);
+        let g = glass_size(NSSize::new(210.0, 40.0), NSSize::new(200.0, 34.0), big, true);
+        assert!(g.width >= big.width && g.height >= big.height);
+        // At rest (no animation) it is exactly the shape.
+        let t = NSSize::new(200.0, 34.0);
+        assert_eq!(glass_size(NSSize::new(440.0, 200.0), t, big, false), t);
+    }
+
+    #[test]
+    fn glass_covers_early_reversal() {
+        // Expand 200 → 440 with SNAPPY, reverse to 200 with SMOOTH 40 ms in,
+        // keeping the velocity: the shape still grows past where it was.
+        let expand = SpringTrack { spring: Spring::SNAPPY, start: 0.0, from: 200.0, to: 440.0, v0: 0.0 };
+        let rest = NSSize::new(200.0, 34.0);
+        let open = NSSize::new(440.0, 34.0);
+        let g1 = glass_size(rest, open, rest, true);
+        let back = expand.retarget(0.04, 200.0, Spring::SMOOTH);
+        let top = peak(&back);
+        assert!(top > back.from + 10.0, "reversal should overshoot: {top} vs {}", back.from);
+        // The cover of this move alone would not do…
+        assert!(glass_cover(NSSize::new(back.from, 34.0), rest).width < top);
+        // …but the glass never shrinks in flight, so it covers the peak.
+        let g2 = glass_size(NSSize::new(back.from, 34.0), rest, g1, true);
+        assert!(g2.width >= top, "glass {} < peak {top}", g2.width);
+    }
 }

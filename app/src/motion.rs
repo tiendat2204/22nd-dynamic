@@ -253,10 +253,11 @@ impl Group {
     }
 }
 
-/// Seconds until `spring` (slowed) has settled from rest, plus a margin for a
-/// carried velocity.
-pub fn settle_secs(spring: Spring) -> f64 {
-    ca_spring(slowed(spring), "bounds", 0.0).settlingDuration() * 1.2
+/// Seconds until a `spring` (slowed) started with `velocity` (as returned by
+/// [`Group::spring`]) has settled — the duration of that very animation, plus
+/// a frame.
+pub fn settle_secs(spring: Spring, velocity: f64) -> f64 {
+    ca_spring(slowed(spring), "bounds", velocity).settlingDuration() + secs(1.0 / 60.0)
 }
 
 /// Run `apply` (which changes a layer's model geometry — directly or through
