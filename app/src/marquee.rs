@@ -227,7 +227,7 @@ impl TitleMarquee {
         // `label_width`, like every other mac measurement (the pill sizing,
         // the morph's title refs), so overflow and morph use one number.
         let text_w = known.unwrap_or_else(|| crate::island::label_width(&self.label));
-        let look = look(text_w, size.width, shown, crate::accessibility::reduce_motion());
+        let look = look(text_w, size.width, shown, crate::motion::fades());
         let scale = self.scale();
         let next: TitleState = (TitleLayout { text, font, box_w: size.width, text_w, look }, (color, scale));
         let prev = self.state.replace(Some(next.clone()));

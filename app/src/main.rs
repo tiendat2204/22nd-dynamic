@@ -12,7 +12,11 @@ mod backends;
 #[cfg(target_os = "macos")]
 mod controller;
 #[cfg(target_os = "macos")]
+mod digits;
+#[cfg(target_os = "macos")]
 mod dock;
+#[cfg(target_os = "macos")]
+mod fx;
 #[cfg(target_os = "macos")]
 mod island;
 #[cfg(target_os = "macos")]
@@ -21,6 +25,10 @@ mod marquee;
 mod morph;
 #[cfg(target_os = "macos")]
 mod motion;
+#[cfg(any(target_os = "macos", test))]
+mod polish;
+#[cfg(target_os = "macos")]
+mod power;
 #[cfg(target_os = "macos")]
 mod screen;
 #[cfg(target_os = "macos")]
