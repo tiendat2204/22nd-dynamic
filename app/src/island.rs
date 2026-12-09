@@ -34,6 +34,7 @@ use objc2_quartz_core::{
 };
 
 use dyn_style::look::{Label, GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, SYSTEM_GREEN, SYSTEM_ORANGE};
+use dyn_style::speech;
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::layout::ProgressPlan;
 use dyn_style::{layout as tok_layout, timing};
@@ -95,8 +96,9 @@ const NOTCH_TOP_PAD: CGFloat = 8.0;
 const NOTCH_EXPANDED_PAD: CGFloat = NOTCH_TOP_PAD + 10.0;
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
-/// The secondary-control hover band reaches this far past the controls.
-const REVEAL_SLOP: CGFloat = 8.0;
+/// The secondary-control hover band reaches this far past the controls
+/// (`timing::REVEAL.slack`, shared with Windows).
+const REVEAL_SLOP: CGFloat = dyn_style::timing::REVEAL.slack;
 
 /// What the island currently shows. Filled by `app` from feature events.
 #[derive(Clone, Debug, Default)]
@@ -241,6 +243,9 @@ pub struct Island {
     /// When the activity value last rolled (`CACurrentMediaTime`), for
     /// `timing::ROLL.coalesce`.
     roll_at: Cell<f64>,
+    /// Kind (`speech::kind`) of the activity whose value is on screen: a
+    /// value of another kind jumps in, it does not roll (as Windows).
+    value_kind: RefCell<String>,
     /// Cancels a pending settled-value announcement (see [`announcement`]).
     announce_gen: Cell<u64>,
     /// Progress slider as last exposed to VoiceOver: (position, duration)
@@ -1473,6 +1478,7 @@ impl Island {
             morph_gen: Cell::new(0),
             morph_end: Cell::new(None),
             roll_at: Cell::new(0.0),
+            value_kind: RefCell::new(String::new()),
             announce_gen: Cell::new(0),
             shown_slider: Cell::new(None),
         }
@@ -1777,19 +1783,24 @@ impl Island {
             Announcement::Now => {
                 self.announce_gen.set(gen); // a pending settle is stale now
                 if let Some(a) = &new {
-                    crate::accessibility::announce(&crate::accessibility::activity_label(&a.icon, &a.text, a.level));
+                    crate::accessibility::announce(&speech::speech(&a.icon, &a.text, a.level));
                 }
             }
             Announcement::Settled => {
-                // Latest only: every tick restarts the wait; the last one speaks.
+                // Latest only: every tick restarts the wait; the last one
+                // speaks — the attached activity's settled value, whatever
+                // arrived in the bubble meanwhile (as Windows), as long as
+                // the same kind is still attached.
                 self.announce_gen.set(gen);
+                let kind = new.as_ref().map(|a| speech::kind(&a.icon).to_owned()).unwrap_or_default();
                 dispatch_after(ANNOUNCE_SETTLE, move || {
                     with(|i| {
                         if i.announce_gen.get() != gen {
                             return;
                         }
-                        if let Some(a) = i.display.borrow().activity.as_ref() {
-                            crate::accessibility::announce(&crate::accessibility::activity_label(&a.icon, &a.text, a.level));
+                        let words = i.display.borrow().activity.as_ref().filter(|a| speech::kind(&a.icon) == kind).map(|a| speech::speech(&a.icon, &a.text, a.level));
+                        if let Some(w) = words {
+                            crate::accessibility::announce(&w);
                         }
                     });
                 });
@@ -2911,7 +2922,11 @@ impl Island {
 
     fn render_activity(&self) {
         let d = self.display.borrow();
-        let Some(act) = d.activity.as_ref() else { return };
+        let Some(act) = d.activity.as_ref() else {
+            // None on screen: the next value arrives afresh.
+            self.value_kind.borrow_mut().clear();
+            return;
+        };
         let a = &self.activity;
         let (r, g, b) = act.tint;
         let img = match activity_symbol(&act.icon, act.level) {
@@ -2923,19 +2938,25 @@ impl Island {
         }
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         a.text.setStringValue(&NSString::from_str(&act.text));
-        crate::accessibility::set_label(&a.root, &attached_label(&crate::accessibility::activity_label(&act.icon, &act.text, act.level), bubble_label(&d).as_deref()));
+        crate::accessibility::set_label(&a.root, &speech::with_bubble(speech::speech(&act.icon, &act.text, act.level), bubble_label(&d)));
+        let kind = speech::kind(&act.icon);
+        let same_kind = *self.value_kind.borrow() == kind;
+        if !same_kind {
+            *self.value_kind.borrow_mut() = kind.to_owned();
+        }
         if let Some(level) = act.level {
             let text = tokens::level_value(level);
             let old = a.value.stringValue().to_string();
             if old != text {
                 // Roll only a value already on screen (not the stale one of
-                // the last activity while this one arrives), at most once per
+                // the last activity while this one arrives) of the same kind
+                // (volume → brightness jumps), at most once per
                 // `ROLL.coalesce`; changes in between just land in the roll.
                 let on_screen = self.mode() == Mode::Activity
                     && !a.value.isHidden()
                     && unsafe { layer(&a.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
                 let now = objc2_quartz_core::CACurrentMediaTime();
-                if let Some(up) = roll_direction(&old, &text).filter(|_| on_screen) {
+                if let Some(up) = roll_direction(&old, &text).filter(|_| on_screen && same_kind) {
                     if now - self.roll_at.get() >= motion::secs(timing::ROLL.coalesce) {
                         motion::roll(&layer(&a.value), up, timing::ROLL.duration);
                         self.roll_at.set(now);
@@ -3639,8 +3660,8 @@ fn snapshot(v: &NSView) -> Option<(Retained<AnyObject>, CGFloat)> {
 const COMPACT_ART_TILE: f32 = 22.0;
 /// Artwork tile inside the minimal bubble.
 const BUBBLE_ART_TILE: f32 = 20.0;
-/// Symbol size inside the minimal bubble (timer, activity icon).
-const BUBBLE_GLYPH_PT: CGFloat = 14.0;
+/// Symbol size inside the minimal bubble (timer, activity icon), shared.
+const BUBBLE_GLYPH_PT: CGFloat = dyn_style::layout::BUBBLE_GLYPH_PT as CGFloat;
 
 /// The no-artwork placeholder: `music.note` at about 44 % of a `tile`-sized
 /// tile, never below `layout::MIN_GLYPH_PT` (the 20 pt bubble tile would give 9).
@@ -3825,13 +3846,6 @@ fn activity_symbol(icon: &str, level: Option<f32>) -> (&str, Option<f64>) {
     }
 }
 
-/// An activity's kind: its symbol family, the first dotted segment
-/// (`speaker.slash.fill` and `speaker.wave.2.fill` → `speaker`,
-/// `battery.75.bolt` → `battery`), as Windows' `live::kind`.
-fn activity_family(icon: &str) -> &str {
-    icon.split('.').next().unwrap_or(icon)
-}
-
 /// The activity icon bounces (`timing::ATTENTION`) once per arrival — the
 /// arbiter's `arrival` (`dyn_core::activity::Push`: a new activity or another
 /// kind, never a level tick, mute or battery step), and only as it first
@@ -3861,7 +3875,7 @@ fn announcement(old: Option<&Activity>, new: Option<&Activity>) -> Announcement 
         Some(o) if o.id == n.id => Announcement::None,
         _ if attention_fires(old, new) => Announcement::Now,
         // A new event of the shown kind: a level settles, a text speaks now.
-        Some(o) if activity_family(&o.icon) == activity_family(&n.icon) => {
+        Some(o) if speech::kind(&o.icon) == speech::kind(&n.icon) => {
             if n.level.is_some() {
                 Announcement::Settled
             } else {
@@ -3927,33 +3941,14 @@ fn seek_step(has_media: bool, position: f64, duration: f64, delta: f64) -> Optio
     (has_media && duration > 0.0).then(|| (position + delta).clamp(0.0, duration))
 }
 
-/// VoiceOver label of the now-playing bubble.
-/// What VoiceOver says for the bubble (`None` without one).
+/// What VoiceOver says for the bubble (`None` without one), in the shared
+/// wording (`dyn_style::speech`, as Windows).
 fn bubble_label(d: &Display) -> Option<String> {
     Some(match d.bubble.as_ref()? {
-        Bubble::Media => now_playing_label(&d.title, &d.artist),
-        Bubble::Timer => match &d.timer {
-            Some(t) => format!("Focus timer {t}"),
-            None => "Focus timer".to_owned(),
-        },
+        Bubble::Media => speech::media_name(&d.title, &d.artist, d.playing),
+        Bubble::Timer => speech::timer_name(d.timer.as_deref()),
         Bubble::Activity { label, .. } => label.clone(),
     })
-}
-
-/// The attached activity's label, naming the bubble beside it too.
-fn attached_label(attached: &str, bubble: Option<&str>) -> String {
-    match bubble {
-        Some(b) if !b.is_empty() => format!("{attached}; beside it: {b}"),
-        _ => attached.to_owned(),
-    }
-}
-
-fn now_playing_label(title: &str, artist: &str) -> String {
-    match (title.trim(), artist.trim()) {
-        ("", _) => "Now playing".to_owned(),
-        (t, "") => format!("Now playing: {t}"),
-        (t, a) => format!("Now playing: {t}, {a}"),
-    }
 }
 
 /// Seconds a released scrub is held against stale playback reports.
@@ -4533,10 +4528,16 @@ mod tests {
     }
 
     #[test]
-    fn bubble_reads_title_and_artist() {
-        assert_eq!(now_playing_label("Midnight City", "M83"), "Now playing: Midnight City, M83");
-        assert_eq!(now_playing_label("Midnight City", ""), "Now playing: Midnight City");
-        assert_eq!(now_playing_label(" ", "M83"), "Now playing");
+    fn bubble_reads_in_the_shared_wording() {
+        let mut d = Display { title: "Midnight City".into(), artist: "M83".into(), playing: true, ..Default::default() };
+        assert_eq!(bubble_label(&d), None);
+        d.bubble = Some(Bubble::Media);
+        assert_eq!(bubble_label(&d).as_deref(), Some("Midnight City, M83"));
+        d.playing = false;
+        assert_eq!(bubble_label(&d).as_deref(), Some("Midnight City, M83, paused"));
+        d.bubble = Some(Bubble::Timer);
+        d.timer = Some("24:59".into());
+        assert_eq!(bubble_label(&d).as_deref(), Some("Focus timer 24:59"));
     }
 
     fn act(icon: &str, level: Option<f32>) -> Activity {
@@ -4566,8 +4567,8 @@ mod tests {
         // Back from under a HUD: already arrived.
         assert!(!attention_fires(Some(&tick(3, "sun.max.fill", Some(0.5))), Some(&tick(1, "airpods", None))));
         assert!(!attention_fires(Some(&tick(2, "speaker.wave.1.fill", Some(0.2))), None));
-        assert_eq!(activity_family("speaker.wave.2.fill"), "speaker");
-        assert_eq!(activity_family("airpods"), "airpods");
+        assert_eq!(speech::kind("speaker.wave.2.fill"), "speaker");
+        assert_eq!(speech::kind("airpods"), "airpods");
     }
 
     #[test]

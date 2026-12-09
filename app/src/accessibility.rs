@@ -231,25 +231,6 @@ pub fn announce(text: &str) {
     }
 }
 
-/// What VoiceOver says for an activity (`icon` SF Symbol, trailing `text`,
-/// optional `level` 0..=1): its purpose and value, e.g. "Volume 62%".
-pub fn activity_label(icon: &str, text: &str, level: Option<f32>) -> String {
-    let pct = level.map(|l| format!("{}%", dyn_style::text::level_value(l)));
-    let with = |what: &str| match &pct {
-        Some(p) => format!("{what} {p}"),
-        None => what.to_owned(),
-    };
-    match icon {
-        i if i.starts_with("speaker.slash") => "Muted".to_owned(),
-        i if i.starts_with("speaker") => with("Volume"),
-        i if i.starts_with("sun") => with("Brightness"),
-        i if i.starts_with("light") => with("Keyboard brightness"),
-        i if i.starts_with("battery") => format!("Charging {}", text.trim()).trim().to_owned(),
-        _ if text.trim().is_empty() => pct.unwrap_or_default(),
-        _ => text.trim().to_owned(),
-    }
-}
-
 // ---------------------------------------------------------------- contrast restyle
 
 /// The same label level on the other contrast ramp: `alpha` is a level of
@@ -321,19 +302,6 @@ mod tests {
         assert_eq!(swap_ramp(0.22, false), None);
         // Already on the high ramp: nothing to raise (no double step).
         assert_eq!(swap_ramp(0.78, true), None);
-    }
-
-    #[test]
-    fn activities_read_by_purpose_and_value() {
-        assert_eq!(activity_label("speaker.wave.2.fill", "", Some(0.62)), "Volume 62%");
-        assert_eq!(activity_label("speaker.slash.fill", "", Some(0.0)), "Muted");
-        // Volume 0 is not muted: the controller slashes the icon only when muted.
-        assert_eq!(activity_label("speaker.wave.1.fill", "", Some(0.0)), "Volume 0%");
-        assert_eq!(activity_label("sun.max.fill", "", Some(0.5)), "Brightness 50%");
-        assert_eq!(activity_label("light.max", "", Some(1.0)), "Keyboard brightness 100%");
-        assert_eq!(activity_label("battery.75.bolt", "85%", Some(0.85)), "Charging 85%");
-        assert_eq!(activity_label("airpods", "AirPods · 80%", None), "AirPods · 80%");
-        assert_eq!(activity_label("checkmark.circle.fill", "Copied", None), "Copied");
     }
 
     #[test]

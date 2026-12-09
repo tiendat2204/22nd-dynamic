@@ -518,7 +518,7 @@ fn on_bluetooth(b: BluetoothEvent) {
 
 fn on_hud(h: HudState) {
     let icon = match h.kind {
-        // Slashed only when actually muted (VoiceOver reads it as "Muted");
+        // Slashed only when actually muted (VoiceOver: "Volume muted");
         // volume 0 is the wave symbol filled to 0 ("Volume 0%").
         HudKind::Volume if h.muted => "speaker.slash.fill",
         HudKind::Volume if h.level < 0.34 => "speaker.wave.1.fill",
@@ -712,7 +712,7 @@ fn slots(shown: Shown, entry: impl Fn(u64) -> Option<Activity>, arrival: Option<
             Some(Slot::Activity(id)) => activity(id).map(|a| Bubble::Activity {
                 id,
                 arrival: a.arrival,
-                label: crate::accessibility::activity_label(&a.icon, &a.text, a.level),
+                label: dyn_style::speech::speech(&a.icon, &a.text, a.level),
                 icon: a.icon,
                 tint: a.tint,
             }),
