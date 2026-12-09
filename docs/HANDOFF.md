@@ -807,6 +807,44 @@ Still to check:
 - **Windows a11y (W3):** `GetPatternProvider` returns S_OK without writing the out param (relies
   on the caller nulling it).
 
+## DynamicRust gap fill — 12 features, merged to `main` 2026-12-10 (`3d36074`)
+
+Plan: `docs/superpowers/plans/2026-12-10-dynamicrust-gap.md`. 1029 tests pass on Windows, clippy `-D warnings` clean,
+`bash scripts/check-macos.sh` clean. **macOS parts are type-checked only** — run `cargo test --workspace` on the Mac first.
+Code copied from DynamicRust has no attribution comments (owner adds credits/licences at the end).
+
+What's new (both apps unless marked):
+- Lyrics: NetEase YRC word timing, YouTube lyrics by video id (Unison/TTML), SponsorBlock MV alignment, slowed/sped-up retiming;
+  video id read from the playing browser tab (Windows UIA; macOS AppleScript → first read triggers the **Automation** prompt).
+- Per-song lyric offset nudge (− +0.3s +) right of the transport; NetEase translation row (`lyrics.show_translation`, off).
+- Karaoke transition (word-by-word fill, line progress without word timing); 3-line lyric area (prev / current / next) in expanded.
+- Audio output picker (button left of the gear); Shuffle / Repeat (hidden when the player doesn't support them).
+- Drag the island (non-notch screens), magnetic snap, Top centre / left / right / Custom presets + offsets, Lock position.
+- Keep expanded (pin, left of the output button); System Monitor page (4th tab: CPU / RAM / battery bars).
+- Tray/status-menu Show/Hide island; Studio "Reset to defaults" (keeps language); 12/24 h clock.
+- HUDs: Caps Lock (Mac + Win), Num Lock / brightness (laptops) / USB connect-remove (Windows); `system.system_huds` (on).
+- Windows only: notification banners (toasts + unread tabs of IG/FB/Messenger/Zalo/Discord/WhatsApp/Telegram, click opens the
+  source, × dismisses, hover holds); visualizer from real loopback audio (Bars / Pulse / Classic / Off; capture runs only while
+  bars are visible).
+
+### Hand-check — macOS (owner)
+1. Expanded media page: tabs, pin, output, gear don't overlap; nudge −/+ changes lyric timing and the label; Reset (click value).
+2. Output picker lists devices with a checkmark; picking one switches output (check System Settings › Sound).
+3. Spotify / Music: shuffle and repeat buttons appear and toggle the player's state.
+4. Drag the floating pill (non-notch display): snaps to top-left / centre / right; Lock stops dragging; relaunch keeps position.
+5. Pin keeps the island open after the pointer leaves; System page shows CPU/RAM/battery and stops sampling when hidden.
+6. Karaoke transition (Studio › Lyrics) fills word by word on a NetEase/YRC song; 3-line area scrolls on line change.
+7. YouTube in Chrome/Safari: Automation prompt appears once; lyrics then match the video (log shows the video id with `DYN_DEBUG=1`).
+8. Caps Lock HUD shows on/off when toggled (with Replace system HUD on).
+9. 12/24 h clock toggle; status-menu Hide/Show island; Studio Reset to defaults asks first and keeps the language.
+
+### Hand-check — Windows (owner)
+1. Real toast (e.g. a chat app) → island banner; click opens the app; Instagram/Messenger web tab with unread → badge banner.
+2. Music playing → bars follow the audio; collapse/expand/idle stop the capture (Task Manager CPU ≈ 0 when idle).
+3. Caps/Num Lock keys, laptop brightness keys, plug/unplug a USB stick → HUD each time.
+4. Output picker switches the real default device; shuffle/repeat on Spotify desktop.
+5. Drag/snap/lock, pin, System page, Show/Hide from the tray, Reset — as on macOS.
+
 ## Verified on a real Mac (2026-12-09)
 
 Real app, real Chrome/YouTube media, pointer driven with CGEvents (no clicks by hand yet):
@@ -821,7 +859,7 @@ now re-checks the real pointer 120 ms after each swap (`recheck_hover_after_swap
 
 ## Next
 
-1. **Owner hand checks:** the round-3, round-2 and round-1 macOS and Windows lists above, then
+1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then
    the older gap-fill and Windows checklists. Windows round 3 has never run on Windows.
 2. Pick from the deferred minors (round 3, round 2, then round 1).
 3. Owner: add the DynamicRust entry to `THIRD_PARTY_NOTICES.md`.
