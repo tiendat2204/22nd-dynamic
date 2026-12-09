@@ -796,6 +796,11 @@ pub fn action(name: &str) {
         "volume-down" => return volume_steps(-1),
         _ => {}
     }
+    // `studio[:<section>]` opens the Studio (release too, like the tray / gear).
+    if let Some(rest) = name.strip_prefix("studio") {
+        settings::open_studio(rest.strip_prefix(':'));
+        return;
+    }
     #[cfg(debug_assertions)]
     if dev_action(name) {
         return;
@@ -853,14 +858,10 @@ pub fn action(name: &str) {
 
 /// Debug-build aids for screenshots and live checks: `mode:<idle|compact|
 /// expanded|activity>`, `page:<media|shelf|timer>`, `settings:<json>` (merged
-/// into the settings like a Studio change), `studio[:<section>]`. True if
+/// into the settings like a Studio change). True if
 /// `name` was one.
 #[cfg(debug_assertions)]
 fn dev_action(name: &str) -> bool {
-    if let Some(rest) = name.strip_prefix("studio") {
-        settings::open_studio(rest.strip_prefix(':'));
-        return true;
-    }
     if let Some(patch) = name.strip_prefix("settings:") {
         match settings::patched(&settings::current(), patch) {
             Ok(next) => settings::update(|c| *c = next),
