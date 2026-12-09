@@ -5,6 +5,7 @@ use crate::http::{Http, UreqHttp};
 use crate::lrc::rescale;
 use crate::matching::Query;
 use crate::providers::{Found, Lrclib, Net, Netease, Provider, Sleep};
+use crate::youtube::{apply_sponsorblock_mv_shift, fetch_sponsorblock_segments, needs_mv_alignment, Unison};
 use dyn_core::{Event, EventSink, LyricLine, LyricsUpdate, NowPlaying};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,14 +13,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// Minimum duration difference (seconds) before a speed edit is rescaled.
-const SPEED_EDIT_MIN_DIFF: f64 = 1.5;
-
 /// Disk-cache key: the track identity plus its rounded duration, so a radio
-/// edit and an extended mix with the same tags don't share lyrics.
-pub(crate) fn cache_key(track_key: &str, duration: f64) -> String {
+/// edit and an extended mix with the same tags don't share lyrics. A YouTube
+/// video id is appended when known (lyrics may be aligned to that video).
+pub(crate) fn cache_key(track_key: &str, duration: f64, video_id: Option<&str>) -> String {
     let secs = if duration.is_finite() { duration.round() as i64 } else { 0 };
-    format!("{track_key}\u{1f}{secs}")
+    match video_id {
+        Some(v) => format!("{track_key}\u{1f}{secs}\u{1f}{v}"),
+        None => format!("{track_key}\u{1f}{secs}"),
+    }
 }
 
 /// Resolves synced lyrics for the playing track on a background thread.
@@ -27,7 +29,8 @@ pub(crate) fn cache_key(track_key: &str, duration: f64) -> String {
 /// Each [`request`](Self::request) supersedes any pending one: if the track
 /// changes while a lookup is in flight, that result is cached but not emitted.
 /// Results arrive as [`Event::Lyrics`] through the [`EventSink`]. `source` is
-/// `"lrclib"`, `"netease"`, `"cache"`, or `"none"` (nothing found; `lines` empty).
+/// `"unison"`, `"lrclib"`, `"netease"`, `"cache"`, or `"none"` (nothing found;
+/// `lines` empty).
 ///
 /// Dropping the service stops the worker after its current lookup.
 pub struct LyricsService {
@@ -42,6 +45,13 @@ struct Job {
     artist: String,
     album: String,
     duration: f64,
+    video_id: Option<String>,
+}
+
+impl Job {
+    fn cache_key(&self) -> String {
+        cache_key(&self.key, self.duration, self.video_id.as_deref())
+    }
 }
 
 impl LyricsService {
@@ -68,7 +78,12 @@ impl LyricsService {
         let net = Net { http, sleep };
         let worker = Worker {
             cache: DiskCache::new(cache_dir, clock),
-            providers: vec![Box::new(Lrclib::new(net.clone())), Box::new(Netease::new(net))],
+            providers: vec![
+                Box::new(Unison::new(net.clone())),
+                Box::new(Lrclib::new(net.clone())),
+                Box::new(Netease::new(net.clone())),
+            ],
+            net,
             sink,
             generation: generation.clone(),
             memo: None,
@@ -83,7 +98,16 @@ impl LyricsService {
     /// Ask for lyrics of `np`. Cheap; safe to call on every now-playing update
     /// (repeat requests for the same track are answered from memory).
     pub fn request(&self, np: &NowPlaying) {
+        self.request_with_video_id(np, None);
+    }
+
+    /// Like [`request`](Self::request), for an item whose YouTube video id is
+    /// known (YouTube / YouTube Music). Enables lyrics timed for that exact video
+    /// and music-video intro alignment; an invalid id is ignored.
+    pub fn request_with_video_id(&self, np: &NowPlaying, video_id: Option<&str>) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let video_id =
+            video_id.map(str::trim).filter(|v| crate::youtube::is_valid_video_id(v)).map(str::to_string);
         let _ = self.tx.send(Job {
             generation,
             key: np.track_key(),
@@ -91,6 +115,7 @@ impl LyricsService {
             artist: np.artist.clone(),
             album: np.album.clone(),
             duration: np.duration,
+            video_id,
         });
     }
 }
@@ -98,6 +123,7 @@ impl LyricsService {
 struct Worker {
     cache: DiskCache,
     providers: Vec<Box<dyn Provider>>,
+    net: Net,
     sink: EventSink,
     generation: Arc<AtomicU64>,
     /// Last definitive result, re-emitted for repeat requests of the same track.
@@ -121,7 +147,7 @@ impl Worker {
             if job.generation != self.generation.load(Ordering::SeqCst) {
                 continue;
             }
-            let memo_key = cache_key(&job.key, job.duration);
+            let memo_key = job.cache_key();
             if let Some((key, lines, source)) = &self.memo {
                 if *key == memo_key {
                     self.emit(&job.key, lines.clone(), source);
@@ -148,7 +174,7 @@ impl Worker {
         if job.title.trim().is_empty() {
             return Resolved { lines: Vec::new(), source: "none", definitive: true };
         }
-        let disk_key = cache_key(&job.key, job.duration);
+        let disk_key = job.cache_key();
         let cached = self.cache.get(&disk_key);
         if let Some(hit) = &cached {
             if hit.fresh {
@@ -156,14 +182,18 @@ impl Worker {
             }
         }
 
-        let q = Query::new(&job.title, &job.artist, &job.album, job.duration);
+        let q = Query::new(&job.title, &job.artist, &job.album, job.duration)
+            .with_video_id(job.video_id.as_deref());
         let mut failed = false;
         for p in &self.providers {
             match p.fetch(&q) {
                 Ok(Some(found)) => {
-                    let lines = adjust_for_speed_edit(&q, found);
-                    let _ = self.cache.put(&disk_key, p.name(), &lines);
-                    return Resolved { lines, source: p.name(), definitive: true };
+                    let (lines, settled) = self.align(&q, found);
+                    // If the alignment lookup failed, don't cache: retry next time.
+                    if settled {
+                        let _ = self.cache.put(&disk_key, p.name(), &lines);
+                    }
+                    return Resolved { lines, source: p.name(), definitive: settled };
                 }
                 Ok(None) => {}
                 Err(_) => failed = true,
@@ -179,15 +209,39 @@ impl Worker {
         let _ = self.cache.put(&disk_key, "none", &[]);
         Resolved { lines: Vec::new(), source: "none", definitive: true }
     }
+
+    /// Speed-edit retiming, then (with a video id) SponsorBlock music-video
+    /// alignment. The flag is `false` when SponsorBlock was unreachable.
+    fn align(&self, q: &Query, found: Found) -> (Vec<LyricLine>, bool) {
+        let video_timed = found.video_timed;
+        let mut matched = found.duration;
+        let mut lines = adjust_for_speed_edit(q, found);
+        let (Some(vid), Some(duration), false) = (q.video_id.as_deref(), q.duration, video_timed) else {
+            return (lines, true);
+        };
+        if q.speed_edit.is_some() {
+            matched = Some(duration); // already stretched to the played length
+        }
+        if !needs_mv_alignment(&lines, matched, duration) {
+            return (lines, true);
+        }
+        match fetch_sponsorblock_segments(&self.net, vid, duration) {
+            Ok(segs) => {
+                apply_sponsorblock_mv_shift(&mut lines, &segs, duration, matched);
+                (lines, true)
+            }
+            Err(_) => (lines, false),
+        }
+    }
 }
 
 /// For slowed / sped-up edits, stretch timestamps from the original recording's
-/// duration to the playing track's duration.
+/// duration to the playing track's duration (only when the ratio fits the
+/// edit's direction, so lyrics already timed for the edit stay as they are).
 fn adjust_for_speed_edit(q: &Query, found: Found) -> Vec<LyricLine> {
     let mut lines = found.lines;
-    if let (true, Some(played), Some(original)) = (q.speed_edit, q.duration, found.duration) {
-        let ratio = played / original;
-        if original > 0.0 && (played - original).abs() > SPEED_EDIT_MIN_DIFF && (0.5..=2.0).contains(&ratio) {
+    if let (Some(edit), Some(played), Some(original)) = (q.speed_edit, q.duration, found.duration) {
+        if let Some(ratio) = edit.ratio(played, original) {
             rescale(&mut lines, ratio);
         }
     }
@@ -207,8 +261,12 @@ mod tests {
 
     #[test]
     fn cache_key_includes_rounded_duration() {
-        assert_eq!(cache_key("k", 215.4), cache_key("k", 215.0));
-        assert_ne!(cache_key("k", 215.0), cache_key("k", 230.0));
+        assert_eq!(cache_key("k", 215.4, None), cache_key("k", 215.0, None));
+        assert_ne!(cache_key("k", 215.0, None), cache_key("k", 230.0, None));
+        // Unchanged without a video id; distinct per video otherwise.
+        assert_eq!(cache_key("k", 215.0, None), "k\u{1f}215");
+        assert_ne!(cache_key("k", 215.0, Some("aaaaaaaaaaa")), cache_key("k", 215.0, Some("bbbbbbbbbbb")));
+        assert_ne!(cache_key("k", 215.0, Some("aaaaaaaaaaa")), cache_key("k", 215.0, None));
     }
 
     fn np(title: &str, artist: &str, duration: f64) -> NowPlaying {
@@ -357,7 +415,7 @@ mod tests {
         let p = np("Song", "A", 200.0);
         let past: Clock = Arc::new(|| SystemTime::now() - Duration::from_secs(30 * 24 * 3600));
         DiskCache::new(dir.path().to_path_buf(), past)
-            .put(&cache_key(&p.track_key(), p.duration), "lrclib", &[LyricLine { start: 1.0, text: "old".into(), translation: None }])
+            .put(&cache_key(&p.track_key(), p.duration, None), "lrclib", &[LyricLine { start: 1.0, text: "old".into(), ..Default::default() }])
             .unwrap();
 
         let http = Arc::new(FakeHttp::new(|_, _| Err(TransportError("offline".into()))));
@@ -415,7 +473,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "stale result dropped");
         // The superseded result was still cached.
         let c = DiskCache::new(dir.path().to_path_buf(), now_clock());
-        assert!(c.get(&cache_key(&a.track_key(), a.duration)).is_some());
+        assert!(c.get(&cache_key(&a.track_key(), a.duration, None)).is_some());
     }
 
     #[test]
@@ -444,10 +502,105 @@ mod tests {
     #[test]
     fn speed_edit_ratio_guard() {
         let q = Query::new("Song sped up", "A", "", 100.0);
-        let lines = vec![LyricLine { start: 10.0, text: "a".into(), translation: None }];
-        let f = |d| Found { lines: lines.clone(), duration: Some(d) };
+        let lines = vec![LyricLine { start: 10.0, text: "a".into(), ..Default::default() }];
+        let f = |d| Found { lines: lines.clone(), duration: Some(d), video_timed: false };
         assert_eq!(adjust_for_speed_edit(&q, f(500.0))[0].start, 10.0, "ratio out of range");
         assert_eq!(adjust_for_speed_edit(&q, f(101.0))[0].start, 10.0, "diff too small");
         assert_eq!(adjust_for_speed_edit(&q, f(125.0))[0].start, 8.0);
+        assert_eq!(adjust_for_speed_edit(&q, f(80.0))[0].start, 10.0, "sped up can't be longer");
+    }
+
+    const VID: &str = "dQw4w9WgXcQ";
+
+    /// LRCLIB knows the studio recording (256.8 s); the video is 274 s with an
+    /// 11.79 s non-music intro and an outro.
+    fn mv_http(sponsorblock: fn() -> Result<Response, TransportError>) -> FakeHttp {
+        FakeHttp::new(move |url, _| {
+            if url.contains("unison") {
+                status(404)
+            } else if url.contains("sponsor.ajay.app") {
+                sponsorblock()
+            } else if url.ends_with("/get") {
+                ok(&lrclib_song("Song", 256.8, "[00:13.49]first\n[04:14.00]last"))
+            } else {
+                status(404)
+            }
+        })
+    }
+
+    fn sb_ok() -> Result<Response, TransportError> {
+        ok(&format!(
+            r#"[{{"videoID":"{VID}","segments":[
+                {{"segment":[0,11.79],"actionType":"skip","videoDuration":274.1}},
+                {{"segment":[268.557,274.1],"actionType":"skip","videoDuration":274.1}}]}}]"#
+        ))
+    }
+
+    fn starts(u: &LyricsUpdate) -> Vec<f64> {
+        u.lines.iter().map(|l| (l.start * 100.0).round() / 100.0).collect()
+    }
+
+    #[test]
+    fn video_id_aligns_studio_lyrics_to_the_mv() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(mv_http(sb_ok));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        let p = np("Song (Official Video)", "A", 274.0);
+        svc.request_with_video_id(&p, Some(VID));
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.source, "lrclib");
+        assert_eq!(starts(&u), [25.28, 265.79]);
+        let calls = http.calls.lock().unwrap().clone();
+        assert!(calls[0].contains("unison"), "video-id lookup first: {calls:?}");
+        // Cached under the video-specific key, already aligned.
+        let c = DiskCache::new(dir.path().to_path_buf(), now_clock());
+        let hit = c.get(&cache_key(&p.track_key(), p.duration, Some(VID))).unwrap();
+        assert!((hit.lines[0].start - 25.28).abs() < 0.01);
+        assert!(c.get(&cache_key(&p.track_key(), p.duration, None)).is_none());
+    }
+
+    #[test]
+    fn no_video_id_no_youtube_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(mv_http(|| panic!("no SponsorBlock without a video id")));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        svc.request_with_video_id(&np("Song", "A", 274.0), Some("not a video id"));
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(starts(&u), [13.49, 254.0]);
+        assert!(http.calls.lock().unwrap().iter().all(|c| !c.contains("unison")));
+    }
+
+    #[test]
+    fn sponsorblock_down_serves_unaligned_without_caching() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(mv_http(|| Err(TransportError("offline".into()))));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        let p = np("Song", "A", 274.0);
+        svc.request_with_video_id(&p, Some(VID));
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(starts(&u), [13.49, 254.0]);
+        assert!(std::fs::read_dir(dir.path()).map(|d| d.count()).unwrap_or(0) == 0, "not cached");
+        // Not memoized either: the next request tries again.
+        let n = http.calls.lock().unwrap().len();
+        svc.request_with_video_id(&p, Some(VID));
+        rx.recv_timeout(T).unwrap();
+        assert!(http.calls.lock().unwrap().len() > n);
+    }
+
+    #[test]
+    fn unison_exact_video_skips_alignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::new(|url, _| {
+            assert!(url.contains("unison"), "nothing else needed: {url}");
+            ok(&format!(
+                r#"{{"data":{{"videoId":"{VID}","format":"lrc","lyrics":"[00:25.00]<00:25.00>timed <00:25.50>for <00:26.00>video"}}}}"#
+            ))
+        }));
+        let (svc, rx) = service(dir.path(), http, now_clock());
+        svc.request_with_video_id(&np("Song", "A", 274.0), Some(VID));
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.source, "unison");
+        assert_eq!(u.lines[0].text, "timed for video");
+        assert_eq!(u.lines[0].words.len(), 3);
     }
 }

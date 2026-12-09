@@ -2,6 +2,10 @@
 
 /// `NX_SYSDEFINED` CGEvent / NSEvent type.
 pub const NX_SYSDEFINED: u32 = 14;
+/// `kCGEventFlagsChanged`: a modifier (or Caps Lock) changed state.
+pub const FLAGS_CHANGED: u32 = 12;
+/// `kCGEventFlagMaskAlphaShift`: Caps Lock is on.
+pub const FLAG_CAPS_LOCK: u64 = 0x0001_0000;
 /// `NX_SUBTYPE_AUX_CONTROL_BUTTONS`: media / volume / brightness keys.
 pub const AUX_CONTROL_BUTTONS: i16 = 8;
 
@@ -127,6 +131,24 @@ pub fn is_system_combo(flags: u64) -> bool {
         || (flags & FLAG_OPTION != 0 && flags & FLAG_SHIFT == 0)
 }
 
+/// Caps Lock state in a set of event flags.
+pub fn caps_lock_on(flags: u64) -> bool {
+    flags & FLAG_CAPS_LOCK != 0
+}
+
+/// Tracks Caps Lock across `flagsChanged` events. `last` holds the previous
+/// state (seeded from the current flags when the tap starts); returns the HUD
+/// to show when the state flipped. Other modifier changes return `None`.
+pub fn caps_lock_transition(last: &mut Option<bool>, flags: u64) -> Option<dyn_core::HudState> {
+    let on = caps_lock_on(flags);
+    let prev = last.replace(on);
+    (prev.is_some() && prev != Some(on)).then_some(dyn_core::HudState {
+        kind: dyn_core::HudKind::CapsLock,
+        level: if on { 1.0 } else { 0.0 },
+        muted: false,
+    })
+}
+
 pub fn step_size(fine: bool) -> f32 {
     if fine {
         FINE_STEP
@@ -212,6 +234,28 @@ mod tests {
         assert!(is_system_combo(FLAG_CONTROL | FLAG_SHIFT));
         assert_eq!(step_size(true), 1.0 / 64.0);
         assert_eq!(step_size(false), 1.0 / 16.0);
+    }
+
+    #[test]
+    fn caps_lock_emits_only_on_flip() {
+        let mut last = Some(false);
+        // Shift pressed: flagsChanged, but Caps Lock unchanged.
+        assert_eq!(caps_lock_transition(&mut last, FLAG_SHIFT), None);
+        let on = caps_lock_transition(&mut last, FLAG_CAPS_LOCK).unwrap();
+        assert_eq!(on.kind, dyn_core::HudKind::CapsLock);
+        assert_eq!(on.level, 1.0);
+        // Shift while Caps Lock stays on.
+        assert_eq!(caps_lock_transition(&mut last, FLAG_CAPS_LOCK | FLAG_SHIFT), None);
+        let off = caps_lock_transition(&mut last, 0).unwrap();
+        assert_eq!(off.level, 0.0);
+        assert_eq!(last, Some(false));
+    }
+
+    #[test]
+    fn caps_lock_first_observation_is_a_baseline() {
+        let mut last = None;
+        assert_eq!(caps_lock_transition(&mut last, FLAG_CAPS_LOCK), None);
+        assert_eq!(last, Some(true));
     }
 
     #[test]
