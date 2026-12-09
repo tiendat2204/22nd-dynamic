@@ -76,6 +76,8 @@ pub struct Banner {
     pub unread: u32,
     /// What clicking the banner should bring to the front.
     pub target: BannerTarget,
+    /// A one-time code found in the title / body (digits only), for a "Copy code" button.
+    pub otp: Option<String>,
 }
 
 /// Where a banner came from, for bringing it to the front on click.
