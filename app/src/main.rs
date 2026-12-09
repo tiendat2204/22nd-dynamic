@@ -10,6 +10,8 @@ mod app;
 #[cfg(target_os = "macos")]
 mod controller;
 #[cfg(target_os = "macos")]
+mod dock;
+#[cfg(target_os = "macos")]
 mod island;
 #[cfg(target_os = "macos")]
 mod marquee;

@@ -580,6 +580,18 @@ impl InputSink for Pointer {
         }
     }
 
+    fn drag_begin(&self) -> bool {
+        with_island(|i| crate::dock::begin(i)).unwrap_or(false)
+    }
+
+    fn drag_move(&self, dx: i32, dy: i32, free: bool) {
+        with_island(|i| crate::dock::moved(i, dx, dy, free));
+    }
+
+    fn drag_end(&self, free: bool) -> bool {
+        with_island(|i| crate::dock::end(i, free)).unwrap_or(false)
+    }
+
     fn pointer_cancel(&self) {
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
             show_press(pressed, false);

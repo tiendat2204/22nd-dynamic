@@ -290,8 +290,9 @@ mod win {
     use std::rc::{Rc, Weak};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+    use windows::Win32::System::SystemServices::MK_SHIFT;
     use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetMessageTime, KillTimer, SetTimer, SetWindowDisplayAffinity, WindowFromPoint,
@@ -360,6 +361,22 @@ mod win {
         fn pointer_up(&self, _p: Point) {}
         /// The press ended without a release on the island (capture lost).
         fn pointer_cancel(&self) {}
+
+        /// Left press on the island that no control took: arm a drag of the
+        /// island (it follows the pointer once that moved past the slop).
+        /// Return true when armed: the click then waits for the release.
+        fn drag_begin(&self) -> bool {
+            false
+        }
+        /// The pointer moved (`dx`, `dy`) screen pixels since the armed press,
+        /// past the slop; `free` = Shift held (no snapping).
+        fn drag_move(&self, _dx: i32, _dy: i32, _free: bool) {}
+        /// The armed press ended (released, or the capture was lost): drop the
+        /// island. Return whether it was a drag; a released press that was not
+        /// is a click.
+        fn drag_end(&self, _free: bool) -> bool {
+            false
+        }
     }
 
     /// `input: ...` on stderr, stamped with the time (Unix ms modulo 10^6) so the
@@ -443,6 +460,9 @@ mod win {
         tracking: bool,
         /// A control took the left button: moves and the release go to it.
         captured: bool,
+        /// A drag is armed ([`InputSink::drag_begin`]): where it was pressed
+        /// (screen pixels) and whether it moved past the slop.
+        press: Option<(POINT, bool)>,
     }
 
     thread_local! {
@@ -597,6 +617,24 @@ mod win {
         INPUT.with(|i| i.borrow().raw.is_some())
     }
 
+    /// The zone applied last (`None` before the island was placed).
+    pub fn zone() -> Option<Zone> {
+        INPUT.with(|i| i.borrow().zone)
+    }
+
+    /// Shift is held during a mouse message (its `wParam` key state).
+    fn shift(wparam: WPARAM) -> bool {
+        wparam.0 & MK_SHIFT.0 as usize != 0
+    }
+
+    /// A mouse message's client point on screen.
+    fn to_screen(hwnd: HWND, lparam: LPARAM) -> POINT {
+        let mut at = POINT { x: x_of(lparam), y: y_of(lparam) };
+        // SAFETY: `at` is a valid point; `hwnd` is our window.
+        let _ = unsafe { ClientToScreen(hwnd, &mut at) };
+        at
+    }
+
     /// A point in hit-window client pixels in the island's design DIPs (origin
     /// at its top-left), once the island has been placed.
     pub fn island_point(x: i32, y: i32) -> Option<Point> {
@@ -722,6 +760,29 @@ mod win {
                 // DefWindowProc releases the raw input data.
                 return None;
             }
+            WM_MOUSEMOVE if INPUT.with(|i| i.borrow().press.is_some()) => {
+                let at = to_screen(hwnd, lparam);
+                let Some((start, was_active)) = INPUT.with(|i| i.borrow().press) else { unreachable!() };
+                let (dx, dy) = (at.x - start.x, at.y - start.y);
+                let active = was_active || dyn_style::position::past_slop(dx, dy);
+                if active && !was_active {
+                    // It is a drag: no hover open on the way.
+                    INPUT.with(|i| {
+                        let mut i = i.borrow_mut();
+                        i.press = Some((start, true));
+                        i.hover.cancel();
+                    });
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), HOVER_TIMER);
+                    }
+                }
+                if active {
+                    sink.drag_move(dx, dy, shift(wparam));
+                } else {
+                    let (on_island, p) = locate(x_of(lparam), y_of(lparam));
+                    sink.pointer_move(on_island.then_some(p));
+                }
+            }
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
                 enter(hwnd, sink);
@@ -734,8 +795,8 @@ mod win {
             }
             WM_MOUSELEAVE => {
                 INPUT.with(|i| i.borrow_mut().tracking = false);
-                // While a control holds the pointer the release decides.
-                if !INPUT.with(|i| i.borrow().captured) {
+                // While a control or a drag holds the pointer the release decides.
+                if !INPUT.with(|i| i.borrow().captured || i.borrow().press.is_some()) {
                     sink.pointer_move(None);
                     leave(hwnd, sink);
                 }
@@ -760,6 +821,13 @@ mod win {
                         unsafe {
                             SetCapture(hwnd);
                         }
+                    } else if msg == WM_LBUTTONDOWN && sink.drag_begin() {
+                        // Press-and-drag moves the island; a plain click opens it on release.
+                        let at = to_screen(hwnd, lparam);
+                        INPUT.with(|i| i.borrow_mut().press = Some((at, false)));
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
                     } else if msg == WM_LBUTTONDBLCLK {
                         sink.double_click();
                     } else {
@@ -767,6 +835,17 @@ mod win {
                         sink.click();
                     }
                 }
+            }
+            WM_LBUTTONUP if INPUT.with(|i| i.borrow().press.is_some()) => {
+                INPUT.with(|i| i.borrow_mut().press = None);
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if !sink.drag_end(shift(wparam)) {
+                    INPUT.with(|i| i.borrow_mut().hover.cancel());
+                    sink.click();
+                }
+                capture_ended(hwnd, sink, pointer_outside(hwnd));
             }
             WM_LBUTTONUP => {
                 if INPUT.with(|i| std::mem::replace(&mut i.borrow_mut().captured, false)) {
@@ -783,6 +862,11 @@ mod win {
                 // where it is, and catch up with a pointer that left meanwhile.
                 if INPUT.with(|i| std::mem::replace(&mut i.borrow_mut().captured, false)) {
                     sink.pointer_cancel();
+                    capture_ended(hwnd, sink, pointer_outside(hwnd));
+                }
+                // A drag drops where it is (an armed press that never moved does nothing).
+                if INPUT.with(|i| i.borrow_mut().press.take()).is_some() {
+                    sink.drag_end(false);
                     capture_ended(hwnd, sink, pointer_outside(hwnd));
                 }
             }
@@ -932,6 +1016,71 @@ mod win {
             capture_ended(HWND::default(), &sink, false);
             assert!(sink.0.borrow().is_empty());
             assert!(INPUT.with(|i| i.borrow().hover.inside()));
+        }
+
+        /// Records clicks and the drag calls; a release is a drag once it moved.
+        #[derive(Default)]
+        struct Dragger {
+            log: RefCell<Vec<String>>,
+            moved: std::cell::Cell<bool>,
+        }
+
+        impl InputSink for Dragger {
+            fn state(&self) -> InputState {
+                compact()
+            }
+            fn hover(&self, _inside: bool) {}
+            fn expand(&self) {}
+            fn collapse(&self) {}
+            fn click(&self) {
+                self.log.borrow_mut().push("click".into());
+            }
+            fn double_click(&self) {}
+            fn middle_click(&self) {}
+            fn scroll_steps(&self, _steps: i32) {}
+            fn drag_begin(&self) -> bool {
+                self.log.borrow_mut().push("arm".into());
+                true
+            }
+            fn drag_move(&self, dx: i32, dy: i32, free: bool) {
+                self.moved.set(true);
+                self.log.borrow_mut().push(format!("drag {dx} {dy} {free}"));
+            }
+            fn drag_end(&self, free: bool) -> bool {
+                self.log.borrow_mut().push(format!("drop {free}"));
+                self.moved.replace(false)
+            }
+        }
+
+        fn at(x: i32, y: i32) -> LPARAM {
+            LPARAM(((y as u16 as isize) << 16) | x as u16 as isize)
+        }
+
+        /// Press-and-drag moves the island past the slop (Shift = no snap) and
+        /// the release drops it without a click; a press released in place clicks.
+        #[test]
+        fn a_press_that_moves_drags_and_one_that_does_not_clicks() {
+            let sink = Rc::new(Dragger::default());
+            install(sink.clone());
+            let h = HWND::default();
+            let send = |msg, w: usize, l| {
+                hit_message(h, msg, WPARAM(w), l);
+            };
+            send(WM_LBUTTONDOWN, 0, at(10, 10));
+            send(WM_MOUSEMOVE, 0, at(12, 11)); // within the slop
+            send(WM_MOUSEMOVE, 0, at(30, 14));
+            send(WM_MOUSEMOVE, MK_SHIFT.0 as usize, at(40, 20));
+            send(WM_LBUTTONUP, MK_SHIFT.0 as usize, at(40, 20));
+            let log: Vec<String> = sink.log.borrow().clone();
+            assert_eq!(log, ["arm", "drag 20 4 false", "drag 30 10 true", "drop true"]);
+
+            sink.log.borrow_mut().clear();
+            send(WM_LBUTTONDOWN, 0, at(10, 10));
+            send(WM_MOUSEMOVE, 0, at(11, 12));
+            send(WM_LBUTTONUP, 0, at(11, 12));
+            assert_eq!(*sink.log.borrow(), ["arm", "drop false", "click"]);
+            assert!(INPUT.with(|i| i.borrow().press.is_none()));
+            clear();
         }
     }
 }

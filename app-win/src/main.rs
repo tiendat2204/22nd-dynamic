@@ -33,6 +33,8 @@ mod contrast;
 #[cfg(windows)]
 mod controller;
 #[cfg(windows)]
+mod dock;
+#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod island;

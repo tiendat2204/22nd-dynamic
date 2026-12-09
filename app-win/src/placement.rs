@@ -40,8 +40,9 @@
 //! the spring's [`settling_duration`] later, it shrinks to the target. A
 //! collapsing card keeps taking its clicks, an opening one takes them at once.
 
-use crate::layout::{radius_for, Mode, Rect, FLOAT_GAP, PANEL};
+use crate::layout::{radius_for, Mode, Rect, PANEL};
 use crate::motion::Spring;
+pub use dyn_style::position::Anchor;
 
 /// How much of a tucked pill stays on screen (macOS `rect_for`).
 pub const TUCK_SLIVER: f32 = 4.0;
@@ -117,12 +118,20 @@ pub fn is_tucked(mode: Mode, pointer_inside: bool, auto_hide: bool) -> bool {
     auto_hide && !pointer_inside && matches!(mode, Mode::Idle | Mode::Compact)
 }
 
-/// Island rect in design DIPs (macOS `rect_for`): centred, [`FLOAT_GAP`] below
+/// Island rect in design DIPs (macOS `rect_for`): centred, `FLOAT_GAP` below
 /// the top edge, or - tucked - raised so only [`TUCK_SLIVER`] stays visible.
+#[cfg(test)]
 pub fn island_rect(size: (f32, f32), user: f32, tucked: bool) -> Rect {
+    island_rect_at(size, user, tucked, &Anchor::default())
+}
+
+/// Island rect in design DIPs where `anchor` pins it in the panel (the
+/// position setting / a drag): left, centred or right, below the top edge or
+/// - growing upward - above the bottom; tucked, raised off the top edge.
+pub fn island_rect_at(size: (f32, f32), user: f32, tucked: bool, anchor: &Anchor) -> Rect {
     let space = design_space(user);
-    let y = if tucked { TUCK_SLIVER - size.1 } else { FLOAT_GAP };
-    Rect::new((space.0 - size.0) / 2.0, y, size.0, size.1)
+    let y = if tucked { TUCK_SLIVER - size.1 } else { anchor.island_y(space, size.1) };
+    Rect::new(anchor.island_x(space, size.0), y, size.0, size.1)
 }
 
 /// The top-edge band that reveals a tucked pill, in design DIPs: at least
@@ -182,9 +191,17 @@ pub struct Placement {
 }
 
 /// Everything for one mode: size, Size setting, pointer and auto-hide state.
+#[cfg(test)]
 pub fn place(size: (f32, f32), mode: Mode, pointer_inside: bool, auto_hide: bool, user: f32) -> Placement {
+    place_at(size, mode, pointer_inside, auto_hide, user, &Anchor::default())
+}
+
+/// [`place`] where `anchor` pins the island in the panel. Auto-hide only
+/// applies while the panel hangs from the display's top edge.
+pub fn place_at(size: (f32, f32), mode: Mode, pointer_inside: bool, auto_hide: bool, user: f32, anchor: &Anchor) -> Placement {
+    let auto_hide = auto_hide && anchor.top_edge && !anchor.up;
     let tucked = is_tucked(mode, pointer_inside, auto_hide);
-    let island = island_rect(size, user, tucked);
+    let island = island_rect_at(size, user, tucked, anchor);
     Placement {
         island,
         hit: hit_rect(island, tucked),
@@ -365,10 +382,27 @@ pub fn plan_hit(current: Option<Zone>, target: Zone, spring: Option<Spring>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::FLOAT_GAP;
 
     const IDLE: (f32, f32) = (110.0, 30.0);
     const COMPACT: (f32, f32) = (250.0, 34.0);
     const EXPANDED: (f32, f32) = (420.0, 206.0);
+
+    #[test]
+    fn an_anchor_moves_the_island_and_turns_auto_hide_off_away_from_the_top() {
+        use dyn_style::position::{HAlign, BOTTOM_PAD, RIGHT_PAD, SIDE_PAD};
+        let left = Anchor { h: HAlign::Left, ..Anchor::default() };
+        let p = place_at(COMPACT, Mode::Compact, false, true, 1.0, &left);
+        assert_eq!((p.island.x, p.island.y), (SIDE_PAD, TUCK_SLIVER - COMPACT.1));
+        assert!(p.tucked && p.reveal.is_some_and(|r| r.x <= p.island.x));
+        let low = Anchor { h: HAlign::Right, up: true, gap: BOTTOM_PAD, top_edge: false };
+        let p = place_at(COMPACT, Mode::Compact, false, true, 1.0, &low);
+        assert!(!p.tucked && p.reveal.is_none(), "no auto-hide away from the top edge");
+        assert_eq!(p.island.right(), PANEL.0 - RIGHT_PAD);
+        assert_eq!(p.island.bottom(), PANEL.1 - BOTTOM_PAD);
+        // The default anchor is the old placement.
+        assert_eq!(place_at(COMPACT, Mode::Compact, false, true, 1.1, &Anchor::default()), place(COMPACT, Mode::Compact, false, true, 1.1));
+    }
 
     #[test]
     fn scale_is_clamped_and_finite() {

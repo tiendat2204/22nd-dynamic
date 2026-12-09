@@ -431,6 +431,78 @@ impl Default for System {
     }
 }
 
+// ------------------------------------------------------------------ position
+
+/// Where the island docks (no-notch displays; a notch Mac keeps it in the notch).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dock {
+    #[default]
+    TopCenter,
+    TopLeft,
+    TopRight,
+    /// Wherever it was dropped: [`Position::custom`] on [`Position::monitor`].
+    Custom,
+}
+
+impl Dock {
+    pub const ALL: [Dock; 4] = [Self::TopCenter, Self::TopLeft, Self::TopRight, Self::Custom];
+
+    /// i18n key of the preset's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::TopCenter => "position.top_center",
+            Self::TopLeft => "position.top_left",
+            Self::TopRight => "position.top_right",
+            Self::Custom => "position.custom",
+        }
+    }
+}
+
+/// The island's place on screen: a preset at the top of a display, or a spot it
+/// was dragged to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Position {
+    pub dock: Dock,
+    /// Extra gap below the top edge for the top presets, DIPs.
+    pub top_offset: f64,
+    /// Sideways shift of the top presets, DIPs (+ = right).
+    pub horizontal_offset: f64,
+    /// [`Dock::Custom`]: the island's anchor point (its left edge / centre / right
+    /// edge, top or bottom edge, by where it sits) in DIPs from the top-left of
+    /// the display's area (the work area on Windows, the screen frame on macOS).
+    pub custom: Option<[f64; 2]>,
+    /// A point on the chosen display (virtual-screen pixels on Windows, global
+    /// points on macOS); `None` = the primary display.
+    pub monitor: Option<[i32; 2]>,
+    /// No dragging.
+    pub lock: bool,
+    /// Snap to the top centre, corners and edges while dragging.
+    pub magnetic_snap: bool,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Position {
+            dock: Dock::TopCenter,
+            top_offset: 0.0,
+            horizontal_offset: 0.0,
+            custom: None,
+            monitor: None,
+            lock: false,
+            magnetic_snap: true,
+        }
+    }
+}
+
+impl Position {
+    pub const TOP_OFFSET_RANGE: (f64, f64) = (0.0, 60.0);
+    pub const H_OFFSET_RANGE: (f64, f64) = (-300.0, 300.0);
+    /// Custom anchors stay within this many DIPs of the area's origin.
+    pub const CUSTOM_MAX: f64 = 16384.0;
+}
+
 // ------------------------------------------------------------------ root
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -443,6 +515,7 @@ pub struct Config {
     pub lyrics: Lyrics,
     pub media: Media,
     pub system: System,
+    pub position: Position,
 }
 
 impl Default for Config {
@@ -455,6 +528,7 @@ impl Default for Config {
             lyrics: Lyrics::default(),
             media: Media::default(),
             system: System::default(),
+            position: Position::default(),
         }
     }
 }
@@ -509,6 +583,13 @@ impl Config {
         }
         // A zero per-track offset carries no information.
         l.per_track_offsets.retain(|_, v| *v != 0.0);
+
+        let p = &mut self.position;
+        let (lo, hi) = Position::TOP_OFFSET_RANGE;
+        p.top_offset = clampf(p.top_offset, lo, hi, 0.0);
+        let (lo, hi) = Position::H_OFFSET_RANGE;
+        p.horizontal_offset = clampf(p.horizontal_offset, lo, hi, 0.0);
+        p.custom = p.custom.filter(|c| c.iter().all(|v| v.is_finite())).map(|c| c.map(|v| v.clamp(0.0, Position::CUSTOM_MAX)));
     }
 
     /// Parse leniently (see module docs) and clamp.
@@ -955,5 +1036,50 @@ mod tests {
         assert_eq!(Language::from_tag("zh-Hans-CN"), Language::Zh);
         assert_eq!(Language::from_tag("en-US"), Language::En);
         assert_eq!(Language::from_tag("fr"), Language::En);
+    }
+    #[test]
+    fn position_defaults_keep_the_island_top_centre() {
+        let p = Position::default();
+        assert_eq!(p.dock, Dock::TopCenter);
+        assert_eq!((p.top_offset, p.horizontal_offset), (0.0, 0.0));
+        assert_eq!((p.custom, p.monitor), (None, None));
+        assert!(!p.lock && p.magnetic_snap);
+        assert_eq!(Config::default().position, p);
+    }
+
+    #[test]
+    fn position_round_trips_and_clamps() {
+        let c = Config {
+            position: Position {
+                dock: Dock::Custom,
+                top_offset: 12.0,
+                horizontal_offset: -40.0,
+                custom: Some([311.5, 902.0]),
+                monitor: Some([-960, 540]),
+                lock: true,
+                magnetic_snap: false,
+            },
+            ..Default::default()
+        };
+        assert_eq!(Config::from_json(&c.to_json()), c);
+
+        let json = r#"{"position": {"dock": "top_left", "top_offset": 500, "horizontal_offset": -9000,
+            "custom": [1e12, -5], "monitor": [1, 2], "lock": true}}"#;
+        let c = Config::from_json(json);
+        assert_eq!(c.position.dock, Dock::TopLeft);
+        assert_eq!(c.position.top_offset, Position::TOP_OFFSET_RANGE.1);
+        assert_eq!(c.position.horizontal_offset, Position::H_OFFSET_RANGE.0);
+        assert_eq!(c.position.custom, Some([Position::CUSTOM_MAX, 0.0]));
+        assert_eq!(c.position.monitor, Some([1, 2]));
+        assert!(c.position.lock && c.position.magnetic_snap);
+
+        // A bad dock name costs only the dock; a non-finite custom point is dropped.
+        let c = Config::from_json(r#"{"position": {"dock": "taskbar_left", "top_offset": 8}}"#);
+        assert_eq!((c.position.dock, c.position.top_offset), (Dock::TopCenter, 8.0));
+        let mut c = Config::default();
+        c.position.custom = Some([f64::NAN, 3.0]);
+        c.position.top_offset = f64::INFINITY;
+        c.clamp();
+        assert_eq!((c.position.custom, c.position.top_offset), (None, 0.0));
     }
 }

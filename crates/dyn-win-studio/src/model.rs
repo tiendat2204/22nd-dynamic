@@ -5,7 +5,7 @@
 //! No Win32 here: the window builds controls from this description, and the
 //! tests below exercise every getter / setter against a [`Config`].
 
-use dyn_settings::config::{Align, Config, GlassPreset, Language, Lyrics, PillWidth, Transition};
+use dyn_settings::config::{Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, Transition};
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
@@ -269,8 +269,54 @@ fn island(lang: Language) -> Vec<Group> {
                 ),
             ],
         ),
+        position(lang),
         // No "Developer › Fake notch" group: Windows has no notch to simulate.
     ]
+}
+
+/// Island › Position: the dock presets, their offsets, lock and magnetic snap.
+fn position(lang: Language) -> Group {
+    let t = |key: &'static str| tr(lang, key);
+    let docks = Dock::ALL.iter().map(|d| t(d.key())).collect();
+    let preset = |c: &Config| c.position.dock != Dock::Custom;
+    let (top_lo, top_hi) = Position::TOP_OFFSET_RANGE;
+    let (h_lo, h_hi) = Position::H_OFFSET_RANGE;
+    group(
+        Some(t("island.group.position")),
+        vec![
+            choice(
+                t("position.dock"),
+                text(t("position.dock.desc")),
+                docks,
+                |c| Dock::ALL.iter().position(|d| *d == c.position.dock).unwrap_or(0),
+                |c, i| c.position.dock = Dock::ALL[i.min(Dock::ALL.len() - 1)],
+            ),
+            number(
+                t("position.top_offset"),
+                Desc::None,
+                NumSpec { min: top_lo, max: top_hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+                |c| c.position.top_offset,
+                |c, v| c.position.top_offset = v,
+            )
+            .when(preset),
+            number(
+                t("position.horizontal_offset"),
+                Desc::None,
+                NumSpec { min: h_lo, max: h_hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.px") },
+                |c| c.position.horizontal_offset,
+                |c, v| c.position.horizontal_offset = v,
+            )
+            .when(preset),
+            toggle(t("position.lock"), text(t("position.lock.desc")), |c| c.position.lock, |c, v| c.position.lock = v),
+            toggle(
+                t("position.magnetic_snap"),
+                text(t("position.magnetic_snap.desc")),
+                |c| c.position.magnetic_snap,
+                |c, v| c.position.magnetic_snap = v,
+            )
+            .when(|c| !c.position.lock),
+        ],
+    )
 }
 
 fn lyrics(lang: Language) -> Vec<Group> {
@@ -541,7 +587,7 @@ mod tests {
         // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
-        assert_eq!(shape(Section::Island), [3, 5, 3]);
+        assert_eq!(shape(Section::Island), [3, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
         assert_eq!(shape(Section::System), [2, 3]);
@@ -566,7 +612,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 20);
+        assert_eq!(n, 22);
     }
 
     #[test]
@@ -591,7 +637,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 8);
+        assert_eq!(n, 10);
     }
 
     #[test]
@@ -609,7 +655,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 6);
+        assert_eq!(n, 7);
     }
 
     #[test]
