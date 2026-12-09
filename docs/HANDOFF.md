@@ -663,8 +663,8 @@ real machine.
 - **Screen readers.** macOS: per-control VoiceOver labels and a slider. Windows: one UIA element
   (no fragment tree), UIA notifications (latest only) instead of a live region.
 - **Notch HUD (macOS):** the level value is not drawn (the wing has no room); unchanged.
-- **Timer ring.** Both centre the 128 pt ring in the page area that shows: Windows 14 / 14 in
-  the 156 page; macOS 12 / 12 in the 152 pt left after its 4 pt top pad (measured on screen:
+- **Timer ring.** Both centre the 128 pt ring in the page area that shows: 12 / 12 in the 152
+  left after the 4 pt top pad on both (Windows fixed 2026-12-10; it was 14.4 / 10.4) (macOS measured on screen:
   12 px under the tab row, 12 px above the island's bottom edge). Moving macOS to 14 would
   de-centre it, so it stays.
 - **Rim colour.** Both go white while the focus timer holds the compact pill over paused media.
