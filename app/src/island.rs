@@ -115,6 +115,14 @@ pub struct Display {
     pub lyric: Option<String>,
     /// Lyrics exist for this track (expanded view gets a lyric row).
     pub has_lyrics: bool,
+    /// The current line's translation (`lyrics.show_translation`), under the
+    /// expanded lyric.
+    pub translation: Option<String>,
+    /// The lyric row has a translation line (setting on, bilingual lyrics):
+    /// the media page is one row taller for the whole track.
+    pub has_translation: bool,
+    /// This track's own lyric offset (s), on the expanded nudge [− value +].
+    pub track_offset: f64,
     pub clock: String,
     pub activity: Option<Activity>,
     /// Accent for the progress bar and lyric highlight (album-art tint).
@@ -214,6 +222,7 @@ pub struct Island {
     dot_cam: Retained<CALayer>,
     dot_mic: Retained<CALayer>,
     shown_lyric: RefCell<String>,
+    shown_translation: RefCell<String>,
     shown_playing: Cell<Option<bool>>,
     mode: Cell<Mode>,
     display: RefCell<Display>,
@@ -230,6 +239,9 @@ pub struct Island {
     hover_inside: Cell<bool>,
     /// Cancels a pending fullscreen hide.
     suppress_gen: Cell<u64>,
+    /// Why it is hidden: a fullscreen app, the status menu's "Hide island"
+    /// (this session only). Hidden while either holds.
+    hidden_for: Cell<(bool, bool)>,
     /// Bumped by every `apply`; a pending glass trim only runs if still current.
     apply_gen: Cell<u64>,
     /// W4 shared-element morph (see `morph`): host-space layer in the
@@ -374,6 +386,12 @@ define_class!(
         fn action_tab_timer(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Timer)); }
         #[unsafe(method(actionSettings:))]
         fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
+        #[unsafe(method(actionLyricsEarlier:))]
+        fn action_lyrics_earlier(&self, _s: Option<&AnyObject>) { self.fire("lyrics-earlier"); }
+        #[unsafe(method(actionLyricsLater:))]
+        fn action_lyrics_later(&self, _s: Option<&AnyObject>) { self.fire("lyrics-later"); }
+        #[unsafe(method(actionLyricsReset:))]
+        fn action_lyrics_reset(&self, _s: Option<&AnyObject>) { self.fire("lyrics-offset-reset"); }
 
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool { true }
@@ -684,6 +702,20 @@ fn symbol_button(_mtm: MainThreadMarker, name: &str, points: CGFloat, target: &H
     b
 }
 
+/// Borderless text button with press feedback: the nudge's readout, in the
+/// mono times style.
+fn title_button(title: &str, target: &HostView, action: Sel) -> Retained<NSButton> {
+    let b: Retained<PressButton> = unsafe {
+        msg_send![<PressButton as objc2::ClassType>::class(), buttonWithTitle: &*NSString::from_str(title), target: target, action: action]
+    };
+    let b: Retained<NSButton> = Retained::into_super(b);
+    b.setBordered(false);
+    let size = tokens::style(TextRole::Times).size;
+    b.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(size, unsafe { NSFontWeightMedium })));
+    b.setContentTintColor(Some(&ramp(Label::Secondary)));
+    b
+}
+
 /// Borderless image button with press feedback (scale 0.92, spring back),
 /// shared with the widgets (timer controls).
 pub(crate) fn press_button(img: &NSImage, target: &NSView, action: Sel) -> Retained<NSButton> {
@@ -950,6 +982,10 @@ struct ExpandedView {
     marquee: crate::marquee::TitleMarquee,
     toggle: Retained<NSButton>,
     lyric: Retained<NSTextField>,
+    /// The current line's translation, under the lyric.
+    translation: Retained<NSTextField>,
+    /// Per-track lyric offset nudge: earlier (−), the readout (resets), later (+).
+    nudge: [Retained<NSButton>; 3],
     /// Times, track and transport: hidden on the shorter "Not playing" page.
     playback_rows: [Retained<NSView>; 6],
 }
@@ -1187,6 +1223,14 @@ impl Island {
             layer(&root).addSublayer(&knob);
             let lyric = role_label(mtm, TextRole::Lyric);
             lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+            let translation = role_label(mtm, TextRole::Artist);
+            translation.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+            translation.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            let nudge = [
+                symbol_button(mtm, "minus", 12.0, &host, sel!(actionLyricsEarlier:)),
+                title_button("0.0s", &host, sel!(actionLyricsReset:)),
+                symbol_button(mtm, "plus", 12.0, &host, sel!(actionLyricsLater:)),
+            ];
 
             let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
             let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
@@ -1197,6 +1241,8 @@ impl Island {
                 set_label(&toggle, ax::PLAY);
                 set_label(&next, ax::NEXT);
                 set_decorative(&art);
+                set_label(&nudge[0], crate::settings::t("lyrics.nudge.earlier"));
+                set_label(&nudge[2], crate::settings::t("lyrics.nudge.later"));
             }
 
             // Fixed layout inside the expanded page (`EXPANDED`, origin bottom-left).
@@ -1204,8 +1250,13 @@ impl Island {
             let r = |rect| flip(rect, crate::widgets::EXPANDED.height);
             let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::TITLE));
 
-            for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &prev, &toggle, &next] {
+            for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &translation, &prev, &toggle, &next] {
                 root.addSubview(v);
+            }
+            for (b, rect) in nudge.iter().zip([m::NUDGE_EARLIER, m::NUDGE_VALUE, m::NUDGE_LATER]) {
+                root.addSubview(b);
+                b.setFrame(r(rect));
+                b.setHidden(true);
             }
 
             art.setFrame(r(m::ART));
@@ -1221,6 +1272,9 @@ impl Island {
             // origin is shifted down when lyrics exist (see layout_content).
             lyric.setFrame(r(m::LYRIC));
             lyric.setWantsLayer(true);
+            translation.setFrame(r(m::TRANSLATION));
+            translation.setWantsLayer(true);
+            translation.setHidden(true);
 
             body.addSubview(&root);
             let playback_rows = [
@@ -1231,7 +1285,7 @@ impl Island {
                 Retained::into_super(Retained::into_super(toggle.clone())),
                 Retained::into_super(Retained::into_super(next.clone())),
             ];
-            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric, playback_rows }
+            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric, translation, nudge, playback_rows }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -1462,6 +1516,7 @@ impl Island {
             dot_cam,
             dot_mic,
             shown_lyric: RefCell::new(String::new()),
+            shown_translation: RefCell::new(String::new()),
             shown_playing: Cell::new(None),
             mode: Cell::new(Mode::Idle),
             display: RefCell::new(Display::default()),
@@ -1472,6 +1527,7 @@ impl Island {
             hover_gen: Cell::new(0),
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
+            hidden_for: Cell::new((false, false)),
             apply_gen: Cell::new(0),
             morph,
             ghosts,
@@ -1606,7 +1662,12 @@ impl Island {
     /// What the expanded pages' heights depend on (`layout::page_height`).
     fn page_state(&self) -> tok_layout::PageState {
         let d = self.display.borrow();
-        tok_layout::PageState { has_media: d.has_media, lyrics: d.has_lyrics, shelf_count: self.shelf.count() }
+        tok_layout::PageState {
+            has_media: d.has_media,
+            lyrics: d.has_lyrics,
+            shelf_count: self.shelf.count(),
+            translation: d.has_translation,
+        }
     }
 
     /// Height of the shown expanded page, without the tab row.
@@ -2416,9 +2477,9 @@ impl Island {
                 // `page_height` of them (a lyric row hangs below, a shorter page
                 // stops early) through each page root's bounds origin.
                 let page = self.page.get();
-                let (has_media, lyrics) = {
+                let (has_media, lyrics, translation) = {
                     let d = self.display.borrow();
-                    (d.has_media, d.has_lyrics)
+                    (d.has_media, d.has_lyrics, d.has_translation)
                 };
                 let top_pad = if self.geo.get().has_notch() { NOTCH_TOP_PAD } else { 4.0 };
                 let f = expanded_frames(size, self.page_h(), top_pad);
@@ -2430,7 +2491,12 @@ impl Island {
                     v.setFrame(self.align(f.page));
                     v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
                 }
-                self.expanded.lyric.setHidden(!(has_media && lyrics && page == Page::Media));
+                let lyric_row = has_media && lyrics && page == Page::Media;
+                self.expanded.lyric.setHidden(!lyric_row);
+                self.expanded.translation.setHidden(!(lyric_row && translation));
+                for b in &self.expanded.nudge {
+                    b.setHidden(!lyric_row);
+                }
                 for v in &self.expanded.playback_rows {
                     v.setHidden(!has_media);
                 }
@@ -2854,6 +2920,20 @@ impl Island {
             e.lyric.setStringValue(&ns(&lyric));
             *self.shown_lyric.borrow_mut() = lyric;
         }
+        let translation = d.translation.clone().unwrap_or_default();
+        if *self.shown_translation.borrow() != translation {
+            push_transition(&e.translation);
+            e.translation.setStringValue(&ns(&translation));
+            *self.shown_translation.borrow_mut() = translation;
+        }
+        // The nudge readout; a set offset reads brighter than the resting 0.0s.
+        let offset = dyn_settings::Lyrics::offset_label(d.track_offset);
+        if e.nudge[1].title().to_string() != offset {
+            e.nudge[1].setTitle(&ns(&offset));
+            let set = d.track_offset.abs() >= 0.05;
+            e.nudge[1].setContentTintColor(Some(&ramp(if set { Label::Primary } else { Label::Secondary })));
+            crate::accessibility::set_label(&e.nudge[1], &format!("{} {offset}", crate::settings::t("lyrics.nudge")));
+        }
         motion::fade_background(&e.fill, &rgba(contrast_rgba(dyn_style::look::progress_fill(d.accent, d.playing), high)).CGColor(), timing::RIM_FADE);
         let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
@@ -3124,6 +3204,29 @@ impl Island {
 
     /// Hide the island while a fullscreen app is frontmost (fades out/in).
     pub fn set_suppressed(&self, hide: bool) {
+        let (fullscreen, user) = self.hidden_for.get();
+        self.hidden_for.set((hide, user));
+        if (fullscreen || user) != (hide || user) {
+            self.sync_hidden(hide || user);
+        }
+    }
+
+    /// The status menu's "Hide island" / "Show island": off screen like for a
+    /// fullscreen app, until shown again or relaunch.
+    pub fn set_user_hidden(&self, hide: bool) {
+        let (fullscreen, user) = self.hidden_for.get();
+        self.hidden_for.set((fullscreen, hide));
+        if (fullscreen || user) != (fullscreen || hide) {
+            self.sync_hidden(fullscreen || hide);
+        }
+    }
+
+    /// Hidden from the status menu ([`Island::set_user_hidden`]).
+    pub fn user_hidden(&self) -> bool {
+        self.hidden_for.get().1
+    }
+
+    fn sync_hidden(&self, hide: bool) {
         // Never set `ignoresMouseEvents = false` explicitly: that makes the whole
         // panel (transparent areas too) swallow clicks. Fade, then take the panel
         // off screen; bring it back with orderFront.
@@ -4295,7 +4398,7 @@ mod tests {
         // of the spring, floating and notch.
         use tok_layout::page_heights as ph;
         let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
-        let heights = [ph::MEDIA, ph::MEDIA_LYRICS, ph::NOT_PLAYING, ph::SHELF_EMPTY, ph::SHELF, ph::TIMER].map(CGFloat::from);
+        let heights = [ph::MEDIA, ph::MEDIA_LYRICS, ph::MEDIA_TRANSLATION, ph::NOT_PLAYING, ph::SHELF_EMPTY, ph::SHELF, ph::TIMER].map(CGFloat::from);
         for (pad, top_pad) in [(4.0, 4.0), (NOTCH_EXPANDED_PAD, NOTCH_TOP_PAD)] {
             for h0 in heights {
                 for h1 in heights {

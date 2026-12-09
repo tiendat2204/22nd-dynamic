@@ -20,7 +20,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton,
     NSColor, NSControl, NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
     NSEventModifierFlags, NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
@@ -260,6 +260,15 @@ define_class!(
         #[unsafe(method(clearOffsets:))]
         fn clear_offsets(&self, _sender: Option<&AnyObject>) {
             super::update(|c| c.lyrics.per_track_offsets.clear());
+        }
+
+        /// System › Reset to defaults: confirm, then every setting but the
+        /// language goes back to its default.
+        #[unsafe(method(resetDefaults:))]
+        fn reset_defaults(&self, _sender: Option<&AnyObject>) {
+            if confirm_reset(self.mtm()) {
+                reset_to_defaults();
+            }
         }
     }
 );
@@ -1022,6 +1031,8 @@ fn island_page(p: &mut Page) {
 
     p.card(Some(t("island.group.show")));
     p.toggle(t("island.show_clock"), None, |c| c.island.show_clock, |c, v| c.island.show_clock = v);
+    let h24 = p.toggle(t("island.clock_24h"), Some(t("island.clock_24h.desc")), |c| c.island.clock_24h, |c, v| c.island.clock_24h = v);
+    p.enable_when(|c| c.island.show_clock, vec![Retained::into_super(h24)]);
     p.toggle(t("island.show_battery"), None, |c| c.island.show_battery, |c, v| c.island.show_battery = v);
     p.toggle(t("island.show_cpu_ram"), None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v);
     p.toggle(t("island.privacy_dots"), None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v);
@@ -1045,6 +1056,13 @@ fn lyrics_page(p: &mut Page) {
 
     p.card(None);
     p.toggle(t("lyrics.enabled"), None, |c| c.lyrics.enabled, |c, v| c.lyrics.enabled = v);
+    let translation = p.toggle(
+        t("lyrics.show_translation"),
+        Some(t("lyrics.show_translation.desc")),
+        |c| c.lyrics.show_translation,
+        |c, v| c.lyrics.show_translation = v,
+    );
+    p.enable_when(|c| c.lyrics.enabled, vec![Retained::into_super(translation)]);
 
     p.card(Some(t("lyrics.group.pill")));
     p.segmented(t("lyrics.pill_lines"), None, &["1", "2", "3"], |c| (c.lyrics.pill_lines.max(1) - 1) as usize, |c, i| {
@@ -1205,6 +1223,18 @@ fn system_page(p: &mut Page) {
         |c| Language::ALL.iter().position(|l| *l == c.system.language).unwrap_or(0),
         |c, i| c.system.language = Language::ALL[i.min(2)],
     );
+    let reset = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(t("system.reset.button")),
+            Some(p.target()),
+            Some(sel!(resetDefaults:)),
+            p.mtm,
+        )
+    };
+    reset.setControlSize(NSControlSize::Small);
+    reset.setBezelStyle(NSBezelStyle::Push);
+    reset.setFrameSize(reset.fittingSize());
+    p.row(t("system.reset"), Some(t("system.reset.desc")), Some(&reset));
 }
 
 /// Description label of the last row of the open card.
@@ -1218,6 +1248,31 @@ fn last_row_desc(p: &Page) -> Option<Retained<NSTextField>> {
     }
     let v = subviews.objectAtIndex(n - 2);
     v.downcast::<NSTextField>().ok()
+}
+
+/// The reset's confirm step: a warning alert, Cancel the default button.
+fn confirm_reset(mtm: MainThreadMarker) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(t("system.reset.confirm")));
+    alert.setInformativeText(&NSString::from_str(t("system.reset.confirm.desc")));
+    let ok = alert.addButtonWithTitle(&NSString::from_str(t("system.reset.ok")));
+    ok.setHasDestructiveAction(true);
+    let cancel = alert.addButtonWithTitle(&NSString::from_str(t("system.reset.cancel")));
+    // Return confirms only with the pointer on Reset: Cancel takes Return.
+    ok.setKeyEquivalent(&NSString::from_str(""));
+    cancel.setKeyEquivalent(&NSString::from_str("\r"));
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
+/// Every setting back to its default except the language; a registered
+/// login item is removed with it (the setting's default is off).
+fn reset_to_defaults() {
+    let was_registered = matches!(login::status(), login::Status::Enabled | login::Status::RequiresApproval);
+    super::update(|c| *c = c.reset_keeping_language());
+    if was_registered {
+        apply_launch_at_login(false);
+    }
 }
 
 fn apply_launch_at_login(on: bool) {

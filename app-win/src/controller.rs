@@ -91,6 +91,8 @@ struct State {
     lyric: Option<String>,
     /// Lines after `lyric` for a multi-line lyric pill (only meaningful while `lyric` is set).
     lyric_next: Vec<String>,
+    /// The active line's translation (`lyrics.show_translation`).
+    translation: Option<String>,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
     lyrics_enabled: bool,
@@ -174,6 +176,18 @@ pub fn start() {
     schedule_trim();
 }
 
+/// The island is hidden from the tray ("Hide island", this session only).
+pub fn island_hidden() -> bool {
+    with_island(|i| i.user_hidden()).unwrap_or(false)
+}
+
+/// The tray's "Hide island" / "Show island".
+pub fn set_island_hidden(hide: bool) {
+    log_err("hide island", with_island(|i| i.set_user_hidden(hide)).unwrap_or(Ok(())));
+    // The idle status sampling follows what is on screen.
+    sync_load_sampling();
+}
+
 /// Stop the backends and let go of the island (before it is torn down).
 pub fn shutdown() {
     for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T] {
@@ -241,6 +255,23 @@ fn on_settings(cfg: &Config) {
         });
     }
     schedule_lyrics();
+}
+
+/// The expanded nudge: move the shown track's own lyric offset by `delta`
+/// seconds (`None`: back to 0), saved in `lyrics.per_track_offsets`. The
+/// settings change re-times the lyrics at once (`on_settings`).
+fn nudge_lyrics(delta: Option<f64>) {
+    let Some((artist, title)) = STATE.with(|s| s.borrow().now.as_ref().map(|n| (n.artist.clone(), n.title.clone()))) else {
+        return;
+    };
+    settings::update(|c| match delta {
+        Some(d) => {
+            c.lyrics.nudge_track_offset(&artist, &title, d);
+        }
+        None => {
+            c.lyrics.per_track_offsets.remove(&dyn_settings::track_key(&artist, &title));
+        }
+    });
 }
 
 /// `%LOCALAPPDATA%\22nd Dynamic\lyrics`.
@@ -450,6 +481,9 @@ impl Pointer {
             Control::Prev => action("prev"),
             Control::Toggle => action("toggle"),
             Control::Next => action("next"),
+            Control::NudgeEarlier => action("lyrics-earlier"),
+            Control::NudgeReset => action("lyrics-offset-reset"),
+            Control::NudgeLater => action("lyrics-later"),
             Control::Seek(f) => {
                 let duration = STATE.with(|s| s.borrow().now.as_ref().map_or(0.0, |n| n.duration));
                 if duration > 0.0 {
@@ -724,6 +758,8 @@ fn push_artwork() {
 /// What the lyric display shows at a position.
 #[derive(Clone, Debug, PartialEq)]
 struct LyricView {
+    /// Index of the active line.
+    idx: Option<usize>,
     lyric: Option<String>,
     next: Vec<String>,
     /// Seconds until the next line starts (None: last line, paused).
@@ -742,13 +778,14 @@ fn lyric_view(lines: &[LyricLine], pos: f64, offset: f64, extra: usize, playing:
     } else {
         None
     };
-    LyricView { lyric, next, next_in }
+    LyricView { idx, lyric, next, next_in }
 }
 
 /// Show the active lyric line and schedule a wake-up exactly at the next one.
 fn schedule_lyrics() {
     let next_in = STATE.with(|s| {
         let mut s = s.borrow_mut();
+        s.translation = None;
         let Some(now) = s.now.clone() else {
             s.lyric = None;
             return None;
@@ -768,6 +805,7 @@ fn schedule_lyrics() {
         }
         s.lyric = view.lyric;
         s.lyric_next = view.next;
+        s.translation = settings::read(|c| c.lyrics.translation_of(view.idx.map(|i| &s.lines[i])));
         view.next_in
     });
     refresh();
@@ -781,12 +819,15 @@ fn schedule_lyrics() {
 
 /// Push current state into the island.
 pub fn refresh() {
-    let (now, lyric, accent, has_lyrics, position, lyric_next, started) = STATE.with(|s| {
+    let (now, lyric, accent, has_lyrics, position, lyric_next, started, (translation, has_translation)) = STATE.with(|s| {
         let s = s.borrow();
         let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
         let pos = s.clock.position(Instant::now());
         let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
-        (s.now.clone(), s.lyric.clone(), s.accent, has, pos, next, s.started)
+        // The translation row stays for the whole track once any line has one.
+        let bilingual = has && settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
+        let tr = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
+        (s.now.clone(), s.lyric.clone(), s.accent, has, pos, next, s.started, tr)
     });
     let named = settings::read(|c| c.accent.rgb());
     // Due activities are dropped first (see `system_share`): re-arm if any went.
@@ -821,6 +862,9 @@ pub fn refresh() {
         d.has_lyrics = has_lyrics;
         d.lyric = lyric;
         d.lyric_next = lyric_next;
+        d.translation = translation;
+        d.has_translation = has_translation;
+        d.track_offset = now.as_ref().map_or(0.0, |n| settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
         match &now {
             Some(n) => {
                 d.has_media = true;
@@ -906,7 +950,9 @@ fn sync_progress_tick() {
 // ---------------------------------------------------------------- actions
 
 /// Island buttons and the `--action=` hook: `prev`, `next`, `toggle`,
-/// `seek:<secs>`, `activate-source`, `volume-up`, `volume-down`, `quit`.
+/// `seek:<secs>`, `activate-source`, `volume-up`, `volume-down`, `quit`,
+/// `lyrics-earlier`, `lyrics-later`, `lyrics-offset-reset` (this track's
+/// lyric offset, see [`nudge_lyrics`]), `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
     match name {
@@ -916,6 +962,9 @@ pub fn action(name: &str) {
         }
         "volume-up" => return volume_steps(1),
         "volume-down" => return volume_steps(-1),
+        // The tray's Hide / Show island.
+        "island-hide" => return set_island_hidden(true),
+        "island-show" => return set_island_hidden(false),
         _ => {}
     }
     // `studio[:<section>]` opens the Studio (release too, like the tray / gear).
@@ -929,6 +978,16 @@ pub fn action(name: &str) {
     }
     // Media actions need the backends (not in the demo modes).
     if !STATE.with(|s| s.borrow().started) {
+        return;
+    }
+    let nudge = match name {
+        "lyrics-earlier" => Some(Some(-dyn_settings::Lyrics::NUDGE_STEP_S)),
+        "lyrics-later" => Some(Some(dyn_settings::Lyrics::NUDGE_STEP_S)),
+        "lyrics-offset-reset" => Some(None),
+        _ => None,
+    };
+    if let Some(delta) = nudge {
+        nudge_lyrics(delta);
         return;
     }
     if let Some(secs) = name.strip_prefix("seek:").and_then(|v| v.parse::<f64>().ok()) {
