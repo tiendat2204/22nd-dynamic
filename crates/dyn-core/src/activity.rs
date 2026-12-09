@@ -21,6 +21,9 @@
 //!    with one exception: the two alerts can coexist (a HUD pushed during
 //!    "Focus complete"), and then the newest is attached and the other is
 //!    the bubble (icon only, its text not shown) until one expires.
+//!    Just under them, a **system notice** — output changed, mic muted,
+//!    battery, network, a finished download (`Kind::Notice`) — over banners
+//!    and media, one at a time.
 //! 2. **Notification banner** — another app's notification: over media and
 //!    the timer, under a HUD (a HUD pushed during a banner takes the island
 //!    and the banner waits in the bubble until the HUD ends). The app sets
@@ -28,7 +31,8 @@
 //!    shows ([`Arbiter::set_deadline`]: hovered, or queued banners waiting).
 //! 3. **Playing media.**
 //! 4. **A running focus timer.**
-//! 5. **Paused media** (still present, but the counting timer is more relevant).
+//! 5. **Paused media** (still present, but the counting timer is more relevant),
+//!    tied with a **running download** (`Kind::Download`; pushed, so it wins).
 //! 6. **Transient** — charging, Bluetooth / AirPods: with anything ongoing it
 //!    becomes the bubble; alone it is attached.
 //!
@@ -50,6 +54,10 @@ pub const HUD_SECS: f64 = 1.4;
 pub const FOCUS_DONE_SECS: f64 = 3.0;
 /// Default seconds a notification banner stays (the app passes the user's setting).
 pub const NOTIFICATION_SECS: f64 = 5.0;
+/// Seconds a system notice (output changed, mic muted, battery, network) stays.
+pub const NOTICE_SECS: f64 = 3.5;
+/// A running download stays this long after its last progress (a stalled one goes).
+pub const DOWNLOAD_SECS: f64 = 30.0;
 
 /// A one-shot timer may fire this early (seconds) and still expire its entry.
 pub const EXPIRE_SLACK: f64 = 0.005;
@@ -69,6 +77,12 @@ pub enum Kind {
     Device,
     /// A notification banner (Windows toasts, social-tab messages).
     Notification,
+    /// A system notice (`Event::Notice`, a finished download): under a HUD,
+    /// over banners and media; one at a time.
+    Notice,
+    /// A download in progress: ongoing, under playing media and the timer,
+    /// over paused media and transients.
+    Download,
 }
 
 /// Replacement slot: a push replaces the live entry of the same slot.
@@ -80,6 +94,8 @@ enum SlotKey {
     FocusDone,
     Device,
     Notification,
+    Notice,
+    Download,
 }
 
 impl Kind {
@@ -90,12 +106,14 @@ impl Kind {
             Kind::Charging | Kind::Bluetooth | Kind::Device => ACTIVITY_SECS,
             Kind::FocusDone => FOCUS_DONE_SECS,
             Kind::Notification => NOTIFICATION_SECS,
+            Kind::Notice => NOTICE_SECS,
+            Kind::Download => DOWNLOAD_SECS,
         }
     }
 
     /// An alert takes the attached spot over everything else.
     pub fn is_alert(self) -> bool {
-        !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device | Kind::Notification)
+        !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device | Kind::Notification | Kind::Notice | Kind::Download)
     }
 
     fn slot(self) -> SlotKey {
@@ -106,25 +124,30 @@ impl Kind {
             Kind::FocusDone => SlotKey::FocusDone,
             Kind::Device => SlotKey::Device,
             Kind::Notification => SlotKey::Notification,
+            Kind::Notice => SlotKey::Notice,
+            Kind::Download => SlotKey::Download,
         }
     }
 
     fn rank(self) -> u8 {
-        if self.is_alert() {
-            RANK_ALERT
-        } else if self == Kind::Notification {
-            RANK_BANNER
-        } else {
-            RANK_TRANSIENT
+        match self {
+            _ if self.is_alert() => RANK_ALERT,
+            Kind::Notice => RANK_NOTICE,
+            Kind::Notification => RANK_BANNER,
+            Kind::Download => RANK_DOWNLOAD,
+            _ => RANK_TRANSIENT,
         }
     }
 }
 
-const RANK_ALERT: u8 = 6;
+const RANK_ALERT: u8 = 7;
+const RANK_NOTICE: u8 = 6;
 const RANK_BANNER: u8 = 5;
 const RANK_PLAYING: u8 = 4;
 const RANK_TIMER: u8 = 3;
 const RANK_PAUSED: u8 = 2;
+/// Same rank as paused media; the download (pushed, newer) wins the tie.
+const RANK_DOWNLOAD: u8 = 2;
 const RANK_TRANSIENT: u8 = 1;
 
 /// Media as far as the arbiter cares.
@@ -598,5 +621,39 @@ mod tests {
         a.expire(0.1 + HUD_SECS);
         assert_eq!(a.attached_activity().unwrap().id, bt.id, "newest transient");
         assert_eq!(a.detached_activity().unwrap().id, usb.id);
+    }
+
+    #[test]
+    fn a_system_notice_ranks_under_a_hud_over_banners_and_media() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        let b = a.push(Kind::Notification, "msg", 0.0);
+        let n = a.push(Kind::Notice, "Mic muted", 0.1);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(n.id)), Some(Slot::Activity(b.id))));
+        let h = a.push(Kind::Volume, "62", 0.2);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(h.id)), Some(Slot::Activity(n.id))));
+        assert_eq!(Kind::Notice.secs(), NOTICE_SECS);
+        // One notice at a time: the next replaces it.
+        let n2 = a.push(Kind::Notice, "Offline", 0.3);
+        assert!(a.get(n.id).is_none() && a.get(n2.id).is_some());
+    }
+
+    #[test]
+    fn a_download_runs_under_playing_media_and_the_timer_over_paused_media() {
+        let mut a = A::new();
+        let d = a.push(Kind::Download, "report.pdf", 0.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(d.id)), None));
+        a.set_media(Media::Paused);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(d.id)), Some(Slot::Media)));
+        let c = a.push(Kind::Charging, "85%", 0.1);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(d.id)), "a transient doesn't cover it");
+        assert!(a.get(c.id).is_some());
+        a.set_media(Media::Playing);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(d.id))));
+        a.set_media(Media::None);
+        a.set_timer(true);
+        assert_eq!(a.shown(), shown(Some(Slot::Timer), Some(Slot::Activity(d.id))));
+        // Progress ticks update in place (no new arrival).
+        assert!(!a.push(Kind::Download, "report.pdf 40%", 0.5).arrival);
     }
 }

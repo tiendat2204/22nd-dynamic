@@ -165,6 +165,11 @@ pub struct Display {
     /// The notification banner, drawn while the attached activity is its
     /// ([`crate::banner::ICON`]); under a HUD it waits in the bubble.
     pub banner: Option<dyn_core::Banner>,
+    /// "Up Next": a new track's "title · artist", shown for a moment in the
+    /// compact pill, widened to fit it (`glance::peek_wanted`).
+    pub peek: Option<String>,
+    /// The shown banner's one-time code was just copied ("Copied").
+    pub banner_copied: bool,
 }
 
 impl Display {
@@ -186,12 +191,20 @@ impl Display {
         }
     }
 
-    /// Lines of the compact text: the lyric (plus the next lines) or the
+    /// The "Up Next" peek, while the compact pill shows the media.
+    fn peek_on(&self) -> Option<&str> {
+        self.peek.as_deref().filter(|_| self.has_media && !self.timer_compact())
+    }
+
+    /// Lines of the compact text: the peek, the lyric (plus the next lines) or the
     /// title; none while the pill shows the timer (the countdown is on the
     /// wing, paused media waits in the bubble).
     fn compact_text(&self) -> String {
         if self.timer_compact() {
             return String::new();
+        }
+        if let Some(p) = self.peek_on() {
+            return p.to_string();
         }
         match self.lyric.as_deref().filter(|l| !l.is_empty()) {
             Some(l) if !self.lyric_next.is_empty() => {
@@ -1711,6 +1724,9 @@ struct ActivityView {
     /// The notification banner (drawn instead of the parts above while the
     /// attached activity is a banner).
     banner: banner_view::BannerView,
+    /// The parts are laid out for a download (`Some(has a level)`), not the
+    /// plain pill (`glance::download_rects`).
+    labeled: Cell<Option<bool>>,
 }
 
 struct BubbleView {
@@ -2040,6 +2056,7 @@ impl Views {
                 spoken: RefCell::new(split::Spoken::default()),
                 banner,
                 alert,
+                labeled: Cell::new(None),
             }
         };
 
@@ -2516,6 +2533,9 @@ impl Island {
 
     /// A lyric line is showing in the floating compact pill.
     fn lyric_pill(&self) -> bool {
+        if self.display.borrow().peek_on().is_some() {
+            return true;
+        }
         if !self.cfg.borrow().lyrics.enabled {
             return false;
         }
@@ -2531,6 +2551,12 @@ impl Island {
         // Measured with the exact style the label is drawn with (alignment and
         // line count don't change the width), plus slack for pixel snapping.
         let text_w = fit_width(self.renderer.measure(&self.compact_text(), &COMPACT_TEXT)?);
+        if self.display.borrow().peek_on().is_some() {
+            // The peek: one line beside the artwork, the pill widened for it.
+            let auto = LyricPill { text_w, lines: 1, width: dyn_settings::PillWidth::Auto, icon: true };
+            let w = crate::glance::peek_width(layout::compact_size(Some(auto)).0);
+            return Ok(Some(LyricPill { width: dyn_settings::PillWidth::Fixed(f64::from(w)), ..auto }));
+        }
         Ok(Some(LyricPill { text_w, lines: l.pill_lines.clamp(1, 3), width: l.pill_width, icon: l.show_icon }))
     }
 
@@ -2541,6 +2567,9 @@ impl Island {
             }
             if self.alert_on().is_some() {
                 return Ok(dyn_style::alert::SIZE);
+            }
+            if self.download_on().is_some() {
+                return Ok(crate::glance::DOWNLOAD_SIZE);
             }
         }
         let input = SizeInput {
@@ -2559,6 +2588,13 @@ impl Island {
         d.activity.as_ref().filter(|a| a.icon == crate::banner::ICON).and(d.banner.clone())
     }
 
+    /// The download pill (name, bar, value), while the attached activity is
+    /// a running download: whether its total is known.
+    fn download_on(&self) -> Option<bool> {
+        let d = self.display.borrow();
+        d.activity.as_ref().filter(|a| a.icon == crate::glance::DOWNLOAD_ICON).map(|a| a.level.is_some())
+    }
+
     /// The alert card's content, while the attached activity is one.
     fn alert_on(&self) -> Option<polish::AlertContent> {
         let d = self.display.borrow();
@@ -2575,7 +2611,11 @@ impl Island {
         let Some(b) = self.banner_on() else { return Ok(None) };
         let lang = self.cfg.borrow().system.language;
         let lines = banner_view::BannerView::lines_for(&self.renderer, &b, lang)?;
-        Ok(Some(crate::banner::Layout::new(lines)))
+        let l = crate::banner::Layout::new(lines);
+        if b.otp.is_some() {
+            return Ok(Some(l.with_copy(banner_view::BannerView::copy_width(&self.renderer, lang)?)));
+        }
+        Ok(Some(l))
     }
 
     /// What a press at `p` (island DIPs) hits on the banner, while it is on screen.
@@ -3258,7 +3298,11 @@ impl Island {
                 }
             }
             Mode::Activity => {
-                let r = layout::activity_rects(size);
+                let r = match self.download_on() {
+                    Some(level) => crate::glance::download_rects(size, level),
+                    None => layout::activity_rects(size),
+                };
+                v.activity.labeled.set(self.download_on());
                 let a = &v.activity;
                 a.icon.set_frame(r.icon)?;
                 a.icon_root.SetCenterPoint(Vector3 { X: r.icon.x + r.icon.w / 2.0, Y: r.icon.y + r.icon.h / 2.0, Z: 0.0 })?;
@@ -3734,7 +3778,7 @@ impl Island {
             // The banner replaces the icon / text / level parts.
             a.track.SetIsVisible(false)?;
             let lang = self.cfg.borrow().system.language;
-            a.banner.render(b, lang)?;
+            a.banner.render(b, lang, d.banner_copied)?;
             a.level.set(None);
             *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
             let words = crate::banner::spoken(b, lang);
@@ -3744,6 +3788,23 @@ impl Island {
                 crate::uia::announce(&words);
             }
             return Ok(());
+        }
+        // A download lays its parts out as icon · name · bar · value; any
+        // other pill as icon · bar or text (re-framed when that changes).
+        let download = (act.icon == crate::glance::DOWNLOAD_ICON).then_some(act.level.is_some());
+        if a.labeled.get() != download {
+            let size = self.size_for(Mode::Activity)?;
+            let r = match download {
+                Some(level) => crate::glance::download_rects(size, level),
+                None => layout::activity_rects(size),
+            };
+            a.text.set_frame(r.text)?;
+            a.value.set_frame(r.value)?;
+            frame(&a.track, r.track, self.scale(), None)?;
+            set_round(&a.track_clip, (r.track.w, r.track.h), r.track.h / 2.0)?;
+            let align = if download.is_some() { HAlign::Left } else { HAlign::Right };
+            a.text.set_style(a.text.style().align(align))?;
+            a.labeled.set(download);
         }
         let c = self.compositor();
         let tint = rgb_a(act.tint, 1.0);
@@ -3764,10 +3825,27 @@ impl Island {
             self.attention(self.mode() == Mode::Activity)?;
         }
         let has_level = act.level.is_some();
-        // A level bar replaces the text (an empty label hides itself).
-        a.text.set_text(if has_level { "" } else { &act.text })?;
+        let parts = download.map(|_| crate::glance::download_parts(act));
+        // A level bar replaces the text (an empty label hides itself); a
+        // download keeps its name beside the bar.
+        a.text.set_text(match &parts {
+            Some((name, _)) => name,
+            None if has_level => "",
+            None => &act.text,
+        })?;
         let shown = if arrived || new_kind { None } else { a.level.get() };
         match act.level.map(|l| l.clamp(0.0, 1.0)) {
+            // The download's value: "45%" rolls like the level, a size jumps.
+            _ if parts.is_some() => {
+                let text = parts.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+                let how = match (shown, act.level) {
+                    (Some(prev), Some(level)) if level >= prev => {
+                        digits::change_for(&a.value.text(), &text, true, &self.springs.get(), Some(dyn_style::roll::RollDir::Up))
+                    }
+                    _ => digits::Change::Jump,
+                };
+                a.value.set_text(c, &text, how)?;
+            }
             Some(level) => {
                 let text = tokens::level_value(level);
                 // Only the changed digits roll, up while the level rises

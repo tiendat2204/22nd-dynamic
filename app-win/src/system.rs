@@ -28,6 +28,7 @@ use dyn_core::{
     AudioState, Banner, BluetoothEvent, DeviceEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState,
     PrivacyState,
 };
+use dyn_core::download::{DownloadEvent, DownloadState};
 use dyn_settings::config::Notifications;
 use dyn_settings::i18n::t_in;
 use dyn_settings::{Config, Language};
@@ -64,6 +65,10 @@ pub struct Settings {
     pub notifications: bool,
     /// `notifications.duration_ms`: a banner's life.
     pub notification_ms: u32,
+    /// `system.downloads`: the download activity.
+    pub downloads: bool,
+    /// `weather.enabled`: the weather glance on the idle pill.
+    pub weather: bool,
 }
 
 impl Settings {
@@ -86,6 +91,8 @@ impl Settings {
             language: c.system.language,
             notifications: c.notifications.enabled,
             notification_ms: c.notifications.duration_ms,
+            downloads: c.system.downloads,
+            weather: c.weather.enabled,
         }
     }
 }
@@ -148,6 +155,15 @@ pub struct SystemState {
     /// The alert card on show: its arbiter entry and dwell (paused while
     /// hovered, `dyn_style::alert`).
     alert: Option<(u64, dyn_style::alert::Dwell)>,
+    /// Downloads running now, oldest first (the newest is on the pill).
+    downloads: Vec<DownloadEvent>,
+    /// The "Downloaded" card on show: its arbiter id and the file name (a
+    /// click shows the file in its folder).
+    download_done: Option<(u64, String)>,
+    /// Keep Awake is on (the idle pill's cup).
+    awake: dyn_core::awake::KeepAwakeState,
+    /// The latest weather reading (`weather.enabled`).
+    weather: Option<dyn_core::weather::WeatherNow>,
 }
 
 impl SystemState {
@@ -194,13 +210,20 @@ impl SystemState {
         }
         let suppressed = self.suppressed();
         let mut r = Reaction {
-            refresh: (old.show_battery, old.show_cpu_ram, old.privacy_dots)
-                != (s.show_battery, s.show_cpu_ram, s.privacy_dots),
+            refresh: (old.show_battery, old.show_cpu_ram, old.privacy_dots, old.weather, old.language)
+                != (s.show_battery, s.show_cpu_ram, s.privacy_dots, s.weather, s.language),
             suppress: (suppressed != was_suppressed).then_some(suppressed),
             ..Default::default()
         };
         if !s.notifications || suppressed {
             r = r.or(self.clear_banners());
+        }
+        if !s.weather {
+            self.weather = None;
+        }
+        if !s.downloads && !self.downloads.is_empty() {
+            self.downloads.clear();
+            r = r.or(self.show_download());
         }
         r
     }
@@ -250,13 +273,23 @@ impl SystemState {
                 self.load = Some(*l);
                 Reaction { refresh: true, ..Default::default() }
             }
+            Event::Download(d) => self.on_download(d),
+            // Already gated by `system.notify_*` (`backends`).
+            Event::Notice(n) => self.push(Kind::Notice, crate::glance::notice_activity(n, self.settings.language)),
+            Event::KeepAwake(k) => {
+                let changed = self.awake != *k;
+                self.awake = *k;
+                Reaction { refresh: changed, ..Default::default() }
+            }
+            Event::Weather(w) if self.settings.weather => {
+                let changed = self.weather.as_ref() != Some(w);
+                self.weather = Some(w.clone());
+                Reaction { refresh: changed, ..Default::default() }
+            }
             Event::NowPlaying(_)
             | Event::Lyrics(_)
             | Event::Device(_)
             | Event::Spectrum(_)
-            | Event::Download(_)
-            | Event::Notice(_)
-            | Event::KeepAwake(_)
             | Event::Hotkey(_)
             | Event::Weather(_) => Reaction::default(),
         }
@@ -285,6 +318,78 @@ impl SystemState {
             return Reaction::default();
         }
         self.push(Kind::Bluetooth, bluetooth_activity(b))
+    }
+
+    // ------------------------------------------------------------ downloads
+
+    /// A download started, grew, finished or was cancelled.
+    fn on_download(&mut self, ev: &DownloadEvent) -> Reaction {
+        if !self.settings.downloads {
+            return Reaction::default();
+        }
+        // Chrome names the file late: its unnamed entry becomes this one.
+        let at = self.downloads.iter().position(|d| d.name == ev.name).or_else(|| {
+            (!ev.name.is_empty()).then(|| self.downloads.iter().position(|d| d.name.is_empty())).flatten()
+        });
+        let gone = at.map(|i| self.downloads.remove(i));
+        match ev.state {
+            DownloadState::Started | DownloadState::Progress => {
+                self.downloads.push(ev.clone());
+                self.show_download()
+            }
+            DownloadState::Done => {
+                let r = self.show_download();
+                let lang = self.settings.language;
+                let r = r.or(self.push(Kind::Notice, crate::glance::download_done(ev, lang)));
+                let id = self.arbiter.entries().iter().rev().find(|e| e.kind == Kind::Notice).map(|e| e.id);
+                self.download_done = id.map(|id| (id, ev.name.clone()));
+                r
+            }
+            DownloadState::Cancelled if gone.is_some() => self.show_download(),
+            DownloadState::Cancelled => Reaction::default(),
+        }
+    }
+
+    /// Put the newest running download on the pill (in place: progress ticks
+    /// are no arrival), or take the pill away when none runs.
+    fn show_download(&mut self) -> Reaction {
+        let lang = self.settings.language;
+        match self.downloads.last().and_then(|d| crate::glance::download_activity(d, lang)) {
+            Some(a) => self.push(Kind::Download, a),
+            None => {
+                let ids: Vec<u64> = self.arbiter.entries().iter().filter(|e| e.kind == Kind::Download).map(|e| e.id).collect();
+                let any = !ids.is_empty();
+                for id in ids {
+                    self.arbiter.remove(id);
+                }
+                Reaction { refresh: any, rearm: any, ..Default::default() }
+            }
+        }
+    }
+
+    /// The "Downloaded" card is attached: the file it names (to show in
+    /// its folder on a click).
+    pub fn download_done_shown(&self) -> Option<String> {
+        let (id, name) = self.download_done.as_ref()?;
+        (self.activity().map(|a| a.id) == Some(*id)).then(|| name.clone())
+    }
+
+    /// Take the "Downloaded" card away (it was clicked).
+    pub fn dismiss_download_done(&mut self) -> Reaction {
+        match self.download_done.take() {
+            Some((id, _)) if self.arbiter.remove(id) => Reaction { refresh: true, rearm: true, ..Default::default() },
+            _ => Reaction::default(),
+        }
+    }
+
+    /// Keep Awake as last reported.
+    pub fn keep_awake(&self) -> dyn_core::awake::KeepAwakeState {
+        self.awake
+    }
+
+    /// The latest weather reading, while the glance is on.
+    pub fn weather(&self) -> Option<&dyn_core::weather::WeatherNow> {
+        self.weather.as_ref()
     }
 
     // ------------------------------------------------------------ activities
@@ -445,9 +550,10 @@ impl SystemState {
 
     // ------------------------------------------------------------ display
 
-    /// Idle pill status: battery and / or "CPU x% · RAM y%", per the settings (empty = none).
+    /// Idle pill status: the Keep Awake cup and the weather glance, then battery and / or
+    /// "CPU x% · RAM y%", per the settings (empty = none).
     pub fn status_text(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts = crate::glance::idle_glance(self.awake.on, self.weather.as_ref());
         if self.settings.show_battery {
             parts.extend(self.power.as_ref().and_then(battery_label));
         }
@@ -1619,5 +1725,88 @@ mod tests {
         println!("volume restored {v1:.3} muted {m1}");
         assert!((v1 - v0).abs() < 0.01 && m1 == m0);
         drop(hooks);
+    }
+
+    fn dl(name: &str, progress: Option<f32>, state: DownloadState) -> Event {
+        Event::Download(DownloadEvent { name: name.into(), progress, bytes: 1000, state })
+    }
+
+    #[test]
+    fn a_download_runs_on_the_pill_then_becomes_a_done_card() {
+        let mut s = SystemState::new(Settings::default());
+        let r = s.at(0.0).handle(&dl("report.pdf", Some(0.1), DownloadState::Progress));
+        assert!(r.refresh && r.rearm);
+        let a = s.activity().unwrap();
+        assert_eq!((a.icon.as_str(), a.level), (crate::glance::DOWNLOAD_ICON, Some(0.1)));
+        let first = s.arrival();
+        s.at(0.5).handle(&dl("report.pdf", Some(0.6), DownloadState::Progress));
+        assert_eq!(s.activity().unwrap().level, Some(0.6));
+        assert_eq!(s.arrival(), first, "a progress tick is no arrival");
+        s.at(1.0).handle(&dl("report.pdf", Some(1.0), DownloadState::Done));
+        let a = s.activity().unwrap();
+        assert_eq!(a.icon, "checkmark.circle.fill");
+        assert_eq!(s.download_done_shown().as_deref(), Some("report.pdf"));
+        assert!(s.split().bubble.is_none(), "the pill is gone");
+        assert!(s.dismiss_download_done().refresh);
+        assert!(s.activity().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_download_leaves_the_other_one_on_the_pill() {
+        let mut s = SystemState::new(Settings::default());
+        s.at(0.0).handle(&dl("a.zip", None, DownloadState::Started));
+        s.at(0.1).handle(&dl("b.zip", Some(0.3), DownloadState::Progress));
+        assert_eq!(crate::glance::download_parts(&s.activity().unwrap()).0, "b.zip");
+        s.at(0.2).handle(&dl("b.zip", None, DownloadState::Cancelled));
+        assert_eq!(crate::glance::download_parts(&s.activity().unwrap()).0, "a.zip");
+        s.at(0.3).handle(&dl("a.zip", None, DownloadState::Cancelled));
+        assert!(s.activity().is_none(), "cancelled: dismissed, no card");
+        // Chrome's unnamed partial file gets its name.
+        s.at(1.0).handle(&dl("", None, DownloadState::Started));
+        s.at(1.1).handle(&dl("setup.exe", None, DownloadState::Progress));
+        assert_eq!(s.downloads.len(), 1);
+    }
+
+    #[test]
+    fn downloads_off_shows_nothing_and_clears_the_pill() {
+        let mut s = SystemState::new(Settings::default());
+        s.at(0.0).handle(&dl("a.zip", Some(0.2), DownloadState::Progress));
+        assert!(s.activity().is_some());
+        let r = s.apply_settings(Settings { downloads: false, ..Settings::default() });
+        assert!(r.refresh && s.activity().is_none());
+        assert_eq!(s.at(1.0).handle(&dl("a.zip", Some(0.3), DownloadState::Progress)), Reaction::default());
+    }
+
+    #[test]
+    fn a_notice_takes_the_island_over_playing_media() {
+        let mut s = SystemState::new(Settings::default());
+        s.set_sources(Media::Playing, false);
+        s.at(0.0).handle(&Event::Notice(dyn_core::notice::SysNotice::MicMuted(true)));
+        let a = s.activity().unwrap();
+        assert_eq!(a.icon, "mic.slash.fill");
+        assert!(crate::polish::alert_for(&a.icon, &a.text).is_some(), "drawn as the alert card");
+    }
+
+    #[test]
+    fn idle_status_shows_the_cup_and_the_weather() {
+        use dyn_core::weather::{TempUnit, WeatherCondition, WeatherNow};
+        let mut s = SystemState::new(Settings { show_battery: false, show_cpu_ram: false, weather: true, ..Settings::default() });
+        assert_eq!(s.status_text(), "");
+        assert!(s.handle(&Event::KeepAwake(dyn_core::awake::KeepAwakeState { on: true, until: None })).refresh);
+        let w = WeatherNow {
+            temp: 30.2,
+            code: 0,
+            condition: WeatherCondition::Clear,
+            high: 33.0,
+            low: 26.0,
+            city: "Hanoi".into(),
+            unit: TempUnit::Celsius,
+            is_day: true,
+        };
+        assert!(s.handle(&Event::Weather(w)).refresh);
+        assert_eq!(s.status_text(), "☕  ☀ 30°");
+        // Glance off: the reading goes.
+        s.apply_settings(Settings { show_battery: false, show_cpu_ram: false, weather: false, ..Settings::default() });
+        assert_eq!(s.status_text(), "☕");
     }
 }

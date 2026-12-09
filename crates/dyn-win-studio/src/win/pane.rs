@@ -12,10 +12,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_RIGHT};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::edit;
 use super::gfx::Gfx;
 use super::swatch;
 use super::toggle;
@@ -48,11 +49,23 @@ pub enum CtlKind {
     Combo,
     Swatch,
     Button,
+    /// A text field (`edit`).
+    Edit,
+    /// The shortcut field (`edit::Kind::Hotkey`).
+    Hotkey,
 }
 
 impl CtlKind {
     fn on_card(self) -> bool {
-        matches!(self, Self::Title | Self::Desc | Self::Value | Self::Toggle | Self::Slider | Self::Combo | Self::Swatch | Self::Button)
+        matches!(
+            self,
+            Self::Title | Self::Desc | Self::Value | Self::Toggle | Self::Slider | Self::Combo | Self::Swatch | Self::Button | Self::Edit | Self::Hotkey
+        )
+    }
+
+    /// A text field: the keyboard hook leaves its keys alone (but Tab).
+    pub fn is_field(self) -> bool {
+        matches!(self, Self::Edit | Self::Hotkey)
     }
 }
 
@@ -96,6 +109,8 @@ pub struct PaneUi {
     pub hero: Option<HeroUi>,
     pub cards: Vec<RectI>,
     pub seps: Vec<RectI>,
+    /// Text field boxes (content coordinates) and the field inside each.
+    pub fields: Vec<(RectI, HWND)>,
     pub preview: Option<RectI>,
     pub hero_icon: Option<RectI>,
     pub scroll: i32,
@@ -145,6 +160,18 @@ fn dark(h: HWND, theme: PCWSTR) {
     unsafe {
         let _ = SetWindowTheme(h, theme, PCWSTR::null());
     }
+}
+
+/// A dark single-line text field holding `text` (screen readers name it from
+/// the row title, the static created just before it).
+fn make_edit(parent: HWND, text: &str, font: HFONT, kind: edit::Kind) -> HWND {
+    // Borderless and one line tall: the pane draws the box around it (an
+    // EDIT draws its text at the top, so the box centres it instead).
+    let h = make(parent, w!("EDIT"), text, ES_AUTOHSCROLL as u32 | WS_TABSTOP.0, font);
+    dark(h, w!("DarkMode_CFD"));
+    send(h, EM_SETLIMITTEXT, 120, 0);
+    edit::attach(h, kind);
+    h
 }
 
 fn make_static(parent: HWND, text: &str, font: HFONT, align: u32) -> HWND {
@@ -221,7 +248,7 @@ pub fn build(s: &Studio) {
             let tab = WS_TABSTOP.0;
             let (control, value) = match &row.control {
                 Control::None => (None, None),
-                Control::Toggle { .. } => {
+                Control::Toggle { .. } | Control::ActionToggle { .. } => {
                     // A native check box (so it keeps its check state, keyboard handling and
                     // accessibility) painted as a Windows 11 switch; the title doubles as its
                     // accessible name, the switch itself shows no text.
@@ -261,10 +288,23 @@ pub fn build(s: &Studio) {
                     let h = swatch::create(pane, row.title);
                     (Some(add(h, CtlKind::Swatch)), None)
                 }
-                Control::ClearOffsets { label } | Control::Reset { label, .. } | Control::Link { label, .. } => {
+                Control::ClearOffsets { label } | Control::Reset { label, .. } | Control::Link { label, .. } | Control::Action { label, .. } => {
                     let h = make(pane, w!("BUTTON"), label, BS_PUSHBUTTON as u32 | tab, fonts.body);
                     dark(h, w!("DarkMode_Explorer"));
                     (Some(add(h, CtlKind::Button)), None)
+                }
+                Control::Text { get, button, .. } => {
+                    let h = make_edit(pane, &get(&cfg), fonts.body, edit::Kind::Text);
+                    let b = button.map(|(label, _)| {
+                        let b = make(pane, w!("BUTTON"), label, BS_PUSHBUTTON as u32 | tab, fonts.body);
+                        dark(b, w!("DarkMode_Explorer"));
+                        add(b, CtlKind::Button)
+                    });
+                    (Some(add(h, CtlKind::Edit)), b)
+                }
+                Control::Hotkey { get, .. } => {
+                    let h = make_edit(pane, &get(&cfg), fonts.body, edit::Kind::Hotkey);
+                    (Some(add(h, CtlKind::Hotkey)), None)
                 }
             };
             rows.push(RowUi { group: gi, row: ri, title, desc, value, control, desc_text: RefCell::new(desc_text), label: Cell::new(RectI::default()) });
@@ -346,6 +386,7 @@ fn layout_once(s: &Studio) {
     let mut labels: Vec<RectI> = vec![RectI::default(); ui_rows.len()];
     let mut cards: Vec<RectI> = Vec::new();
     let mut seps: Vec<RectI> = Vec::new();
+    let mut fields: Vec<(RectI, usize)> = Vec::new();
     let mut preview = None;
     let mut hero_icon = None;
 
@@ -417,7 +458,15 @@ fn layout_once(s: &Studio) {
             // trimmed if they would starve the text.
             let (cw, ch, slider_w, value_w) = match &row.control {
                 Control::None => (0, 0, 0, 0),
-                Control::Toggle { .. } => (switch.track_width(), switch.control_size().1, 0, 0),
+                Control::Toggle { .. } | Control::ActionToggle { .. } => (switch.track_width(), switch.control_size().1, 0, 0),
+                Control::Text { button, .. } => {
+                    // The field (as wide as fits, up to 220) and its button.
+                    let bw = button.map_or(0, |(label, _)| (fonts.measure(fonts.body, label, None).0 + q(36)).max(q(84)));
+                    let gap = if bw > 0 { q(8) } else { 0 };
+                    let cw = layout::fit_cluster(q(220) + gap + bw, budget, dpi);
+                    (cw, q(32), (cw - gap - bw).max(q(80)), bw)
+                }
+                Control::Hotkey { .. } => (layout::fit_cluster(q(180), budget, dpi), q(32), 0, 0),
                 Control::Number { .. } => {
                     let (cw, sw, vw) = layout::slider_cluster(budget, dpi);
                     (cw, q(32), sw, vw)
@@ -427,7 +476,7 @@ fn layout_once(s: &Studio) {
                     (layout::fit_cluster((widest + q(52)).max(q(136)), budget, dpi), q(32), 0, 0)
                 }
                 Control::Accent => (layout::fit_cluster(swatch::width(dpi), budget, dpi), q(32), 0, 0),
-                Control::ClearOffsets { label } | Control::Reset { label, .. } | Control::Link { label, .. } => {
+                Control::ClearOffsets { label } | Control::Reset { label, .. } | Control::Link { label, .. } | Control::Action { label, .. } => {
                     (layout::fit_cluster((fonts.measure(fonts.body, label, None).0 + q(36)).max(q(84)), budget, dpi), q(32), 0, 0)
                 }
             };
@@ -454,15 +503,25 @@ fn layout_once(s: &Studio) {
             }
             let right = card_x + card_w - pad;
             if let Some(c) = control {
-                rcs[c] = if matches!(row.control, Control::Toggle { .. }) {
+                rcs[c] = if matches!(row.control, Control::Toggle { .. } | Control::ActionToggle { .. }) {
                     // The switch's focus ring needs room around the track: align the track.
                     switch.place(right, row_top, row_h)
                 } else {
                     RectI::new(right - cw, row_top + (row_h - ch) / 2, cw, ch)
                 };
-                if let Some(v) = value {
+                if let (Some(v), Control::Text { .. }) = (value, &row.control) {
+                    // The field, then its button at the right.
+                    rcs[v] = RectI::new(right - value_w, row_top + (row_h - ch) / 2, value_w, ch);
+                    rcs[c] = RectI::new(right - cw, row_top + (row_h - ch) / 2, slider_w, ch);
+                } else if let Some(v) = value {
                     rcs[v] = RectI::new(right - value_w, row_top + (row_h - lh_body) / 2, value_w, lh_body);
                     rcs[c] = RectI::new(right - cw, row_top + (row_h - ch) / 2, slider_w, ch);
+                }
+                if matches!(row.control, Control::Text { .. } | Control::Hotkey { .. }) {
+                    // The box is painted; the borderless field is one line in its middle.
+                    let f = rcs[c];
+                    fields.push((f, c));
+                    rcs[c] = field_inner(f, lh_body, q(10));
                 }
             }
             y += row_h;
@@ -482,6 +541,7 @@ fn layout_once(s: &Studio) {
         }
         ui.cards = cards;
         ui.seps = seps;
+        ui.fields = fields.iter().map(|&(f, i)| (f, ui.ctls[i].hwnd)).collect();
         ui.preview = preview;
         ui.hero_icon = hero_icon;
         ui.content_h = content_h;
@@ -493,6 +553,12 @@ fn layout_once(s: &Studio) {
     unsafe {
         let _ = InvalidateRect(Some(pane), None, true);
     }
+}
+
+/// The one-line field inside its painted box `f`: `pad` in from the sides,
+/// `line` tall, centred.
+fn field_inner(f: RectI, line: i32, pad: i32) -> RectI {
+    RectI::new(f.x + pad, f.y + (f.h - line) / 2, (f.w - 2 * pad).max(1), line)
 }
 
 fn clamp_scroll(s: &Studio, want: i32) {
@@ -646,7 +712,27 @@ pub fn sync(s: &Studio) {
                         }
                     }
                     Control::Accent => swatch::set_selected(c.hwnd, cfg.accent),
-                    Control::ClearOffsets { .. } | Control::Reset { .. } | Control::Link { .. } | Control::None => {}
+                    Control::ActionToggle { get, .. } => {
+                        send(c.hwnd, BM_SETCHECK, usize::from(get()), 0);
+                    }
+                    Control::Text { get, .. } | Control::Hotkey { get, .. } => {
+                        // Never under the user's typing.
+                        let focused = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == c.hwnd;
+                        let want = get(&cfg);
+                        if !focused && edit::text(c.hwnd) != want {
+                            edit::set_text(c.hwnd, &want);
+                        }
+                    }
+                    Control::ClearOffsets { .. } | Control::Reset { .. } | Control::Link { .. } | Control::Action { .. } | Control::None => {}
+                }
+                // A field's button follows its row's rule too.
+                if let (Some(b), Control::Text { .. }) = (ru.value.map(|i| &ui.ctls[i]), &row.control) {
+                    if unsafe { IsWindowEnabled_(b.hwnd) } != enabled {
+                        refocus = release_focus(s, &ui, b.hwnd).or(refocus);
+                        unsafe {
+                            let _ = EnableWindow(b.hwnd, enabled);
+                        }
+                    }
                 }
                 unsafe {
                     let now = IsWindowEnabled_(c.hwnd);
@@ -721,8 +807,30 @@ fn on_command(s: &Rc<Studio>, ctl: HWND, code: u32) {
         let ui = s.ui.borrow();
         ui.rows.iter().find(|r| r.control.is_some_and(|i| ui.ctls[i].hwnd == ctl)).map(|r| (r.group, r.row)).zip(ui.page.clone())
     };
-    let Some(((g, r), page)) = found else { return };
+    let Some(((g, r), page)) = found.or_else(|| field_button(s, ctl)) else { return };
+    let is_button = found_button(s, ctl);
     match &page.groups[g].rows[r].control {
+        Control::Text { set, button: Some((_, action)), .. } if is_button && code == BN_CLICKED => {
+            // "Look up": save what is typed, then ask for it.
+            let field = row_control(s, (g, r));
+            if let Some(h) = field {
+                let text = edit::text(h);
+                let set = *set;
+                commit(s, move |c| set(c, &text));
+            }
+            let host = s.host.borrow().clone();
+            (host.action)(action);
+        }
+        Control::Text { .. } | Control::Hotkey { .. } if code == EN_KILLFOCUS => commit_field(s, ctl),
+        Control::ActionToggle { on, off, .. } if code == BN_CLICKED => {
+            let checked = send(ctl, BM_GETCHECK, 0, 0).0 == 1;
+            let host = s.host.borrow().clone();
+            (host.action)(if checked { on } else { off });
+        }
+        Control::Action { action, .. } if code == BN_CLICKED => {
+            let host = s.host.borrow().clone();
+            (host.action)(action);
+        }
         Control::Toggle { set, .. } if code == BN_CLICKED => {
             let on = send(ctl, BM_GETCHECK, 0, 0).0 == 1;
             let set = *set;
@@ -763,6 +871,67 @@ fn on_command(s: &Rc<Studio>, ctl: HWND, code: u32) {
     }
 }
 
+/// The row whose field button `ctl` is (a `Control::Text`'s "Look up").
+fn field_button(s: &Studio, ctl: HWND) -> Option<((usize, usize), Rc<Page>)> {
+    let ui = s.ui.borrow();
+    let page = ui.page.clone()?;
+    ui.rows
+        .iter()
+        .find(|r| matches!(page.groups[r.group].rows[r.row].control, Control::Text { .. }) && r.value.is_some_and(|i| ui.ctls[i].hwnd == ctl))
+        .map(|r| ((r.group, r.row), page.clone()))
+}
+
+fn found_button(s: &Studio, ctl: HWND) -> bool {
+    field_button(s, ctl).is_some()
+}
+
+/// The control of row `key`.
+fn row_control(s: &Studio, key: (usize, usize)) -> Option<HWND> {
+    let ui = s.ui.borrow();
+    ui.rows.iter().find(|r| (r.group, r.row) == key).and_then(|r| r.control).map(|i| ui.ctls[i].hwnd)
+}
+
+/// Save a text field's text (Enter, leaving it, a captured shortcut). The
+/// shortcut is checked first: a bad one is not saved and its row says why.
+pub fn commit_field(s: &Rc<Studio>, ctl: HWND) {
+    if s.syncing.get() {
+        return;
+    }
+    let found = {
+        let ui = s.ui.borrow();
+        ui.rows.iter().find(|r| r.control.is_some_and(|i| ui.ctls[i].hwnd == ctl)).map(|r| (r.group, r.row)).zip(ui.page.clone())
+    };
+    let Some(((g, r), page)) = found else { return };
+    let text = edit::text(ctl);
+    match &page.groups[g].rows[r].control {
+        Control::Text { get, set, .. } => {
+            if get(&s.cfg.borrow()) != text {
+                let set = *set;
+                commit(s, move |c| set(c, &text));
+            }
+        }
+        Control::Hotkey { get, set } => match crate::field::check_hotkey(&text) {
+            Ok(good) => {
+                model::set_hotkey_error(None);
+                if good.is_empty() {
+                    // Empty: keep the shortcut that is set (the switch turns it off).
+                    edit::set_text(ctl, &get(&s.cfg.borrow()));
+                    super::window::sync(s);
+                } else {
+                    edit::set_text(ctl, &good);
+                    let set = *set;
+                    commit(s, move |c| set(c, &good));
+                }
+            }
+            Err(key) => {
+                model::set_hotkey_error(Some(key));
+                super::window::sync(s);
+            }
+        },
+        _ => {}
+    }
+}
+
 fn on_slider(s: &Rc<Studio>, ctl: HWND) {
     if s.syncing.get() {
         return;
@@ -791,7 +960,10 @@ fn label_click(s: &Studio, x: i32, y: i32) {
         let Some(page) = ui.page.as_ref() else { return };
         ui.rows
             .iter()
-            .find(|r| matches!(page.groups[r.group].rows[r.row].control, Control::Toggle { .. }) && r.label.get().contains(cx, cy))
+            .find(|r| {
+                matches!(page.groups[r.group].rows[r.row].control, Control::Toggle { .. } | Control::ActionToggle { .. })
+                    && r.label.get().contains(cx, cy)
+            })
             .and_then(|r| r.control)
             .map(|i| ui.ctls[i].hwnd)
     };
@@ -858,6 +1030,24 @@ fn paint_scene(s: &Studio, hdc: HDC, clip: &RECT) {
         g.fill_rect((r.x + 1) as f32, r.y as f32, (r.w - 2) as f32, r.h as f32, border);
     }
     let visible = |r: RectI| r.bottom() > clip.top && r.y < clip.bottom && r.right() > clip.left && r.x < clip.right;
+    // Text boxes (Windows 11 style): a hairline box, the bottom edge brighter;
+    // the focused one gets the accent underline.
+    let focus = unsafe { GetFocus() };
+    for &(f, field) in &ui.fields {
+        let r = f.offset(0, -scroll);
+        if !visible(r) {
+            continue;
+        }
+        let enabled = unsafe { IsWindowEnabled(field) }.as_bool();
+        let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+        g.fill_round_rect(x, y, w, h, q(4), card_fill);
+        g.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, q(4), 1.0, if enabled { argb(255, 0x48, 0x48, 0x48) } else { border });
+        if focus == field {
+            g.fill_rect(x + q(1), y + h - q(2), w - 2.0 * q(1), q(2), argb(255, 0x60, 0xCD, 0xFF));
+        } else if enabled {
+            g.fill_rect(x + q(2), y + h - 1.0, w - 2.0 * q(2), 1.0, argb(255, 0x8A, 0x8A, 0x8A));
+        }
+    }
     if let Some(rc) = ui.preview.map(|r| r.offset(0, -scroll)).filter(|r| visible(*r)) {
         let cfg = s.cfg.borrow();
         super::preview::draw(&g, hdc, &s.fonts.borrow(), &cfg, rc, dpi);
@@ -980,6 +1170,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if opens_link(code) {
                 on_hero_button(&s, ctl);
             }
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                // The box's underline follows the focus.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
             on_command(&s, ctl, code);
             LRESULT(0)
         }
@@ -991,8 +1187,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
+            let (x, y) = (lparam.0 as u16 as i16 as i32, (lparam.0 >> 16) as u16 as i16 as i32);
+            // A click in a text box's padding focuses its field.
+            let field = s.ui.try_borrow().ok().and_then(|ui| ui.fields.iter().find(|(f, _)| f.contains(x, y + ui.scroll)).map(|f| f.1));
+            if let Some(f) = field {
+                unsafe {
+                    let _ = SetFocus(Some(f));
+                }
+                return LRESULT(0);
+            }
             // Label statics are click-through, so a click on a switch row's label lands here.
-            label_click(&s, lparam.0 as u16 as i16 as i32, (lparam.0 >> 16) as u16 as i16 as i32);
+            label_click(&s, x, y);
             LRESULT(0)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
@@ -1033,6 +1238,12 @@ pub fn focused_row(s: &Studio) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_line_sits_in_the_middle_of_its_box() {
+        let f = field_inner(RectI::new(100, 40, 220, 32), 20, 10);
+        assert_eq!((f.x, f.y, f.w, f.h), (110, 46, 200, 20));
+    }
 
     #[test]
     fn only_a_click_opens_the_link() {

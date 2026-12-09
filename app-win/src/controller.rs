@@ -118,6 +118,12 @@ struct State {
     lyrics_enabled: bool,
     /// The backends run (after [`start`]).
     started: bool,
+    /// "Up Next": the new track's text while the peek shows ([`PEEK_T`]).
+    peek: Option<String>,
+    /// When the user last pressed next / previous (no peek for their own skip).
+    user_skip: Option<Instant>,
+    /// Id of the banner whose one-time code was just copied ("Copied").
+    copied: Option<u64>,
 }
 
 thread_local! {
@@ -133,6 +139,10 @@ thread_local! {
     static ACTIVITY_T: OneShot = const { OneShot::new() };
     /// Re-reads the notification access a moment after banners are turned on.
     static ACCESS_T: OneShot = const { OneShot::new() };
+    /// Ends the "Up Next" peek.
+    static PEEK_T: OneShot = const { OneShot::new() };
+    /// Dismisses a banner a moment after its code was copied.
+    static COPY_T: OneShot = const { OneShot::new() };
 }
 
 /// Seconds after launch / a track change before the working set is trimmed
@@ -225,7 +235,7 @@ pub fn set_island_hidden(hide: bool) {
 
 /// Stop the backends and let go of the island (before it is torn down).
 pub fn shutdown() {
-    for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T, &ACCESS_T] {
+    for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T, &ACCESS_T, &PEEK_T, &COPY_T] {
         t.with(|t| t.cancel());
     }
     crate::backends::shutdown();
@@ -266,6 +276,8 @@ fn on_settings(cfg: &Config) {
     crate::backends::apply(cfg);
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
+    // The System page's Keep Awake / weather lines (language, glance off).
+    publish_live();
     // Lock keys / brightness / USB sources; the visualizer style.
     STATE.with(|s| {
         if let Some(h) = s.borrow().hooks.as_ref() {
@@ -421,9 +433,19 @@ fn handle(ev: Event) {
             apply_system(r);
         }
         Event::Spectrum(bands) => on_spectrum(bands),
-        // Wired by the UI wave (download activity, alerts, Keep Awake, hotkey, weather).
+        Event::Download(_) | Event::Notice(_) | Event::KeepAwake(_) | Event::Weather(_) => {
+            // System notices don't wait for a hidden island.
+            if matches!(ev, Event::Notice(_)) && island_hidden() {
+                return;
+            }
+            let live = matches!(ev, Event::KeepAwake(_) | Event::Weather(_));
+            let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
+            apply_system(r);
+            if live {
+                publish_live();
+            }
+        }
         Event::Hotkey(a) => crate::interact::on_hotkey(a),
-        Event::Download(_) | Event::Notice(_) | Event::KeepAwake(_) | Event::Weather(_) => {}
     }
 }
 
@@ -503,6 +525,63 @@ fn watch_access() {
 /// The Studio opens: show the access it will read.
 pub fn studio_opening() {
     publish_access();
+    publish_live();
+}
+
+/// Keep Awake and the weather reading, for the tray check mark and the
+/// Studio's System page (re-read while open).
+fn publish_live() {
+    let lang = settings::language();
+    let (awake, weather) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.sys.keep_awake(), s.sys.weather().map(|w| crate::glance::weather_line(w, lang)))
+    });
+    let until = awake.until.map(local_hm);
+    let live = dyn_win_studio::LiveStatus {
+        keep_awake: awake.on,
+        keep_awake_line: crate::glance::keep_awake_line(awake.on, until.as_deref(), lang),
+        weather_line: weather,
+    };
+    if dyn_win_studio::live_status() != live {
+        dyn_win_studio::set_live_status(live);
+        if dyn_win_studio::is_open() {
+            ui::post(dyn_win_studio::refresh);
+        }
+    }
+}
+
+/// A future moment as local "HH:MM" (the Keep Awake deadline).
+fn local_hm(at: std::time::SystemTime) -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let ahead = at.duration_since(std::time::SystemTime::now()).map_or(0, |d| d.as_secs() + 59) / 60;
+    let mins = (u64::from(t.wHour) * 60 + u64::from(t.wMinute) + ahead) % (24 * 60);
+    format!("{:02}:{:02}", mins / 60, mins % 60)
+}
+
+/// The "Downloaded" card was clicked: show the file in its folder (Explorer
+/// with it selected), then dismiss the card. `false` when no such card shows.
+fn open_download_done() -> bool {
+    let Some(name) = STATE.with(|s| s.borrow().sys.download_done_shown()) else { return false };
+    if let Some(dir) = dyn_win_system::downloads_dir() {
+        show_in_folder(&dir.join(&name));
+    }
+    let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).dismiss_download_done());
+    apply_system(r);
+    true
+}
+
+/// Explorer, opened on `path`'s folder with it selected. `DYN_OPEN_DRY_RUN`
+/// set: only log it (live checks).
+fn show_in_folder(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    if std::env::var_os("DYN_OPEN_DRY_RUN").is_some() {
+        eprintln!("22nd Dynamic: (dry run) would show {} in Explorer", path.display());
+        return;
+    }
+    let arg = format!("/select,\"{}\"", path.display());
+    if let Err(e) = std::process::Command::new("explorer.exe").raw_arg(arg).spawn() {
+        eprintln!("22nd Dynamic: Explorer: {e}");
+    }
 }
 
 /// The shown banner was clicked: bring its source forward, then dismiss it.
@@ -516,6 +595,30 @@ fn open_banner() {
         });
     }
     dismiss_banner();
+}
+
+/// Seconds "Copied" shows before the banner goes.
+const COPIED_SECS: f64 = 1.2;
+
+/// "Copy code" on the shown banner: its one-time code to the clipboard, the
+/// button says "Copied", then the banner goes.
+fn copy_code() {
+    let Some(b) = STATE.with(|s| s.borrow().sys.banner().cloned()) else { return };
+    let Some(code) = b.otp.as_deref() else { return };
+    if !dyn_win_notify::copy_to_clipboard(code) {
+        eprintln!("22nd Dynamic: the clipboard is busy; code not copied");
+        return;
+    }
+    STATE.with(|s| s.borrow_mut().copied = Some(b.id));
+    refresh();
+    COPY_T.with(|t| {
+        t.schedule(COPIED_SECS, move || {
+            let still = STATE.with(|s| s.borrow().sys.banner().is_some_and(|c| c.id == b.id));
+            if still {
+                dismiss_banner();
+            }
+        })
+    });
 }
 
 /// Dismiss the shown banner (the next one in line comes).
@@ -713,8 +816,9 @@ impl InputSink for Pointer {
     }
 
     fn expand(&self) {
-        // Hovering a banner keeps it readable (and clickable) instead of opening the island.
-        if banner_shown() {
+        // Hovering a banner (or the "Downloaded" card) keeps it readable (and
+        // clickable) instead of opening the island.
+        if banner_shown() || STATE.with(|s| s.borrow().sys.download_done_shown().is_some()) {
             return;
         }
         let r = with_island(|i| if i.mode() != Mode::Expanded { i.apply(Mode::Expanded, true) } else { Ok(()) });
@@ -726,6 +830,9 @@ impl InputSink for Pointer {
     }
 
     fn click(&self) {
+        if open_download_done() {
+            return;
+        }
         self.expand();
     }
 
@@ -818,6 +925,7 @@ impl InputSink for Pointer {
                 match hit {
                     crate::banner::Hit::Open => open_banner(),
                     crate::banner::Hit::Close => dismiss_banner(),
+                    crate::banner::Hit::Copy => copy_code(),
                 }
             }
             return;
@@ -942,7 +1050,7 @@ fn show_press(c: Control, down: bool, at: Option<Point>) {
 
 fn on_now_playing(np: Option<NowPlaying>) {
     let now = Instant::now();
-    let (np, track_changed, recheck, guard_expiry) = STATE.with(|s| {
+    let peeked = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.raw_now = np.clone();
         let raw_key = np.as_ref().map(|n| n.track_key());
@@ -968,8 +1076,12 @@ fn on_now_playing(np: Option<NowPlaying>) {
             s.lyric = None;
             s.lyrics_key.clear();
         }
-        (np, changed, s.art_gate.recheck_at(), guard_expiry)
+        (np, changed, s.art_gate.recheck_at(), guard_expiry, old_key, new_key)
     });
+    let (np, track_changed, recheck, guard_expiry, old_key, new_key) = peeked;
+    if track_changed {
+        up_next(old_key.as_deref(), new_key.as_deref(), np.as_ref());
+    }
     schedule_guard_recheck(guard_expiry);
     if track_changed {
         schedule_trim();
@@ -984,6 +1096,37 @@ fn on_now_playing(np: Option<NowPlaying>) {
     }
     push_artwork();
     schedule_lyrics();
+}
+
+/// A new track: widen the resting pill to "title · artist" for a moment
+/// (`glance::peek_wanted` decides), or end a peek of the previous track.
+fn up_next(old: Option<&str>, new: Option<&str>, np: Option<&NowPlaying>) {
+    let Some(mode) = with_island(|i| i.mode()) else { return };
+    let (hidden, since) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.sys.suppressed(), s.user_skip.map(|t| t.elapsed().as_secs_f64()))
+    });
+    let gate = crate::glance::PeekGate {
+        mode,
+        hidden: hidden || island_hidden(),
+        playing: np.is_some_and(|n| n.is_playing),
+        since_user_skip: since,
+    };
+    let text = np
+        .filter(|_| crate::glance::peek_wanted(old, new, gate))
+        .and_then(|n| crate::glance::peek_text(&n.title, &n.artist));
+    let on = text.is_some();
+    STATE.with(|s| s.borrow_mut().peek = text);
+    PEEK_T.with(|t| {
+        if on {
+            t.schedule(crate::glance::PEEK_SECS, || {
+                STATE.with(|s| s.borrow_mut().peek = None);
+                refresh();
+            });
+        } else {
+            t.cancel();
+        }
+    });
 }
 
 /// The guard shows a held track instead of the raw sample (`raw_key`).
@@ -1238,6 +1381,8 @@ pub fn refresh() {
         d.translation = translation;
         d.has_translation = has_translation;
         d.track_offset = now.as_ref().map_or(0.0, |n| settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
+        d.peek = STATE.with(|s| s.borrow().peek.clone());
+        d.banner_copied = d.banner.as_ref().is_some_and(|b| STATE.with(|s| s.borrow().copied) == Some(b.id));
         match &now {
             Some(n) => {
                 d.has_media = true;
@@ -1436,6 +1581,10 @@ pub fn action(name: &str) {
         schedule_lyrics();
         return;
     }
+    if matches!(name, "prev" | "next") {
+        // The user's own skip: the island shows the new track anyway (no peek).
+        STATE.with(|s| s.borrow_mut().user_skip = Some(Instant::now()));
+    }
     let cmd = match name {
         "prev" => Some(MediaCommand::Previous),
         "next" => Some(MediaCommand::Next),
@@ -1507,6 +1656,41 @@ fn dev_action(name: &str) -> bool {
         handle(ev);
         return true;
     }
+    // Wave C activities without a real download / device / network change.
+    if let Some(v) = name.strip_prefix("demo-download") {
+        demo_download(v == ":bytes", 0);
+        return true;
+    }
+    if let Some(ev) = name.strip_prefix("notice:").and_then(dev_notice) {
+        handle(Event::Notice(ev));
+        return true;
+    }
+    if let Some(w) = name.strip_prefix("weather:").and_then(dev_weather) {
+        handle(Event::Weather(w));
+        return true;
+    }
+    // The "Copied" look without touching the clipboard.
+    if name == "otp-copied" {
+        let id = STATE.with(|s| s.borrow().sys.banner().map(|b| b.id));
+        STATE.with(|s| s.borrow_mut().copied = id);
+        refresh();
+        return true;
+    }
+    if name == "otp-banner" {
+        handle(Event::Notification(dyn_core::Banner {
+            id: 9_000_001,
+            app: "Messages".into(),
+            title: "Bank".into(),
+            body: "Your verification code is 482913. Don't share it.".into(),
+            icon: None,
+            accent: 0x34C759,
+            badge: "M",
+            unread: 0,
+            target: dyn_core::BannerTarget { window: 0, hint: "dev.otp".into() },
+            otp: Some("482913".into()),
+        }));
+        return true;
+    }
     // `spectrum:0.9,0.4,0.6,0.2,0.1`: a visualizer frame as if the loopback had heard it.
     if let Some(v) = name.strip_prefix("spectrum:") {
         let vals: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -1518,9 +1702,14 @@ fn dev_action(name: &str) -> bool {
     // `now:fake` puts a playing track on screen without touching any player
     // (`now:none` clears it); the next real now-playing event replaces it.
     if let Some(v) = name.strip_prefix("now:") {
-        let fake = (v == "fake").then(|| NowPlaying {
-            title: "Visualizer check".into(),
-            artist: "22nd Dynamic".into(),
+        // `now:fake:<title>|<artist>`: another fake track (the "Up Next" peek).
+        let (title, artist) = match v.strip_prefix("fake:") {
+            Some(t) => t.split_once('|').unwrap_or((t, "22nd Dynamic")),
+            None => ("Visualizer check", "22nd Dynamic"),
+        };
+        let fake = (v == "fake" || v.starts_with("fake:")).then(|| NowPlaying {
+            title: title.into(),
+            artist: artist.into(),
             album: String::new(),
             duration: 240.0,
             elapsed: 30.0,
@@ -1562,6 +1751,75 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Debug builds: a download that runs for a few seconds and finishes
+/// (`demo-download`; `demo-download:bytes`: no known total, only bytes).
+#[cfg(debug_assertions)]
+fn demo_download(bytes_only: bool, step: u32) {
+    thread_local! {
+        static DEMO_T: OneShot = const { OneShot::new() };
+    }
+    use dyn_core::download::{DownloadEvent, DownloadState};
+    const STEPS: u32 = 10;
+    let name = if bytes_only { "ubuntu-24.04-desktop-amd64.iso" } else { "Quarterly report.pdf" };
+    let f = step as f32 / STEPS as f32;
+    let state = match step {
+        0 => DownloadState::Started,
+        s if s >= STEPS => DownloadState::Done,
+        _ => DownloadState::Progress,
+    };
+    let progress = if bytes_only && state != DownloadState::Done { None } else { Some(f) };
+    let bytes = (f64::from(f) * 48_300_000.0) as u64;
+    handle(Event::Download(DownloadEvent { name: name.into(), progress, bytes, state }));
+    if step < STEPS {
+        DEMO_T.with(|t| t.schedule(0.6, move || demo_download(bytes_only, step + 1)));
+    }
+}
+
+/// Debug builds: a system notice (`notice:output:<name>`, `notice:mic-muted`,
+/// `notice:mic-on`, `notice:battery-low:<pct>`, `notice:battery-full`,
+/// `notice:watts:<w>`, `notice:offline`, `notice:online`).
+#[cfg(debug_assertions)]
+fn dev_notice(spec: &str) -> Option<dyn_core::notice::SysNotice> {
+    use dyn_core::notice::SysNotice;
+    Some(match spec {
+        "mic-muted" => SysNotice::MicMuted(true),
+        "mic-on" => SysNotice::MicMuted(false),
+        "battery-full" => SysNotice::BatteryFull,
+        "offline" => SysNotice::Network { online: false },
+        "online" => SysNotice::Network { online: true },
+        _ => {
+            if let Some(name) = spec.strip_prefix("output:") {
+                SysNotice::OutputChanged { name: name.into() }
+            } else if let Some(p) = spec.strip_prefix("battery-low:").and_then(|v| v.parse::<u8>().ok()) {
+                SysNotice::BatteryLow { percent: p, threshold: if p <= 10 { 10 } else { 20 } }
+            } else {
+                SysNotice::ChargingWatts(spec.strip_prefix("watts:")?.parse().ok()?)
+            }
+        }
+    })
+}
+
+/// Debug builds: a weather reading (`weather:<temp>,<wmo code>,<city>[,f]`).
+#[cfg(debug_assertions)]
+fn dev_weather(spec: &str) -> Option<dyn_core::weather::WeatherNow> {
+    use dyn_core::weather::{TempUnit, WeatherCondition, WeatherNow};
+    let mut it = spec.split(',').map(str::trim);
+    let temp: f32 = it.next()?.parse().ok()?;
+    let code: u8 = it.next()?.parse().ok()?;
+    let city = it.next().unwrap_or("Hanoi").to_string();
+    let unit = if it.next() == Some("f") { TempUnit::Fahrenheit } else { TempUnit::Celsius };
+    Some(WeatherNow {
+        temp,
+        code,
+        condition: WeatherCondition::from_wmo(code),
+        high: temp + 3.0,
+        low: temp - 5.0,
+        city,
+        unit,
+        is_day: true,
+    })
 }
 
 /// Debug builds: a system HUD event as if the monitor had seen it

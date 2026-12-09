@@ -82,6 +82,7 @@ mod demo {
                     dyn_win_studio::refresh();
                 }
             }),
+            action: Box::new(|name| println!("action {name}")),
         });
 
         if let Some(n) = arg("--cycles").and_then(|s| s.parse::<usize>().ok()) {
@@ -212,6 +213,7 @@ mod demo {
                 move || cfg.borrow().clone()
             }),
             update: Box::new(|_| {}),
+            action: Box::new(|_| {}),
         });
         dyn_win_studio::open(host2, Some("about"));
         println!("reopened, is_open = {}", dyn_win_studio::is_open());

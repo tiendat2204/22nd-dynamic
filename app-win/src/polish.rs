@@ -205,8 +205,23 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
     };
     let status = [Status::Working, Status::Blocked, Status::Done, Status::Error].into_iter().find(|s| s.symbol() == icon);
     match icon {
-        // The focus timer's "done" (`pages::focus_done_activity`).
-        "checkmark.circle.fill" => Some(card(text, "", Status::Done, SymbolEffect::Wiggle)),
+        // The focus timer's "done" (`pages::focus_done_activity`) wiggles: the
+        // timer ended; "Downloaded · report.pdf" (`glance::download_done`) bounces.
+        "checkmark.circle.fill" => match text.split_once(" · ") {
+            Some((title, sub)) => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
+            None => Some(card(text, "", Status::Done, SymbolEffect::Wiggle)),
+        },
+        // System notices (`glance::notice_activity`): "title · subtitle".
+        "hifispeaker.fill" | "mic.fill" | "battery.100" | "bolt.fill" | "network" | "mic.slash.fill" | "battery.25"
+        | "network.slash" => {
+            let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
+            let status = match icon {
+                "mic.slash.fill" => Status::Blocked,
+                "battery.25" | "network.slash" => Status::Error,
+                _ => Status::Done,
+            };
+            Some(card(title, sub, status, status.effect()))
+        }
         "cable.connector" => Some(card(text, "", Status::Done, SymbolEffect::Bounce)),
         "cable.connector.slash" => Some(card(text, "", Status::Error, SymbolEffect::Wiggle)),
         "airpods" | "headphones" => {

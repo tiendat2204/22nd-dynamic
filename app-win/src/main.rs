@@ -46,6 +46,8 @@ mod dock;
 #[cfg(windows)]
 mod dragnear;
 #[cfg(windows)]
+mod glance;
+#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod interact;
