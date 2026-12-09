@@ -2061,7 +2061,9 @@ impl Island {
     /// `r` swollen by a press on the island (`timing::ISLAND_PRESS`): about
     /// its centre, or (hanging from the notch) its top edge.
     fn swollen(&self, r: NSRect, mode: Mode, hangs: bool) -> NSRect {
-        let k = crate::gestures::swell_scale(self.pressed.get(), self.bulged.get());
+        // The hover bulge only with elastic motion (never under Reduce Motion / Low Power / Off).
+        let bulged = self.bulged.get() && crate::gestures::bulges(mode, motion::springs().elastic);
+        let k = crate::gestures::swell_scale(self.pressed.get(), bulged);
         if k == 1.0 || mode == Mode::Expanded {
             return r;
         }
@@ -2464,18 +2466,17 @@ impl Island {
     /// Bulge the resting island under the pointer, or spring it back.
     fn set_bulge(&self, on: bool) {
         let mode = self.mode();
-        let on = on && mode != Mode::Expanded;
+        let springs = motion::springs();
+        // Without elastic motion it never bulges (nor stays bulged when that changes).
+        let on = on && crate::gestures::bulges(mode, springs.elastic);
         if self.bulged.replace(on) == on {
             return;
         }
         if on {
             crate::input::hover_haptic();
         }
-        if crate::gestures::bulges(mode, motion::springs().elastic) {
-            let springs = motion::springs();
-            self.press_spring.set(Some(if on { springs.interactive } else { springs.pop }));
-            self.apply(mode, true);
-        }
+        self.press_spring.set(Some(if on { springs.interactive } else { springs.pop }));
+        self.apply(mode, true);
     }
 
     // ------------------------------------------------------------ input hooks (`crate::input`)
@@ -2507,9 +2508,13 @@ impl Island {
         self.panel.convertRectToScreen(self.host.convertRect_toView(self.rect_for(self.mode()), None))
     }
 
-    /// The hotkey opened the island.
+    /// The hotkey opened the island: always the island (never an activity's own click,
+    /// such as the Done card's Finder reveal).
     pub fn open_from_key(&self) {
-        self.open_on_click();
+        if self.mode() != Mode::Expanded {
+            self.hover_gen.set(self.hover_gen.get() + 1);
+            self.apply(Mode::Expanded, true);
+        }
     }
 
     /// Esc / the hotkey closed it: it rests (a pinned island stays open).
@@ -2891,6 +2896,15 @@ impl Island {
         // Where the shared elements are on screen before anything moves.
         let morph_before = self.morph_before();
         let prev = self.mode.replace(mode);
+        if prev == Mode::Expanded && mode != Mode::Expanded {
+            // Closed some way other than the keys (pointer left, a HUD): if the hotkey gave
+            // the island the keyboard, it goes back now, not on the next key press.
+            crate::input::give_back_keyboard();
+        }
+        if mode != Mode::Activity {
+            // The download pill's ring spins only while the pill is the island.
+            self.activity.ring.stop();
+        }
         let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
         // The motion style's springs (Snappy / Natural / Off), Reduce
         // Motion and the low-power budget, resolved once for this move.
@@ -4117,8 +4131,9 @@ impl Island {
     fn render_activity(&self) {
         let d = self.display.borrow();
         let Some(act) = d.activity.as_ref() else {
-            // None on screen: the next value arrives afresh.
+            // None on screen: the next value arrives afresh, and no ring spins.
             self.value_kind.borrow_mut().clear();
+            self.activity.ring.hide();
             return;
         };
         let a = &self.activity;
@@ -4184,7 +4199,13 @@ impl Island {
                         .map(|up| if up { dyn_style::roll::RollDir::Up } else { dyn_style::roll::RollDir::Down });
                     self.value_roll.set(&ring.label, &ramp(Label::Secondary), dir);
                 }
-                a.ring.set(ring.progress, act.tint, on_screen);
+                // Out of Activity (expanded, resting) the pill is not shown: no spin; entering
+                // Activity lays it out and sets it again.
+                if self.mode() == Mode::Activity {
+                    a.ring.set(ring.progress, act.tint, on_screen);
+                } else {
+                    a.ring.stop();
+                }
                 crate::accessibility::set_label(&a.root, &format!("{}, {}", act.text, ring.label));
             }
             None => a.ring.hide(),

@@ -79,6 +79,8 @@ struct Item {
 #[derive(Clone, Debug, Default)]
 pub struct DownloadBoard {
     items: Vec<Item>,
+    /// The download whose pill was swiped away: no pill until it ends or a new one starts.
+    dismissed: Option<String>,
 }
 
 /// What the island shows for the downloads now.
@@ -102,6 +104,7 @@ impl DownloadBoard {
     pub fn apply(&mut self, ev: &DownloadEvent) -> Option<String> {
         match ev.state {
             DownloadState::Started => {
+                self.dismissed = None;
                 self.items.retain(|i| i.name != ev.name || ev.name.is_empty());
                 self.items.push(Item { name: ev.name.clone(), progress: ev.progress, bytes: ev.bytes });
                 None
@@ -110,25 +113,47 @@ impl DownloadBoard {
                 match self.find(&ev.name) {
                     Some(i) => {
                         let it = &mut self.items[i];
+                        // Renamed (Chrome's "Unconfirmed …"): a dismissal follows it.
+                        if self.dismissed.as_ref() == Some(&it.name) {
+                            self.dismissed = Some(ev.name.clone());
+                        }
                         it.name = ev.name.clone();
                         it.progress = ev.progress;
                         it.bytes = ev.bytes;
                     }
-                    None => self.items.push(Item { name: ev.name.clone(), progress: ev.progress, bytes: ev.bytes }),
+                    None => {
+                        // A download seen first mid-way is a new one too.
+                        self.dismissed = None;
+                        self.items.push(Item { name: ev.name.clone(), progress: ev.progress, bytes: ev.bytes });
+                    }
                 }
                 None
             }
             DownloadState::Done | DownloadState::Cancelled => {
                 if let Some(i) = self.find(&ev.name) {
-                    self.items.remove(i);
+                    let it = self.items.remove(i);
+                    if self.dismissed.as_ref() == Some(&it.name) {
+                        self.dismissed = None;
+                    }
                 }
                 (ev.state == DownloadState::Done).then(|| ev.name.clone())
             }
         }
     }
 
-    /// The newest download in flight, if any.
+    /// The pill was swiped away: it stays away until the download it showed ends, or a new
+    /// one starts.
+    pub fn dismiss(&mut self) {
+        if let Some(it) = self.items.last() {
+            self.dismissed = Some(it.name.clone());
+        }
+    }
+
+    /// The newest download in flight, if any (nothing while one is dismissed).
     pub fn shown(&self) -> Option<DownloadShown> {
+        if self.dismissed.is_some() {
+            return None;
+        }
         let it = self.items.last()?;
         let label = match it.progress {
             Some(p) => percent_label(p),
@@ -502,6 +527,37 @@ mod tests {
         // An unknown file's end changes nothing.
         b.apply(&ev("zzz", DownloadState::Cancelled, None, 0));
         assert!(b.shown().is_some());
+    }
+
+    #[test]
+    fn a_swiped_away_pill_stays_away_until_its_download_ends() {
+        let mut b = DownloadBoard::default();
+        b.apply(&ev("", DownloadState::Started, None, 0));
+        b.dismiss();
+        assert!(b.shown().is_none());
+        // Progress (and Chrome's rename) does not bring it back.
+        b.apply(&ev("a.zip", DownloadState::Progress, Some(0.5), 500));
+        assert!(b.shown().is_none());
+        // It finishes: the next one shows again.
+        assert_eq!(b.apply(&ev("a.zip", DownloadState::Done, Some(1.0), 1000)).as_deref(), Some("a.zip"));
+        b.apply(&ev("b.pdf", DownloadState::Progress, Some(0.1), 10));
+        assert_eq!(b.shown().unwrap().name, "b.pdf");
+        // A new download while one is dismissed shows (with the other counted).
+        b.dismiss();
+        assert!(b.shown().is_none());
+        b.apply(&ev("c.iso", DownloadState::Started, None, 0));
+        let s = b.shown().unwrap();
+        assert_eq!((s.name.as_str(), s.others), ("c.iso", 1));
+        // An unrelated end keeps a dismissal; the dismissed one cancelled lifts it.
+        b.dismiss();
+        b.apply(&ev("b.pdf", DownloadState::Cancelled, None, 0));
+        assert!(b.shown().is_none());
+        b.apply(&ev("c.iso", DownloadState::Cancelled, None, 0));
+        assert!(b.shown().is_none(), "nothing left in flight");
+        // Nothing in flight: dismissing is a no-op.
+        b.dismiss();
+        b.apply(&ev("d.dmg", DownloadState::Progress, Some(0.2), 2));
+        assert_eq!(b.shown().unwrap().name, "d.dmg");
     }
 
     #[test]

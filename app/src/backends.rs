@@ -31,6 +31,9 @@ struct Backends {
     hotkey: Option<(String, GlobalHotkey)>,
     /// `weather.*`: started the first time the glance is turned on (idle while off).
     weather: Option<WeatherService>,
+    /// The Studio's shortcut recorder listens: the shortcut is unregistered meanwhile (it
+    /// would toggle the island and never reach the recorder).
+    hotkey_suspended: bool,
 }
 
 thread_local! {
@@ -42,7 +45,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false }));
     sink
 }
 
@@ -52,7 +55,9 @@ pub fn apply(cfg: &Config) {
         let mut b = b.borrow_mut();
         let Some(b) = b.as_mut() else { return };
         b.notices.lock().unwrap_or_else(|e| e.into_inner()).set_kinds(cfg.system.notice_kinds());
-        if b.hotkey.as_ref().map(|h| h.0.as_str()) != Some(cfg.island.hotkey.as_str()) {
+        if b.hotkey_suspended {
+            b.hotkey = None;
+        } else if b.hotkey.as_ref().map(|h| h.0.as_str()) != Some(cfg.island.hotkey.as_str()) {
             // Unregister first: the same combination may be registered again.
             b.hotkey = None;
             if let Some(hk) = cfg.island.hotkey() {
@@ -72,6 +77,15 @@ pub fn apply(cfg: &Config) {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
         }
     });
+}
+
+/// The Studio's shortcut recorder starts (`true`) / stops listening: the global shortcut is
+/// unregistered meanwhile, then registered again from the settings (the new one, if recorded).
+pub fn suspend_hotkey(on: bool) {
+    let changed = B.with(|b| b.borrow_mut().as_mut().is_some_and(|b| std::mem::replace(&mut b.hotkey_suspended, on) != on));
+    if changed {
+        crate::settings::read(apply);
+    }
 }
 
 /// `--action=` names the backends handle; `true` when `name` was one of them:
