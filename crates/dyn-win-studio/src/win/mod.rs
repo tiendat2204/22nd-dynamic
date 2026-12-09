@@ -5,9 +5,13 @@
 //! ├─ nav     owner-drawn LISTBOX on the glass strip (Glass … About)
 //! └─ pane    custom scrolling window, opaque dark
 //!    ├─ cards / separators / glass preview painted by the pane (GDI+, double-buffered)
-//!    └─ one native child control per element: STATIC labels, check boxes,
-//!       trackbars, combo boxes, push buttons, accent swatches
+//!    └─ one native child control per element: STATIC labels, switches (native check
+//!       boxes painted as Windows 11 toggles, see `toggle`), trackbars, combo boxes,
+//!       push buttons, accent swatches
 //! ```
+//!
+//! Cards are at most 720 DIP wide and centred; the pure layout rules live in
+//! [`crate::layout`], the switch's geometry and colours in [`crate::switch`].
 //!
 //! The pages are described by [`crate::model`]; this module only turns that
 //! description into controls and carries values both ways. Everything runs on
@@ -18,6 +22,7 @@ mod keys;
 mod pane;
 mod preview;
 mod swatch;
+mod toggle;
 mod util;
 mod window;
 
@@ -57,6 +62,40 @@ pub(crate) struct Studio {
     pub layout_again: Cell<bool>,
 }
 
+impl Studio {
+    /// State for a window that does not exist yet, reading the settings from `host`.
+    pub(crate) fn new(host: Rc<StudioHost>, section: Section, dpi: u32) -> Studio {
+        let cfg = (host.current)();
+        Studio {
+            host: RefCell::new(host),
+            hwnd: Cell::new(HWND::default()),
+            nav: Cell::new(HWND::default()),
+            pane: Cell::new(HWND::default()),
+            section: Cell::new(section),
+            lang: Cell::new(cfg.system.language),
+            dpi: Cell::new(dpi),
+            cfg: RefCell::new(cfg),
+            fonts: RefCell::new(Rc::new(util::Fonts::new(dpi))),
+            brushes: Brushes::new(),
+            ui: RefCell::new(pane::PaneUi::default()),
+            _gdiplus: gfx::GdiPlus::start(),
+            hook: Cell::new(HHOOK::default()),
+            syncing: Cell::new(false),
+            rebuild_pending: Cell::new(false),
+            laying_out: Cell::new(false),
+            layout_again: Cell::new(false),
+        }
+    }
+}
+
+impl Drop for Studio {
+    /// Never leave the thread-wide message hook behind, however the window went away
+    /// (`WM_DESTROY` removes it too; removing twice is harmless).
+    fn drop(&mut self) {
+        keys::remove(self);
+    }
+}
+
 pub(crate) struct Brushes {
     pub pane: HBRUSH,
     pub card: HBRUSH,
@@ -88,4 +127,35 @@ pub(crate) fn studio() -> Option<Rc<Studio>> {
 
 fn set_studio(s: Option<Rc<Studio>>) -> Option<Rc<Studio>> {
     STUDIO.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx;
+
+    fn host() -> Rc<StudioHost> {
+        Rc::new(StudioHost { current: Box::new(Config::default), update: Box::new(|_| {}) })
+    }
+
+    #[test]
+    fn dropping_the_studio_removes_the_message_hook() {
+        let studio = Studio::new(host(), Section::Glass, 96);
+        keys::install(&studio);
+        let hook = studio.hook.get();
+        assert!(!hook.is_invalid(), "the hook installs on this thread");
+        drop(studio);
+        // The hook is gone: unhooking it again fails.
+        assert!(unsafe { UnhookWindowsHookEx(hook) }.is_err());
+    }
+
+    #[test]
+    fn removing_the_hook_twice_is_harmless() {
+        let studio = Studio::new(host(), Section::Glass, 96);
+        keys::install(&studio);
+        keys::remove(&studio);
+        assert!(studio.hook.get().is_invalid());
+        keys::remove(&studio);
+        // Dropping removes nothing a second time.
+    }
 }

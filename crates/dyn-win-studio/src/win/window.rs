@@ -1,7 +1,6 @@
 //! The Studio's top-level window: creation, DWM styling (dark title bar, Mica),
 //! DPI, the glass navigation strip, and the public entry points.
 
-use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Once;
@@ -17,9 +16,9 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::gfx::GdiPlus;
 use super::util::{self, pal, scale, send, wide, Fonts};
-use super::{keys, pane, set_studio, studio, Brushes, Studio};
+use super::{keys, pane, set_studio, studio, Studio};
+use crate::layout::{MIN_W, SIDEBAR_W, WIN_W};
 use crate::spec::Section;
 use crate::StudioHost;
 
@@ -27,11 +26,8 @@ const CLASS: PCWSTR = w!("DynStudioWindow");
 /// Posted to re-label / rebuild outside the handler that caused it.
 const WM_REBUILD: u32 = WM_APP + 1;
 
-const WIN_W: i32 = 760;
 const WIN_H: i32 = 560;
-const MIN_W: i32 = 620;
 const MIN_H: i32 = 440;
-const SIDEBAR_W: i32 = 208;
 const NAV_ITEM_H: i32 = 40;
 
 // ------------------------------------------------------------------ public API
@@ -124,26 +120,7 @@ fn create(host: Rc<StudioHost>, section: Section) {
     let _dpi_guard = util::pmv2_scope();
     register_class();
     let (mon, dpi) = pointer_monitor();
-    let cfg = (host.current)();
-    let studio = Rc::new(Studio {
-        host: RefCell::new(host),
-        hwnd: Cell::new(HWND::default()),
-        nav: Cell::new(HWND::default()),
-        pane: Cell::new(HWND::default()),
-        section: Cell::new(section),
-        lang: Cell::new(cfg.system.language),
-        dpi: Cell::new(dpi),
-        cfg: RefCell::new(cfg),
-        fonts: RefCell::new(Rc::new(Fonts::new(dpi))),
-        brushes: Brushes::new(),
-        ui: RefCell::new(pane::PaneUi::default()),
-        _gdiplus: GdiPlus::start(),
-        hook: Cell::new(HHOOK::default()),
-        syncing: Cell::new(false),
-        rebuild_pending: Cell::new(false),
-        laying_out: Cell::new(false),
-        layout_again: Cell::new(false),
-    });
+    let studio = Rc::new(Studio::new(host, section, dpi));
     set_studio(Some(studio.clone()));
 
     // Outer size for a WIN_W × WIN_H client area, centred on the work area.

@@ -35,7 +35,7 @@ pub fn remove(s: &Studio) {
 }
 
 unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && wparam.0 as u32 == PM_REMOVE.0 {
+    if code >= 0 && is_remove(wparam.0) {
         // SAFETY: for WH_GETMESSAGE `lparam` points to the MSG being delivered.
         let msg = unsafe { &mut *(lparam.0 as *mut MSG) };
         if let Some(s) = studio() {
@@ -43,6 +43,13 @@ unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// `WH_GETMESSAGE`'s `wparam`: whether the message is being removed from the queue.
+/// A bit test: newer systems OR other flags (`PM_QS_*`, `PM_NOYIELD`) into the value, so
+/// comparing for equality with `PM_REMOVE` would miss real deliveries.
+fn is_remove(wparam: usize) -> bool {
+    wparam as u32 & PM_REMOVE.0 != 0
 }
 
 fn belongs(main: HWND, h: HWND) -> bool {
@@ -69,5 +76,26 @@ fn route(s: &Studio, msg: &mut MSG) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_message_is_detected_with_or_without_other_peek_flags() {
+        assert!(is_remove(PM_REMOVE.0 as usize));
+        // PM_REMOVE | PM_NOYIELD, PM_REMOVE | PM_QS_INPUT: what a loop that asks for only
+        // some message classes produces.
+        assert!(is_remove(PM_REMOVE.0 as usize | 0x0002));
+        assert!(is_remove(PM_REMOVE.0 as usize | 0x1C00_0000));
+    }
+
+    #[test]
+    fn a_message_left_in_the_queue_is_not() {
+        assert!(!is_remove(PM_NOREMOVE.0 as usize));
+        assert!(!is_remove(PM_NOREMOVE.0 as usize | 0x0002));
+        assert!(!is_remove(0x1C00_0000));
     }
 }

@@ -8,6 +8,16 @@
 //! `--exercise` drives every control from a helper thread (clicks check boxes, moves
 //! trackbars, picks combo items, switches sections and the language) to prove each one
 //! reaches `StudioHost::update`.
+//!
+//! Layout / look checks (screenshots are taken by a script from outside):
+//!
+//! * `--min` opens at the smallest size the window allows, `--width W [--height H]` at an
+//!   outer size of W x H pixels (top-left of the screen);
+//! * `--hover N` / `--press N` keep the N-th switch hovered / pressed (our own window only);
+//! * `--tab N` presses Tab N times from the navigation list (keyboard focus ring);
+//! * `--keys` runs the keyboard / label-click / focus-hand-off checks on the Lyrics page;
+//! * `--slide-probe` flips the first switch and prints where its knob is over time;
+//! * `--off` / `--disable-switches` turn some switches off / disable them (look checks).
 
 #[cfg(not(windows))]
 fn main() {
@@ -88,8 +98,71 @@ mod demo {
         let seconds: u64 = arg("--seconds").and_then(|s| s.parse().ok()).unwrap_or(5);
         let exercise = flag("--exercise");
         let wheel: i32 = arg("--wheel").and_then(|s| s.parse().ok()).unwrap_or(0);
+        fit_window(HWND(hwnd as *mut c_void));
         std::thread::spawn(move || {
             let hwnd = HWND(hwnd as *mut c_void);
+            if flag("--keys") {
+                std::thread::sleep(Duration::from_millis(800));
+                keys_check(hwnd);
+            }
+            if flag("--slide-probe") {
+                std::thread::sleep(Duration::from_millis(900));
+                slide_probe(hwnd);
+            }
+            if let Some(n) = arg("--tab").and_then(|s| s.parse::<usize>().ok()) {
+                std::thread::sleep(Duration::from_millis(500));
+                for _ in 0..n {
+                    unsafe {
+                        let _ = PostMessageW(Some(focus_hwnd(hwnd)), WM_KEYDOWN, WPARAM(0x09), LPARAM(0));
+                    }
+                    pump_wait(150);
+                }
+            }
+            if flag("--off") {
+                // Click every second switch once: a mix of on and off.
+                std::thread::sleep(Duration::from_millis(500));
+                for sw in switches(hwnd).into_iter().step_by(2) {
+                    send(sw, BM_CLICK, 0, 0);
+                }
+            }
+            if flag("--disable-switches") {
+                std::thread::sleep(Duration::from_millis(500));
+                for sw in switches(hwnd).into_iter().step_by(3) {
+                    unsafe {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(sw, false);
+                    }
+                }
+            }
+            if let Some(i) = arg("--hover").and_then(|s| s.parse::<usize>().ok()) {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Some(sw) = switches(hwnd).get(i).copied() {
+                    // Our own control only. The system re-arms "mouse leave" while the real
+                    // pointer is elsewhere, so keep telling the control the pointer is on it.
+                    let raw = sw.0 as isize;
+                    std::thread::spawn(move || loop {
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(raw as *mut c_void)), WM_MOUSEMOVE, WPARAM(0), LPARAM(20 | (12 << 16)));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    });
+                }
+            }
+            if let Some(i) = arg("--click").and_then(|s| s.parse::<usize>().ok()) {
+                // A mouse click (down + up) on the switch: it takes focus, but no focus ring
+                // should appear until the keyboard is used.
+                std::thread::sleep(Duration::from_millis(500));
+                if let Some(sw) = switches(hwnd).get(i).copied() {
+                    send(sw, WM_LBUTTONDOWN, 1, 20 | (12 << 16));
+                    send(sw, WM_LBUTTONUP, 0, 20 | (12 << 16));
+                }
+            }
+            if let Some(i) = arg("--press").and_then(|s| s.parse::<usize>().ok()) {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Some(sw) = switches(hwnd).get(i).copied() {
+                    // Button down, never released: the pressed look (the demo closes the window).
+                    send(sw, WM_LBUTTONDOWN, 1, 20 | (12 << 16));
+                }
+            }
             if wheel != 0 {
                 // Posted (not sent) so it travels through the host's loop like a real wheel tick.
                 std::thread::sleep(Duration::from_millis(600));
@@ -189,6 +262,13 @@ mod demo {
         for i in 0..n {
             dyn_win_studio::open(host.clone(), Some(sections[i % sections.len()]));
             pump_for(120);
+            // Flip the switches and close mid-slide: the knob timers must not outlive the window.
+            if let Some(main) = dyn_win_studio::hwnd() {
+                for sw in switches(HWND(main as *mut c_void)) {
+                    send(sw, BM_CLICK, 0, 0);
+                }
+            }
+            pump_for(40);
             close_and_wait();
         }
         let (g1, u1) = gui_counts();
@@ -348,6 +428,172 @@ mod demo {
         }
         pump_wait(400);
         println!("exercise: survived WM_DPICHANGED");
+    }
+
+    /// `--min` / `--width` / `--height`: resize our own window for the layout screenshots.
+    fn fit_window(main: HWND) {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(main, &mut rc);
+        }
+        let (mut w, mut h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let mut changed = false;
+        if flag("--min") {
+            let mut mmi = MINMAXINFO::default();
+            send(main, WM_GETMINMAXINFO, 0, &mut mmi as *mut MINMAXINFO as isize);
+            let POINT { x, .. } = mmi.ptMinTrackSize;
+            w = x;
+            changed = true;
+        }
+        if let Some(v) = arg("--width").and_then(|s| s.parse().ok()) {
+            w = v;
+            changed = true;
+        }
+        if let Some(v) = arg("--height").and_then(|s| s.parse().ok()) {
+            h = v;
+            changed = true;
+        }
+        if changed {
+            unsafe {
+                let _ = SetWindowPos(main, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            pump_for(300);
+            println!("window outer size {w} x {h}");
+        }
+    }
+
+    /// The pane's switches (auto check boxes), in tab order.
+    fn switches(main: HWND) -> Vec<HWND> {
+        let Some(pane) = children(main).into_iter().find(|h| class_of(*h) == "DynStudioPane") else { return vec![] };
+        let mut v: Vec<HWND> = children(pane)
+            .into_iter()
+            .filter(|c| class_of(*c) == "Button" && unsafe { GetWindowLongPtrW(*c, GWL_STYLE) } as u32 & 0xF == BS_AUTOCHECKBOX as u32)
+            .collect();
+        // EnumChildWindows walks Z order = creation order = tab order.
+        v.dedup();
+        v
+    }
+
+    fn text_of(h: HWND) -> String {
+        title_of(h)
+    }
+
+    fn post_key(target: HWND, vk: usize) {
+        unsafe {
+            let _ = PostMessageW(Some(target), WM_KEYDOWN, WPARAM(vk), LPARAM(1));
+            let _ = PostMessageW(Some(target), WM_KEYUP, WPARAM(vk), LPARAM(0xC000_0001u32 as isize));
+        }
+        pump_wait(200);
+    }
+
+    /// Flip the first switch and sample where its knob is on screen over time (the knob
+    /// must travel gradually, then rest at the far end).
+    fn slide_probe(main: HWND) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::*;
+        let Some(sw) = switches(main).first().copied() else { return };
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(sw, &mut r);
+        }
+        let (cy, w) = ((r.top + r.bottom) / 2, r.right - r.left);
+        let knob_x = || -> Option<f32> {
+            unsafe {
+                // One blit of the strip through the middle of the switch, then read it back.
+                let screen = GetDC(None);
+                let mem = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, w, 1);
+                let old = SelectObject(mem, bmp.into());
+                let _ = BitBlt(mem, 0, 0, w, 1, Some(screen), r.left, cy, SRCCOPY);
+                let (mut sum, mut n) = (0i32, 0i32);
+                for x in 0..w {
+                    let c = GetPixel(mem, x, 0).0;
+                    // The knob of an off switch is light grey; the outline and track are darker.
+                    if (c & 0xFF) > 0xB8 && ((c >> 8) & 0xFF) > 0xB8 {
+                        sum += x;
+                        n += 1;
+                    }
+                }
+                SelectObject(mem, old);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(mem);
+                ReleaseDC(None, screen);
+                (n > 0).then(|| sum as f32 / n as f32)
+            }
+        };
+        println!("slide: before click knob x = {:?} of {w}", knob_x());
+        send(sw, BM_CLICK, 0, 0); // on -> off: the knob travels right to left
+        let t0 = std::time::Instant::now();
+        let mut line = String::from("slide: knob x over time:");
+        for _ in 0..14 {
+            line += &format!(" {}ms={:.0}", t0.elapsed().as_millis(), knob_x().unwrap_or(-1.0));
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        println!("{line}");
+        std::thread::sleep(Duration::from_millis(300));
+        println!("slide: resting knob x = {:?}", knob_x());
+    }
+
+    /// Keyboard, label click and the focus hand-off, on the Lyrics page.
+    fn keys_check(main: HWND) {
+        let Some(nav) = children(main).into_iter().find(|h| class_of(*h) == "ListBox") else { return };
+        send(nav, LB_SETCURSEL, 2, 0);
+        send(main, WM_COMMAND, (LBN_SELCHANGE as usize) << 16, nav.0 as isize);
+        pump_wait(400);
+        let pane = children(main).into_iter().find(|h| class_of(*h) == "DynStudioPane").unwrap_or_default();
+        let first = switches(main).first().copied().unwrap_or_default();
+
+        // Tab from the nav list reaches the first switch.
+        unsafe {
+            let _ = PostMessageW(Some(nav), WM_KEYDOWN, WPARAM(0x09), LPARAM(0));
+        }
+        pump_wait(300);
+        println!("keys: focus after Tab is the first switch = {}", focus_hwnd(main) == first);
+        let state = |h: HWND| send(h, BM_GETCHECK, 0, 0);
+        let before = state(first);
+        post_key(focus_hwnd(main), 0x0D); // Enter
+        println!("keys: Enter toggles: {before} -> {}", state(first));
+        let before = state(first);
+        post_key(focus_hwnd(main), 0x20); // Space
+        println!("keys: Space toggles: {before} -> {}", state(first));
+
+        // A click on the row's label (left of the switch) toggles it.
+        let (mut r, mut origin) = (windows::Win32::Foundation::RECT::default(), windows::Win32::Foundation::RECT::default());
+        unsafe {
+            let _ = GetWindowRect(first, &mut r);
+            let _ = GetWindowRect(pane, &mut origin);
+        }
+        let (x, y) = (r.left - origin.left - 200, (r.top + r.bottom) / 2 - origin.top);
+        let before = state(first);
+        unsafe {
+            let _ = PostMessageW(Some(pane), WM_LBUTTONDOWN, WPARAM(1), LPARAM((x | (y << 16)) as isize));
+            let _ = PostMessageW(Some(pane), WM_LBUTTONUP, WPARAM(0), LPARAM((x | (y << 16)) as isize));
+        }
+        pump_wait(300);
+        println!("keys: label click toggles: {before} -> {}", state(first));
+
+        // Tab to the per-track "Clear" button and press it: its focus must move on.
+        let mut guard = 0;
+        while text_of(focus_hwnd(main)) != "Clear" && guard < 30 {
+            unsafe {
+                let _ = PostMessageW(Some(focus_hwnd(main)), WM_KEYDOWN, WPARAM(0x09), LPARAM(0));
+            }
+            pump_wait(120);
+            guard += 1;
+        }
+        let clear = focus_hwnd(main);
+        println!("keys: reached '{}' after {guard} Tabs, enabled = {}", text_of(clear), unsafe { IsWindowEnabled(clear).as_bool() });
+        post_key(clear, 0x20);
+        let f = focus_hwnd(main);
+        println!(
+            "keys: after Clear: Clear enabled = {}, focus = {} '{}' (enabled = {}), focus is Clear = {}",
+            unsafe { IsWindowEnabled(clear).as_bool() },
+            class_of(f),
+            text_of(f),
+            unsafe { IsWindowEnabled(f).as_bool() },
+            f == clear
+        );
     }
 
     fn focus_hwnd(main: HWND) -> HWND {

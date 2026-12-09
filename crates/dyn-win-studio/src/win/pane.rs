@@ -18,15 +18,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::gfx::Gfx;
 use super::swatch;
+use super::toggle;
 use super::util::{argb, pal, scale, send, wide, RectI};
 use super::Studio;
+use crate::layout;
 use crate::model::{self, Control, Desc, Page, GITHUB_URL};
+use crate::switch::Geometry;
 
 pub const CLASS: PCWSTR = w!("DynStudioPane");
 
-const MARGIN: i32 = 28;
-const MAX_CARD_W: i32 = 720;
-const PAD: i32 = 16;
 const TOP: i32 = 20;
 const PREVIEW_H: i32 = 150;
 const TBM_GETPOS: u32 = 0x0400;
@@ -75,6 +75,8 @@ pub struct RowUi {
     pub control: Option<usize>,
     /// Last text of a live description (to skip no-op updates).
     pub desc_text: RefCell<String>,
+    /// The row's label area (content coordinates): a click there toggles a switch row.
+    pub label: Cell<RectI>,
 }
 
 pub struct HeroUi {
@@ -220,9 +222,11 @@ pub fn build(s: &Studio) {
             let (control, value) = match &row.control {
                 Control::None => (None, None),
                 Control::Toggle { .. } => {
-                    // The title doubles as the accessible name; the control is too narrow to show it.
+                    // A native check box (so it keeps its check state, keyboard handling and
+                    // accessibility) painted as a Windows 11 switch; the title doubles as its
+                    // accessible name, the switch itself shows no text.
                     let h = make(pane, w!("BUTTON"), row.title, BS_AUTOCHECKBOX as u32 | tab, fonts.body);
-                    dark(h, w!("DarkMode_Explorer"));
+                    toggle::attach(h);
                     (Some(add(h, CtlKind::Toggle)), None)
                 }
                 Control::Number { spec, .. } => {
@@ -263,7 +267,7 @@ pub fn build(s: &Studio) {
                     (Some(add(h, CtlKind::Button)), None)
                 }
             };
-            rows.push(RowUi { group: gi, row: ri, title, desc, value, control, desc_text: RefCell::new(desc_text) });
+            rows.push(RowUi { group: gi, row: ri, title, desc, value, control, desc_text: RefCell::new(desc_text), label: Cell::new(RectI::default()) });
         }
     }
 
@@ -321,10 +325,11 @@ fn layout_once(s: &Studio) {
     let layout_w = outer.right - outer.left - sb_w;
 
     let q = |v: i32| scale(v, dpi);
-    let card_x = q(MARGIN);
-    let card_w = (layout_w - 2 * card_x).clamp(q(300), q(MAX_CARD_W));
-    let pad = q(PAD);
+    // Cards are capped in width and centred in the pane.
+    let (card_x, card_w) = layout::card_span(layout_w, dpi);
+    let pad = q(layout::PAD);
     let gap_cards = q(20);
+    let switch = Geometry::new(dpi);
 
     type RowIdx = (usize, usize, usize, Option<usize>, Option<usize>, Option<usize>);
     let (ui_rows, header, headings, hero, n_ctls): (Vec<RowIdx>, _, Vec<Option<usize>>, _, usize) = {
@@ -338,6 +343,7 @@ fn layout_once(s: &Studio) {
         )
     };
     let mut rcs: Vec<RectI> = vec![RectI::default(); n_ctls];
+    let mut labels: Vec<RectI> = vec![RectI::default(); ui_rows.len()];
     let mut cards: Vec<RectI> = Vec::new();
     let mut seps: Vec<RectI> = Vec::new();
     let mut preview = None;
@@ -389,31 +395,46 @@ fn layout_once(s: &Studio) {
         }
         let card_top = y;
         let mut first = true;
-        for &(_, r, title, desc, value, control) in ui_rows.iter().filter(|r| r.0 == gi) {
+        for (ui_i, &(_, r, title, desc, value, control)) in ui_rows.iter().enumerate().filter(|(_, r)| r.0 == gi) {
             let row = &group.rows[r];
-            // Control cluster size.
-            let (cw, ch, slider_w, value_w) = match &row.control {
-                Control::None => (0, 0, 0, 0),
-                Control::Toggle { .. } => (q(14), q(24), 0, 0),
-                Control::Number { .. } => {
-                    let (sw, vw) = (q(150), q(76));
-                    (sw + q(8) + vw, q(32), sw, vw)
-                }
-                Control::Choice { items, .. } => {
-                    let widest = items.iter().map(|i| fonts.measure(fonts.body, i, None).0).max().unwrap_or(0);
-                    ((widest + q(52)).max(q(136)), q(32), 0, 0)
-                }
-                Control::Accent => (swatch::width(dpi), q(32), 0, 0),
-                Control::ClearOffsets { label } => ((fonts.measure(fonts.body, label, None).0 + q(36)).max(q(84)), q(32), 0, 0),
-            };
-            let text_w = (card_w - 2 * pad - if cw > 0 { cw + q(20) } else { 0 }).max(q(40));
-            let title_h = lh_body;
             let desc_text = desc.map(|_| match &row.desc {
                 Desc::Text(t) => (*t).to_string(),
                 Desc::Live(f) => f(&cfg, s.lang.get()),
                 Desc::None => String::new(),
             });
-            let desc_h = desc_text.as_deref().map_or(0, |t| fonts.measure(fonts.small, t, Some(text_w)).1.clamp(lh_small, lh_small * 2));
+            // Room the text column must keep: a readable measure, or, for a row whose text
+            // is short (the accent picker), just what the text needs.
+            let text_need = match &row.control {
+                Control::Accent => {
+                    let t = fonts.measure(fonts.body, row.title, None).0;
+                    let d = desc_text.as_deref().map_or(0, |d| fonts.measure(fonts.small, d, None).0);
+                    t.max(d).clamp(q(120), layout::min_text_px(dpi))
+                }
+                _ => layout::min_text_px(dpi),
+            };
+            let budget = layout::cluster_budget(card_w, dpi, text_need);
+            // Control cluster size. Only the slider is elastic; the other controls are
+            // trimmed if they would starve the text.
+            let (cw, ch, slider_w, value_w) = match &row.control {
+                Control::None => (0, 0, 0, 0),
+                Control::Toggle { .. } => (switch.track_width(), switch.control_size().1, 0, 0),
+                Control::Number { .. } => {
+                    let (cw, sw, vw) = layout::slider_cluster(budget, dpi);
+                    (cw, q(32), sw, vw)
+                }
+                Control::Choice { items, .. } => {
+                    let widest = items.iter().map(|i| fonts.measure(fonts.body, i, None).0).max().unwrap_or(0);
+                    (layout::fit_cluster((widest + q(52)).max(q(136)), budget, dpi), q(32), 0, 0)
+                }
+                Control::Accent => (layout::fit_cluster(swatch::width(dpi), budget, dpi), q(32), 0, 0),
+                Control::ClearOffsets { label } => {
+                    (layout::fit_cluster((fonts.measure(fonts.body, label, None).0 + q(36)).max(q(84)), budget, dpi), q(32), 0, 0)
+                }
+            };
+            let text_w = layout::text_width(card_w, dpi, cw);
+            let title_h = lh_body;
+            // Up to three wrapped lines: the text column can be as narrow as 220 DIP.
+            let desc_h = desc_text.as_deref().map_or(0, |t| fonts.measure(fonts.small, t, Some(text_w)).1.clamp(lh_small, lh_small * 3));
             let row_h = if desc.is_some() {
                 (title_h + q(2) + desc_h + 2 * q(14)).max(q(64))
             } else {
@@ -426,13 +447,19 @@ fn layout_once(s: &Studio) {
             first = false;
             let block_h = title_h + if desc.is_some() { q(2) + desc_h } else { 0 };
             let ty = row_top + (row_h - block_h) / 2;
+            labels[ui_i] = RectI::new(card_x, row_top, pad + text_w, row_h);
             rcs[title] = RectI::new(card_x + pad, ty, text_w, title_h);
             if let Some(d) = desc {
                 rcs[d] = RectI::new(card_x + pad, ty + title_h + q(2), text_w, desc_h);
             }
             let right = card_x + card_w - pad;
             if let Some(c) = control {
-                rcs[c] = RectI::new(right - cw, row_top + (row_h - ch) / 2, cw, ch);
+                rcs[c] = if matches!(row.control, Control::Toggle { .. }) {
+                    // The switch's focus ring needs room around the track: align the track.
+                    switch.place(right, row_top, row_h)
+                } else {
+                    RectI::new(right - cw, row_top + (row_h - ch) / 2, cw, ch)
+                };
                 if let Some(v) = value {
                     rcs[v] = RectI::new(right - value_w, row_top + (row_h - lh_body) / 2, value_w, lh_body);
                     rcs[c] = RectI::new(right - cw, row_top + (row_h - ch) / 2, slider_w, ch);
@@ -449,6 +476,9 @@ fn layout_once(s: &Studio) {
         let mut ui = s.ui.borrow_mut();
         for (c, rc) in ui.ctls.iter().zip(&rcs) {
             c.rc.set(*rc);
+        }
+        for (r, l) in ui.rows.iter().zip(&labels) {
+            r.label.set(*l);
         }
         ui.cards = cards;
         ui.seps = seps;
@@ -573,6 +603,8 @@ pub fn sync(s: &Studio) {
         let ui = s.ui.borrow();
         (ui.page.clone(), ui.preview)
     };
+    // Where focus went if the control that had it just switched itself off.
+    let mut refocus: Option<HWND> = None;
     if let Some(page) = page {
         let ui = s.ui.borrow();
         for ru in &ui.rows {
@@ -619,6 +651,11 @@ pub fn sync(s: &Studio) {
                 unsafe {
                     let now = IsWindowEnabled_(c.hwnd);
                     if now != enabled {
+                        if !enabled {
+                            // A disabled window cannot keep the focus (and keyboard users would
+                            // be stranded): hand it on before switching the control off.
+                            refocus = release_focus(s, &ui, c.hwnd).or(refocus);
+                        }
                         let _ = EnableWindow(c.hwnd, enabled);
                     }
                 }
@@ -635,6 +672,9 @@ pub fn sync(s: &Studio) {
             }
         }
     }
+    if let Some(h) = refocus {
+        ensure_visible(s, h);
+    }
     if let Some(rc) = preview {
         let scroll = s.ui.borrow().scroll;
         let r = rc.offset(0, -scroll).to_rect();
@@ -643,6 +683,26 @@ pub fn sync(s: &Studio) {
         }
     }
     s.syncing.set(false);
+}
+
+/// If `cur` holds the keyboard focus, move it to the next tab stop (or the previous one
+/// when the next wraps around to the top of the page; the navigation list when `cur` is the
+/// only one). Returns where it went.
+fn release_focus(s: &Studio, ui: &PaneUi, cur: HWND) -> Option<HWND> {
+    if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } != cur {
+        return None;
+    }
+    let index = |h: HWND| ui.ctls.iter().position(|c| c.hwnd == h);
+    let pane = s.pane.get();
+    let step = |back: bool| unsafe { GetNextDlgTabItem(pane, Some(cur), back) }.ok().and_then(index);
+    let target = match index(cur).and_then(|i| layout::pick_focus_target(i, step(false), step(true))) {
+        Some(i) => ui.ctls[i].hwnd,
+        None => s.nav.get(),
+    };
+    unsafe {
+        let _ = SetFocus(Some(target));
+    }
+    Some(target)
 }
 
 #[allow(non_snake_case)]
@@ -703,6 +763,35 @@ fn on_slider(s: &Rc<Studio>, ctl: HWND) {
         let (spec, set) = (*spec, *set);
         commit(s, move |c| set(c, spec.value_at(pos)));
     }
+}
+
+/// A click at pane client point `(x, y)`: when it is on the label of an enabled switch
+/// row, focus the switch and flip it (a native `BM_CLICK`, so `BN_CLICKED` follows).
+fn label_click(s: &Studio, x: i32, y: i32) {
+    let switch = {
+        let Ok(ui) = s.ui.try_borrow() else { return };
+        let (cx, cy) = (x, y + ui.scroll);
+        let Some(page) = ui.page.as_ref() else { return };
+        ui.rows
+            .iter()
+            .find(|r| matches!(page.groups[r.group].rows[r.row].control, Control::Toggle { .. }) && r.label.get().contains(cx, cy))
+            .and_then(|r| r.control)
+            .map(|i| ui.ctls[i].hwnd)
+    };
+    let Some(h) = switch else { return };
+    if unsafe { IsWindowEnabled_(h) } {
+        unsafe {
+            let _ = SetFocus(Some(h));
+        }
+        send(h, BM_CLICK, 0, 0);
+    }
+}
+
+/// Whether a button notification `code` opens the GitHub link: a click only. A button also
+/// reports gaining / losing focus, repainting and highlighting to its parent; tabbing onto
+/// the link must not launch a browser.
+fn opens_link(code: u32) -> bool {
+    code == BN_CLICKED
 }
 
 fn on_hero_button(s: &Rc<Studio>, ctl: HWND) {
@@ -871,7 +960,9 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if ctl.0.is_null() {
                 return LRESULT(0);
             }
-            on_hero_button(&s, ctl);
+            if opens_link(code) {
+                on_hero_button(&s, ctl);
+            }
             on_command(&s, ctl, code);
             LRESULT(0)
         }
@@ -883,6 +974,8 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
+            // Label statics are click-through, so a click on a switch row's label lands here.
+            label_click(&s, lparam.0 as u16 as i16 as i32, (lparam.0 >> 16) as u16 as i16 as i32);
             LRESULT(0)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
@@ -918,5 +1011,19 @@ pub fn focused_row(s: &Studio) -> Option<(usize, usize)> {
     let f = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
     let ui = s.ui.borrow();
     ui.rows.iter().find(|r| r.control.is_some_and(|i| ui.ctls[i].hwnd == f)).map(|r| (r.group, r.row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_click_opens_the_link() {
+        assert!(opens_link(BN_CLICKED));
+        // What the button also tells its parent, e.g. when Tab lands on it.
+        for code in [BN_PAINT, BN_HILITE, BN_UNHILITE, BN_DISABLE, BN_DOUBLECLICKED, BN_SETFOCUS, BN_KILLFOCUS] {
+            assert!(!opens_link(code), "notification {code} must not open the browser");
+        }
+    }
 }
 

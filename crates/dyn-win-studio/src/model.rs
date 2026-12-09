@@ -24,7 +24,7 @@ pub type TextFn = fn(&Config, Language) -> String;
 pub enum Control {
     /// Informational row (credits).
     None,
-    /// Check box.
+    /// Toggle switch (a native check box painted as a Windows 11 switch).
     Toggle { get: GetB, set: SetB },
     /// Trackbar with a value + unit label.
     Number { spec: NumSpec, get: GetF, set: SetF },
