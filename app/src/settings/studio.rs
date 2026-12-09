@@ -1020,6 +1020,12 @@ fn island_page(p: &mut Page) {
         |c, v| c.island.hover_delay_ms = v.round() as u32,
     );
     p.enable_when(|c| c.island.hover_open, delay);
+    p.toggle(
+        t("island.keep_expanded"),
+        Some(t("island.keep_expanded.desc")),
+        |c| c.island.keep_expanded,
+        |c, v| c.island.keep_expanded = v,
+    );
     let (lo, hi) = Config::SCALE_RANGE;
     p.number(
         t("island.scale"),

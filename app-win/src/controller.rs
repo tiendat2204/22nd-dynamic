@@ -34,6 +34,7 @@ use dyn_core::{active_line, Event, LyricLine, MediaCommand, NowPlaying};
 use dyn_lyrics::LyricsService;
 use dyn_media::{ArtDecision, ArtworkGate, MusicGuard};
 use dyn_win_media::MediaController;
+use dyn_win_notify::{NotificationMonitor, ToastAccess};
 
 use crate::input::{InputSink, InputState, Point};
 use crate::island::{Display, Island, Mode, Page};
@@ -61,6 +62,12 @@ struct State {
     video_id: Arc<Mutex<Option<(String, String)>>>,
     /// System monitor + fullscreen hook (after [`start`]).
     hooks: Option<SystemHooks>,
+    /// Notification banners' backend (toasts, social tabs), after [`start`].
+    notify: Option<NotificationMonitor>,
+    /// `notifications.enabled` as last told to the monitor.
+    notify_on: bool,
+    /// The banner part a left press went down on.
+    banner_press: Option<crate::banner::Hit>,
     /// Activities, idle status, privacy dots, fullscreen auto-hide.
     sys: SystemState,
     /// Without the backends (demo): the id of the activity we put on screen
@@ -122,6 +129,8 @@ thread_local! {
     static TICK_T: OneShot = const { OneShot::new() };
     static TRIM_T: OneShot = const { OneShot::new() };
     static ACTIVITY_T: OneShot = const { OneShot::new() };
+    /// Re-reads the notification access a moment after banners are turned on.
+    static ACCESS_T: OneShot = const { OneShot::new() };
 }
 
 /// Seconds after launch / a track change before the working set is trimmed
@@ -173,18 +182,24 @@ pub fn start() {
     let lyrics = LyricsService::new(cache_dir(), sink.clone());
     // Fullscreen means a fullscreen app on the island's monitor.
     let panel = with_island(|i| i.panel().hwnd().0 as isize).unwrap_or(0);
-    let hooks = SystemHooks::start(sink, panel);
     let cfg = settings::current();
+    let notify = NotificationMonitor::start(sink.clone(), cfg.notifications.enabled);
+    let hooks = SystemHooks::start(sink, panel);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.media = Some(media);
         s.lyrics = Some(Arc::new(lyrics));
         s.hooks = Some(hooks);
+        s.notify = Some(notify);
+        s.notify_on = cfg.notifications.enabled;
         s.sys = SystemState::new(system::Settings::from_config(&cfg));
         s.started = true;
     });
     apply_settings(&cfg);
     schedule_trim();
+    if cfg.notifications.enabled {
+        watch_access();
+    }
 }
 
 /// The island is hidden from the tray ("Hide island", this session only).
@@ -195,13 +210,18 @@ pub fn island_hidden() -> bool {
 /// The tray's "Hide island" / "Show island".
 pub fn set_island_hidden(hide: bool) {
     log_err("hide island", with_island(|i| i.set_user_hidden(hide)).unwrap_or(Ok(())));
+    if hide {
+        // Banners don't wait for the island to come back.
+        let r = STATE.with(|s| s.borrow_mut().sys.clear_banners());
+        apply_system(r);
+    }
     // The idle status sampling follows what is on screen.
     sync_load_sampling();
 }
 
 /// Stop the backends and let go of the island (before it is torn down).
 pub fn shutdown() {
-    for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T] {
+    for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T, &ACCESS_T] {
         t.with(|t| t.cancel());
     }
     let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -239,6 +259,22 @@ fn apply_settings(cfg: &Config) {
 fn on_settings(cfg: &Config) {
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
+    let turned_on = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let on = cfg.notifications.enabled;
+        let changed = std::mem::replace(&mut s.notify_on, on) != on;
+        if changed {
+            if let Some(m) = s.notify.as_ref() {
+                m.set_enabled(on);
+            }
+        }
+        changed && on
+    });
+    if turned_on {
+        watch_access();
+    } else {
+        publish_access();
+    }
     let (relyric, refilter) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
@@ -354,8 +390,16 @@ fn handle(ev: Event) {
                 refresh();
             }
         }
-        // Wired by the UI wave (device banner, visualizer bars, notification banners).
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
+        Event::Notification(_) => {
+            // The user hid the island: banners are dropped, not saved for later.
+            if island_hidden() {
+                return;
+            }
+            let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
+            apply_system(r);
+        }
+        // Wired by the UI wave (device banner, visualizer bars).
+        Event::Device(_) | Event::Spectrum(_) => {}
     }
 }
 
@@ -399,13 +443,74 @@ fn on_expiry() {
     }
 }
 
-/// CPU/RAM is sampled only while the floating idle pill shows it.
+// ---------------------------------------------------------------- notifications
+
+/// Show the monitor's notification access on the Studio's System page (re-read
+/// while open).
+fn publish_access() {
+    let Some(access) = STATE.with(|s| s.borrow().notify.as_ref().map(NotificationMonitor::access)) else { return };
+    let a = match access {
+        ToastAccess::Unknown => dyn_win_studio::NotificationAccess::Unknown,
+        ToastAccess::Allowed => dyn_win_studio::NotificationAccess::Allowed,
+        ToastAccess::Denied => dyn_win_studio::NotificationAccess::Denied,
+        ToastAccess::Unavailable => dyn_win_studio::NotificationAccess::Unavailable,
+    };
+    if dyn_win_studio::notification_access() != a {
+        dyn_win_studio::set_notification_access(a);
+        if dyn_win_studio::is_open() {
+            dyn_win_studio::refresh();
+        }
+    }
+}
+
+/// Banners were turned on: Windows answers the access request on the
+/// monitor's thread; read the answer a few times while it may still come.
+fn watch_access() {
+    fn step(left: u32) {
+        publish_access();
+        let unknown = STATE.with(|s| s.borrow().notify.as_ref().is_some_and(|m| m.access() == ToastAccess::Unknown));
+        if left > 0 && unknown && STATE.with(|s| s.borrow().notify_on) {
+            ACCESS_T.with(|t| t.schedule(2.0, move || step(left - 1)));
+        }
+    }
+    ACCESS_T.with(|t| t.schedule(0.5, || step(15)));
+}
+
+/// The Studio opens: show the access it will read.
+pub fn studio_opening() {
+    publish_access();
+}
+
+/// The shown banner was clicked: bring its source forward, then dismiss it.
+fn open_banner() {
+    let b = STATE.with(|s| s.borrow().sys.banner().cloned());
+    if let Some(b) = b {
+        STATE.with(|s| {
+            if let Some(m) = s.borrow().notify.as_ref() {
+                m.activate(&b);
+            }
+        });
+    }
+    dismiss_banner();
+}
+
+/// Dismiss the shown banner (the next one in line comes).
+fn dismiss_banner() {
+    let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).dismiss_banner());
+    apply_system(r);
+}
+
+fn banner_shown() -> bool {
+    with_island(|i| i.banner_shown()).unwrap_or(false)
+}
+
+/// CPU/RAM is sampled only while the floating idle pill or the System page shows it.
 fn sync_load_sampling() {
-    let Some(visible) = with_island(|i| i.shows_idle_status()) else { return };
+    let Some((idle, page)) = with_island(|i| (i.shows_idle_status(), i.system_page_visible())) else { return };
     STATE.with(|s| {
         let s = s.borrow();
         if let Some(h) = s.hooks.as_ref() {
-            h.set_load_sampling(s.sys.wants_load_sampling(visible));
+            h.set_load_sampling(s.sys.wants_load_sampling(idle, page));
         }
     });
 }
@@ -495,6 +600,8 @@ impl Pointer {
         match c {
             Control::Tab(page) => log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(()))),
             Control::Gear => settings::open_studio(None),
+            // The pin: the setting is the state (persisted; the island follows it, `pin_changed`).
+            Control::Pin => settings::update(|c| c.island.keep_expanded = !c.island.keep_expanded),
             Control::Prev => action("prev"),
             Control::Toggle => action("toggle"),
             Control::Next => action("next"),
@@ -523,16 +630,22 @@ impl Pointer {
 impl InputSink for Pointer {
     fn state(&self) -> InputState {
         with_island(|i| i.input_state())
-            .unwrap_or(InputState { mode: Mode::Idle, hover_open: false, hover_delay_ms: 0 })
+            .unwrap_or(InputState { mode: Mode::Idle, hover_open: false, hover_delay_ms: 0, keep_expanded: false })
     }
 
     fn hover(&self, inside: bool) {
+        // A due banner under the pointer stays (`banner::GRACE_SECS` at a time).
+        STATE.with(|s| s.borrow_mut().sys.set_hovered(inside));
         log_err("hover", with_island(|i| i.set_hover_inside(inside)).unwrap_or(Ok(())));
         // Auto-hide may have tucked / revealed the idle pill.
         sync_load_sampling();
     }
 
     fn expand(&self) {
+        // Hovering a banner keeps it readable (and clickable) instead of opening the island.
+        if banner_shown() {
+            return;
+        }
         let r = with_island(|i| if i.mode() != Mode::Expanded { i.apply(Mode::Expanded, true) } else { Ok(()) });
         log_err("expand", r.unwrap_or(Ok(())));
     }
@@ -550,7 +663,17 @@ impl InputSink for Pointer {
     }
 
     fn middle_click(&self) {
+        if banner_shown() {
+            dismiss_banner();
+            return;
+        }
         action("toggle");
+    }
+
+    fn right_click(&self) {
+        if banner_shown() {
+            dismiss_banner();
+        }
     }
 
     fn scroll_steps(&self, steps: i32) {
@@ -563,6 +686,11 @@ impl InputSink for Pointer {
     }
 
     fn pointer_down(&self, p: Point) -> bool {
+        // The banner takes every left press: open on release, or the ×.
+        if let Some(hit) = with_island(|i| i.banner_hit(p)).flatten() {
+            STATE.with(|s| s.borrow_mut().banner_press = Some(hit));
+            return true;
+        }
         let Some(c) = with_island(|i| i.control_at(p)).flatten() else { return false };
         STATE.with(|s| s.borrow_mut().pressed = Some(c));
         show_press(c, true);
@@ -595,6 +723,16 @@ impl InputSink for Pointer {
     }
 
     fn pointer_up(&self, p: Point) {
+        if let Some(hit) = STATE.with(|s| s.borrow_mut().banner_press.take()) {
+            // Released on the part it went down on.
+            if with_island(|i| i.banner_hit(p)).flatten() == Some(hit) {
+                match hit {
+                    crate::banner::Hit::Open => open_banner(),
+                    crate::banner::Hit::Close => dismiss_banner(),
+                }
+            }
+            return;
+        }
         let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) else { return };
         show_press(pressed, false);
         let now = with_island(|i| i.control_at(p)).flatten();
@@ -624,6 +762,7 @@ impl InputSink for Pointer {
     }
 
     fn pointer_cancel(&self) {
+        STATE.with(|s| s.borrow_mut().banner_press = None);
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
             show_press(pressed, false);
             if let Control::Seek(_) = pressed {
@@ -1221,7 +1360,7 @@ fn play_mode(shuffle: bool) {
 }
 
 /// Debug-build aids for screenshots and live checks: `mode:<idle|compact|
-/// expanded|activity>`, `page:<media|shelf|timer>`, `settings:<json>` (merged
+/// expanded|activity>`, `page:<media|shelf|timer|system>`, `settings:<json>` (merged
 /// into the settings like a Studio change). True if
 /// `name` was one.
 #[cfg(debug_assertions)]
@@ -1238,11 +1377,7 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     if let Some(p) = name.strip_prefix("page:") {
-        let page = match p {
-            "shelf" => Page::Shelf,
-            "timer" => Page::Timer,
-            _ => Page::Media,
-        };
+        let page = Page::from_name(p).unwrap_or(Page::Media);
         log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(())));
         return true;
     }

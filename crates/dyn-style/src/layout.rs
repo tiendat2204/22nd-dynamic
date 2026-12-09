@@ -80,6 +80,24 @@ pub enum Page {
     Media,
     Shelf,
     Timer,
+    /// System Monitor: CPU, RAM and (when there is one) the battery.
+    System,
+}
+
+impl Page {
+    /// The pages in tab order (the enum order).
+    pub const ALL: [Page; 4] = [Page::Media, Page::Shelf, Page::Timer, Page::System];
+
+    /// `--page=<name>` / the debug `page:<name>` action.
+    pub fn from_name(name: &str) -> Option<Page> {
+        Some(match name {
+            "media" => Page::Media,
+            "shelf" => Page::Shelf,
+            "timer" => Page::Timer,
+            "system" => Page::System,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -154,6 +172,8 @@ pub struct PageState {
     pub lyrics: bool,
     /// Items on the shelf (0 = the empty drop zone).
     pub shelf_count: usize,
+    /// The machine has a battery (the System page gets its row).
+    pub battery: bool,
     /// The lyric row carries a translation line (the setting is on and the
     /// track's lyrics are bilingual): one more row under it.
     pub translation: bool,
@@ -178,6 +198,10 @@ pub mod page_heights {
     pub const SHELF: f32 = super::EXPANDED.1;
     /// Timer: the 128 pt ring with 14 pt above and below (≈ the recon's 150).
     pub const TIMER: f32 = 156.0;
+    /// System Monitor: the CPU and RAM rows ([`super::system::content_height`]).
+    pub const SYSTEM: f32 = 120.0;
+    /// System Monitor with the battery row.
+    pub const SYSTEM_BATTERY: f32 = 162.0;
 }
 
 /// Natural height of an expanded `page` (without the tab row) in `state`.
@@ -191,6 +215,8 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
         Page::Shelf if state.shelf_count == 0 => SHELF_EMPTY,
         Page::Shelf => SHELF,
         Page::Timer => TIMER,
+        Page::System if state.battery => SYSTEM_BATTERY,
+        Page::System => SYSTEM,
     }
 }
 
@@ -335,7 +361,7 @@ pub const TAB_PITCH: f32 = 32.0;
 pub const TAB_CAPSULE: (f32, f32) = (28.0, 24.0);
 pub const TAB_CAPSULE_RADIUS: f32 = TAB_CAPSULE.1 / 2.0;
 
-/// Tab button `n` (Media, Shelf, Timer) in the tab row: 28 × 28 targets on a
+/// Tab button `n` (Media, Shelf, Timer, System) in the tab row: 28 × 28 targets on a
 /// 32 pitch from the content inset, filling the row.
 pub fn tab_rect(n: usize) -> Rect {
     Rect::new(CONTENT_INSET + n as f32 * TAB_PITCH, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
@@ -353,11 +379,70 @@ pub fn gear_rect() -> Rect {
     Rect::new(EXPANDED.0 - CONTENT_INSET - TAB_TARGET, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
 }
 
+/// The System Monitor page: one row per metric (label left, value right, a bar
+/// under both), relative to the page's top-left (just below the tab row).
+pub mod system {
+    use super::{Rect, CONTENT_INSET, EXPANDED};
+
+    /// Distance from the page top to the first row.
+    pub const TOP: f32 = 22.0;
+    /// Row pitch.
+    pub const ROW_PITCH: f32 = 42.0;
+    /// Text line height.
+    pub const TEXT_H: f32 = 16.0;
+    /// Bar thickness and its distance under the text line's top.
+    pub const BAR_H: f32 = 6.0;
+    const BAR_DY: f32 = 22.0;
+    /// Width of the label column ("CPU", "RAM", "Battery").
+    pub const LABEL_W: f32 = 100.0;
+    /// Room under the last bar.
+    const BOTTOM: f32 = 28.0;
+
+    fn y(row: usize) -> f32 {
+        TOP + row as f32 * ROW_PITCH
+    }
+
+    /// Metric name of row `row`, left aligned.
+    pub fn label(row: usize) -> Rect {
+        Rect::new(CONTENT_INSET, y(row), LABEL_W, TEXT_H)
+    }
+
+    /// Value text of row `row`, right aligned to the content inset.
+    pub fn value(row: usize) -> Rect {
+        let x = CONTENT_INSET + LABEL_W + 8.0;
+        Rect::new(x, y(row), EXPANDED.0 - CONTENT_INSET - x, TEXT_H)
+    }
+
+    /// Bar track of row `row`; the fill is a fraction of its width.
+    pub fn bar(row: usize) -> Rect {
+        Rect::new(CONTENT_INSET, y(row) + BAR_DY, EXPANDED.0 - 2.0 * CONTENT_INSET, BAR_H)
+    }
+
+    /// Page height for `rows` rows.
+    pub fn content_height(rows: usize) -> f32 {
+        bar(rows.saturating_sub(1)).bottom() + BOTTOM
+    }
+}
+
 /// Audio output button in the tab row, one tab pitch left of the gear: opens
 /// the output picker (over the media page, which it switches to).
 pub fn output_rect() -> Rect {
     let g = gear_rect();
     Rect::new(g.x - TAB_PITCH, g.y, TAB_TARGET, TAB_TARGET)
+}
+
+/// Keep-expanded (pin) button: left of the output button (itself left of the gear), one tab pitch each.
+pub fn pin_rect() -> Rect {
+    let o = output_rect();
+    Rect::new(o.x - TAB_PITCH, o.y, TAB_TARGET, TAB_TARGET)
+}
+
+/// The neutral capsule behind the pin while pinned: the tab capsule's size,
+/// centred on the pin's target.
+pub fn pin_capsule_rect() -> Rect {
+    let t = pin_rect();
+    let (w, h) = TAB_CAPSULE;
+    Rect::new(t.x + (t.w - w) / 2.0, t.y + (t.h - h) / 2.0, w, h)
 }
 
 /// Output glyph point size (the gear's).
@@ -557,6 +642,8 @@ pub enum Control {
     Tab(Page),
     /// The gear at the right of the tab row: opens the Studio.
     Gear,
+    /// The pin left of the gear: keep the island expanded / release it.
+    Pin,
     Prev,
     Toggle,
     Next,
@@ -620,13 +707,16 @@ pub fn control_at_with(p: (f32, f32), pages: Rect, page: Page, chrome: &MediaChr
     if chrome.output && inside(output_rect(), local) {
         return Some(Control::Output);
     }
-    for (n, tab) in [Page::Media, Page::Shelf, Page::Timer].into_iter().enumerate() {
+    for (n, tab) in Page::ALL.into_iter().enumerate() {
         if inside(tab_rect(n), local) {
             return Some(Control::Tab(tab));
         }
     }
     if inside(gear_rect(), local) {
         return Some(Control::Gear);
+    }
+    if inside(pin_rect(), local) {
+        return Some(Control::Pin);
     }
     if page != Page::Media {
         return None;
@@ -802,10 +892,12 @@ pub fn needs_rearm(
     !same_track || !same_playing || !same_rate || (expected_pos - new_pos).abs() > tolerance
 }
 
-/// Tab glyph point sizes so the glyphs read optically equal: Media, Shelf, Timer (audit #10).
-pub const TAB_GLYPH_PT: [f32; 3] = [14.0, 13.0, 13.0];
+/// Tab glyph point sizes so the glyphs read optically equal: Media, Shelf, Timer, System (audit #10).
+pub const TAB_GLYPH_PT: [f32; 4] = [14.0, 13.0, 13.0, 13.0];
 /// Gear glyph point size.
 pub const GEAR_GLYPH_PT: f32 = 13.0;
+/// Pin glyph point size.
+pub const PIN_GLYPH_PT: f32 = 13.0;
 
 #[cfg(test)]
 mod tests {
@@ -821,7 +913,10 @@ mod tests {
         assert_eq!(at(tab(0).0, tab(0).1, Page::Media), Some(Control::Tab(Page::Media)));
         assert_eq!(at(tab(1).0, tab(1).1, Page::Media), Some(Control::Tab(Page::Shelf)));
         assert_eq!(at(tab(2).0, tab(2).1, Page::Timer), Some(Control::Tab(Page::Timer)));
+        assert_eq!(at(tab(3).0, tab(3).1, Page::Media), Some(Control::Tab(Page::System)));
         assert_eq!(at(gear_rect().x + 3.0, gear_rect().y + 3.0, Page::Shelf), Some(Control::Gear));
+        assert_eq!(at(pin_rect().x + 3.0, pin_rect().y + 3.0, Page::Shelf), Some(Control::Pin));
+        assert_eq!(at(pin_rect().x + 3.0, pin_rect().y + 3.0, Page::Media), Some(Control::Pin));
         // Media buttons, below the tab row.
         let mid = |r: Rect| (r.x + r.w / 2.0, TAB_ROW + r.y + r.h / 2.0);
         let (x, y) = mid(media::TOGGLE);
@@ -929,7 +1024,7 @@ mod tests {
 
     #[test]
     fn page_heights_follow_content() {
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false };
         // Media unchanged: 178, + the three-line lyric area.
         assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
         assert_eq!(page_height(Page::Media, st(true, true, 0)), 178.0 + LYRIC_AREA);
@@ -944,7 +1039,7 @@ mod tests {
         assert_eq!(page_height(Page::Shelf, st(true, true, 1)), page_height(Page::Shelf, st(true, false, 1)));
         assert_eq!(page_height(Page::Timer, st(true, true, 0)), page_height(Page::Timer, st(false, false, 0)));
         // Nothing under the "Not playing" state, nothing over media + lyrics.
-        for page in [Page::Media, Page::Shelf, Page::Timer] {
+        for page in Page::ALL {
             for s in [st(false, false, 0), st(true, true, 5), st(true, false, 1)] {
                 let h = page_height(page, s);
                 assert!((page_heights::NOT_PLAYING..=page_heights::MEDIA_LYRICS).contains(&h), "{page:?} {s:?}");
@@ -955,7 +1050,7 @@ mod tests {
     #[test]
     fn size_for_uses_the_page_height_when_given() {
         let with = |page, s| SizeInput { page, page_state: Some(s), ..input() };
-        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false };
+        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false };
         let lyrics = PageState { lyrics: true, ..playing };
         // Media heights are today's.
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
@@ -1067,7 +1162,7 @@ mod tests {
 
     #[test]
     fn translation_row_adds_height_under_the_lyric() {
-        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true };
+        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false };
         assert_eq!(page_height(Page::Media, st), page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         assert_eq!(page_heights::MEDIA_TRANSLATION, page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         // Only with the lyric row, only on the media page.
@@ -1145,7 +1240,7 @@ mod tests {
             // The area clips the rows that scroll in / out.
             let area = media::lyric_area(tr);
             assert!(rows[0].bottom() <= area.y && rows[4].y >= area.bottom());
-            assert_eq!((area.y, area.bottom()), (rows[1].y, page_height(Page::Media, PageState { has_media: true, lyrics: true, shelf_count: 0, translation: tr })));
+            assert_eq!((area.y, area.bottom()), (rows[1].y, page_height(Page::Media, PageState { has_media: true, lyrics: true, translation: tr, ..PageState::default() })));
         }
     }
 
@@ -1167,8 +1262,71 @@ mod tests {
     }
 
     #[test]
+    fn system_page_height_follows_its_rows() {
+        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery };
+        assert_eq!(page_height(Page::System, st(false)), page_heights::SYSTEM);
+        assert_eq!(page_height(Page::System, st(true)), page_heights::SYSTEM_BATTERY);
+        const { assert!(page_heights::SYSTEM_BATTERY > page_heights::SYSTEM) };
+        // Media, lyrics and shelf do not move it.
+        assert_eq!(page_height(Page::System, PageState::default()), page_heights::SYSTEM);
+        let input = |battery| SizeInput { page: Page::System, page_state: Some(st(battery)), ..input() };
+        assert_eq!(size_for(Mode::Expanded, &input(false)), (420.0, page_heights::SYSTEM + TAB_ROW));
+        assert_eq!(size_for(Mode::Expanded, &input(true)), (420.0, page_heights::SYSTEM_BATTERY + TAB_ROW));
+        // The page height is exactly what its rows need.
+        assert_eq!(system::content_height(2), page_heights::SYSTEM);
+        assert_eq!(system::content_height(3), page_heights::SYSTEM_BATTERY);
+        for n in [2, 3] {
+            assert!(system::bar(n - 1).bottom() < system::content_height(n));
+        }
+    }
+
+    #[test]
+    fn system_rows_are_stacked_inside_the_page() {
+        let w = EXPANDED.0;
+        for i in 0..3 {
+            let (l, v, b) = (system::label(i), system::value(i), system::bar(i));
+            assert_eq!(l.x, CONTENT_INSET);
+            assert_eq!(b.x, CONTENT_INSET);
+            assert_eq!(b.right(), w - CONTENT_INSET);
+            assert_eq!(v.right(), w - CONTENT_INSET);
+            assert!(l.right() <= v.x, "label and value do not overlap");
+            assert!(l.bottom() <= b.y, "the bar sits under its text");
+            if i > 0 {
+                assert_eq!(l.y - system::label(i - 1).y, system::ROW_PITCH);
+                assert!(system::bar(i - 1).bottom() < l.y);
+            }
+        }
+    }
+
+    #[test]
+    fn pages_are_named_for_the_flags() {
+        assert_eq!(Page::from_name("media"), Some(Page::Media));
+        assert_eq!(Page::from_name("shelf"), Some(Page::Shelf));
+        assert_eq!(Page::from_name("timer"), Some(Page::Timer));
+        assert_eq!(Page::from_name("system"), Some(Page::System));
+        assert_eq!(Page::from_name("nope"), None);
+        for (n, p) in Page::ALL.into_iter().enumerate() {
+            assert_eq!(p as usize, n, "tab order is the enum order");
+        }
+    }
+
+    #[test]
+    fn pin_sits_left_of_the_output_button_clear_of_the_tabs() {
+        let pin = pin_rect();
+        assert_eq!((pin.w, pin.h), (28.0, 28.0));
+        assert_eq!(pin.right() + (TAB_PITCH - TAB_TARGET), output_rect().x);
+        assert_eq!(output_rect().right() + (TAB_PITCH - TAB_TARGET), gear_rect().x);
+        assert!(pin.x >= tab_rect(3).right() + 4.0);
+        assert!(pin.bottom() <= TAB_ROW);
+        // The pinned capsule is the tab capsule's size, centred on the pin.
+        let c = pin_capsule_rect();
+        assert_eq!((c.w, c.h), TAB_CAPSULE);
+        assert_eq!((c.x + c.w / 2.0, c.y + c.h / 2.0), (pin.x + pin.w / 2.0, pin.y + pin.h / 2.0));
+    }
+
+    #[test]
     fn tab_row_targets() {
-        for n in 0..3 {
+        for n in 0..4 {
             let t = tab_rect(n);
             assert_eq!((t.w, t.h), (28.0, 28.0));
             assert_eq!(t.x, 22.0 + 32.0 * n as f32);
@@ -1177,7 +1335,7 @@ mod tests {
         // Gear on the right content inset, 28 × 28.
         assert_eq!(gear_rect(), Rect::new(370.0, 0.0, 28.0, 28.0));
         // Capsule 28 × 24, centred on its tab.
-        for n in 0..3 {
+        for n in 0..4 {
             let (t, c) = (tab_rect(n), tab_capsule_rect(n));
             assert_eq!((c.w, c.h), (28.0, 24.0));
             assert_eq!(c.x + c.w / 2.0, t.x + t.w / 2.0);

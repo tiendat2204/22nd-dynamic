@@ -13,7 +13,7 @@
 //! compact and splits / merges a charging bubble every 2.5 s (the gooey neck);
 //! `--demo-lyrics` (with a demo mode) steps placeholder word-timed lyric lines
 //! every 3.2 s (the lyric area scroll and the karaoke fill);
-//! `--page=<media|shelf|timer>` picks the
+//! `--page=<media|shelf|timer|system>` picks the
 //! expanded page; `--simulate-device-lost` replaces the
 //! rendering device after 3 s (device-lost recovery check).
 //! `--action=<name>` hands an action to the running instance and exits
@@ -28,6 +28,8 @@ use dyn_core as _;
 
 #[cfg(windows)]
 mod accessibility;
+#[cfg(windows)]
+mod banner;
 #[cfg(windows)]
 mod compose;
 #[cfg(windows)]
@@ -389,11 +391,7 @@ fn run() -> windows::core::Result<()> {
         island.set_display(island::Display { clock, ..Default::default() })?;
     }
     if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--page=")) {
-        island.set_page(match p {
-            "shelf" => island::Page::Shelf,
-            "timer" => island::Page::Timer,
-            _ => island::Page::Media,
-        })?;
+        island.set_page(island::Page::from_name(p).unwrap_or(island::Page::Media))?;
     }
     island.panel().show();
     island.panel().start_timer(timers::CLOCK, next_ms);

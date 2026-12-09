@@ -131,6 +131,9 @@ pub struct InputState {
     pub hover_open: bool,
     /// `island.hover_delay_ms`: 0 = open immediately.
     pub hover_delay_ms: u32,
+    /// `island.keep_expanded`: the pin; the expanded island stays open when the
+    /// pointer leaves.
+    pub keep_expanded: bool,
 }
 
 /// What a hover transition asks the island to do.
@@ -180,7 +183,8 @@ impl Hover {
         HoverAction::Arm(s.hover_delay_ms)
     }
 
-    /// The pointer left the hit zone: cancels a pending open.
+    /// The pointer left the hit zone: cancels a pending open; collapses an
+    /// expanded island unless it is pinned.
     pub fn leave(&mut self, s: InputState) -> HoverAction {
         if !self.inside {
             return HoverAction::None;
@@ -188,7 +192,7 @@ impl Hover {
         self.inside = false;
         self.gen += 1;
         self.pending = None;
-        if s.mode == Mode::Expanded {
+        if s.mode == Mode::Expanded && dyn_style::pin::collapses_on_leave(s.keep_expanded) {
             HoverAction::Collapse
         } else {
             HoverAction::None
@@ -297,7 +301,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetMessageTime, KillTimer, SetTimer, SetWindowDisplayAffinity, WindowFromPoint,
         WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONUP,
         WM_INPUT, WM_MOUSEWHEEL, WM_TIMER,
     };
 
@@ -344,6 +348,8 @@ mod win {
         fn double_click(&self);
         /// Middle click: play / pause.
         fn middle_click(&self);
+        /// Right click on the island (a notification banner: dismiss it).
+        fn right_click(&self) {}
         /// Scroll over the island: signed volume steps (+ = up).
         fn scroll_steps(&self, steps: i32);
 
@@ -411,7 +417,7 @@ mod win {
     impl InputSink for DebugSink {
         fn state(&self) -> InputState {
             let d = Config::default().island;
-            InputState { mode: self.mode(), hover_open: d.hover_open, hover_delay_ms: d.hover_delay_ms }
+            InputState { mode: self.mode(), hover_open: d.hover_open, hover_delay_ms: d.hover_delay_ms, keep_expanded: d.keep_expanded }
         }
         fn hover(&self, inside: bool) {
             log!("hover inside={inside} mode={:?}", self.mode());
@@ -746,7 +752,7 @@ mod win {
     pub fn hit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN
-            | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED | WM_INPUT => {}
+            | WM_MBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED | WM_INPUT => {}
             _ => return None,
         }
         if msg == WM_TIMER && wparam.0 != HOVER_TIMER {
@@ -875,6 +881,11 @@ mod win {
                     sink.middle_click();
                 }
             }
+            WM_RBUTTONUP => {
+                if locate(x_of(lparam), y_of(lparam)).0 {
+                    sink.right_click();
+                }
+            }
             WM_MOUSEWHEEL => {
                 // lParam is in screen coordinates here.
                 let mut at = POINT { x: x_of(lparam), y: y_of(lparam) };
@@ -966,7 +977,7 @@ mod win {
         use super::*;
 
         fn compact() -> InputState {
-            InputState { mode: Mode::Compact, hover_open: true, hover_delay_ms: 90 }
+            InputState { mode: Mode::Compact, hover_open: true, hover_delay_ms: 90, keep_expanded: false }
         }
 
         /// Records what the input layer told it.
@@ -1212,7 +1223,7 @@ mod tests {
     // -------------------------------------------------------------- hover
 
     fn st(mode: Mode) -> InputState {
-        InputState { mode, hover_open: true, hover_delay_ms: 90 }
+        InputState { mode, hover_open: true, hover_delay_ms: 90, keep_expanded: false }
     }
 
     #[test]
@@ -1277,6 +1288,19 @@ mod tests {
         h.enter(st(Mode::Idle));
         assert_eq!(h.leave(st(Mode::Expanded)), HoverAction::Collapse);
         assert!(!h.inside());
+    }
+
+    #[test]
+    fn leaving_a_pinned_island_keeps_it_open() {
+        let pinned = |mode| InputState { keep_expanded: true, ..st(mode) };
+        let mut h = Hover::default();
+        h.enter(st(Mode::Idle));
+        assert_eq!(h.leave(pinned(Mode::Expanded)), HoverAction::None);
+        assert!(!h.inside(), "the pointer still left");
+        // Coming back to a pinned, expanded island arms nothing; unpinned, the
+        // next leave collapses it again.
+        assert_eq!(h.enter(pinned(Mode::Expanded)), HoverAction::None);
+        assert_eq!(h.leave(st(Mode::Expanded)), HoverAction::Collapse);
     }
 
     #[test]
