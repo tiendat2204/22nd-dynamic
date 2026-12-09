@@ -291,8 +291,8 @@ fn handle(ev: Event) {
         Event::Notice(n) => on_notice(&n),
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_)
         | Event::KeepAwake(_)
-        | Event::Hotkey(_)
         | Event::Weather(_) => {}
+        Event::Hotkey(h) => crate::input::hotkey(h),
     }
 }
 
@@ -937,6 +937,13 @@ pub fn action(name: &str) {
         "lyrics-later" => return nudge_lyrics(Some(crate::settings::config::Lyrics::NUDGE_STEP_S)),
         "lyrics-offset-reset" => return nudge_lyrics(None),
         _ => {}
+    }
+    // A swiped-away activity (`crate::input`): gone before its time.
+    if let Some(id) = name.strip_prefix("dismiss:").and_then(|v| v.parse::<u64>().ok()) {
+        if STATE.with(|s| s.borrow_mut().arbiter.remove(id)) {
+            refresh();
+        }
+        return;
     }
     if let Some(id) = name.strip_prefix("output:").and_then(|v| v.parse::<u32>().ok()) {
         set_default_output(id);
