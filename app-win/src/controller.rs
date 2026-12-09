@@ -472,9 +472,9 @@ impl InputSink for Pointer {
         let Some(c) = with_island(|i| i.control_at(p)).flatten() else { return false };
         STATE.with(|s| s.borrow_mut().pressed = Some(c));
         show_press(c, true);
-        // A press on the progress bar seeks at once (macOS) and shows the knob.
+        // A press on the progress bar shows the knob and holds the fill
+        // under the pointer; the seek is sent once, on release (macOS).
         if matches!(c, Control::Seek(_)) {
-            Pointer::activate(c);
             scrub(p);
         }
         true
@@ -503,9 +503,9 @@ impl InputSink for Pointer {
         show_press(pressed, false);
         let now = with_island(|i| i.control_at(p)).flatten();
         match (pressed, now) {
-            // Dragged along the bar: seek where it was let go.
-            (Control::Seek(a), _) => {
-                if let Some(b) = end_scrub(a, Some(p)) {
+            // Clicked or dragged along the bar: seek where it was let go.
+            (Control::Seek(_), _) => {
+                if let Some(b) = end_scrub(Some(p)) {
                     Pointer::activate(Control::Seek(b));
                 }
                 track_hover(matches!(now, Some(Control::Seek(_))));
@@ -518,8 +518,8 @@ impl InputSink for Pointer {
     fn pointer_cancel(&self) {
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
             show_press(pressed, false);
-            if let Control::Seek(a) = pressed {
-                end_scrub(a, None);
+            if let Control::Seek(_) = pressed {
+                end_scrub(None);
                 track_hover(false);
             }
         }
@@ -531,9 +531,9 @@ fn scrub(p: Point) {
     log_err("scrub", with_island(|i| i.set_scrub(p)).unwrap_or(Ok(())));
 }
 
-/// End of a bar drag pressed at `press`: where to seek, if anywhere new.
-fn end_scrub(press: f32, p: Option<Point>) -> Option<f32> {
-    match with_island(|i| i.end_scrub(press, p))? {
+/// End of a bar drag (`None`: cancelled): where to seek, if anywhere.
+fn end_scrub(p: Option<Point>) -> Option<f32> {
+    match with_island(|i| i.end_scrub(p))? {
         Ok(seek) => seek,
         Err(e) => {
             log_err("scrub", Err(e));

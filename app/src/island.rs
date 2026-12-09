@@ -457,7 +457,7 @@ fn mono_label(mtm: MainThreadMarker, size: CGFloat, alpha: f64) -> Retained<NSTe
 /// Width a label needs to show its text untruncated: the cell's own size for
 /// its text with unbounded room (insets included, independent of the label's
 /// current frame, unlike `fittingSize`), plus slack for pixel alignment.
-fn label_width(t: &NSTextField) -> CGFloat {
+pub(crate) fn label_width(t: &NSTextField) -> CGFloat {
     let free = NSRect::new(NSPoint::ZERO, NSSize::new(1.0e6, 1.0e6));
     t.cell().map_or(0.0, |c| c.cellSizeForBounds(free).width + ALIGN_SLACK).ceil()
 }
@@ -2078,7 +2078,7 @@ impl Island {
         // Playing: bars dance in the legible accent. Paused: they rest low in Tertiary.
         let accent = d.accent.map(dyn_style::look::accent_on_dark);
         set_eq_running(&self.compact.eq, d.playing);
-        set_eq_look(&self.compact.eq, &eq_color(d.playing, accent));
+        set_eq_look(&self.compact.eq, &rgba(dyn_style::look::eq_tint(d.accent, d.playing)));
         // Timer-only compact: timer icon on the left, countdown on the right wing.
         let timer_only = !d.has_media && d.timer.is_some();
         self.compact.eq.setHidden(timer_only);
@@ -2087,7 +2087,7 @@ impl Island {
             self.compact.wing.setStringValue(&ns(t));
         }
         if timer_only {
-            if let Some(img) = symbol("timer", 12.0) {
+            if let Some(img) = symbol("timer", f64::from(tok_layout::TIMER_GLYPH_PT)) {
                 self.compact.art.setImageScaling(NSImageScaling::ScaleNone);
                 self.compact.art.setImage(Some(&img));
             }
@@ -2122,7 +2122,7 @@ impl Island {
             e.lyric.setStringValue(&ns(&lyric));
             *self.shown_lyric.borrow_mut() = lyric;
         }
-        motion::fade_background(&e.fill, &fill_color(d.playing, accent).CGColor(), timing::RIM_FADE);
+        motion::fade_background(&e.fill, &rgba(dyn_style::look::progress_fill(d.accent, d.playing)).CGColor(), timing::RIM_FADE);
         let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
         e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), Label::Primary.alpha())));
@@ -3200,20 +3200,9 @@ fn tab_row_on_screen(hidden: bool, opacity: f32) -> bool {
     !hidden && opacity > 0.01
 }
 
-/// Progress fill: the legible accent (white Primary without one) while
-/// playing; Secondary white while paused.
-fn fill_color(playing: bool, accent: Option<(f64, f64, f64)>) -> Retained<NSColor> {
-    match (playing, accent) {
-        (false, _) => ramp(Label::Secondary),
-        (true, Some((r, g, b))) => color(r, g, b, 1.0),
-        (true, None) => ramp(Label::Primary),
-    }
-}
-
-/// Equalizer bars: the legible accent (white Primary without one) while
-/// playing; Tertiary while paused.
-fn eq_color(playing: bool, accent: Option<(f64, f64, f64)>) -> Retained<NSColor> {
-    if playing { fill_color(true, accent) } else { ramp(Label::Tertiary) }
+/// An sRGB + alpha token (`look::progress_fill`, `look::eq_tint`) as a colour.
+fn rgba((r, g, b, a): (f64, f64, f64, f64)) -> Retained<NSColor> {
+    color(r, g, b, a)
 }
 
 /// Bar scale (of its full height) at rest: `PAUSED.eq_rest_h` points.
@@ -3565,13 +3554,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_fill_and_eq_are_neutral_playing_take_the_accent() {
-        let a = |c: Retained<NSColor>| (c.redComponent(), c.greenComponent(), c.blueComponent(), c.alphaComponent());
-        let accent = Some((1.0, 0.2, 0.4));
-        assert_eq!(a(fill_color(false, accent)), (1.0, 1.0, 1.0, Label::Secondary.alpha()));
-        assert_eq!(a(eq_color(false, accent)), (1.0, 1.0, 1.0, Label::Tertiary.alpha()));
-        assert_eq!(a(fill_color(true, accent)), (1.0, 0.2, 0.4, 1.0));
-        assert_eq!(a(eq_color(true, None)), (1.0, 1.0, 1.0, Label::Primary.alpha()));
+    fn eq_rests_at_three_points() {
         assert!((eq_rest_scale() * 14.0 - 3.0).abs() < 1e-9);
     }
 

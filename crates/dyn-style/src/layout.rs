@@ -295,6 +295,10 @@ pub const PLACEHOLDER_GLYPH_RATIO: f32 = 0.44;
 /// Nothing in the island is drawn smaller than this (text or glyph), points.
 pub const MIN_GLYPH_PT: f32 = 10.0;
 
+/// The compact pill's timer-only glyph (in the artwork tile's place), points:
+/// SF Symbol `timer` at 12 on macOS, the Segoe glyph at 12 on Windows.
+pub const TIMER_GLYPH_PT: f32 = 12.0;
+
 /// Placeholder symbol point size for a `tile`-sized artwork tile, whole points
 /// (64 → 28, 22 → 10), never below [`MIN_GLYPH_PT`] (the 20 pt bubble tile
 /// would get 9).
@@ -828,6 +832,9 @@ mod tests {
         // Floored: the bubble's 20 pt tile and degenerate tiles.
         assert_eq!(placeholder_glyph(20.0), MIN_GLYPH_PT);
         assert_eq!(placeholder_glyph(0.0), MIN_GLYPH_PT);
+        // The timer-only glyph is fixed, above the floor.
+        assert_eq!(TIMER_GLYPH_PT, 12.0);
+        const { assert!(TIMER_GLYPH_PT >= MIN_GLYPH_PT) };
     }
 
     #[test]

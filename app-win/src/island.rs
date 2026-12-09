@@ -158,23 +158,19 @@ fn fit_width(measured: f32) -> f32 {
     }
 }
 
-/// Progress fill: the artwork accent made legible on the dark glass (white
-/// without one) while playing; Secondary white while paused.
-fn fill_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
-    if playing {
-        rgb_a(accent_on_dark(accent.unwrap_or((1.0, 1.0, 1.0))), Label::Primary.alpha() as f32)
-    } else {
-        label(Label::Secondary)
-    }
+/// An sRGB + alpha token (`look::progress_fill`, `look::eq_tint`) as Rgba.
+fn rgba((r, g, b, a): (f64, f64, f64, f64)) -> Rgba {
+    (r as f32, g as f32, b as f32, a as f32)
 }
 
-/// Equalizer bars: tinted like the fill while playing, Tertiary at rest.
+/// Progress fill (`look::progress_fill`, as on macOS).
+fn fill_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
+    rgba(look::progress_fill(accent, playing))
+}
+
+/// Equalizer bars (`look::eq_tint`, as on macOS).
 fn eq_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
-    if playing {
-        fill_tint(accent, true)
-    } else {
-        label(Label::Tertiary)
-    }
+    rgba(look::eq_tint(accent, playing))
 }
 
 /// Lyric line: white with a share of the legible accent, Primary.
@@ -450,6 +446,11 @@ struct Artwork {
     glyph: TextSurface,
     /// Glyph colour (Tertiary, or the timer orange).
     tint: Cell<Rgba>,
+    /// Fixed glyph size (the timer glyph, `layout::TIMER_GLYPH_PT`), or
+    /// `None`: sized for the tile (`placeholder_pt`).
+    glyph_pt: Cell<Option<f32>>,
+    /// Tile side last framed (for the glyph size).
+    side: Cell<f32>,
     image: ImageSurface,
 }
 
@@ -478,7 +479,7 @@ impl Artwork {
             "Vector3(this.Target.Size.X / 2, this.Target.Size.Y / 2, 0)",
         ))?;
         root.StartAnimation(&HSTRING::from("CenterPoint"), &centre)?;
-        Ok(Artwork { root, clip, placeholder, glyph, tint: Cell::new(tint), image })
+        Ok(Artwork { root, clip, placeholder, glyph, tint: Cell::new(tint), glyph_pt: Cell::new(None), side: Cell::new(0.0), image })
     }
 
     /// Frame and corner radius; the glyph is sized for the tile. The paused
@@ -495,7 +496,8 @@ impl Artwork {
         frame(&self.root, r, scale, anim)?;
         self.clip.SetSize(Vector2 { X: r.w, Y: r.h })?;
         let local = Rect::new(0.0, 0.0, r.w, r.h);
-        self.glyph.set_style(TextStyle::icon(placeholder_pt(r.w.min(r.h)), self.tint.get()))?;
+        self.side.set(r.w.min(r.h));
+        self.style_glyph()?;
         self.glyph.set_frame(local)?;
         self.image.set_frame(local, 0.0)
     }
@@ -547,10 +549,18 @@ impl Artwork {
         self.placeholder.SetIsVisible(!self.image.shown())
     }
 
-    fn set_glyph(&self, symbol: &str, tint: Rgba) -> Result<()> {
+    /// Placeholder glyph `symbol` in `tint`, `pt` points (`None`: sized
+    /// for the tile).
+    fn set_glyph(&self, symbol: &str, tint: Rgba, pt: Option<f32>) -> Result<()> {
         self.tint.set(tint);
+        self.glyph_pt.set(pt);
         self.glyph.set_text(&glyph_str(symbol))?;
-        self.glyph.set_color(tint)
+        self.style_glyph()
+    }
+
+    fn style_glyph(&self) -> Result<()> {
+        let pt = self.glyph_pt.get().unwrap_or_else(|| placeholder_pt(self.side.get()));
+        self.glyph.set_style(TextStyle::icon(pt, self.tint.get()))
     }
 }
 
@@ -919,22 +929,6 @@ fn track_look(hover: bool) -> (Rect, f32) {
     (layout::track_rect(hover), layout::track_radius(hover))
 }
 
-/// What letting go of a bar drag does.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Release {
-    /// Seek here (the press already sought to where it started).
-    seek: Option<f32>,
-    /// Re-anchor the fill here at once, so it doesn't run back from the
-    /// pre-seek position until playback reports the seek.
-    anchor: Option<f32>,
-}
-
-/// Release of a drag pressed at `press`, let go over track fraction
-/// `release` (`None`: not over the expanded Media page / cancelled).
-fn release_plan(press: f32, release: Option<f32>) -> Release {
-    Release { seek: release.filter(|&b| b != press), anchor: release }
-}
-
 /// The knob, centred on the track at fraction `f` (clamped).
 fn knob_rect(f: f32) -> Rect {
     let t = media::TRACK;
@@ -969,10 +963,11 @@ impl Progress {
         let (fill, fill_brush) = solid(c, &track, fill_tint(None, true))?;
         fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
-        let (knob, _) = solid(c, parent, label(Label::Primary))?;
+        // White, faded in and out over `PRESS.down` (as on macOS).
+        let (knob, _) = solid(c, parent, (1.0, 1.0, 1.0, 1.0))?;
         knob.SetSize(Vector2 { X: KNOB, Y: KNOB })?;
         round_clip(c, &knob, (KNOB, KNOB), KNOB / 2.0)?;
-        knob.SetIsVisible(false)?;
+        knob.SetOpacity(0.0)?;
         Ok(Progress {
             track,
             clip,
@@ -1017,10 +1012,12 @@ impl Progress {
         }
     }
 
-    /// Dragging at fraction `f` (knob shown, fill held there), or not.
-    fn set_scrub(&self, f: Option<f32>) -> Result<()> {
-        self.scrub.set(f);
-        self.knob.SetIsVisible(f.is_some())?;
+    /// Dragging at fraction `f` (knob shown, fill held there), or not. The
+    /// knob fades in / out over `PRESS.down` when the drag starts / ends.
+    fn set_scrub(&self, c: &Compositor, f: Option<f32>) -> Result<()> {
+        if self.scrub.replace(f).is_some() != f.is_some() {
+            fade(c, &self.knob, if f.is_some() { 1.0 } else { 0.0 }, timing::PRESS.down, 0.0, true)?;
+        }
         if let Some(f) = f {
             let k = knob_rect(f);
             self.knob.SetOffset(Vector3 { X: k.x, Y: k.y, Z: 0.0 })?;
@@ -1897,7 +1894,7 @@ impl Island {
         } else {
             progress.disarm()?;
             // Hidden: no drag, no hover; the track rests.
-            progress.set_scrub(None)?;
+            progress.set_scrub(c, None)?;
             if progress.hover.replace(false) {
                 progress.place_track(k, None)?;
             }
@@ -1999,24 +1996,26 @@ impl Island {
     /// knob shows (only while dragging) and the fill follows it.
     pub fn set_scrub(&self, p: (f32, f32)) -> Result<()> {
         let Some(f) = self.track_fraction(p) else { return Ok(()) };
-        self.views.expanded.progress.set_scrub(Some(f))?;
+        self.views.expanded.progress.set_scrub(self.compositor(), Some(f))?;
         self.set_track_hover(true)
     }
 
-    /// The drag pressed at fraction `press` ends with the pointer at `p`
-    /// (`None`: cancelled): the knob goes, the fill runs on from where it
-    /// was let go. Returns where to seek, if anywhere new.
-    pub fn end_scrub(&self, press: f32, p: Option<(f32, f32)>) -> Result<Option<f32>> {
-        let r = release_plan(press, p.and_then(|p| self.track_fraction(p)));
+    /// A bar drag ends with the pointer at `p` (`None`: cancelled): the
+    /// knob goes, the fill runs on from where it was let go (re-anchored
+    /// there at once, so it doesn't run back until playback reports the
+    /// seek). Returns where to seek: once, on release (as on macOS; the
+    /// press only shows the knob), nowhere when cancelled or off the page.
+    pub fn end_scrub(&self, p: Option<(f32, f32)>) -> Result<Option<f32>> {
+        let release = p.and_then(|p| self.track_fraction(p));
         let progress = &self.views.expanded.progress;
-        progress.set_scrub(None)?;
-        if let Some(f) = r.anchor {
+        progress.set_scrub(self.compositor(), None)?;
+        if let Some(f) = release {
             progress.reanchor(f);
         }
         if self.mode() == Mode::Expanded && self.page.get() == Page::Media {
             progress.arm(self.compositor())?;
         }
-        Ok(r.seek)
+        Ok(release)
     }
 
     // ------------------------------------------------------------ layout
@@ -2244,9 +2243,10 @@ impl Island {
         c.wing.set_text(d.timer.as_deref().unwrap_or(""))?;
         let m = &v.morph;
         if timer_only {
-            m.art_compact.set_glyph("timer", SYSTEM_ORANGE)?;
+            // 12 pt, as on macOS (not the tile's placeholder size).
+            m.art_compact.set_glyph("timer", SYSTEM_ORANGE, Some(layout::TIMER_GLYPH_PT))?;
         } else {
-            m.art_compact.set_glyph("music.note", label(Label::Tertiary))?;
+            m.art_compact.set_glyph("music.note", label(Label::Tertiary), None)?;
         }
         c.eq.set_tint(eq_tint(d.accent, d.playing))?;
         self.render_artwork()?;
@@ -2327,15 +2327,6 @@ mod tests {
         assert_eq!((r0, r1), (rest.h / 2.0, hover.h / 2.0), "round caps");
         assert_eq!((rest.x, rest.w), (hover.x, hover.w));
         assert!((rest.y + rest.h / 2.0 - (hover.y + hover.h / 2.0)).abs() < 1e-6);
-    }
-
-    #[test]
-    fn release_seeks_only_somewhere_new_and_holds_the_fill_there() {
-        assert_eq!(release_plan(0.3, Some(0.7)), Release { seek: Some(0.7), anchor: Some(0.7) });
-        // Let go where it was pressed: that seek is already out.
-        assert_eq!(release_plan(0.3, Some(0.3)), Release { seek: None, anchor: Some(0.3) });
-        // Cancelled / island gone: nothing to seek, playback decides.
-        assert_eq!(release_plan(0.3, None), Release { seek: None, anchor: None });
     }
 
     #[test]
@@ -2448,19 +2439,6 @@ mod tests {
         assert_eq!(REMAINING.align, HAlign::Left);
         assert_eq!(SOURCE.align, HAlign::Left);
         const { assert!(SOURCE.caps && SOURCE.tracking > 0.0) };
-    }
-
-    #[test]
-    fn fill_and_eq_follow_play_state() {
-        let black = Some((0.0, 0.0, 0.0));
-        let playing = fill_tint(black, true);
-        // A black cover still gives a visible fill.
-        assert!(playing.0.max(playing.1).max(playing.2) >= 0.6, "{playing:?}");
-        assert_eq!(playing.3, Label::Primary.alpha() as f32);
-        assert_eq!(fill_tint(black, false), label(Label::Secondary));
-        assert_eq!(fill_tint(None, true), (1.0, 1.0, 1.0, Label::Primary.alpha() as f32));
-        assert_eq!(eq_tint(black, true), playing);
-        assert_eq!(eq_tint(black, false), label(Label::Tertiary));
     }
 
     #[test]

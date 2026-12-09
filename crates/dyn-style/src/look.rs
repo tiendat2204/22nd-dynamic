@@ -173,6 +173,34 @@ pub struct Paused {
 /// Paused-state look (audit #7).
 pub const PAUSED: Paused = Paused { eq_rest_h: 3.0, art_scale: 0.92 };
 
+/// White at a level of the label ramp, sRGB + alpha.
+pub const fn white(level: Label) -> (f64, f64, f64, f64) {
+    (1.0, 1.0, 1.0, level.alpha())
+}
+
+/// Progress fill colour (sRGB + alpha): while playing, the artwork accent
+/// made legible on the dark glass (`accent_on_dark`) at full alpha, white
+/// Primary without one; Secondary white while paused. Both apps.
+pub fn progress_fill(accent: Option<(f64, f64, f64)>, playing: bool) -> (f64, f64, f64, f64) {
+    match (playing, accent) {
+        (false, _) => white(Label::Secondary),
+        (true, Some(a)) => {
+            let (r, g, b) = accent_on_dark(a);
+            (r, g, b, 1.0)
+        }
+        (true, None) => white(Label::Primary),
+    }
+}
+
+/// Equalizer bars: like the progress fill while playing, Tertiary at rest.
+pub fn eq_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> (f64, f64, f64, f64) {
+    if playing {
+        progress_fill(accent, true)
+    } else {
+        white(Label::Tertiary)
+    }
+}
+
 /// Scale of the expanded Media page's artwork at rest: paused media settles
 /// to `PAUSED.art_scale` (Apple Music), playing media is full size. Only the
 /// expanded artwork: the compact tile, the minimal bubble and the "Not
@@ -193,6 +221,23 @@ pub const ART_SCALE_SPRING: crate::Spring = crate::Spring::SNAPPY;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_fill_and_eq_are_neutral_playing_take_the_accent() {
+        let accent = Some((1.0, 0.2, 0.4));
+        assert_eq!(progress_fill(accent, false), white(Label::Secondary));
+        assert_eq!(eq_tint(accent, false), white(Label::Tertiary));
+        // Accented: legible accent at full alpha (both apps).
+        let (r, g, b) = accent_on_dark((1.0, 0.2, 0.4));
+        assert_eq!(progress_fill(accent, true), (r, g, b, 1.0));
+        assert_eq!(eq_tint(accent, true), progress_fill(accent, true));
+        // No accent: white Primary.
+        assert_eq!(progress_fill(None, true), white(Label::Primary));
+        assert_eq!(eq_tint(None, true), white(Label::Primary));
+        // A black cover still gives a visible fill.
+        let f = progress_fill(Some((0.0, 0.0, 0.0)), true);
+        assert!(f.0.max(f.1).max(f.2) >= 0.6, "{f:?}");
+    }
 
     #[test]
     fn only_paused_media_art_rests_smaller() {
