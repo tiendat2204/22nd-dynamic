@@ -926,8 +926,8 @@ CPU work per event only, no per-frame code.
 ### Risks to look at first
 
 - Digit roll layer alignment vs. the hidden label (font features through
-  `CATextLayer`, top inset) — compare with the flag off by reverting
-  `DigitRoll::attach` if it is off by a point.
+  `CATextLayer`, top inset): if it is off by a point, tune `CELL_INSET` /
+  the glyph frame in `app/src/digits.rs`.
 - Native symbol effects vs. `render_activity` re-setting the image on ticks.
 - `mouseMoved:` delivery via the tracking area on a non-key panel.
 - Glass merge: experimental, unverified API use (`msg_send`).
