@@ -1,0 +1,301 @@
+//! Apple / Liquid Glass touches on single views: the press platter and
+//! pointer glow behind a glyph button (G6), and SF Symbol effects (G5) —
+//! native on macOS 14+ (`NSImageView.addSymbolEffect`, run by the render
+//! server), Core Animation stand-ins elsewhere. Main thread only; CPU per
+//! event, nothing per frame.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{msg_send, sel, Message};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSPoint, NSString, NSValue};
+use objc2_app_kit::{NSImageView, NSView};
+use objc2_quartz_core::{
+    kCAGradientLayerRadial, kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, CABasicAnimation, CAGradientLayer,
+    CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransform3D, NSValueCATransform3DAdditions,
+};
+
+use dyn_style::symbol::SymbolEffect;
+use dyn_style::timing::{press_glow_radius, press_platter, GLYPH_PRESS};
+
+use crate::motion::{self, no_actions, secs};
+
+// ---------------------------------------------------------------- press platter
+
+/// The layers behind one glyph button: a round platter and the pointer glow.
+struct Behind {
+    platter: Retained<CALayer>,
+    glow: Retained<CAGradientLayer>,
+}
+
+thread_local! {
+    /// Per button (by address). Buttons live as long as the island, so the
+    /// table only ever holds the island's fixed set.
+    static BEHIND: RefCell<HashMap<usize, Behind>> = RefCell::new(HashMap::new());
+}
+
+fn white(alpha: f64) -> Retained<objc2_core_graphics::CGColor> {
+    objc2_app_kit::NSColor::colorWithWhite_alpha(1.0, alpha).CGColor()
+}
+
+fn behind(button: &NSView, superlayer: &CALayer, own: &CALayer) -> (Retained<CALayer>, Retained<CAGradientLayer>) {
+    BEHIND.with(|map| {
+        let mut map = map.borrow_mut();
+        let b = map.entry(button as *const NSView as usize).or_insert_with(|| {
+            let platter = CALayer::new();
+            platter.setBackgroundColor(Some(&white(1.0)));
+            platter.setOpacity(0.0);
+            let glow = CAGradientLayer::new();
+            unsafe { glow.setType(kCAGradientLayerRadial) };
+            glow.setStartPoint(CGPoint::new(0.5, 0.5));
+            glow.setEndPoint(CGPoint::new(1.0, 1.0));
+            let colors: Vec<Retained<AnyObject>> = [GLYPH_PRESS.glow_alpha, GLYPH_PRESS.glow_alpha * 0.45, 0.0]
+                .iter()
+                .map(|&a| unsafe { Retained::cast_unchecked::<AnyObject>(white(a)) })
+                .collect();
+            unsafe { glow.setColors(Some(&NSArray::from_retained_slice(&colors))) };
+            let locations: Vec<_> = [0.0, 0.5, 1.0].iter().map(|&l| NSNumber::new_f64(l)).collect();
+            glow.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+            glow.setOpacity(0.0);
+            Behind { platter, glow }
+        });
+        // Directly under the button's own layer (its glyph is that layer's
+        // contents, which any sublayer would cover); re-inserted when AppKit
+        // moved the button or rebuilt the tree.
+        // (Inserting moves a layer that already has a superlayer.)
+        for l in [&*b.platter as &CALayer, &b.glow] {
+            superlayer.insertSublayer_below(l, Some(own));
+        }
+        (b.platter.clone(), b.glow.clone())
+    })
+}
+
+/// Apple's press on a glyph button (`timing::GLYPH_PRESS`): on `down` a
+/// white platter grows in behind the glyph and a radial glow spreads from
+/// `pointer` (the button's own coordinates); on release the platter springs
+/// away and the glow fades. Increase Contrast: platter only. Fade path:
+/// opacity only (no growth, no glow). The glyph's own shrink is
+/// `motion::press`.
+pub fn glyph_press(button: &NSView, down: bool, pointer: Option<NSPoint>) {
+    let (Some(own), Some(superview)) = (button.layer(), unsafe { button.superview() }) else { return };
+    let Some(superlayer) = superview.layer() else { return };
+    let s = motion::springs();
+    let look = crate::polish::glyph_look(down, s.fade, crate::accessibility::increase_contrast());
+    let (platter, glow) = behind(button, &superlayer, &own);
+    let frame = button.frame();
+    let control = dyn_style::layout::Rect::new(0.0, 0.0, frame.size.width as f32, frame.size.height as f32);
+    let glyph_pt = glyph_points(button, frame.size);
+    let disc = press_platter(control, glyph_pt as f32);
+    let centre = CGPoint::new(frame.origin.x + frame.size.width / 2.0, frame.origin.y + frame.size.height / 2.0);
+    let p = GLYPH_PRESS;
+    if down {
+        let d = CGFloat::from(disc.w);
+        let r = CGFloat::from(press_glow_radius(control));
+        // Pointer in the superview, else the centre.
+        let at = pointer.map_or(centre, |pt| superview.convertPoint_fromView(pt, Some(button)));
+        no_actions(|| {
+            platter.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(d, d)));
+            platter.setCornerRadius(d / 2.0);
+            platter.setPosition(centre);
+            platter.setBackgroundColor(Some(&white(look.platter_alpha)));
+            glow.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(2.0 * r, 2.0 * r)));
+            glow.setPosition(at);
+        });
+        ease(&platter, "opacity", None, 1.0, p.down, "pressIn");
+        if !s.fade {
+            ease_scale(&platter, p.platter_scale_from, 1.0, p.down);
+        }
+        if look.glow {
+            ease(&glow, "opacity", Some(0.0), 1.0, p.glow_grow, "glowIn");
+            ease_scale(&glow, 0.05, 1.0, p.glow_grow);
+        }
+    } else {
+        // Release: the platter shrinks back on the expand spring as it
+        // fades; the glow fades where it is.
+        ease(&platter, "opacity", None, 0.0, p.glow_fade, "pressIn");
+        if !s.fade {
+            motion::spring_scale(&platter, look.platter_scale, s.expand);
+        }
+        ease(&glow, "opacity", None, 0.0, p.glow_fade, "glowIn");
+    }
+}
+
+/// The glyph's point size: the image's larger side, else most of the button.
+fn glyph_points(button: &NSView, size: CGSize) -> CGFloat {
+    let image = button
+        .downcast_ref::<objc2_app_kit::NSButton>()
+        .and_then(|b| b.image())
+        .map(|i| i.size())
+        .filter(|s| s.width > 0.0 && s.height > 0.0);
+    match image {
+        Some(s) => s.width.max(s.height),
+        None => size.width.min(size.height) * 0.6,
+    }
+}
+
+/// Ease `key` (opacity) from what is on screen (or `from`) to `to`.
+fn ease(layer: &CALayer, key: &str, from: Option<f64>, to: f32, duration: f64, anim_key: &str) {
+    let shown = unsafe { layer.presentationLayer() }.map_or(layer.opacity(), |p| p.opacity());
+    let from = from.unwrap_or(f64::from(shown));
+    no_actions(|| layer.setOpacity(to));
+    let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+    unsafe {
+        a.setFromValue(Some(&NSNumber::new_f64(from)));
+        a.setToValue(Some(&NSNumber::new_f64(f64::from(to))));
+        a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseOut)));
+    }
+    a.setDuration(secs(duration));
+    layer.addAnimation_forKey(&a, Some(&NSString::from_str(anim_key)));
+}
+
+/// Ease a layer's scale (about its centre: a plain sublayer anchors there).
+fn ease_scale(layer: &CALayer, from: f64, to: f64, duration: f64) {
+    let t = |s: f64| CATransform3D::new_scale(s, s, 1.0);
+    no_actions(|| layer.setTransform(t(to)));
+    let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+    unsafe {
+        a.setFromValue(Some(&NSValue::valueWithCATransform3D(t(from))));
+        a.setToValue(Some(&NSValue::valueWithCATransform3D(t(to))));
+        a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseOut)));
+    }
+    a.setDuration(secs(duration));
+    layer.addAnimation_forKey(&a, Some(&NSString::from_str("scale")));
+}
+
+// ---------------------------------------------------------------- symbol effects
+
+/// `cls.effect` (an `NSSymbolEffect`), if the class exists (macOS 14+,
+/// wiggle 15+).
+fn native_effect(effect: SymbolEffect) -> Option<Retained<AnyObject>> {
+    let name = match effect {
+        SymbolEffect::Bounce => c"NSSymbolBounceEffect",
+        SymbolEffect::Pulse => c"NSSymbolPulseEffect",
+        SymbolEffect::Wiggle => c"NSSymbolWiggleEffect",
+        SymbolEffect::Replace => return None,
+    };
+    let cls = AnyClass::get(name)?;
+    unsafe { msg_send![cls, effect] }
+}
+
+/// `NSSymbolEffectOptions`: repeating forever (pulse) or once.
+fn native_options(repeating: bool) -> Option<Retained<AnyObject>> {
+    let cls = AnyClass::get(c"NSSymbolEffectOptions")?;
+    unsafe {
+        if repeating {
+            msg_send![cls, optionsWithRepeating]
+        } else {
+            msg_send![cls, optionsWithNonRepeating]
+        }
+    }
+}
+
+/// Play `effect` on a symbol image view, `delay` seconds (slowed) from now,
+/// when the motion budget allows it (`SymbolEffect::allowed`). Native SF
+/// Symbol effect where the system has it, else a Core Animation stand-in
+/// (bounce = `motion::attention`, pulse = an opacity loop, wiggle = a short
+/// rotation shake). A pulse runs until [`stop_effects`].
+pub fn symbol_effect(view: &NSImageView, effect: SymbolEffect, delay: f64) {
+    let s = motion::springs();
+    if !effect.allowed(&s) {
+        stop_effects(view);
+        return;
+    }
+    let native = native_effect(effect).zip(native_options(effect.timing().looping));
+    let can = view.respondsToSelector(sel!(addSymbolEffect:options:animated:));
+    match native {
+        Some((e, o)) if can => {
+            let view = view.retain();
+            let run = move || unsafe {
+                let _: () = msg_send![&*view, addSymbolEffect: &*e, options: &*o, animated: true];
+            };
+            if delay > 0.0 {
+                crate::island::dispatch_after(secs(delay), run);
+            } else {
+                run();
+            }
+        }
+        _ => {
+            let Some(layer) = view.layer() else { return };
+            match effect {
+                SymbolEffect::Bounce => motion::attention(&layer, dyn_style::timing::ATTENTION, delay),
+                SymbolEffect::Pulse => pulse(&layer),
+                SymbolEffect::Wiggle => wiggle(&layer, delay),
+                SymbolEffect::Replace => motion::replace(&layer),
+            }
+        }
+    }
+}
+
+/// Stop any running effect (a pulse) on `view`.
+pub fn stop_effects(view: &NSImageView) {
+    if view.respondsToSelector(sel!(removeAllSymbolEffects)) {
+        unsafe {
+            let _: () = msg_send![view, removeAllSymbolEffects];
+        }
+    }
+    if let Some(l) = view.layer() {
+        for k in ["pulse", "wiggle"] {
+            l.removeAnimationForKey(&NSString::from_str(k));
+        }
+    }
+}
+
+/// Opacity breathes 1 → `Pulse.opacity` → 1 every period, forever (render
+/// server; removed by [`stop_effects`]).
+fn pulse(layer: &CALayer) {
+    let t = SymbolEffect::Pulse.timing();
+    let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    unsafe {
+        a.setFromValue(Some(&NSNumber::new_f64(1.0)));
+        a.setToValue(Some(&NSNumber::new_f64(t.opacity)));
+        a.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+    }
+    a.setDuration(secs(t.duration / 2.0));
+    a.setAutoreverses(true);
+    a.setRepeatCount(f32::INFINITY);
+    layer.addAnimation_forKey(&a, Some(&NSString::from_str("pulse")));
+}
+
+/// A short rotation shake about the layer's centre: `swings` left-right
+/// swings of `angle_deg`, decaying, over `duration`.
+fn wiggle(layer: &CALayer, delay: f64) {
+    let t = SymbolEffect::Wiggle.timing();
+    let size = layer.bounds().size;
+    let anchor = layer.anchorPoint();
+    // Rotation about the centre for a layer anchored elsewhere (a view's
+    // backing layer anchors at a corner).
+    let about_centre = |deg: f64| {
+        let (cx, cy) = ((0.5 - anchor.x) * size.width, (0.5 - anchor.y) * size.height);
+        let r = deg.to_radians();
+        let mut m = CATransform3D::new_rotation(r, 0.0, 0.0, 1.0);
+        // Translate the centre back where it was: p' = R·p + t, t = c − R·c.
+        m.m41 = cx - (cx * r.cos() - cy * r.sin());
+        m.m42 = cy - (cx * r.sin() + cy * r.cos());
+        m
+    };
+    let n = t.swings.max(1) as usize;
+    let mut values: Vec<Retained<AnyObject>> = vec![to_obj(about_centre(0.0))];
+    for i in 0..n {
+        let amp = t.angle_deg * (1.0 - i as f64 / n as f64);
+        values.push(to_obj(about_centre(amp)));
+        values.push(to_obj(about_centre(-amp)));
+    }
+    values.push(to_obj(about_centre(0.0)));
+    let k = CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+    unsafe {
+        k.setValues(Some(&NSArray::from_retained_slice(&values)));
+        k.setFillMode(objc2_quartz_core::kCAFillModeBackwards);
+    }
+    k.setDuration(secs(t.duration));
+    if delay > 0.0 {
+        k.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + secs(delay));
+    }
+    layer.addAnimation_forKey(&k, Some(&NSString::from_str("wiggle")));
+}
+
+fn to_obj(t: CATransform3D) -> Retained<AnyObject> {
+    unsafe { Retained::into_super(Retained::into_super(NSValue::valueWithCATransform3D(t))) }
+}

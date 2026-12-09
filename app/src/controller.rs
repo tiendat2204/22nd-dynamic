@@ -126,6 +126,9 @@ pub fn start() {
                 text: crate::settings::t("island.focus.done").into(),
                 level: None,
                 tint: dyn_style::look::SYSTEM_ORANGE,
+                // The alert card (Rex: Done), its glyph wiggling for attention.
+                status: Some(dyn_style::status::Status::Done),
+                effect: Some(dyn_style::symbol::SymbolEffect::Wiggle),
                 ..Default::default()
             },
         );
@@ -285,8 +288,8 @@ fn handle(ev: Event) {
         }
         // Wired by the UI wave (device banner, visualizer bars, notification banners,
         // download activity).
+        Event::Notice(n) => on_notice(&n),
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_)
-        | Event::Notice(_)
         | Event::KeepAwake(_)
         | Event::Hotkey(_)
         | Event::Weather(_) => {}
@@ -523,6 +526,29 @@ fn schedule_lyrics() {
 /// Seconds on the arbiter's clock (monotonic, process epoch).
 fn clock() -> f64 {
     EPOCH.with(|e| e.elapsed().as_secs_f64())
+}
+
+/// A system alert (already gated by `system.notify_*`): the alert card in
+/// the Rex status vocabulary (`polish::notice_card`).
+fn on_notice(n: &dyn_core::notice::SysNotice) {
+    use crate::polish::Text;
+    let card = crate::polish::notice_card(n);
+    let text = |t: Text| match t {
+        Text::Key(k) => crate::settings::t(k).to_owned(),
+        Text::Literal(s) => s,
+    };
+    let (r, g, b, _) = card.status.tint();
+    show_activity(
+        Kind::Device,
+        Activity {
+            icon: card.icon.into(),
+            text: text(card.title),
+            tint: (r, g, b),
+            status: Some(card.status),
+            detail: card.subtitle.map(text),
+            ..Default::default()
+        },
+    );
 }
 
 /// Push an activity into the arbiter (it lasts its kind's time, see

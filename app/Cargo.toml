@@ -29,3 +29,9 @@ objc2-core-graphics.workspace = true
 objc2-quartz-core.workspace = true
 objc2-app-kit.workspace = true
 serde.workspace = true
+
+# The pure polish helpers (`src/polish.rs`) are unit-tested on every host.
+[dev-dependencies]
+dyn-core.workspace = true
+dyn-settings.workspace = true
+dyn-style.workspace = true
