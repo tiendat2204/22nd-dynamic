@@ -147,6 +147,7 @@ mod tests {
     fn content_in_ends_before_spring_settles() {
         let end = CONTENT.in_delay + CONTENT.in_duration;
         assert!(end <= Spring::SNAPPY.duration + 0.05);
+        assert!(end <= crate::Springs::NATURAL.expand.duration + 0.05);
     }
 
     #[test]

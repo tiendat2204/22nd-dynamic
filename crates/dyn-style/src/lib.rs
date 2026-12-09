@@ -20,5 +20,5 @@ pub mod text;
 pub mod timing;
 
 pub use glass::{darkening, GlassLook, TINT_ALPHA_SCALE};
-pub use spring::{motion, Motion, Spring, SpringTrack};
+pub use spring::{motion, springs_for, Motion, MotionStyle, Spring, SpringTrack, Springs};
 pub use text::{TextRole, TextStyle, Weight};

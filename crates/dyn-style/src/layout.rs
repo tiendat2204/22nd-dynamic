@@ -44,13 +44,10 @@ impl Mode {
     #[cfg(test)]
     pub const ALL: [Mode; 4] = [Mode::Idle, Mode::Compact, Mode::Expanded, Mode::Activity];
 
-    /// Spring used to move *into* this mode (macOS `apply`).
+    /// Spring used to move *into* this mode (macOS `apply`) in the Snappy
+    /// style; the style-aware one is `Springs::for_mode`.
     pub fn spring(self) -> Spring {
-        match self {
-            Mode::Expanded => Spring::SNAPPY,
-            Mode::Activity => Spring::BOUNCY,
-            _ => Spring::SMOOTH,
-        }
+        crate::spring::Springs::SNAPPY.for_mode(self)
     }
 
     /// `--demo` order: Idle → Compact → Expanded → Activity → Idle …
