@@ -102,20 +102,27 @@ define_class!(
                     }),
                     Some(None) => {}
                 }
-                if args.iter().any(|a| a == "--demo-activity") {
-                    island::dispatch_after(0.8, || {
-                        island::with(|i| {
-                            let mut d = i.display_snapshot();
-                            d.activity = Some(island::Activity {
-                                icon: "speaker.wave.2.fill".into(),
-                                text: "Volume".into(),
-                                level: Some(0.62),
-                                tint: (1.0, 1.0, 1.0),
-                                id: 1,
+                // `--demo-activity=roll`: then volume ticks up and down every
+                // `DYN_DEMO_TICK` s (default 2) — rolling number, no re-bounce.
+                let roll = args.iter().any(|a| a == "--demo-activity=roll");
+                if roll || args.iter().any(|a| a == "--demo-activity") {
+                    let tick = std::env::var("DYN_DEMO_TICK").ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(2.0);
+                    let steps: &[f32] = if roll { &[0.62, 0.69, 0.75, 0.81, 0.75, 0.69, 0.62] } else { &[0.62] };
+                    for (n, &level) in steps.iter().enumerate() {
+                        island::dispatch_after(0.8 + n as f64 * tick, move || {
+                            island::with(|i| {
+                                let mut d = i.display_snapshot();
+                                d.activity = Some(island::Activity {
+                                    icon: "speaker.wave.2.fill".into(),
+                                    text: "Volume".into(),
+                                    level: Some(level),
+                                    tint: (1.0, 1.0, 1.0),
+                                    id: 1 + n as u64,
+                                });
+                                i.set_display(d);
                             });
-                            i.set_display(d);
                         });
-                    });
+                    }
                 }
             }
             if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--page=")) {

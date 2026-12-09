@@ -189,6 +189,9 @@ pub struct Island {
     morph_gen: Cell<u64>,
     /// When the pending morph finish runs (`CACurrentMediaTime` seconds).
     morph_end: Cell<Option<f64>>,
+    /// When the activity value last rolled (`CACurrentMediaTime`), for
+    /// `timing::ROLL.coalesce`.
+    roll_at: Cell<f64>,
 }
 
 thread_local! {
@@ -505,6 +508,19 @@ fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
             })
             .clone()
     })
+}
+
+/// A semibold SF Symbol at `points` drawn with `variableValue` (0..=1): the
+/// variable layers (speaker waves, …) fill up to the value. Not cached — the
+/// value changes on every level tick.
+fn variable_symbol(name: &str, points: CGFloat, value: f64) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_variableValue_accessibilityDescription(
+        &NSString::from_str(name),
+        value.clamp(0.0, 1.0),
+        None,
+    )?;
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, unsafe { NSFontWeightSemibold });
+    img.imageWithSymbolConfiguration(&cfg)
 }
 
 define_class!(
@@ -1101,6 +1117,8 @@ impl Island {
         let activity = {
             let root = layer_view(mtm, NSRect::ZERO);
             let icon = NSImageView::imageViewWithImage(&symbol("speaker.wave.2.fill", 14.0).unwrap(), mtm);
+            // Own layer: the attention bounce scales it (`motion::attention`).
+            icon.setWantsLayer(true);
             icon.setContentTintColor(Some(&ramp(Label::Primary)));
             let text = role_label(mtm, TextRole::Activity);
             text.setAlignment(objc2_app_kit::NSTextAlignment::Right);
@@ -1233,6 +1251,7 @@ impl Island {
             ghosts,
             morph_gen: Cell::new(0),
             morph_end: Cell::new(None),
+            roll_at: Cell::new(0.0),
         }
     }
 
@@ -1502,7 +1521,21 @@ impl Island {
         self.display.borrow().clone()
     }
 
-    pub fn set_display(&self, mut d: Display) {
+    pub fn set_display(&self, d: Display) {
+        let old = self.display.borrow().activity.clone();
+        self.update_display(d);
+        let new = self.display.borrow().activity.clone();
+        if attention_fires(old.as_ref(), new.as_ref()) {
+            // Arriving from hidden: bounce as the content lands (half-way
+            // through its fade-in), not unseen under the fade.
+            let shown = unsafe { layer(&self.activity.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
+            let c = timing::CONTENT;
+            let delay = if shown && self.mode() == Mode::Activity { 0.0 } else { c.in_delay + c.in_duration / 2.0 };
+            motion::attention(&layer(&self.activity.icon), timing::ATTENTION, delay);
+        }
+    }
+
+    fn update_display(&self, mut d: Display) {
         // Mid-drag the pointer owns the position; after a release the
         // released position holds until the player reports it.
         let same_track = track_identity(&d) == track_identity(&self.display.borrow());
@@ -2280,17 +2313,39 @@ impl Island {
         let Some(act) = d.activity.as_ref() else { return };
         let a = &self.activity;
         let (r, g, b) = act.tint;
-        if let Some(img) = symbol(&act.icon, 14.0) {
+        let img = match activity_symbol(&act.icon, act.level) {
+            (name, Some(v)) => variable_symbol(name, 14.0, v),
+            (name, None) => symbol(name, 14.0),
+        };
+        if let Some(img) = img {
             a.icon.setImage(Some(&img));
         }
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         a.text.setStringValue(&NSString::from_str(&act.text));
         if let Some(level) = act.level {
-            a.value.setStringValue(&NSString::from_str(&tokens::level_value(level)));
+            let text = tokens::level_value(level);
+            let old = a.value.stringValue().to_string();
+            if old != text {
+                // Roll only a value already on screen (not the stale one of
+                // the last activity while this one arrives), at most once per
+                // `ROLL.coalesce`; changes in between just land in the roll.
+                let on_screen = self.mode() == Mode::Activity
+                    && !a.value.isHidden()
+                    && unsafe { layer(&a.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
+                let now = objc2_quartz_core::CACurrentMediaTime();
+                if let Some(up) = roll_direction(&old, &text).filter(|_| on_screen) {
+                    if now - self.roll_at.get() >= motion::secs(timing::ROLL.coalesce) {
+                        motion::roll(&layer(&a.value), up, timing::ROLL.duration);
+                        self.roll_at.set(now);
+                    }
+                }
+                a.value.setStringValue(&NSString::from_str(&text));
+            }
             let tw = a.track.frame().size;
             let fl = layer(&a.fill);
             fl.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
-            motion::spring_change(&fl, Spring::SNAPPY, || {
+            // SMOOTH: a HUD level glides (key repeat retargets from what is on screen).
+            motion::spring_change(&fl, Spring::SMOOTH, || {
                 a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
             });
         }
@@ -3029,6 +3084,37 @@ fn glint_fires(opens: bool, enabled: bool, reduce_motion: bool) -> bool {
     opens && enabled && !reduce_motion
 }
 
+/// The symbol an activity draws and its variable value: the speaker and
+/// brightness families are one variable symbol filled to the level, so a
+/// level tick changes the fill, not the glyph (and is not a new kind).
+fn activity_symbol(icon: &str, level: Option<f32>) -> (&str, Option<f64>) {
+    match icon {
+        "speaker.wave.1.fill" | "speaker.wave.2.fill" | "speaker.wave.3.fill" => {
+            ("speaker.wave.3.fill", level.map(|l| f64::from(l.clamp(0.0, 1.0))))
+        }
+        "sun.max.fill" | "light.max" => (icon, level.map(|l| f64::from(l.clamp(0.0, 1.0)))),
+        _ => (icon, None),
+    }
+}
+
+/// The activity icon bounces (`timing::ATTENTION`) on arrival or when the
+/// kind changes (volume → mute, volume → brightness) — never on a level tick.
+fn attention_fires(old: Option<&Activity>, new: Option<&Activity>) -> bool {
+    match (old, new) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(o), Some(n)) => activity_symbol(&o.icon, None).0 != activity_symbol(&n.icon, None).0,
+    }
+}
+
+/// Which way a level value rolls from `old` to `new` text: `Some(true)` up
+/// (rising), `Some(false)` down; `None` when either is not a number or they
+/// are equal (nothing to roll).
+fn roll_direction(old: &str, new: &str) -> Option<bool> {
+    let (o, n) = (old.trim().parse::<i64>().ok()?, new.trim().parse::<i64>().ok()?);
+    (o != n).then_some(n > o)
+}
+
 /// The island shows media (so the rim takes the accent): the compact
 /// now-playing pill or the expanded media page. Clock, timer and HUD → white.
 fn rim_shows_media(mode: Mode, page: Page, has_media: bool) -> bool {
@@ -3596,6 +3682,39 @@ mod tests {
         assert!(!glint_fires(true, true, true));
         assert!(!glint_fires(false, true, false));
         assert!(!glint_fires(true, false, false));
+    }
+
+    fn act(icon: &str, level: Option<f32>) -> Activity {
+        Activity { icon: icon.into(), text: String::new(), level, tint: (1.0, 1.0, 1.0), id: 0 }
+    }
+
+    #[test]
+    fn speaker_and_brightness_are_variable_symbols() {
+        assert_eq!(activity_symbol("speaker.wave.1.fill", Some(0.2)), ("speaker.wave.3.fill", Some(0.2f32 as f64)));
+        assert_eq!(activity_symbol("speaker.wave.3.fill", Some(1.4)), ("speaker.wave.3.fill", Some(1.0)));
+        assert_eq!(activity_symbol("sun.max.fill", Some(0.5)), ("sun.max.fill", Some(0.5)));
+        assert_eq!(activity_symbol("speaker.slash.fill", Some(0.0)), ("speaker.slash.fill", None));
+        assert_eq!(activity_symbol("airpods", None), ("airpods", None));
+    }
+
+    #[test]
+    fn bounce_on_arrival_and_kind_change_only() {
+        let v = |l| act("speaker.wave.1.fill", Some(l));
+        assert!(attention_fires(None, Some(&v(0.2))));
+        // A level tick across the old wave steps is the same kind.
+        assert!(!attention_fires(Some(&v(0.2)), Some(&act("speaker.wave.3.fill", Some(0.9)))));
+        assert!(attention_fires(Some(&v(0.2)), Some(&act("speaker.slash.fill", Some(0.0)))));
+        assert!(attention_fires(Some(&v(0.2)), Some(&act("sun.max.fill", Some(0.5)))));
+        assert!(!attention_fires(Some(&v(0.2)), None));
+    }
+
+    #[test]
+    fn value_rolls_in_the_direction_it_moves() {
+        assert_eq!(roll_direction("62", "69"), Some(true));
+        assert_eq!(roll_direction("69", "62"), Some(false));
+        assert_eq!(roll_direction("62", "62"), None);
+        assert_eq!(roll_direction("", "62"), None);
+        assert_eq!(roll_direction("100", "94"), Some(false));
     }
 
     #[test]

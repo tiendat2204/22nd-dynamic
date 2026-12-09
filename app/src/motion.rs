@@ -497,6 +497,57 @@ pub fn spring_scale(layer: &CALayer, scale: f64, spring: Spring) {
     }
 }
 
+/// Attention bounce (`timing::ATTENTION`): the layer jumps to `a.scale` about
+/// its centre and springs back to rest, `delay` seconds (slowed) from now.
+/// A new bounce replaces one in flight (same key) — never a pile-up.
+/// Reduce Motion: nothing.
+pub fn attention(layer: &CALayer, a: dyn_style::timing::Attention, delay: f64) {
+    let key = NSString::from_str("attention");
+    if crate::accessibility::reduce_motion() {
+        layer.removeAnimationForKey(&key);
+        return;
+    }
+    let from = centred_scale(a.scale, layer.bounds().size, layer.anchorPoint());
+    let rest = CATransform3D::new_scale(1.0, 1.0, 1.0);
+    no_actions(|| layer.setTransform(rest));
+    let anim = ca_spring(slowed(a.spring), "transform", 0.0);
+    unsafe {
+        anim.setFromValue(Some(&NSValue::valueWithCATransform3D(from)));
+        anim.setToValue(Some(&NSValue::valueWithCATransform3D(rest)));
+        anim.setFillMode(objc2_quartz_core::kCAFillModeBackwards);
+    }
+    if delay > 0.0 {
+        anim.setBeginTime(CACurrentMediaTime() + secs(delay));
+    }
+    layer.addAnimation_forKey(&anim, Some(&key));
+}
+
+/// Rolling number (`timing::ROLL`): the next text pushes the old one out
+/// upwards (`up`, a rising value) or downwards. Reduce Motion: a cross-fade.
+/// The caller sets the text right after, in the same transaction.
+pub fn roll(layer: &CALayer, up: bool, duration: f64) {
+    // Keep the rolling digits inside the label.
+    layer.setMasksToBounds(true);
+    let t = CATransition::new();
+    unsafe {
+        if crate::accessibility::reduce_motion() {
+            t.setType(kCATransitionFade);
+        } else {
+            t.setType(objc2_quartz_core::kCATransitionPush);
+            // A text field's layer draws flipped: "from bottom" enters from
+            // below on screen (checked frame by frame under `DYN_SLOW`).
+            t.setSubtype(Some(if up {
+                objc2_quartz_core::kCATransitionFromBottom
+            } else {
+                objc2_quartz_core::kCATransitionFromTop
+            }));
+        }
+        t.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseOut)));
+    }
+    t.setDuration(secs(duration));
+    layer.addAnimation_forKey(&t, Some(&NSString::from_str("roll")));
+}
+
 /// Ease a layer's `backgroundColor` to `to` over `duration` (from what is on
 /// screen); nothing happens when it is already `to`.
 pub fn fade_background(layer: &CALayer, to: &objc2_core_graphics::CGColor, duration: f64) {
