@@ -599,8 +599,8 @@ fn on_power(p: PowerState) {
         show_activity(
             Kind::Charging,
             Activity {
-                // `battery.75.bolt` is no SF Symbol (nothing drew): the charging glyph.
-                icon: "battery.100.bolt".into(),
+                // The charging glyph (SF Symbols 4 name; `battery.75.bolt` does not exist).
+                icon: "battery.100percent.bolt".into(),
                 text: format!("{}%", p.percent),
                 level: Some(p.percent as f32 / 100.0),
                 tint: dyn_style::look::SYSTEM_GREEN,
@@ -1146,10 +1146,10 @@ mod tests {
         let mut a = Arbiter::new();
         a.set_media(arb::Media::Playing);
         let mut f = None;
-        push(&mut a, &mut f, Kind::Charging, "battery.100.bolt", 0.0);
+        push(&mut a, &mut f, Kind::Charging, "battery.100percent.bolt", 0.0);
         let s = shown(&a, &mut f);
         assert_eq!(s.activity, None, "media stays attached");
-        assert!(matches!(&s.bubble, Some(Bubble::Activity { icon, arrival: true, label, .. }) if icon == "battery.100.bolt" && label == "Charging"));
+        assert!(matches!(&s.bubble, Some(Bubble::Activity { icon, arrival: true, label, .. }) if icon == "battery.100percent.bolt" && label == "Charging"));
         // Alone it is attached; it expires on the arbiter's clock.
         a.set_media(arb::Media::None);
         let s = shown(&a, &mut f);
@@ -1184,7 +1184,7 @@ mod tests {
         push(&mut a, &mut f, Kind::Volume, "speaker.wave.2.fill", 0.0);
         shown(&a, &mut f);
         // Charging under HUD + media bubble: hidden, so spent at once.
-        push(&mut a, &mut f, Kind::Charging, "battery.100.bolt", 0.1);
+        push(&mut a, &mut f, Kind::Charging, "battery.100percent.bolt", 0.1);
         let s = shown(&a, &mut f);
         assert_eq!(s.bubble, Some(Bubble::Media));
         assert_eq!(f, None);

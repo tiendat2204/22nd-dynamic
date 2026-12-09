@@ -312,6 +312,8 @@ pub struct Island {
     press_gen: Cell<u64>,
     /// Spring for the next `apply` (a press swell / release), taken once.
     press_spring: Cell<Option<Spring>>,
+    /// A press on the island waiting for its release to click (open).
+    click_pending: Cell<bool>,
     /// Rex tab track: the 1 px dividers between unselected tabs.
     tab_dividers: Vec<Retained<CALayer>>,
     /// The alert card on screen (`dyn_style::alert`), if any.
@@ -442,14 +444,15 @@ define_class!(
             if e.clickCount() == 2 {
                 self.fire("activate-source");
             } else if e.clickCount() == 1 {
-                // Press-and-drag moves the floating island; a click then opens it on release.
-                if with(|i| i.drag_begin()).unwrap_or(false) {
-                    // Until then the island swells under the finger; held, it opens.
-                    with(|i| i.press_island());
-                    return;
-                }
-                // Click opens the island (the only way when "Open on hover" is off).
-                with(|i| i.open_on_click());
+                // Press-and-drag moves the floating island (where a drag can
+                // arm); a click opens it on release (the only way when "Open
+                // on hover" is off). Until then the island swells under the
+                // finger — notch or not — and, held, it opens.
+                with(|i| {
+                    i.drag_begin();
+                    i.click_pending.set(true);
+                    i.press_island();
+                });
             }
         }
 
@@ -476,10 +479,13 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, e: &NSEvent) {
-            with(|i| i.release_press());
-            if with(|i| i.drag_end(e)).flatten() == Some(false) {
-                with(|i| i.open_on_click());
-            }
+            with(|i| {
+                i.release_press();
+                let pending = i.click_pending.replace(false);
+                if crate::polish::click_on_release(i.drag_end(e), pending) {
+                    i.open_on_click();
+                }
+            });
             with(|i| i.commit_seek());
         }
 
@@ -753,6 +759,20 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
+thread_local! {
+    /// Symbol names already reported missing (logged once each).
+    static MISSING_SYMBOLS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// `img`, or — the first time `name` resolves to nothing on this system
+/// (a newer SF Symbols name, a typo) — a note on stderr.
+fn found(name: &str, img: Option<Retained<NSImage>>) -> Option<Retained<NSImage>> {
+    if img.is_none() && MISSING_SYMBOLS.with(|m| m.borrow_mut().insert(name.to_owned())) {
+        eprintln!("SF Symbol {name:?} not found on this system");
+    }
+    img
+}
+
 /// A semibold SF Symbol at `points`, built once and then served from a cache.
 fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
     let weight = unsafe { NSFontWeightSemibold };
@@ -762,7 +782,7 @@ fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
             .borrow_mut()
             .entry(key)
             .or_insert_with(|| {
-                let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
+                let img = found(name, NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None))?;
                 let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
                 img.imageWithSymbolConfiguration(&cfg)
             })
@@ -782,10 +802,9 @@ fn variable_symbol(name: &str, points: CGFloat, value: f64) -> Option<Retained<N
             .borrow_mut()
             .entry(key)
             .or_insert_with(|| {
-                let img = NSImage::imageWithSystemSymbolName_variableValue_accessibilityDescription(
-                    &NSString::from_str(name),
-                    pct / 100.0,
-                    None,
+                let img = found(
+                    name,
+                    NSImage::imageWithSystemSymbolName_variableValue_accessibilityDescription(&NSString::from_str(name), pct / 100.0, None),
                 )?;
                 let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
                 img.imageWithSymbolConfiguration(&cfg)
@@ -880,6 +899,10 @@ struct Rim {
     /// Pointer-following specular (`look::SPECULAR`): a radial spot on the
     /// top edge, seen through the rim's hairline mask.
     spot: Retained<CAGradientLayer>,
+    /// The spot's parent: the rim's size, springing with it, with flipped
+    /// geometry so y = 0 is its top edge — the spot rides the edge while the
+    /// shape springs instead of waiting at the target height.
+    spot_top: Retained<CALayer>,
     /// When the spot last moved (`CACurrentMediaTime`), for the throttle.
     spot_at: Cell<Option<f64>>,
 }
@@ -937,14 +960,29 @@ impl Rim {
         spot.setStartPoint(CGPoint::new(0.5, 0.5));
         spot.setEndPoint(CGPoint::new(1.0, 1.0));
         spot.setOpacity(0.0);
-        container.addSublayer(&spot);
+        let spot_top = CALayer::new();
+        spot_top.setGeometryFlipped(true);
+        spot_top.addSublayer(&spot);
+        container.addSublayer(&spot_top);
 
-        Rim { container, edge, mask, glint, stroke, color: Cell::new(white), base: Cell::new(0.0), gain: Cell::new(1.0), spot, spot_at: Cell::new(None) }
+        Rim {
+            container,
+            edge,
+            mask,
+            glint,
+            stroke,
+            color: Cell::new(white),
+            base: Cell::new(0.0),
+            gain: Cell::new(1.0),
+            spot,
+            spot_top,
+            spot_at: Cell::new(None),
+        }
     }
 
     /// Layers that spring with the body (see [`Island::apply`]).
-    fn layers(&self) -> [&CALayer; 4] {
-        [&self.container, &self.edge, &self.mask, &self.stroke]
+    fn layers(&self) -> [&CALayer; 5] {
+        [&self.container, &self.edge, &self.mask, &self.stroke, &self.spot_top]
     }
 
     /// Increase Contrast switched: edge light stops at `HC.rim` strength
@@ -966,6 +1004,7 @@ impl Rim {
         let local = CGRect::new(CGPoint::ZERO, bounds.size);
         self.container.setFrame(bounds);
         self.edge.setFrame(local);
+        self.spot_top.setFrame(local);
         self.mask.setFrame(local);
         self.mask.setCornerRadius(radius);
         self.mask.setMaskedCorners(corners);
@@ -1020,8 +1059,9 @@ impl Rim {
         let from = unsafe { self.spot.presentationLayer() }.map_or(self.spot.position().x, |p| p.position().x);
         motion::no_actions(|| {
             self.spot.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(2.0 * r, 2.0 * r)));
-            // AppKit layers are not flipped: the top edge is at y = h.
-            self.spot.setPosition(CGPoint::new(to, size.height));
+            // In `spot_top` (flipped): y = 0 is the top edge wherever the
+            // spring has it now.
+            self.spot.setPosition(CGPoint::new(to, 0.0));
         });
         if first {
             motion::fade(&self.spot, 1.0, timing::RIM_FADE, 0.0);
@@ -1181,23 +1221,28 @@ fn build_tab_track(mtm: MainThreadMarker) -> (Retained<NSView>, Vec<Retained<CAL
 
 /// Style the selected tab's capsule as Rex's raised one: the lighter fill,
 /// a 1 px highlight on its top edge, a soft short shadow onto the track
-/// (with a path: no offscreen pass).
+/// (with a path: no offscreen pass). Fill and shadow are on a plain
+/// sublayer: AppKit manages a backing layer's shadow properties and may
+/// reset them (see `layout_shadow`); the capsule's size never changes.
 fn raise_capsule(capsule: &NSView) {
     use tok_layout::tab_track as tt;
     let l = layer(capsule);
     let r = CGFloat::from(tt::capsule_radius());
-    l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::CAPSULE_WHITE).CGColor()));
-    l.setCornerRadius(r);
-    l.setCornerCurve(unsafe { kCACornerCurveContinuous });
     let size = CGSize::new(CGFloat::from(tok_layout::TAB_CAPSULE.0), CGFloat::from(tok_layout::TAB_CAPSULE.1));
     let bounds = CGRect::new(CGPoint::ZERO, size);
+    let plate = CALayer::new();
+    plate.setFrame(bounds);
+    plate.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::CAPSULE_WHITE).CGColor()));
+    plate.setCornerRadius(r);
+    plate.setCornerCurve(unsafe { kCACornerCurveContinuous });
     let s = tt::CAPSULE_SHADOW;
-    l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
-    l.setShadowOpacity(s.opacity as f32);
-    l.setShadowRadius(s.radius);
-    l.setShadowOffset(CGSize::new(0.0, -s.offset_y));
+    plate.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+    plate.setShadowOpacity(s.opacity as f32);
+    plate.setShadowRadius(s.radius);
+    plate.setShadowOffset(CGSize::new(0.0, -s.offset_y));
     let path = unsafe { objc2_core_graphics::CGPath::with_rounded_rect(bounds, r, r, std::ptr::null()) };
-    l.setShadowPath(Some(&path));
+    plate.setShadowPath(Some(&path));
+    l.addSublayer(&plate);
     // Top highlight: a top-bright gradient seen only through a hairline
     // border of the capsule's shape (as the island's rim).
     let edge = CAGradientLayer::new();
@@ -1948,6 +1993,7 @@ impl Island {
             pressed: Cell::new(false),
             press_gen: Cell::new(0),
             press_spring: Cell::new(None),
+            click_pending: Cell::new(false),
             tab_dividers,
             alert: RefCell::new(None),
             alert_gen: Cell::new(0),
@@ -2131,6 +2177,10 @@ impl Island {
         let band = 260.0_f64.min(space.height);
         let y = if self.anchor.get().up { 0.0 } else { space.height - band };
         self.catcher.setFrame(NSRect::new(NSPoint::new(0.0, y), NSSize::new(space.width, band)));
+        // Rolled digits draw at the new pixel density (scale or display).
+        for r in [&self.value_roll, &self.wing_roll, &self.clock_roll] {
+            r.rescale();
+        }
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
@@ -2483,6 +2533,10 @@ impl Island {
                 }
                 let hover_open = crate::settings::read(|c| c.island.hover_open);
                 if crate::polish::hold_expands(hover_open, i.mode() == Mode::Expanded, true, false) {
+                    // Opened by the hold: the rest of the press neither
+                    // drags the open island nor clicks.
+                    crate::dock::cancel();
+                    i.click_pending.set(false);
                     i.pressed.set(false);
                     i.hover_gen.set(i.hover_gen.get() + 1);
                     i.apply(Mode::Expanded, true);
@@ -2536,6 +2590,13 @@ impl Island {
             } else {
                 self.drop_alert();
             }
+        } else if let Some(a) = d.activity.as_ref() {
+            // Another notice of the same kind (no arrival) while a card is
+            // up: the card takes its content and dwells afresh.
+            let card_id = self.alert.borrow().as_ref().map(|c| c.act.id);
+            if crate::polish::refreshes_card(card_id, a.status, a.id) {
+                self.show_alert(a.clone());
+            }
         }
         self.update_display(d);
         let (new, new_bubble) = {
@@ -2552,17 +2613,20 @@ impl Island {
         if attention_fires(old.as_ref(), new.as_ref()) {
             // Arriving from hidden: bounce as the content lands (half-way
             // through its fade-in), not unseen under the fade.
-            let shown = unsafe { layer(&self.activity.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
+            // The root the effect lands on (card or pill) decides.
+            let carded = self.alert.borrow().is_some();
+            let root = if carded { &self.alert_view.root } else { &self.activity.root };
+            let shown = unsafe { layer(root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
             let c = timing::CONTENT;
             let delay = if shown && self.mode() == Mode::Activity { 0.0 } else { c.in_delay + c.in_duration / 2.0 };
             // SF Symbol effects where AppKit has them (macOS 14+), else CA.
             let a = new.as_ref().expect("attention_fires: an activity");
             let effect = a.effect.or(a.status.map(|s| s.effect())).unwrap_or(dyn_style::symbol::SymbolEffect::Bounce);
-            if self.alert.borrow().is_some() {
-                crate::fx::symbol_effect(&self.alert_view.icon, effect, delay);
-            } else {
-                crate::fx::symbol_effect(&self.activity.icon, effect, delay);
-            }
+            let icon = if carded { &self.alert_view.icon } else { &self.activity.icon };
+            crate::fx::symbol_effect(icon, effect, delay);
+        } else if old.is_some() && new.is_none() {
+            // The pill went: no pulse (or a pending effect) on its hidden icon.
+            crate::fx::stop_effects(&self.activity.icon);
         }
         // VoiceOver: the island replaces the system HUD, so speak activities
         // — on arrival at once, level ticks only as the settled final value.
@@ -2943,7 +3007,13 @@ impl Island {
                 } else {
                     timing::CONTENT
                 };
-                motion::content_in(&layer(v), &t);
+                if animate && m == Mode::Activity && prev == Mode::Activity && alert_arrived {
+                    // A new card over a visible one: it materializes again
+                    // (`content_in` would settle where it already is).
+                    motion::content_replay(&layer(v), &t);
+                } else {
+                    motion::content_in(&layer(v), &t);
+                }
             } else {
                 motion::content_out(&layer(v), &timing::CONTENT);
             }
@@ -3895,7 +3965,10 @@ impl Island {
             (name, Some(v)) => variable_symbol(name, 14.0, v),
             (name, None) => symbol(name, 14.0),
         };
-        if let Some(img) = img {
+        // Only a different glyph or variable value (images are cached, so the
+        // same one is the same object): setting the image ends a running
+        // symbol effect, which a HUD tick must not cut short.
+        if let Some(img) = img.filter(|i| a.icon.image().is_none_or(|on| !std::ptr::eq(&*on, &**i))) {
             a.icon.setImage(Some(&img));
         }
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));

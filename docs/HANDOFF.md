@@ -922,13 +922,33 @@ CPU work per event only, no per-frame code.
 12. **Glass merge**: on macOS 26 run with `--glass-merge`, split the bubble
     (charge with media playing) — the two glasses should merge with real
     lensing; without the flag the gooey join is unchanged.
+13. **Digit vertical alignment**: with the label text made visible again
+    (temporarily drop the clear text colour in `DigitRoll::attach`), the
+    rolled glyphs must sit exactly on the label's baseline in the activity
+    value, the compact timer wing and the idle clock — at Size 100 % and a
+    larger island scale, on Retina and non-Retina displays.
+14. **Roll direction per label**: activity value rolls up while the volume
+    rises and down while it falls; the focus timer's seconds roll down as
+    they count down; the idle clock's minute rolls up. Check each label
+    separately (flipped vs. unflipped layers differ).
+15. **`--glass-merge` bubble placement**: on macOS 26 with the flag, the
+    split bubble sits where it does without the flag (same gap, same
+    vertical centre), merges and separates without a jump.
+
+After the review fixes also check: the notch island swells under a press
+and opens on a 0.35 s hold (a click now opens on release); after a
+hold-open, dragging does not move the island; a second notice of the same
+kind replaces the card's text and re-materializes it; the selected tab's
+shadow stays after window / appearance changes; missing SF Symbols are
+logged once on stderr.
 
 ### Risks to look at first
 
 - Digit roll layer alignment vs. the hidden label (font features through
   `CATextLayer`, top inset): if it is off by a point, tune `CELL_INSET` /
   the glyph frame in `app/src/digits.rs`.
-- Native symbol effects vs. `render_activity` re-setting the image on ticks.
+- Native symbol effects vs. `render_activity` re-setting the image on ticks
+  (now only on a different image).
 - `mouseMoved:` delivery via the tracking area on a non-key panel.
 - Glass merge: experimental, unverified API use (`msg_send`).
 

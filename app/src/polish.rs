@@ -91,6 +91,16 @@ pub fn hold_expands(hover_open: bool, expanded: bool, still_down: bool, dragged:
     !hover_open && !expanded && still_down && !dragged
 }
 
+/// A release opens the island: a press armed as a drag that never moved
+/// (`drag` = `Some(false)`), or — where no drag can arm (notch, position
+/// locked) — a press still pending its click (not already opened by a hold).
+pub fn click_on_release(drag: Option<bool>, pending: bool) -> bool {
+    match drag {
+        Some(dropped) => !dropped,
+        None => pending,
+    }
+}
+
 // ---------------------------------------------------------------- tab track (Rex #3)
 
 /// The 1 px divider between tab `i` and `i + 1` shows only between two
@@ -172,6 +182,13 @@ pub fn shows_card(status: Option<Status>, arrival: bool) -> bool {
     status.is_some() && arrival
 }
 
+/// A card is up (`card_id`) and another statused event comes without
+/// arriving (same kind, within the activity window): the card takes the
+/// new content and restarts its dwell.
+pub fn refreshes_card(card_id: Option<u64>, status: Option<Status>, id: u64) -> bool {
+    status.is_some() && card_id.is_some_and(|c| c != id)
+}
+
 /// How a system notice reads on the card: glyph, status, title (an i18n key
 /// or the text itself) and subtitle key.
 #[derive(Clone, Debug, PartialEq)]
@@ -213,12 +230,12 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
             subtitle: m.then_some(Key("island.muted")),
         },
         SysNotice::BatteryLow { percent, .. } => NoticeCard {
-            icon: if *percent <= 10 { "battery.0" } else { "battery.25" },
+            icon: if *percent <= 10 { "battery.0percent" } else { "battery.25percent" },
             status: Status::Blocked,
             title: Key("island.low_battery"),
             subtitle: Some(Literal(format!("{percent}%"))),
         },
-        SysNotice::BatteryFull => NoticeCard { icon: "battery.100", status: Status::Done, title: Key("island.charged"), subtitle: Some(Literal("100%".into())) },
+        SysNotice::BatteryFull => NoticeCard { icon: "battery.100percent", status: Status::Done, title: Key("island.charged"), subtitle: Some(Literal("100%".into())) },
         SysNotice::ChargingWatts(w) => NoticeCard {
             icon: "bolt.fill",
             status: Status::Done,
@@ -304,6 +321,14 @@ mod tests {
     }
 
     #[test]
+    fn a_release_clicks_with_or_without_a_drag() {
+        assert!(click_on_release(Some(false), false), "armed, never moved");
+        assert!(!click_on_release(Some(true), false), "dropped");
+        assert!(click_on_release(None, true), "notch / locked: the press's click");
+        assert!(!click_on_release(None, false), "a hold already opened it");
+    }
+
+    #[test]
     fn dividers_skip_the_selected_tab() {
         // Four tabs, three dividers (0|1, 1|2, 2|3); tab 1 selected.
         let shown: Vec<bool> = (0..3).map(|i| divider_visible(i, 1)).collect();
@@ -360,13 +385,21 @@ mod tests {
     }
 
     #[test]
+    fn a_second_notice_of_a_kind_refreshes_the_card() {
+        assert!(refreshes_card(Some(1), Some(Status::Done), 2));
+        assert!(!refreshes_card(Some(2), Some(Status::Done), 2), "the same event");
+        assert!(!refreshes_card(None, Some(Status::Done), 2), "no card up");
+        assert!(!refreshes_card(Some(1), None, 2), "a HUD tick");
+    }
+
+    #[test]
     fn notices_read_in_rex_vocabulary() {
         let c = notice_card(&SysNotice::OutputChanged { name: "AirPods Pro".into() });
         assert_eq!((c.icon, c.status), ("airpods", Status::Done));
         assert_eq!(c.title, Text::Literal("AirPods Pro".into()));
         assert_eq!(notice_card(&SysNotice::OutputChanged { name: "MacBook Speakers".into() }).icon, "hifispeaker.fill");
         let low = notice_card(&SysNotice::BatteryLow { percent: 10, threshold: 10 });
-        assert_eq!((low.status, low.icon), (Status::Blocked, "battery.0"));
+        assert_eq!((low.status, low.icon), (Status::Blocked, "battery.0percent"));
         assert_eq!(low.subtitle, Some(Text::Literal("10%".into())));
         assert_eq!(notice_card(&SysNotice::Network { online: false }).status, Status::Error);
         assert_eq!(notice_card(&SysNotice::Network { online: true }).status, Status::Done);

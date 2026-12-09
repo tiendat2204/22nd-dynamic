@@ -279,7 +279,7 @@ fn demo_split_step(tick: f64, n: u64) {
                 id: n,
                 // As the arbiter would: each split is a fresh arrival.
                 arrival: true,
-                icon: "battery.100.bolt".into(),
+                icon: "battery.100percent.bolt".into(),
                 tint: dyn_style::look::SYSTEM_GREEN,
                 label: "Charging, 85%".into(),
             });

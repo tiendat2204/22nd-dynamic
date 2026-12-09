@@ -94,12 +94,31 @@ impl DigitRoll {
         self.render(&text, &text, color, None);
     }
 
+    /// The backing scale or the island's size setting changed: the glyphs
+    /// redraw at the label's new pixel density.
+    pub fn rescale(&self) {
+        let scale = self.scale();
+        no_actions(|| {
+            for (_, l) in self.glyphs.borrow().iter() {
+                l.setContentsScale(scale);
+            }
+        });
+    }
+
+    /// Device pixels per point of the label: the backing scale times the
+    /// island's magnification (`Island::apply_scale` shrinks the host's
+    /// bounds), else what the label's own layer draws at.
+    fn scale(&self) -> CGFloat {
+        let s = self.label.window().map(|_| self.label.convertSizeToBacking(NSSize::new(1.0, 1.0)).width);
+        s.filter(|s| *s > 0.0).or_else(|| self.label.layer().map(|l| l.contentsScale())).unwrap_or(2.0)
+    }
+
     fn render(&self, old: &str, new: &str, color: &NSColor, roll: Option<RollDir>) {
         let Some(font) = self.label.font() else { return };
         let Some(label_layer) = self.label.layer() else { return };
         let bounds = self.label.bounds();
         let flipped = label_layer.isGeometryFlipped();
-        let scale = self.label.window().map_or(2.0, |w| w.backingScaleFactor());
+        let scale = self.scale();
         let cg = color.CGColor();
         let line_h = (font.ascender() - font.descender()).ceil();
         let widths = |s: &str| s.chars().map(|c| char_width(c, &font)).collect::<Vec<_>>();
