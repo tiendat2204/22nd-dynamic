@@ -1377,7 +1377,11 @@ impl Island {
         // split masks while the bubble crosses the island's edge.
         let rim_cut = CALayer::new();
         rim_cut.setAnchorPoint(CGPoint::ZERO);
-        rim_cut.setPosition(CGPoint::ZERO);
+        // Real bounds (a zero-size layer's mask is ignored), local
+        // coordinates equal to the clip's.
+        let reach = CGFloat::from(tok_layout::PANEL.0 + tok_layout::PANEL.1);
+        rim_cut.setBounds(CGRect::new(CGPoint::new(-reach, -reach), CGSize::new(3.0 * reach, 3.0 * reach)));
+        rim_cut.setPosition(CGPoint::new(-reach, -reach));
         rim_cut.setZPosition(100.0);
         rim_cut.addSublayer(&rim.container);
         rim_cut.addSublayer(&rim.stroke);

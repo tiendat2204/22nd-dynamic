@@ -484,7 +484,8 @@ fn on_power(p: PowerState) {
         show_activity(
             Kind::Charging,
             Activity {
-                icon: if p.percent >= 100 { "battery.100.bolt".into() } else { "battery.75.bolt".into() },
+                // `battery.75.bolt` is no SF Symbol (nothing drew): the charging glyph.
+                icon: "battery.100.bolt".into(),
                 text: format!("{}%", p.percent),
                 level: Some(p.percent as f32 / 100.0),
                 tint: dyn_style::look::SYSTEM_GREEN,
