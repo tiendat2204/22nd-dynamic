@@ -11,6 +11,6 @@ pub mod i18n;
 
 pub use config::{
     format_clock, track_key, Accent, Align, Config, Dock, Glass, GlassPreset, Island, Language, Lyrics,
-    Media, PillWidth, Position, System, Transition,
+    Media, MotionSettings, MotionStyle, PillWidth, Position, System, Transition,
     VisualizerStyle,
 };

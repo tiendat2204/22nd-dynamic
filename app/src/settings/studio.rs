@@ -38,7 +38,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
 use super::config::{
-    Accent, Align, Config, Dock, GlassPreset, Language, PillWidth, Position, Transition, VisualizerStyle,
+    Accent, Align, Config, Dock, GlassPreset, Language, MotionStyle, PillWidth, Position, Transition, VisualizerStyle,
 };
 use super::t;
 use super::login;
@@ -998,6 +998,7 @@ fn glass_page(p: &mut Page, cfg: &Config) {
     let intensity = p.number(t("glass.rim_intensity"), None, PERCENT, |c| c.glass.rim_intensity, |c, v| c.glass.rim_intensity = v);
     p.enable_when(|c| c.glass.rim_light, intensity);
     p.toggle(t("glass.glint"), Some(t("glass.glint.desc")), |c| c.glass.glint, |c, v| c.glass.glint = v);
+    p.toggle(t("motion.specular"), Some(t("motion.specular.desc")), |c| c.motion.specular, |c, v| c.motion.specular = v);
 
     p.card(Some(t("glass.group.color")));
     let swatches = build_swatches(p);
@@ -1035,6 +1036,14 @@ fn island_page(p: &mut Page) {
         NumSpec { min: lo, max: hi, decimals: 2, scale: 1.0, unit: Unit::Times },
         |c| c.island.scale,
         |c, v| c.island.scale = v,
+    );
+    let styles: Vec<&str> = MotionStyle::ALL.iter().map(|s| t(s.key())).collect();
+    p.segmented(
+        t("motion.style"),
+        Some(t("motion.style.desc")),
+        &styles,
+        |c| MotionStyle::ALL.iter().position(|s| *s == c.motion.style).unwrap_or(1),
+        |c, i| c.motion.style = MotionStyle::ALL[i.min(MotionStyle::ALL.len() - 1)],
     );
 
     p.card(Some(t("island.group.show")));

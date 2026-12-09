@@ -6,7 +6,7 @@
 //! tests below exercise every getter / setter against a [`Config`].
 
 use dyn_settings::config::{
-    Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, Transition, VisualizerStyle,
+    Align, Config, Dock, GlassPreset, Language, Lyrics, MotionStyle, PillWidth, Position, Transition, VisualizerStyle,
 };
 use dyn_settings::i18n::t_in;
 
@@ -257,6 +257,12 @@ fn glass(lang: Language) -> Vec<Group> {
                 )
                 .when(|c| c.glass.rim_light),
                 toggle(t("glass.glint"), text(t("glass.glint.desc")), |c| c.glass.glint, |c, v| c.glass.glint = v),
+                toggle(
+                    t("motion.specular"),
+                    text(t("motion.specular.desc")),
+                    |c| c.motion.specular,
+                    |c, v| c.motion.specular = v,
+                ),
             ],
         ),
         group(
@@ -268,6 +274,7 @@ fn glass(lang: Language) -> Vec<Group> {
 
 fn island(lang: Language) -> Vec<Group> {
     let t = |key: &'static str| tr(lang, key);
+    let styles = MotionStyle::ALL.iter().map(|s| t(s.key())).collect();
     vec![
         group(
             Some(t("island.group.behavior")),
@@ -293,6 +300,13 @@ fn island(lang: Language) -> Vec<Group> {
                     NumSpec { min: Config::SCALE_RANGE.0, max: Config::SCALE_RANGE.1, decimals: 2, scale: 1.0, unit: Unit::Times },
                     |c| c.island.scale,
                     |c, v| c.island.scale = v,
+                ),
+                choice(
+                    t("motion.style"),
+                    text(t("motion.style.desc")),
+                    styles,
+                    |c| MotionStyle::ALL.iter().position(|s| *s == c.motion.style).unwrap_or(1),
+                    |c, i| c.motion.style = MotionStyle::ALL[i.min(MotionStyle::ALL.len() - 1)],
                 ),
             ],
         ),
@@ -693,8 +707,8 @@ mod tests {
         // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD;
         // plus the Windows-only System › Notifications group.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
-        assert_eq!(shape(Section::Glass), [3, 3, 1]);
-        assert_eq!(shape(Section::Island), [4, 5, 3, 5]);
+        assert_eq!(shape(Section::Glass), [3, 4, 1]);
+        assert_eq!(shape(Section::Island), [5, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1, 1]);
         assert_eq!(shape(Section::System), [3, 3, 3]);
@@ -719,7 +733,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 25);
+        assert_eq!(n, 26);
     }
 
     #[test]
@@ -762,7 +776,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 8);
+        assert_eq!(n, 9);
     }
 
     #[test]
@@ -779,6 +793,27 @@ mod tests {
         let system = en(Section::System);
         let huds = find(&system, "Keyboard & device HUDs");
         assert!(matches!(huds.desc, Desc::Text(d) if d.contains("USB")), "the Windows wording");
+    }
+
+    #[test]
+    fn animation_and_specular_rows_write_the_motion_section() {
+        let island = en(Section::Island);
+        let row = find(&island, "Animation");
+        let Control::Choice { items, get, set } = &row.control else { panic!() };
+        assert_eq!(items, &["Snappy", "Natural", "Off"]);
+        assert_eq!(get(&Config::default()), 1, "Natural by default");
+        let mut c = Config::default();
+        set(&mut c, 2);
+        assert_eq!(c.motion.style, MotionStyle::Off);
+        set(&mut c, 0);
+        assert_eq!(c.motion.style, MotionStyle::Snappy);
+        assert!(matches!(row.desc, Desc::Text(d) if d.contains("animation effects")), "the Windows wording");
+        let glass = en(Section::Glass);
+        let Control::Toggle { get, set } = &find(&glass, "Specular highlights").control else { panic!() };
+        assert!(get(&Config::default()));
+        let mut c = Config::default();
+        set(&mut c, false);
+        assert!(!c.motion.specular);
     }
 
     #[test]
