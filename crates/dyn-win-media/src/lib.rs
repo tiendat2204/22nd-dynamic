@@ -24,8 +24,11 @@ mod thumb;
 mod timeline;
 mod winrt;
 mod worker;
+mod youtube;
 
 pub use names::{app_name, is_browser_aumid};
+/// The YouTube video id of the browser tab playing a track (blocking).
+pub use youtube::video_id as youtube_video_id;
 
 use dyn_core::{EventSink, MediaCommand, NowPlaying};
 use queue::Job;

@@ -88,7 +88,7 @@ pub(crate) fn activate(aumid: &str, title: &str) {
     }
 }
 
-fn enumerate_windows() -> Vec<WinInfo> {
+pub(crate) fn enumerate_windows() -> Vec<WinInfo> {
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let out = unsafe { &mut *(lparam.0 as *mut Vec<WinInfo>) };
         if let Some(info) = unsafe { describe(hwnd) } {

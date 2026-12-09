@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use dyn_core::activity::{self as arb, Arbiter, Kind, Shown, Slot};
@@ -30,7 +30,12 @@ use crate::island::{self, Activity, Bubble, Display};
 #[derive(Default)]
 struct State {
     media: Option<MediaController>,
-    lyrics: Option<LyricsService>,
+    lyrics: Option<Arc<LyricsService>>,
+    /// Lyric requests in order: a video-id lookup still running for an older
+    /// track must not request after a newer one ([`request_lyrics`]).
+    lyric_gen: Arc<Mutex<u64>>,
+    /// The last YouTube video id found: (track key, id).
+    video_id: Arc<Mutex<Option<(String, String)>>>,
     system: Option<SystemMonitor>,
     hud: Option<HudInterceptor>,
     _observers: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
@@ -124,7 +129,7 @@ pub fn start() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.media = Some(media);
-        s.lyrics = Some(lyrics);
+        s.lyrics = Some(Arc::new(lyrics));
         s.system = Some(system);
         s.hud = hud;
         s.hud_replace = replace_hud;
@@ -189,12 +194,9 @@ pub fn on_settings(cfg: &crate::settings::Config) {
         });
     }
     if relyric && cfg.lyrics.enabled {
-        STATE.with(|s| {
-            let s = s.borrow();
-            if let (Some(l), Some(n)) = (s.lyrics.as_ref(), s.now.as_ref()) {
-                l.request(n);
-            }
-        });
+        if let Some(n) = STATE.with(|s| s.borrow().now.clone()) {
+            request_lyrics(&n);
+        }
     }
     schedule_lyrics();
     refresh();
@@ -311,12 +313,9 @@ fn on_now_playing(np: Option<NowPlaying>) {
     schedule_guard_recheck(guard_expiry);
     if track_changed {
         if let Some(n) = &np {
-            STATE.with(|s| {
-                let s = s.borrow();
-                if let (true, Some(l)) = (s.lyrics_enabled, s.lyrics.as_ref()) {
-                    l.request(n);
-                }
-            });
+            if STATE.with(|s| s.borrow().lyrics_enabled) {
+                request_lyrics(n);
+            }
         }
     }
     if let Some(at) = recheck {
@@ -399,6 +398,46 @@ fn decode_image(bytes: &[u8]) -> Option<Retained<NSImage>> {
 }
 
 // ---------------------------------------------------------------- lyrics
+
+/// Ask for the lyrics of `n`. A browser source first has the YouTube video
+/// id of its front tab read with AppleScript on a helper thread (Chrome,
+/// Safari, Arc, Edge, Brave, …; only when that tab shows the track), then
+/// asks; the id is remembered for the track. A lookup that finishes after a
+/// newer request stays silent.
+fn request_lyrics(n: &NowPlaying) {
+    let Some((lyrics, gen, cache)) = STATE.with(|s| {
+        let s = s.borrow();
+        s.lyrics.clone().map(|l| (l, s.lyric_gen.clone(), s.video_id.clone()))
+    }) else {
+        return;
+    };
+    let key = n.track_key();
+    let mine = {
+        let mut g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        *g
+    };
+    let known = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, id)| id.clone());
+    let scriptable = dyn_media::youtube::front_tab_script(&n.bundle_id).is_some();
+    if known.is_some() || !scriptable {
+        lyrics.request_with_video_id(n, known.as_deref());
+        return;
+    }
+    let (np, fallback) = (n.clone(), lyrics.clone());
+    let spawned = std::thread::Builder::new().name("dyn-video-id".into()).spawn(move || {
+        let id = dyn_media::youtube::browser_video_id(&np.bundle_id, &np.title);
+        if let Some(id) = &id {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((np.track_key(), id.clone()));
+        }
+        let g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == mine {
+            lyrics.request_with_video_id(&np, id.as_deref());
+        }
+    });
+    if spawned.is_err() {
+        fallback.request(n);
+    }
+}
 
 /// The expanded lyric area's share of the lyric state.
 #[derive(Default)]

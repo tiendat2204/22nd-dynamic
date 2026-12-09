@@ -24,7 +24,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,12 @@ fn now_s() -> f64 {
 #[derive(Default)]
 struct State {
     media: Option<MediaController>,
-    lyrics: Option<LyricsService>,
+    lyrics: Option<Arc<LyricsService>>,
+    /// Lyric requests in order: a video-id lookup still running for an older
+    /// track must not request after a newer one ([`request_lyrics`]).
+    lyric_gen: Arc<Mutex<u64>>,
+    /// The last YouTube video id found: (track key, id).
+    video_id: Arc<Mutex<Option<(String, String)>>>,
     /// System monitor + fullscreen hook (after [`start`]).
     hooks: Option<SystemHooks>,
     /// Activities, idle status, privacy dots, fullscreen auto-hide.
@@ -173,7 +178,7 @@ pub fn start() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.media = Some(media);
-        s.lyrics = Some(lyrics);
+        s.lyrics = Some(Arc::new(lyrics));
         s.hooks = Some(hooks);
         s.sys = SystemState::new(system::Settings::from_config(&cfg));
         s.started = true;
@@ -253,12 +258,9 @@ fn on_settings(cfg: &Config) {
         on_now_playing(raw);
     }
     if relyric && cfg.lyrics.enabled {
-        STATE.with(|s| {
-            let s = s.borrow();
-            if let (Some(l), Some(n)) = (s.lyrics.as_ref(), s.now.as_ref()) {
-                l.request(n);
-            }
-        });
+        if let Some(n) = STATE.with(|s| s.borrow().now.clone()) {
+            request_lyrics(&n);
+        }
     }
     schedule_lyrics();
 }
@@ -708,12 +710,9 @@ fn on_now_playing(np: Option<NowPlaying>) {
     if track_changed {
         schedule_trim();
         if let Some(n) = &np {
-            STATE.with(|s| {
-                let s = s.borrow();
-                if let (true, Some(l)) = (s.lyrics_enabled, s.lyrics.as_ref()) {
-                    l.request(n);
-                }
-            });
+            if STATE.with(|s| s.borrow().lyrics_enabled) {
+                request_lyrics(n);
+            }
         }
     }
     if let Some(at) = recheck {
@@ -795,6 +794,47 @@ fn push_artwork() {
 }
 
 // ---------------------------------------------------------------- lyrics
+
+/// Ask for the lyrics of `n`. A browser source first has its YouTube video
+/// id looked up on a helper thread (UI Automation on the browser window; the
+/// id picks lyrics timed for that video), then asks; the id is remembered for
+/// the track. A lookup that finishes after a newer request stays silent.
+fn request_lyrics(n: &NowPlaying) {
+    let Some((lyrics, gen, cache)) = STATE.with(|s| {
+        let s = s.borrow();
+        s.lyrics.clone().map(|l| (l, s.lyric_gen.clone(), s.video_id.clone()))
+    }) else {
+        return;
+    };
+    let key = n.track_key();
+    let mine = {
+        let mut g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        *g
+    };
+    let known = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, id)| id.clone());
+    if known.is_some() || !dyn_win_media::is_browser_aumid(&n.bundle_id) {
+        lyrics.request_with_video_id(n, known.as_deref());
+        return;
+    }
+    let (np, fallback) = (n.clone(), lyrics.clone());
+    let spawned = std::thread::Builder::new().name("dyn-video-id".into()).spawn(move || {
+        let id = dyn_win_media::youtube_video_id(&np.bundle_id, &np.title);
+        if debug_on() {
+            eprintln!("[video-id] {}", id.as_deref().unwrap_or("none"));
+        }
+        if let Some(id) = &id {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((np.track_key(), id.clone()));
+        }
+        let g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == mine {
+            lyrics.request_with_video_id(&np, id.as_deref());
+        }
+    });
+    if spawned.is_err() {
+        fallback.request(n);
+    }
+}
 
 /// What the lyric display shows at a position.
 #[derive(Clone, Debug, PartialEq)]
