@@ -20,7 +20,103 @@ pub struct Query {
     /// Duration of the playing track, if known.
     pub duration: Option<f64>,
     /// Slowed / sped-up / nightcore edit: original duration will differ.
-    pub speed_edit: bool,
+    pub speed_edit: Option<SpeedEdit>,
+    /// YouTube video id of the playing item, if the player exposes one.
+    pub video_id: Option<String>,
+}
+
+/// Direction of a speed edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedEdit {
+    /// Slowed / daycore: longer than the original.
+    Slowed,
+    /// Sped up / nightcore: shorter than the original.
+    SpedUp,
+}
+
+impl SpeedEdit {
+    fn from_marker(marker: &str) -> Option<Self> {
+        let norm = normalize_ws(&fold_text(&marker.replace('-', " ")).to_lowercase());
+        let base = norm.split_once('+').filter(|(_, rest)| rest.trim() == "reverb").map_or(norm.as_str(), |(s, _)| s);
+        match base.trim() {
+            "slowed down" | "slowed" | "super slowed" | "daycore" | "slowed and reverb" | "slowed & reverb" => {
+                Some(Self::Slowed)
+            }
+            "sped up" | "speed up" | "nightcore" => Some(Self::SpedUp),
+            _ => None,
+        }
+    }
+
+    /// `played / original` when it fits this direction (slowed 1.02–2.0,
+    /// sped up 0.5–0.98), else `None`.
+    pub fn ratio(self, played: f64, original: f64) -> Option<f64> {
+        if !(played > 0.0 && original > 0.0) {
+            return None;
+        }
+        let r = played / original;
+        let range = match self {
+            Self::Slowed => 1.02..=2.0,
+            Self::SpedUp => 0.5..=0.98,
+        };
+        range.contains(&r).then_some(r)
+    }
+}
+
+/// Speed-edit marker in brackets or at either end of a dashed title:
+/// `"After Dark (Slowed + Reverb)"` → `("After Dark", Slowed)`.
+pub fn extract_speed_edit_original(title: &str) -> Option<(String, SpeedEdit)> {
+    const BRACKETS: &[(char, char)] = &[
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('<', '>'),
+        ('（', '）'),
+        ('［', '］'),
+        ('｛', '｝'),
+        ('＜', '＞'),
+        ('【', '】'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    for (i, c) in title.char_indices() {
+        let Some((_, close)) = BRACKETS.iter().find(|(open, _)| *open == c) else { continue };
+        let Some((marker, after)) = title[i + c.len_utf8()..].split_once(*close) else { continue };
+        if let Some(edit) = SpeedEdit::from_marker(marker) {
+            let original =
+                [title[..i].trim(), after.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+            if !original.is_empty() {
+                return Some((original, edit));
+            }
+        }
+    }
+    for (i, dash) in title.match_indices(['-', '\u{2013}', '\u{2014}']) {
+        let (lead, tail) = (title[..i].trim(), title[i + dash.len()..].trim());
+        if lead.is_empty() || tail.is_empty() {
+            continue;
+        }
+        if let Some(edit) = SpeedEdit::from_marker(lead) {
+            return Some((tail.to_owned(), edit));
+        }
+        if let Some(edit) = SpeedEdit::from_marker(tail) {
+            return Some((lead.to_owned(), edit));
+        }
+    }
+    None
+}
+
+/// Kind of speed edit a title announces, if any.
+pub fn speed_edit_kind(title: &str) -> Option<SpeedEdit> {
+    if let Some((_, edit)) = extract_speed_edit_original(title) {
+        return Some(edit);
+    }
+    let t = title.to_lowercase();
+    if ["slowed", "daycore"].iter().any(|k| t.contains(k)) {
+        Some(SpeedEdit::Slowed)
+    } else if ["sped up", "speed up", "nightcore"].iter().any(|k| t.contains(k)) {
+        Some(SpeedEdit::SpedUp)
+    } else {
+        None
+    }
 }
 
 /// A search result from a provider.
@@ -34,7 +130,7 @@ pub struct Candidate {
 
 impl Query {
     pub fn new(title: &str, artist: &str, album: &str, duration: f64) -> Self {
-        let speed_edit = is_speed_edit(title);
+        let speed_edit = speed_edit_kind(title);
         let (title, artist) = clean_title_artist(title, artist);
         let primary_artist = primary_artist(&artist);
         Query {
@@ -44,7 +140,35 @@ impl Query {
             album: clean_album(album),
             duration: (duration.is_finite() && duration > 0.0).then_some(duration),
             speed_edit,
+            video_id: None,
         }
+    }
+
+    /// Attach the playing item's YouTube video id (ignored unless valid).
+    pub fn with_video_id(mut self, video_id: Option<&str>) -> Self {
+        self.video_id =
+            video_id.map(str::trim).filter(|v| crate::youtube::is_valid_video_id(v)).map(str::to_string);
+        self
+    }
+
+    /// For a YouTube-style `"Part A - Part B"` title (artist unknown or just the
+    /// uploader channel), both readings: (title A, artist B) and (title B, artist A).
+    pub fn title_pair_variants(&self) -> Vec<Query> {
+        let Some((l, r)) = split_dash(&self.title) else { return Vec::new() };
+        let (l, r) = (tidy(l), tidy(r));
+        if l.chars().count() < 2 || r.chars().count() < 2 {
+            return Vec::new();
+        }
+        [(l.clone(), r.clone()), (r, l)]
+            .into_iter()
+            .map(|(title, artist)| Query {
+                primary_artist: primary_artist(&artist),
+                title,
+                artist,
+                album: String::new(),
+                ..self.clone()
+            })
+            .collect()
     }
 
     /// Score a candidate; `None` = rejected. Higher is better.
@@ -61,7 +185,8 @@ impl Query {
             (Some(a), Some(b)) if b > 0.0 => Some((a - b).abs()),
             _ => None,
         };
-        if !self.speed_edit && diff.is_some_and(|d| d > MAX_DURATION_DIFF) {
+        let speed_edit = self.speed_edit.is_some();
+        if !speed_edit && diff.is_some_and(|d| d > MAX_DURATION_DIFF) {
             return None;
         }
         let artist_overlap = if self.artist.is_empty() || c.artist.is_empty() {
@@ -74,12 +199,12 @@ impl Query {
         };
         // A wrong artist is only tolerated for an exact title with a tight duration.
         if artist_overlap == 0.0
-            && !(title_overlap >= 1.0 && diff.is_some_and(|d| d <= 3.0) && !self.speed_edit)
+            && !(title_overlap >= 1.0 && diff.is_some_and(|d| d <= 3.0) && !speed_edit)
         {
             return None;
         }
         let duration_score = match diff {
-            Some(d) if !self.speed_edit => 1.0 - d / MAX_DURATION_DIFF,
+            Some(d) if !speed_edit => 1.0 - d / MAX_DURATION_DIFF,
             _ => 0.5,
         };
         Some(title_overlap * 2.0 + artist_overlap + duration_score)
@@ -107,15 +232,50 @@ const TRAILING_NOISE: &[&str] = &[
 ];
 
 /// True if the title looks like a slowed / sped-up / nightcore edit.
-pub fn is_speed_edit(title: &str) -> bool {
-    let t = title.to_lowercase();
-    ["slowed", "sped up", "speed up", "nightcore", "daycore"].iter().any(|k| t.contains(k))
+#[cfg(test)]
+fn is_speed_edit(title: &str) -> bool {
+    speed_edit_kind(title).is_some()
+}
+
+/// Phrases that mark a non-first dash segment as a release tag:
+/// "Song - Radio Edit", "Song - Live at X", "Song - 2011 Version".
+const DASH_SUFFIX_PHRASES: &[&str] =
+    &["radio edit", "single version", "album version", "live", "mono", "stereo", "re recorded", "rerecorded"];
+
+fn is_dash_suffix_noise(seg: &str) -> bool {
+    let n = normalize(seg);
+    let padded = format!(" {n} ");
+    DASH_SUFFIX_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
+        || (n.split(' ').next().is_some_and(|w| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit()))
+            && n.contains("version"))
+}
+
+/// Channel names that say nothing about the artist.
+fn is_generic_artist(a: &str) -> bool {
+    ["youtube", "youtube browser tab", "youtube music"].contains(&a.trim().to_lowercase().as_str())
+}
+
+/// Drop zero-width / BOM characters (keeps ZWJ / ZWNJ) and fold fullwidth ASCII.
+fn fold_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(*c, '\u{200B}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'))
+        .map(|c| match c {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Clean a (title, artist) pair for searching and matching.
 pub fn clean_title_artist(title: &str, artist: &str) -> (String, String) {
     let mut artist = clean_artist(artist);
-    let original = title.trim();
+    let folded = fold_text(title);
+    let original = folded.trim();
     let mut title = original.to_string();
 
     // "Artist | Title | Official Performance"
@@ -169,7 +329,12 @@ pub fn clean_title_artist(title: &str, artist: &str) -> (String, String) {
     // Noise dash segments: "Song - Remastered 2011", "Song - Official Video".
     let segs: Vec<&str> = split_all_dashes(&title);
     if segs.len() > 1 {
-        let kept: Vec<&str> = segs.iter().copied().filter(|s| !has_noise_word(s)).collect();
+        let kept: Vec<&str> = segs
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| !has_noise_word(s) && !(i > 0 && is_dash_suffix_noise(s)))
+            .map(|(_, s)| *s)
+            .collect();
         if !kept.is_empty() {
             title = kept.join(" - ");
         }
@@ -186,7 +351,19 @@ pub fn clean_title_artist(title: &str, artist: &str) -> (String, String) {
 
 /// Clean an artist string: drop " - Topic", "VEVO", "feat. X".
 pub fn clean_artist(artist: &str) -> String {
-    let mut a = artist.trim().to_string();
+    let folded = fold_text(artist);
+    if is_generic_artist(&folded) {
+        return String::new();
+    }
+    let mut a = folded.trim().to_string();
+    // Apple Music (Windows) "Artist — Album"; channel tags "Artist | PERFORMANCE".
+    for sep in [" \u{2014} ", " \u{2013} ", " | ", " // ", " || "] {
+        if let Some((first, _)) = a.split_once(sep) {
+            if !first.trim().is_empty() {
+                a = first.trim().to_string();
+            }
+        }
+    }
     for suffix in [" - Topic", "VEVO", " Official", " official"] {
         if let Some(s) = a.strip_suffix(suffix) {
             a = s.to_string();
@@ -453,6 +630,82 @@ mod tests {
     }
 
     #[test]
+    fn youtube_and_apple_music_quirks() {
+        // Generic browser-tab "artist": the real one is in the title.
+        assert_eq!(
+            ct("Vũ. - Không Yêu Em Thì Yêu Ai? (feat. Low G) [Official MV]", "YouTube Browser Tab"),
+            ("Không Yêu Em Thì Yêu Ai?".into(), "Vũ.".into())
+        );
+        // Apple Music (Windows) "Artist — Album".
+        assert_eq!(
+            ct("Chúng Ta Của Hiện Tại", "Sơn Tùng M-TP \u{2014} Chúng Ta Của Hiện Tại - Single"),
+            ("Chúng Ta Của Hiện Tại".into(), "Sơn Tùng M-TP".into())
+        );
+        // Channel tag after a pipe in the artist.
+        assert_eq!(ct("chờ chút...", "TINH HÀ \"SAY HI\" | PERFORMANCE").1, "TINH HÀ \"SAY HI\"");
+        assert_eq!(ct("Dua Lipa - Levitating (feat. DaBaby) (Official Music Video)", "Dua Lipa").0, "Levitating");
+        assert_eq!(ct("TRÚC NHÂN ft. RHYMASTIC | VỀ ĐI EM | OFFICIAL PERFORMANCE", "Trúc Nhân").0, "VỀ ĐI EM");
+        assert_eq!(
+            ct("NGƯỜI NHƯ ANH | MAI TIẾN DŨNG | OFFICIAL MV", "MAI TIẾN DŨNG [OFFICIAL CHANNEL]"),
+            ("NGƯỜI NHƯ ANH".into(), "MAI TIẾN DŨNG".into())
+        );
+        // Third-party uploader: title keeps both halves, variants try each reading.
+        let q = Query::new("Thành Đô - GUrbane | Official MV Lyrics", "ZuongZero Entertainment", "", 200.0);
+        assert_eq!(q.title, "Thành Đô - GUrbane");
+        let v: Vec<(String, String)> = q.title_pair_variants().into_iter().map(|q| (q.title, q.artist)).collect();
+        assert_eq!(v, [("Thành Đô".into(), "GUrbane".into()), ("GUrbane".into(), "Thành Đô".into())]);
+        assert!(Query::new("Song", "A", "", 1.0).title_pair_variants().is_empty());
+        // Zero-width and fullwidth characters.
+        assert_eq!(ct("Ｈｅｌｌｏ\u{200B}", "Ａｄｅｌｅ"), ("Hello".into(), "Adele".into()));
+    }
+
+    #[test]
+    fn dash_release_suffixes() {
+        assert_eq!(ct("Song - Radio Edit", "A").0, "Song");
+        assert_eq!(ct("Song - Single Version", "A").0, "Song");
+        assert_eq!(ct("Song - Live at Wembley", "A").0, "Song");
+        assert_eq!(ct("Song - 2011 Version", "A").0, "Song");
+        assert_eq!(ct("Song - Mono", "A").0, "Song");
+        // Only after the first segment, and only whole words.
+        assert_eq!(ct("Live Forever", "Oasis").0, "Live Forever");
+        assert_eq!(ct("Hello - Goodbye", "Adele").0, "Hello - Goodbye");
+        assert_eq!(ct("Song - Lively", "A").0, "Song - Lively");
+    }
+
+    #[test]
+    fn speed_edit_kinds_and_ratio() {
+        assert_eq!(
+            extract_speed_edit_original("After Dark (Slowed + Reverb)"),
+            Some(("After Dark".into(), SpeedEdit::Slowed))
+        );
+        assert_eq!(
+            extract_speed_edit_original("Nightcore - Rockefeller Street"),
+            Some(("Rockefeller Street".into(), SpeedEdit::SpedUp))
+        );
+        assert_eq!(extract_speed_edit_original("Apple Vines [Sped Up]"), Some(("Apple Vines".into(), SpeedEdit::SpedUp)));
+        assert_eq!(extract_speed_edit_original("Normal Song (Live)"), None);
+        assert_eq!(speed_edit_kind("song sped up"), Some(SpeedEdit::SpedUp));
+        assert_eq!(speed_edit_kind("Song [daycore]"), Some(SpeedEdit::Slowed));
+        assert_eq!(speed_edit_kind("Song (super slowed)"), Some(SpeedEdit::Slowed));
+        assert_eq!(speed_edit_kind("Song"), None);
+        assert_eq!(SpeedEdit::Slowed.ratio(250.0, 200.0), Some(1.25));
+        assert_eq!(SpeedEdit::Slowed.ratio(180.0, 200.0), None, "slowed can't be shorter");
+        assert_eq!(SpeedEdit::Slowed.ratio(201.0, 200.0), None, "already the edit's timing");
+        assert_eq!(SpeedEdit::SpedUp.ratio(160.0, 200.0), Some(0.8));
+        assert_eq!(SpeedEdit::SpedUp.ratio(250.0, 200.0), None);
+        assert_eq!(SpeedEdit::SpedUp.ratio(90.0, 200.0), None, "beyond 2x");
+        assert_eq!(SpeedEdit::SpedUp.ratio(100.0, 0.0), None);
+    }
+
+    #[test]
+    fn video_id_is_validated() {
+        let q = Query::new("Song", "A", "", 200.0);
+        assert_eq!(q.clone().with_video_id(Some(" dQw4w9WgXcQ ")).video_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(q.clone().with_video_id(Some("nope")).video_id, None);
+        assert_eq!(q.with_video_id(None).video_id, None);
+    }
+
+    #[test]
     fn primary_artist_split() {
         assert_eq!(primary_artist("A, B & C"), "A");
         assert_eq!(primary_artist("A x B"), "A");
@@ -504,7 +757,7 @@ mod tests {
     #[test]
     fn speed_edit_ignores_duration_limit() {
         let q = Query::new("Song (Slowed + Reverb)", "A", "", 260.0);
-        assert!(q.speed_edit);
+        assert_eq!(q.speed_edit, Some(SpeedEdit::Slowed));
         assert_eq!(q.title, "Song");
         assert!(q.score(&cand("Song", "A", Some(200.0))).is_some());
     }

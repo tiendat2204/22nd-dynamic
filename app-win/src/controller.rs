@@ -1058,7 +1058,7 @@ mod tests {
     }
 
     fn line(start: f64, text: &str) -> LyricLine {
-        LyricLine { start, text: text.into(), translation: None }
+        LyricLine { start, text: text.into(), ..Default::default() }
     }
 
     #[test]
