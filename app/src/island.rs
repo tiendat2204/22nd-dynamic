@@ -8,7 +8,7 @@
 //!       ├─ body (the island shape: clips to continuous rounded rect, springs)
 //!       │  ├─ glass   NSGlassEffectView (macOS 26+) / NSVisualEffectView
 //!       │  └─ black   solid black — compact notch mode merges with the hardware notch
-//!       └─ clip (full panel, never resized; masked to the shape, springs with it)
+//!       └─ clip (full panel, never resized; masked to the shape while it springs)
 //!          ├─ idle / compact / expanded content views (cross-faded)
 //!          └─ rim     sublayers on clip.layer: Rex-style gradient edge + glint sweep
 //! ```
@@ -133,7 +133,10 @@ pub struct Island {
     /// panel; its bounds origin tracks the body), because AppKit drops the
     /// drawn text of views outside their ancestors' model bounds — expanded
     /// text would vanish the moment the body's model frame shrinks on a
-    /// collapse. Clipped to the shape by `clip_mask`, which springs with it.
+    /// collapse. Clipped to the shape by `clip_mask`, which springs with it —
+    /// only while something moves: at rest all content lies inside the shape,
+    /// and a mask would cost an offscreen pass for every frame the live
+    /// content (equalizer, progress, timer) draws.
     clip: Retained<ClipView>,
     clip_mask: Retained<CALayer>,
     /// Liquid Glass / vibrancy filling the body.
@@ -1393,7 +1396,8 @@ impl Island {
         let root_layers: Vec<Retained<CALayer>> = views.iter().map(|(v, _)| layer(v)).collect();
         // The content clip moves with the body through its bounds origin, and
         // its mask is the shape — both in the group, so content stays clipped
-        // to exactly what is on screen.
+        // to exactly what is on screen. The mask is attached for the move and
+        // dropped once shape and content are at rest (below).
         let cl = layer(&self.clip);
         let mut members: Vec<&CALayer> = vec![&bl, &kl, &cl, &self.clip_mask];
         members.extend(self.rim.layers());
@@ -1417,6 +1421,9 @@ impl Island {
         let gen = self.apply_gen.get() + 1;
         self.apply_gen.set(gen);
         motion::no_actions(|| {
+            if cl.mask().is_none() {
+                unsafe { cl.setMask(Some(&self.clip_mask)) };
+            }
             bl.setMaskedCorners(corners);
             self.body.setFrame(frame);
             self.clip.track(frame);
@@ -1442,6 +1449,17 @@ impl Island {
             group.start_from_frame(&root_layers[incoming], pin_top_centre(target, frame.size, shown));
         }
         let velocity = group.spring(spring);
+        // Shape settled, outgoing content hidden, incoming content faded in:
+        // nothing overhangs the shape any more, so drop the mask. (Lyric
+        // slides at rest are clipped by their own labels, see `push_transition`.)
+        let hold = motion::settle_secs(spring, velocity).max(motion::secs(content_settle(&timing::CONTENT)));
+        dispatch_after(hold, move || {
+            with(|i| {
+                if i.apply_gen.get() == gen {
+                    motion::no_actions(|| unsafe { layer(&i.clip).setMask(None) });
+                }
+            });
+        });
         if glass != frame.size {
             dispatch_after(motion::settle_secs(spring, velocity), move || {
                 with(|i| {
@@ -1506,7 +1524,7 @@ impl Island {
                 }
             });
         };
-        dispatch_after(motion::secs(0.15), hide);
+        dispatch_after(motion::secs(HIDE_AFTER), hide);
 
         self.layout_bubble(mode, frame, spring);
         self.layout_dots(mode, frame, spring);
@@ -2139,6 +2157,15 @@ fn fill_model(plan: ProgressPlan) -> f32 {
     }
 }
 
+/// Inactive mode content is hidden this long after an `apply` (it has faded).
+const HIDE_AFTER: f64 = 0.15;
+
+/// Seconds until a mode change's content is at rest: the outgoing content
+/// faded and hidden, the incoming content faded in.
+fn content_settle(t: &ContentTransition) -> f64 {
+    t.out_duration.max(t.in_delay + t.in_duration).max(HIDE_AFTER)
+}
+
 /// Identity of the playing track for seek bookkeeping.
 fn track_identity(d: &Display) -> String {
     format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", d.source, d.artist, d.title, d.duration)
@@ -2223,6 +2250,9 @@ fn push_transition(v: &NSView) {
     }
     v.setWantsLayer(true);
     let Some(l) = v.layer() else { return };
+    // Keep the sliding lines inside the label: at rest the content clip has
+    // no mask (a plain rectangular clip costs no offscreen pass).
+    l.setMasksToBounds(true);
     let t = objc2_quartz_core::CATransition::new();
     unsafe {
         match kind {
@@ -2527,6 +2557,15 @@ mod tests {
         let paused = Display { playing: false, rate: 0.0, ..playing(60.0) };
         p.observe(&paused, t1);
         assert_eq!(fill_model(p.plan(t1)), 0.3, "paused: held");
+    }
+
+    #[test]
+    fn content_settles_after_the_slower_side_and_the_hide() {
+        assert!((content_settle(&timing::CONTENT) - 0.38).abs() < 1e-9, "in-delay + in");
+        let quick = ContentTransition { out_duration: 0.05, in_duration: 0.05, in_delay: 0.0, ..timing::CONTENT };
+        assert_eq!(content_settle(&quick), HIDE_AFTER, "never before inactive content is hidden");
+        let slow_out = ContentTransition { out_duration: 0.5, ..timing::CONTENT };
+        assert_eq!(content_settle(&slow_out), 0.5);
     }
 
     #[test]
