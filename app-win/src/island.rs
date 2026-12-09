@@ -4,11 +4,15 @@
 //! ```text
 //! Glass.content (inside the clipped island shape)
 //! ├── idle      clock (+ status) label
-//! ├── compact   artwork, equalizer bars, title / lyric text, timer wing
+//! ├── compact   equalizer bars, timer wing
 //! ├── pages     tab row (Media / Shelf / Timer, gear) + pages:
-//! │             media: art 64, title, artist, source, progress, times,
+//! │             media: artist, source, progress, times,
 //! │                    prev / play-pause / next, lyric row
 //! │             shelf, timer: [`crate::pages`]
+//! ├── morph     shared artwork + title of compact and the Media page
+//! │             (compact art / title-or-lyric text, art 64 / title); they
+//! │             move between both rects on Compact <-> Expanded, see
+//! │             [`crate::morph`]
 //! └── activity  icon + level bar or text
 //! Glass.overlay
 //! ├── bubble    minimal bubble (artwork) beside the island while an activity
@@ -46,6 +50,7 @@ use crate::compose::{self, Glass};
 use crate::icons::glyph_str;
 use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
+use crate::morph::{self, Change, CompactShows, Element, Places, Slot, Step};
 use crate::motion::{self, secs, Natural, Spring};
 use crate::placement;
 use crate::render::{label, HAlign, ImageSurface, Overflow, Renderer, Rgba, TextStyle, TextSurface};
@@ -296,21 +301,6 @@ fn fade(c: &Compositor, v: &impl Interface, to: f32, duration: f64, delay: f64, 
 
 // ---------------------------------------------------------------- content transitions
 
-/// One channel of a content transition: go to `to` over `duration` after
-/// `delay` (seconds). Duration 0 = set at once (after `delay`, if any).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Step {
-    to: f32,
-    duration: f64,
-    delay: f64,
-}
-
-impl Step {
-    const fn now(to: f32) -> Step {
-        Step { to, duration: 0.0, delay: 0.0 }
-    }
-}
-
 /// How a mode's content root goes on (`on`) or off screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ContentMove {
@@ -464,6 +454,9 @@ fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&Natur
 
 // ---------------------------------------------------------------- artwork
 
+/// Corner radius channels of an artwork clip.
+const CORNER: [&str; 2] = ["CornerRadius.X", "CornerRadius.Y"];
+
 /// Album art with a placeholder glyph: rounded container, a placeholder
 /// (Quaternary tile + a Tertiary music note / timer glyph at
 /// `layout::PLACEHOLDER_GLYPH_RATIO` of the tile) and the image on top when
@@ -484,6 +477,9 @@ impl Artwork {
         let c = r.compositor();
         let root = container(c, parent)?;
         let clip = round_clip(c, &root, (1.0, 1.0), 0.0)?;
+        for p in CORNER {
+            motion::rest(&clip, p, 0.0)?;
+        }
         let placeholder = container(c, &root)?;
         placeholder.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let (bg, _) = solid(c, &placeholder, tile)?;
@@ -495,19 +491,48 @@ impl Artwork {
         add(&placeholder, glyph.visual())?;
         let image = ImageSurface::new(r)?;
         add(&root, image.visual())?;
+        // The paused scale works about the centre of the size the root
+        // *shows*: bound to its (possibly springing) Size, not to the target.
+        let centre = c.CreateExpressionAnimationWithExpression(&HSTRING::from(
+            "Vector3(this.Target.Size.X / 2, this.Target.Size.Y / 2, 0)",
+        ))?;
+        root.StartAnimation(&HSTRING::from("CenterPoint"), &centre)?;
         Ok(Artwork { root, clip, placeholder, glyph, tint: Cell::new(tint), image })
     }
 
-    /// Frame and corner radius; the glyph is sized for the tile and the
-    /// paused scale works about the centre.
+    /// Frame and corner radius; the glyph is sized for the tile. The paused
+    /// scale works about the centre (bound to the root's Size in `new`).
     fn set_frame(&self, r: Rect, radius: f32, scale: f32, anim: Option<&Natural>) -> Result<()> {
+        self.set_box(r, scale, anim)?;
+        self.set_corner(radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0))
+    }
+
+    /// Frame without touching the corner radius. Only the root's clip
+    /// rounds the tile (the image is square inside it), so the radius can
+    /// spring on its own ([`Artwork::spring_corner`]).
+    fn set_box(&self, r: Rect, scale: f32, anim: Option<&Natural>) -> Result<()> {
         frame(&self.root, r, scale, anim)?;
-        self.root.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h / 2.0, Z: 0.0 })?;
-        set_round(&self.clip, (r.w, r.h), radius)?;
+        self.clip.SetSize(Vector2 { X: r.w, Y: r.h })?;
         let local = Rect::new(0.0, 0.0, r.w, r.h);
         self.glyph.set_style(TextStyle::icon(placeholder_pt(r.w.min(r.h)), self.tint.get()))?;
         self.glyph.set_frame(local)?;
-        self.image.set_frame(local, radius)
+        self.image.set_frame(local, 0.0)
+    }
+
+    /// Corner radius at once.
+    fn set_corner(&self, radius: f32) -> Result<()> {
+        for p in CORNER {
+            motion::rest(&self.clip, p, radius)?;
+        }
+        self.clip.SetCornerRadius(Vector2 { X: radius, Y: radius })
+    }
+
+    /// Corner radius springing (after `delay`) with the morph.
+    fn spring_corner(&self, c: &Compositor, radius: f32, spring: Spring, delay: f64) -> Result<()> {
+        for p in CORNER {
+            motion::spring_after(c, &self.clip, p, radius, spring, delay)?;
+        }
+        Ok(())
     }
 
     /// Spring to `to` (paused / playing); at once under reduce motion.
@@ -672,6 +697,136 @@ fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_cu
         v.StartAnimation(&HSTRING::from(prop), &a)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- shared-element morph
+
+/// A shared element's wrapper channels: anchor (Offset) and FLIP scale.
+const WRAPPER_CHANNELS: [&str; 4] = ["Offset.X", "Offset.Y", "Scale.X", "Scale.Y"];
+
+/// Where a shared element goes ([`crate::morph`]).
+struct ShareTarget {
+    el: Element,
+    places: Places,
+    /// The view the layout is for (the wrapper's reference).
+    cfg: Slot,
+    /// Views visible at rest.
+    on: [bool; 2],
+    /// Same content in both views: it morphs (else out, then in).
+    shared: bool,
+}
+
+/// The motion of one shared element (artwork or title): a wrapper at the
+/// element's anchor (island DIPs) whose uniform Scale is the FLIP factor, and
+/// one slot per view (compact, expanded) holding that view at its native
+/// size. See [`crate::morph`].
+struct SharedMotion {
+    wrapper: ContainerVisual,
+    slots: [ContainerVisual; 2],
+    /// Reference size (native size of the `cfg` view) as last applied.
+    shown_ref: Cell<f32>,
+    /// Anchor as last applied (snapped).
+    shown_anchor: Cell<(f32, f32)>,
+    /// Slot visibility as last applied.
+    shown_on: Cell<[bool; 2]>,
+}
+
+impl SharedMotion {
+    fn new(c: &Compositor, parent: &ContainerVisual) -> Result<SharedMotion> {
+        let wrapper = container(c, parent)?;
+        // Tracked from the start, so the first morph carries real velocities.
+        for p in WRAPPER_CHANNELS {
+            motion::rest(&wrapper, p, if p.starts_with("Scale") { 1.0 } else { 0.0 })?;
+        }
+        let slot = || -> Result<ContainerVisual> {
+            let s = container(c, &wrapper)?;
+            s.SetOpacity(0.0)?;
+            Ok(s)
+        };
+        let slots = [slot()?, slot()?];
+        Ok(SharedMotion {
+            wrapper,
+            slots,
+            shown_ref: Cell::new(0.0),
+            shown_anchor: Cell::new((0.0, 0.0)),
+            shown_on: Cell::new([false, false]),
+        })
+    }
+
+    /// Run `change` (never [`Change::Hold`]) towards `t`: the wrapper springs
+    /// (`spring`) to the anchor and re-bases its scale, or is set at once;
+    /// each slot gets its resting scale and its fade. `expanded`: the island
+    /// stays expanded (page switch).
+    /// Returns the delay the content follows the container with.
+    fn place(&self, c: &Compositor, k: f32, t: &ShareTarget, change: Change, spring: Option<Spring>, expanded: bool) -> Result<f64> {
+        let cfg = t.cfg as usize;
+        let a = t.places.anchor[cfg];
+        let anchor = (snap(a.0, k), snap(a.1, k));
+        let ref_new = t.places.refs[cfg];
+        let ref_old = self.shown_ref.replace(ref_new);
+        let old_anchor = self.shown_anchor.replace(anchor);
+        let was_on = self.shown_on.replace(t.on);
+        let w = &self.wrapper;
+        let lag = if change == Change::Morph { morph::lag(motion::moving(w, &WRAPPER_CHANNELS)?) } else { 0.0 };
+        match (change, spring) {
+            (Change::Morph | Change::Relayout, Some(s)) => {
+                // Container leads (the shape started now), content follows.
+                motion::spring_after(c, w, "Offset.X", anchor.0, s, lag)?;
+                motion::spring_after(c, w, "Offset.Y", anchor.1, s, lag)?;
+                let (pos, vel) = motion::state(w, "Scale.X")?.unwrap_or((1.0, 0.0));
+                let (from, v0) = morph::flip(pos, vel, ref_old, ref_new);
+                for p in ["Scale.X", "Scale.Y"] {
+                    motion::spring_from(c, w, p, from, v0, 1.0, s, lag)?;
+                }
+            }
+            _ => {
+                for p in WRAPPER_CHANNELS {
+                    motion::rest(w, p, if p.starts_with("Scale") { 1.0 } else if p == "Offset.X" { anchor.0 } else { anchor.1 })?;
+                }
+                w.SetOffset(Vector3 { X: anchor.0, Y: anchor.1, Z: 0.0 })?;
+                w.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+            }
+        }
+        let scales = morph::slot_scales(t.places.refs, t.cfg);
+        let kids = w.Children()?;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let leaving = was_on[i] && !t.on[i];
+            if leaving && morph::outgoing_on_top(change) {
+                kids.Remove(slot)?;
+                kids.InsertAtTop(slot)?;
+            }
+            let v: Visual = slot.cast()?;
+            match change {
+                Change::CrossFade(d) if leaving => {
+                    // No move: it fades out where it was (the wrapper jumped),
+                    // then rests like the others.
+                    let r = t.places.refs[i];
+                    let stay = if r > 0.0 && ref_old > 0.0 { ref_old / r } else { scales[i] };
+                    set_slot(&v, morph::stay_offset(old_anchor, anchor), stay)?;
+                    let later = |to: f32| Step { to, duration: 0.0, delay: d };
+                    run_step(c, &v, &["Offset.X", "Offset.Y"], later(0.0), |v, o| v.SetOffset(Vector3 { X: o, Y: o, Z: 0.0 }))?;
+                    run_step(c, &v, &["Scale.X", "Scale.Y"], later(scales[i]), |v, s| v.SetScale(Vector3 { X: s, Y: s, Z: 1.0 }))?;
+                }
+                // A relayout keeps the reference: a hidden view is left alone
+                // (it may still be fading out where it was).
+                Change::Relayout if !t.on[i] => {}
+                _ => set_slot(&v, (0.0, 0.0), scales[i])?,
+            }
+            if let Some(step) = morph::fade(change, t.el, t.shared, was_on[i], t.on[i], lag, expanded) {
+                run_step(c, &v, &["Opacity"], step, |v, o| v.SetOpacity(o))?;
+            }
+        }
+        Ok(lag)
+    }
+}
+
+/// A slot's offset and uniform scale, at once (cancelling a pending reset).
+fn set_slot(v: &Visual, (x, y): (f32, f32), scale: f32) -> Result<()> {
+    for p in ["Offset.X", "Offset.Y", "Scale.X", "Scale.Y"] {
+        motion::stop(v, p)?;
+    }
+    v.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+    v.SetScale(Vector3 { X: scale, Y: scale, Z: 1.0 })
 }
 
 // ---------------------------------------------------------------- equalizer
@@ -955,12 +1110,11 @@ struct IdleView {
     clock: TextSurface,
 }
 
+/// The compact pill's own content; its artwork and text are shared with the
+/// expanded island ([`MorphView`]).
 struct CompactView {
     root: ContainerVisual,
-    art: Artwork,
     eq: Equalizer,
-    /// Title or lyric line(s), with the lyric transition.
-    text: CrossText,
     wing: TextSurface,
 }
 
@@ -972,9 +1126,8 @@ struct ExpandedView {
     capsule: SpriteVisual,
     tabs: [Button; 3],
     gear: Button,
+    /// Media page (its artwork and title live in [`MorphView`]).
     media: ContainerVisual,
-    art: Artwork,
-    title: TextSurface,
     artist: TextSurface,
     source: TextSurface,
     elapsed: TextSurface,
@@ -987,6 +1140,23 @@ struct ExpandedView {
     /// Page containers of the Shelf and Timer ([`crate::pages`] fills them).
     shelf: ContainerVisual,
     timer: ContainerVisual,
+}
+
+/// Shared elements of the compact pill and the expanded Media page (W4,
+/// [`crate::morph`]): above both mode roots, in island DIPs. The root fades
+/// and scales like a mode root when the island leaves Compact / Expanded.
+struct MorphView {
+    root: ContainerVisual,
+    art: SharedMotion,
+    /// Compact artwork (or the timer glyph), in `art.slots[0]`.
+    art_compact: Artwork,
+    /// Expanded artwork, in `art.slots[1]`.
+    art_expanded: Artwork,
+    title: SharedMotion,
+    /// Compact title or lyric line(s), with the lyric transition; `title.slots[0]`.
+    text: CrossText,
+    /// Expanded title (marquee); `title.slots[1]`.
+    title_expanded: TextSurface,
 }
 
 struct ActivityView {
@@ -1019,6 +1189,7 @@ struct Views {
     idle: IdleView,
     compact: CompactView,
     expanded: ExpandedView,
+    morph: MorphView,
     activity: ActivityView,
     bubble: BubbleView,
     dots: DotsView,
@@ -1049,12 +1220,9 @@ impl Views {
 
         let compact = {
             let root = container(c, content)?;
-            let art = Artwork::new(r, &root, label(Label::Quaternary))?;
             let eq = Equalizer::new(c, &root)?;
-            let text_s = CrossText::new(r, &root, COMPACT_TEXT)?;
-            text_s.set_overflow(Overflow::Fade)?;
             let wing = text(COMPACT_WING, &root)?;
-            CompactView { root, art, eq, text: text_s, wing }
+            CompactView { root, eq, wing }
         };
 
         let expanded = {
@@ -1088,9 +1256,6 @@ impl Views {
 
             let media_root = container(c, &root)?;
             media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
-            let art = Artwork::new(r, &media_root, label(Label::Quaternary))?;
-            let title = text(TITLE, &media_root)?;
-            title.set_overflow(Overflow::Marquee)?;
             let artist = text(ARTIST, &media_root)?;
             let source = text(SOURCE, &media_root)?;
             let elapsed = text(ELAPSED, &media_root)?;
@@ -1116,8 +1281,6 @@ impl Views {
                 tabs,
                 gear,
                 media: media_root,
-                art,
-                title,
                 artist,
                 source,
                 elapsed,
@@ -1133,6 +1296,20 @@ impl Views {
         };
 
         let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer)?;
+
+        // Above the compact and expanded roots, below the activity.
+        let morph = {
+            let root = container(c, content)?;
+            let art = SharedMotion::new(c, &root)?;
+            let art_compact = Artwork::new(r, &art.slots[0], label(Label::Quaternary))?;
+            let art_expanded = Artwork::new(r, &art.slots[1], label(Label::Quaternary))?;
+            let title = SharedMotion::new(c, &root)?;
+            let text_s = CrossText::new(r, &title.slots[0], COMPACT_TEXT)?;
+            text_s.set_overflow(Overflow::Fade)?;
+            let title_expanded = text(TITLE, &title.slots[1])?;
+            title_expanded.set_overflow(Overflow::Marquee)?;
+            MorphView { root, art, art_compact, art_expanded, title, text: text_s, title_expanded }
+        };
 
         let activity = {
             let root = container(c, content)?;
@@ -1197,7 +1374,7 @@ impl Views {
             DotsView { root, cam, mic }
         };
 
-        Ok(Views { idle, compact, expanded, activity, bubble, dots, pages })
+        Ok(Views { idle, compact, expanded, morph, activity, bubble, dots, pages })
     }
 
     fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
@@ -1261,6 +1438,9 @@ impl Island {
             let s = if on { 1.0 } else { timing::CONTENT.scale as f32 };
             v.SetScale(Vector3 { X: s, Y: s, Z: 1.0 })?;
         }
+        let small = timing::CONTENT.scale as f32;
+        views.morph.root.SetOpacity(0.0)?;
+        views.morph.root.SetScale(Vector3 { X: small, Y: small, Z: 1.0 })?;
         let island = Island {
             views,
             renderer,
@@ -1668,9 +1848,11 @@ impl Island {
         };
         // Content already on screen (same mode, new size) springs to its new
         // rects with the shape; incoming content is placed at once (it is
-        // hidden until it moves in).
+        // hidden until it moves in). The shared artwork and title morph
+        // between Compact and Expanded (`crate::morph`).
         self.update_marquee()?;
         self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate)?;
+        self.layout_morph(morph::change(prev, mode, how), mode, spring)?;
         // Outgoing content fades and shrinks, incoming grows in once the
         // shape has started to open, both about the island's centre. Within
         // the same mode a running transition is left alone (a re-start would
@@ -1689,6 +1871,16 @@ impl Island {
             if transition {
                 move_content(c, v, content_move(on, how))?;
             }
+        }
+        // The shared layer stays on screen across Compact <-> Expanded (its
+        // elements morph); it moves in and out like a mode root otherwise.
+        let layer = &self.views.morph.root;
+        let layer_on = morph::slot_for(mode).is_some();
+        if layer_on {
+            layer.SetCenterPoint(content_center(size, (0.0, 0.0)))?;
+        }
+        if layer_on != morph::slot_for(prev).is_some() || how.is_none() {
+            move_content(c, layer, content_move(layer_on, how))?;
         }
         self.update_eq()?;
         self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
@@ -1764,7 +1956,7 @@ impl Island {
             && self.page.get() == Page::Media
             && !self.suppressed.get()
             && !self.reduce_motion.get();
-        self.views.expanded.title.set_scroll(on)
+        self.views.morph.title_expanded.set_scroll(on)
     }
 
     /// Track fraction under `p` (island DIPs), clamped, while the expanded
@@ -1841,28 +2033,14 @@ impl Island {
                 let pill = self.pill()?;
                 let r = layout::compact_rects(size, pill);
                 let c = &v.compact;
-                c.art.set_frame(r.art, layout::COMPACT_ART_RADIUS, k, anim)?;
-                c.art.root.SetIsVisible(r.show_art)?;
                 frame(&c.eq.root, r.eq, k, anim)?;
                 c.wing.set_frame(r.wing)?;
-                let align = match (pill.is_some(), self.cfg.borrow().lyrics.align) {
-                    (false, _) => HAlign::Left,
-                    (true, dyn_settings::Align::Left) => HAlign::Left,
-                    (true, dyn_settings::Align::Center) => HAlign::Center,
-                    (true, dyn_settings::Align::Right) => HAlign::Right,
-                };
-                let mut style = COMPACT_TEXT.align(align);
-                style.lines = r.lines;
-                c.text.set_style(style)?;
-                c.text.set_frame(r.text, k, anim)?;
             }
             Mode::Expanded => {
                 let page = self.page.get();
                 let lyric_row = self.display.borrow().has_lyrics && page == Page::Media;
                 let e = &v.expanded;
                 frame(&e.root, layout::pages_rect(size, lyric_row), k, anim)?;
-                e.art.set_frame(media::ART, media::ART_RADIUS, k, anim)?;
-                e.title.set_frame(media::TITLE)?;
                 e.artist.set_frame(media::ARTIST)?;
                 e.source.set_frame(media::SOURCE)?;
                 self.layout_times()?;
@@ -1898,6 +2076,78 @@ impl Island {
                 self.render_activity()?;
             }
         }
+        Ok(())
+    }
+
+    /// What the compact pill shows in the shared places (`art_tile`: its
+    /// artwork tile is shown).
+    fn compact_shows(&self, art_tile: bool) -> CompactShows {
+        let text = self.compact_text();
+        let d = self.display.borrow();
+        CompactShows { art_tile, media_art: d.has_media, title: text == d.title }
+    }
+
+    /// Lay out the shared artwork and title ([`MorphView`]) for `mode` and
+    /// run `change`: morph between the compact and expanded rects on
+    /// `spring`, cross-fade in place under reduce motion, or place at once.
+    /// Both views are laid out at their native size every time.
+    fn layout_morph(&self, change: Change, mode: Mode, spring: Option<Spring>) -> Result<()> {
+        let Some(cfg) = morph::slot_for(mode) else { return Ok(()) };
+        if change == Change::Hold {
+            return Ok(());
+        }
+        let k = self.scale();
+        let c = self.compositor();
+        let m = &self.views.morph;
+        let pill = self.pill()?;
+        let compact = layout::compact_rects(self.size_for(Mode::Compact)?, pill);
+        let page = self.page.get();
+        let lyric_row = self.display.borrow().has_lyrics && page == Page::Media;
+        let pages = layout::pages_rect(self.size_for(Mode::Expanded)?, lyric_row);
+
+        // Compact views (the text box springs with a resizing pill).
+        let resize = match (change, spring, cfg) {
+            (Change::Relayout, Some(s), Slot::Compact) => Some(motion::natural_motion(c, s)?),
+            _ => None,
+        };
+        m.art_compact.set_box(Rect::new(0.0, 0.0, compact.art.w, compact.art.h), k, None)?;
+        let align = match (pill.is_some(), self.cfg.borrow().lyrics.align) {
+            (false, _) => HAlign::Left,
+            (true, dyn_settings::Align::Left) => HAlign::Left,
+            (true, dyn_settings::Align::Center) => HAlign::Center,
+            (true, dyn_settings::Align::Right) => HAlign::Right,
+        };
+        let mut style = COMPACT_TEXT.align(align);
+        style.lines = compact.lines;
+        m.text.set_style(style)?;
+        m.text.set_frame(morph::text_local(compact.text), k, resize.as_ref())?;
+        // Expanded views.
+        m.art_expanded.set_box(Rect::new(0.0, 0.0, media::ART.w, media::ART.h), k, None)?;
+        m.title_expanded.set_frame(morph::text_local(media::TITLE))?;
+
+        let shows = self.compact_shows(compact.show_art);
+        let target = |el: Element, places: Places| ShareTarget {
+            el,
+            places,
+            cfg,
+            on: morph::visible(el, mode, page, shows),
+            shared: morph::shared(el, page, shows),
+        };
+        let expanded = mode == Mode::Expanded;
+        let art = morph::art_places(&compact, pages);
+        let lag = m.art.place(c, k, &target(Element::Art, art), change, spring, expanded)?;
+        // Both tiles keep the reference's corner-to-side ratio (they cover
+        // the same rect), so the corner eases 7 -> 14 as the tile grows.
+        let radii = [layout::COMPACT_ART_RADIUS, media::ART_RADIUS];
+        for (i, a) in [&m.art_compact, &m.art_expanded].into_iter().enumerate() {
+            let r = morph::corner(radii[cfg as usize], art.refs, cfg, i);
+            match (change, spring) {
+                (Change::Morph | Change::Relayout, Some(s)) => a.spring_corner(c, r, s, lag)?,
+                _ => a.set_corner(r)?,
+            }
+        }
+        let title = morph::title_places(&compact, pages, COMPACT_TEXT.size, TITLE.size);
+        m.title.place(c, k, &target(Element::Title, title), change, spring, expanded)?;
         Ok(())
     }
 
@@ -1959,8 +2209,8 @@ impl Island {
             !d.has_media && d.timer.is_some()
         };
         let v = &self.views;
-        v.compact.art.set_image(bytes.clone(), !timer_only)?;
-        v.expanded.art.set_image(bytes.clone(), true)?;
+        v.morph.art_compact.set_image(bytes.clone(), !timer_only)?;
+        v.morph.art_expanded.set_image(bytes.clone(), true)?;
         v.bubble.art.set_image(bytes, true)
     }
 
@@ -1970,7 +2220,7 @@ impl Island {
         let comp = self.compositor();
         v.idle.clock.set_text(&self.idle_text())?;
         let compact_on = self.mode() == Mode::Compact;
-        v.compact.text.set_text(comp, &self.compact_text(), self.text_transition(compact_on))?;
+        v.morph.text.set_text(comp, &self.compact_text(), self.text_transition(compact_on))?;
 
         let d = self.display.borrow().clone();
         // Timer-only compact: timer icon on the left, countdown on the right wing.
@@ -1979,17 +2229,18 @@ impl Island {
         c.eq.root.SetIsVisible(!timer_only)?;
         c.wing.visual().SetIsVisible(timer_only)?;
         c.wing.set_text(d.timer.as_deref().unwrap_or(""))?;
+        let m = &v.morph;
         if timer_only {
-            c.art.set_glyph("timer", SYSTEM_ORANGE)?;
+            m.art_compact.set_glyph("timer", SYSTEM_ORANGE)?;
         } else {
-            c.art.set_glyph("music.note", label(Label::Tertiary))?;
+            m.art_compact.set_glyph("music.note", label(Label::Tertiary))?;
         }
         c.eq.set_tint(eq_tint(d.accent, d.playing))?;
         self.render_artwork()?;
 
         let e = &v.expanded;
         let lang = self.cfg.borrow().system.language;
-        e.title.set_text(if d.has_media { &d.title } else { dyn_settings::i18n::t_in(lang, "island.not_playing") })?;
+        m.title_expanded.set_text(if d.has_media { &d.title } else { dyn_settings::i18n::t_in(lang, "island.not_playing") })?;
         e.artist.set_text(&d.artist)?;
         e.source.set_text(&d.source)?;
         e.elapsed.set_text(&layout::fmt_time(d.position))?;
@@ -2005,8 +2256,8 @@ impl Island {
         let scale = art_scale(d.has_media, d.playing);
         if self.shown_art_scale.replace(Some(scale)) != Some(scale) {
             let reduce = self.reduce_motion.get();
-            c.art.set_scale(comp, scale, reduce)?;
-            e.art.set_scale(comp, scale, reduce)?;
+            m.art_compact.set_scale(comp, scale, reduce)?;
+            m.art_expanded.set_scale(comp, scale, reduce)?;
         }
         self.update_rim()?;
         self.render_activity()

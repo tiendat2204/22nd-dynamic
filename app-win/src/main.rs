@@ -45,6 +45,8 @@ mod marquee;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod morph;
+#[cfg(windows)]
 mod motion;
 #[cfg(windows)]
 mod pages;

@@ -55,7 +55,7 @@ use std::time::Instant;
 
 use windows::core::{IUnknown, Interface, Result, HSTRING};
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
-use windows::UI::Composition::{CompositionObject, Compositor, SpringScalarNaturalMotionAnimation};
+use windows::UI::Composition::{AnimationDelayBehavior, CompositionObject, Compositor, SpringScalarNaturalMotionAnimation};
 use windows_numerics::Vector2;
 
 pub use dyn_style::Spring;
@@ -109,13 +109,36 @@ fn key(target: &impl Interface, property: &str) -> Result<Key> {
     Ok((target.cast::<IUnknown>()?.as_raw() as usize, property.to_owned()))
 }
 
+/// Where `track` says its channel is at `now`, and how fast it moves: a run
+/// started with a delay ([`spring_from`]) holds its first value until then.
+pub fn track_state(track: &SpringTrack, now: f64) -> (f64, f64) {
+    if now < track.start {
+        (track.from, 0.0)
+    } else {
+        track.state(now)
+    }
+}
+
+/// Below this a channel counts as at rest (units, units/s): a hundredth of
+/// a DIP, or of the scale.
+const MOVING_EPS: f64 = 0.01;
+
+/// The channel is still on its way at `now` (moving, or not yet at its target).
+pub fn track_moving(track: &SpringTrack, now: f64) -> bool {
+    let (pos, vel) = track_state(track, now);
+    vel.abs() > MOVING_EPS || (pos - track.to).abs() > MOVING_EPS
+}
+
 /// The run that starts at `now` towards `to`, from where `prev` predicts the
 /// channel is and keeping its velocity. `None` when the channel has no
 /// history: its on-screen value is unknown, so the run starts with `v0` 0 and
 /// nothing is recorded (a guessed start would give the next retarget a
 /// made-up velocity; it starts from rest too until a [`rest`] or [`stop`]).
 pub fn next_track(prev: Option<SpringTrack>, now: f64, to: f64, spring: Spring) -> Option<SpringTrack> {
-    prev.map(|p| p.retarget(now, to, spring))
+    prev.map(|p| {
+        let (from, v0) = track_state(&p, now);
+        SpringTrack { spring, start: now, from, to, v0 }
+    })
 }
 
 /// Initial velocity (units/s) for a run: the track's, 0 without one or when
@@ -145,6 +168,65 @@ pub fn spring_to(target: &impl Interface, property: &str, value: f32, anim: &Nat
     anim.anim.SetInitialVelocity(initial_velocity(track))?;
     anim.anim.SetFinalValue(&boxed(value)?)?;
     target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &anim.anim)
+}
+
+/// Position and velocity the channel has right now, per its track (`None`
+/// without one).
+pub fn state(target: &impl Interface, property: &str) -> Result<Option<(f64, f64)>> {
+    let k = key(target, property)?;
+    let t = now();
+    Ok(TRACKS.with(|m| m.borrow().get(&k).map(|tr| track_state(tr, t))))
+}
+
+/// Any of `properties` of `target` is still springing.
+pub fn moving(target: &impl Interface, properties: &[&str]) -> Result<bool> {
+    let t = now();
+    for p in properties {
+        let k = key(target, p)?;
+        if TRACKS.with(|m| m.borrow().get(&k).is_some_and(|tr| track_moving(tr, t))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Spring `property` from `from` (moving at `v0` units/s) to `to` after
+/// `delay` seconds, holding `from` meanwhile. For a channel that is re-based
+/// (FLIP) or that must start late (content following the container).
+#[allow(clippy::too_many_arguments)]
+pub fn spring_from(
+    c: &Compositor,
+    target: &impl Interface,
+    property: &str,
+    from: f32,
+    v0: f32,
+    to: f32,
+    spring: Spring,
+    delay: f64,
+) -> Result<()> {
+    let a = c.CreateSpringScalarAnimation()?;
+    a.SetPeriod(period(spring))?;
+    a.SetDampingRatio(damping_ratio(spring))?;
+    a.SetInitialValue(&boxed(from)?)?;
+    a.SetInitialVelocity(if v0.is_finite() { v0 } else { 0.0 })?;
+    a.SetFinalValue(&boxed(to)?)?;
+    if delay > 0.0 {
+        a.SetDelayTime(secs(delay))?;
+        a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+    }
+    let k = key(target, property)?;
+    let track = SpringTrack { spring, start: now() + delay.max(0.0), from: from.into(), to: to.into(), v0: v0.into() };
+    TRACKS.with(|m| m.borrow_mut().insert(k, track));
+    target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &a)
+}
+
+/// [`spring_to`] starting `delay` seconds from now (from where the channel
+/// is now, with its velocity); no delay = [`spring_to`].
+pub fn spring_after(c: &Compositor, target: &impl Interface, property: &str, to: f32, spring: Spring, delay: f64) -> Result<()> {
+    match state(target, property)? {
+        Some((from, v0)) if delay > 0.0 => spring_from(c, target, property, from as f32, v0 as f32, to, spring, delay),
+        _ => spring_to(target, property, to, &natural_motion(c, spring)?),
+    }
 }
 
 /// Stop any animation on `property` (it keeps its current value).
@@ -256,6 +338,26 @@ mod tests {
         assert_eq!(initial_velocity(Some(back)), back.v0 as f32);
         assert!((back.from - pos).abs() < 1e-9 && (back.v0 - vel).abs() < 1e-9);
         assert_eq!(back.to, 0.0);
+    }
+
+    #[test]
+    fn delayed_run_holds_its_start_until_it_begins() {
+        let t = SpringTrack { spring: Spring::SNAPPY, start: 1.0, from: 0.4, to: 1.0, v0: 2.0 };
+        assert_eq!(track_state(&t, 0.99), (0.4, 0.0));
+        assert!(track_moving(&t, 0.99), "not at its target yet");
+        // Retargeted during the delay: from the held value, at rest.
+        let n = next_track(Some(t), 0.99, 0.0, Spring::SMOOTH).unwrap();
+        assert_eq!((n.from, n.v0, n.start), (0.4, 0.0, 0.99));
+        // After the start it follows the spring.
+        assert_eq!(track_state(&t, 1.1), t.state(1.1));
+    }
+
+    #[test]
+    fn settled_channel_is_not_moving() {
+        assert!(!track_moving(&resting(0.0, 5.0), 3.0));
+        let run = next_track(Some(resting(0.0, 0.0)), 0.0, 100.0, Spring::SMOOTH).unwrap();
+        assert!(track_moving(&run, 0.05));
+        assert!(!track_moving(&run, 10.0));
     }
 
     #[test]
