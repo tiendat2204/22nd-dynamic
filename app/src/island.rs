@@ -1056,6 +1056,9 @@ impl Island {
         host.addSubview(&lift);
         let body = layer_view(mtm, NSRect::ZERO);
         let bl = layer(&body);
+        // Through the view: AppKit re-applies its `clipsToBounds` to the
+        // backing layer's `masksToBounds` on geometry changes.
+        body.setClipsToBounds(true);
         bl.setMasksToBounds(true);
         bl.setCornerCurve(unsafe { kCACornerCurveContinuous });
         lift.addSubview(&body);
@@ -1970,12 +1973,6 @@ impl Island {
             if cl.mask().is_none() {
                 unsafe { cl.setMask(Some(&self.clip_mask)) };
             }
-            if attach && !was_split {
-                // The split path (set below, same transaction) shapes the body.
-                bl.setMasksToBounds(false);
-                unsafe { bl.setMask(Some(&self.split_mask)) };
-                self.split_on.set(true);
-            }
             bl.setMaskedCorners(corners);
             self.body.setFrame(frame);
             self.clip.track(frame);
@@ -1992,6 +1989,16 @@ impl Island {
             for (n, (v, m)) in views.iter().enumerate() {
                 if *m != mode {
                     v.setFrame(self.align(pin_top_centre(old_roots[n], old_size, frame.size)));
+                }
+            }
+            if attach {
+                // The split path (set below, same transaction) shapes the
+                // body. Last: AppKit re-clips a resized view's layer.
+                self.body.setClipsToBounds(false);
+                bl.setMasksToBounds(false);
+                if !was_split {
+                    unsafe { bl.setMask(Some(&self.split_mask)) };
+                    self.split_on.set(true);
                 }
             }
         });
@@ -2221,7 +2228,8 @@ impl Island {
                 } else {
                     None
                 }
-                .unwrap_or_else(|| crate::shape::build(&split::rim_cut(shown, false), (0.0, 0.0)).into());
+                // Newly cut: open at once (the bubble starts right under the cap).
+                .unwrap_or_else(|| crate::shape::build(&split::rim_cut(shown, true), (0.0, 0.0)).into());
                 motion::no_actions(|| {
                     self.rim_cut_mask.setPath(Some(&to));
                     unsafe { self.rim_cut.setMask(Some(&self.rim_cut_mask)) };
@@ -2280,6 +2288,7 @@ impl Island {
         }
         let bl = layer(&self.body);
         unsafe { bl.setMask(None) };
+        self.body.setClipsToBounds(true);
         bl.setMasksToBounds(true);
         self.black.setFrame(bounds);
         let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
