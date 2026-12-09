@@ -7,10 +7,58 @@
 //! Space plays / pauses, Tab / Shift+Tab switch pages and Esc closes. Closing
 //! ([`release`]) hands the keyboard back to the remembered window.
 //!
-//! Keys are only acted on while the island holds the keyboard this way; the
-//! mapping itself is `dyn_core::gesture` (shared with macOS).
+//! Keys are only acted on while the island holds the keyboard this way.
 
-use dyn_core::gesture::NavKey;
+/// Seek step of ← / → (seconds).
+pub const KEY_SEEK_S: f64 = 10.0;
+
+/// The keys a hotkey-opened island listens to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavKey {
+    Left,
+    Right,
+    Space,
+    /// Tab; `back` = with Shift.
+    Tab { back: bool },
+    Escape,
+}
+
+/// What a key does on the open island.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeyCommand {
+    /// Seek by this many seconds (← −10, → +10).
+    Seek(f64),
+    TogglePlay,
+    /// Move this many pages (Tab +1, Shift+Tab −1), wrapping.
+    Page(i32),
+    /// Close the island and give the keyboard back.
+    Close,
+}
+
+pub fn key_command(key: NavKey) -> KeyCommand {
+    match key {
+        NavKey::Left => KeyCommand::Seek(-KEY_SEEK_S),
+        NavKey::Right => KeyCommand::Seek(KEY_SEEK_S),
+        NavKey::Space => KeyCommand::TogglePlay,
+        NavKey::Tab { back } => KeyCommand::Page(if back { -1 } else { 1 }),
+        NavKey::Escape => KeyCommand::Close,
+    }
+}
+
+/// Where a relative seek lands: `position + delta`, kept inside the track
+/// (`None` without a known duration).
+pub fn seek_target(position: f64, duration: f64, delta: f64) -> Option<f64> {
+    (duration.is_finite() && duration > 0.0 && position.is_finite() && delta.is_finite())
+        .then(|| (position + delta).clamp(0.0, duration))
+}
+
+/// Page `index` moved by `step` among `count` pages, wrapping both ways.
+pub fn step_page(index: usize, count: usize, step: i32) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (index as i64 + i64::from(step)).rem_euclid(count as i64) as usize
+}
 
 /// Virtual-key codes the island listens to.
 pub const VK_TAB: u16 = 0x09;
@@ -38,7 +86,7 @@ pub use win::*;
 mod win {
     use std::cell::Cell;
 
-    use dyn_core::gesture::{key_command, KeyCommand};
+    use super::{key_command, KeyCommand};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -152,5 +200,33 @@ mod tests {
         for vk in [0x41, 0x0D, 0x26, 0x28] {
             assert_eq!(nav_key(vk, false), None);
         }
+    }
+
+    #[test]
+    fn keys_map_to_commands() {
+        assert_eq!(key_command(NavKey::Left), KeyCommand::Seek(-10.0));
+        assert_eq!(key_command(NavKey::Right), KeyCommand::Seek(10.0));
+        assert_eq!(key_command(NavKey::Space), KeyCommand::TogglePlay);
+        assert_eq!(key_command(NavKey::Tab { back: false }), KeyCommand::Page(1));
+        assert_eq!(key_command(NavKey::Tab { back: true }), KeyCommand::Page(-1));
+        assert_eq!(key_command(NavKey::Escape), KeyCommand::Close);
+    }
+
+    #[test]
+    fn seeks_stay_inside_the_track() {
+        assert_eq!(seek_target(30.0, 240.0, 10.0), Some(40.0));
+        assert_eq!(seek_target(5.0, 240.0, -10.0), Some(0.0));
+        assert_eq!(seek_target(235.0, 240.0, 10.0), Some(240.0));
+        assert_eq!(seek_target(5.0, 0.0, 10.0), None);
+        assert_eq!(seek_target(f64::NAN, 240.0, 10.0), None);
+    }
+
+    #[test]
+    fn pages_wrap_both_ways() {
+        assert_eq!(step_page(0, 4, 1), 1);
+        assert_eq!(step_page(3, 4, 1), 0);
+        assert_eq!(step_page(0, 4, -1), 3);
+        assert_eq!(step_page(2, 4, -6), 0);
+        assert_eq!(step_page(0, 0, 1), 0);
     }
 }

@@ -2,12 +2,12 @@
 //! a file drag nearing it (the controller's side of `keys`, `input` and
 //! `dragnear`). Everything runs on the UI thread, per event.
 
-use dyn_core::gesture::{seek_target, step_page, KeyCommand, SwipeDir};
 use dyn_core::hotkey::HotkeyAction;
+use dyn_style::gesture::SwipeDir;
 
 use crate::controller::{self, with_island};
 use crate::island::{Mode, Page};
-use crate::keys::{self, KeyEvent};
+use crate::keys::{self, seek_target, step_page, KeyCommand, KeyEvent};
 
 fn log_err(what: &str, r: Option<windows::core::Result<()>>) {
     if let Some(Err(e)) = r {
@@ -94,24 +94,64 @@ pub fn mode_changed() {
     }
 }
 
-/// A committed swipe (`dir`) over the island in `mode`: next / previous
-/// track on the pill, the next / previous page when expanded, dismissing
-/// an activity or alert.
-pub fn swipe(dir: SwipeDir, mode: Mode) {
+/// What a committed swipe does (macOS `gestures::swipe_action`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwipeAction {
+    /// The pill with media: next / previous track (fingers left = next).
+    Next,
+    Prev,
+    /// Expanded: the next / previous page.
+    PageNext,
+    PagePrev,
+    /// An activity, alert or banner: swiped away.
+    Dismiss,
+}
+
+/// The swipe's action in `mode` (`media`: a player is showing), if any
+/// (the island then never stretches).
+pub fn swipe_action(mode: Mode, media: bool, dir: SwipeDir) -> Option<SwipeAction> {
+    let left = dir == SwipeDir::Left;
     match mode {
-        Mode::Expanded => step_pages(dir.sign()),
-        Mode::Activity => controller::dismiss_activity(),
-        Mode::Compact | Mode::Idle => {
-            if controller::media_position().is_some() || with_island(|i| i.display_snapshot().has_media).unwrap_or(false) {
-                controller::action(if dir == SwipeDir::Forward { "next" } else { "prev" });
-            }
-        }
+        Mode::Compact if media => Some(if left { SwipeAction::Next } else { SwipeAction::Prev }),
+        Mode::Expanded => Some(if left { SwipeAction::PageNext } else { SwipeAction::PagePrev }),
+        Mode::Activity => Some(SwipeAction::Dismiss),
+        Mode::Compact | Mode::Idle => None,
+    }
+}
+
+/// A swipe acts in the island's current state (so it may stretch).
+pub fn swipes() -> bool {
+    with_island(|i| swipe_action(i.mode(), i.display_snapshot().has_media, SwipeDir::Left).is_some()).unwrap_or(false)
+}
+
+/// A committed swipe (`dir`, the fingers' way) over the island in `mode`.
+pub fn swipe(dir: SwipeDir, mode: Mode) {
+    let media = with_island(|i| i.display_snapshot().has_media).unwrap_or(false);
+    match swipe_action(mode, media, dir) {
+        Some(SwipeAction::Next) => controller::action("next"),
+        Some(SwipeAction::Prev) => controller::action("prev"),
+        Some(SwipeAction::PageNext) => step_pages(1),
+        Some(SwipeAction::PagePrev) => step_pages(-1),
+        Some(SwipeAction::Dismiss) => controller::dismiss_activity(),
+        None => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swipes_per_mode() {
+        use SwipeDir::{Left, Right};
+        assert_eq!(swipe_action(Mode::Compact, true, Left), Some(SwipeAction::Next));
+        assert_eq!(swipe_action(Mode::Compact, true, Right), Some(SwipeAction::Prev));
+        assert_eq!(swipe_action(Mode::Compact, false, Left), None);
+        assert_eq!(swipe_action(Mode::Expanded, false, Left), Some(SwipeAction::PageNext));
+        assert_eq!(swipe_action(Mode::Expanded, true, Right), Some(SwipeAction::PagePrev));
+        assert_eq!(swipe_action(Mode::Activity, false, Right), Some(SwipeAction::Dismiss));
+        assert_eq!(swipe_action(Mode::Idle, true, Left), None);
+    }
 
     #[test]
     fn page_steps_walk_the_tab_row() {

@@ -121,13 +121,15 @@ impl Scroll {
     }
 }
 
-/// One `WM_MOUSEHWHEEL` delta as swipe travel in points (+ = scrolled right
-/// = forward): a touchpad's travel at the volume scale ([`POINTS_PER_DELTA`]),
-/// a tilt-wheel notch as a full swipe (its repeats while held stay one
-/// gesture, one commit).
+/// One `WM_MOUSEHWHEEL` delta as finger travel in points (+ = right, the
+/// `dyn_style::gesture` convention). Windows reports where the view scrolls
+/// (+ = right), which the fingers do the opposite of under the default
+/// (natural) touchpad direction. A touchpad's travel is at the volume scale
+/// ([`POINTS_PER_DELTA`]); a tilt-wheel notch is a whole swipe (its repeats
+/// while held stay one gesture, one commit).
 pub fn swipe_travel(delta: i16) -> f64 {
-    match classify_wheel(delta) {
-        Wheel::Notches(n) => f64::from(n) * dyn_core::gesture::SWIPE_COMMIT_PT,
+    -match classify_wheel(delta) {
+        Wheel::Notches(n) => f64::from(n) * dyn_style::gesture::COMMIT_PT,
         Wheel::Precise(points) => points,
     }
 }
@@ -226,7 +228,7 @@ impl Hover {
 }
 
 /// The two-stage hover's first stage: entering the resting island bulges it
-/// ([`dyn_core::gesture::PEEK_SCALE`]) until it opens (the hover delay or a
+/// ([`dyn_style::gesture::HOVER_BULGE`]) until it opens (the hover delay or a
 /// click) or the pointer leaves. Not when hovering opens it at once, nor
 /// on the open card. With "Open on hover" off it only bulges (a click opens).
 pub fn peeks(s: InputState) -> bool {
@@ -374,12 +376,12 @@ mod win {
         /// Scroll over the island: signed volume steps (+ = up).
         fn scroll_steps(&self, steps: i32);
         /// A horizontal swipe over the island is under way: stretch it by
-        /// `pts` (points, + = forward; `dyn_core::gesture::swipe_stretch` of
-        /// the travel so far, rubber-banded past the commit threshold).
+        /// `pts` the way the fingers go (+ = right; the travel so far,
+        /// rubber-banded by `dyn_style::gesture::WheelSwipe`).
         fn swipe_move(&self, _pts: f64) {}
-        /// The swipe ended (no event for `SWIPE_QUIET_MS`, inertia included):
-        /// commit `dir` if it went far enough, and spring the stretch back.
-        fn swipe_end(&self, _dir: Option<dyn_core::gesture::SwipeDir>) {}
+        /// The swipe ended (no event for `gesture::QUIET_MS`, inertia
+        /// included): commit `dir` if it went far enough, spring the stretch back.
+        fn swipe_end(&self, _dir: Option<dyn_style::gesture::SwipeDir>) {}
         /// The two-stage hover's bulge on (the pointer came onto the resting
         /// island, [`peeks`]) or off (it left). Opening replaces it.
         fn peek(&self, _on: bool) {}
@@ -484,7 +486,7 @@ mod win {
     struct Input {
         hover: Hover,
         scroll: Scroll,
-        swipe: dyn_core::gesture::Swipe,
+        swipe: dyn_style::gesture::WheelSwipe,
         zone: Option<Zone>,
         /// The hit window ([`apply_zone`]), to re-place it for a drag nearby.
         hit: Option<Weak<HitWindow>>,
@@ -993,12 +995,12 @@ mod win {
                 if locate(at.x, at.y).0 {
                     let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
                     let now = unsafe { GetMessageTime() } as u32;
-                    let feed = INPUT.with(|i| i.borrow_mut().swipe.feed(swipe_travel(delta), now));
+                    let stretch = INPUT.with(|i| i.borrow_mut().swipe.feed(swipe_travel(delta), now));
                     // One-shot, replaced by every event: fires once the gesture is quiet.
                     unsafe {
-                        SetTimer(Some(hwnd), SWIPE_TIMER, dyn_core::gesture::SWIPE_QUIET_MS, None);
+                        SetTimer(Some(hwnd), SWIPE_TIMER, dyn_style::gesture::QUIET_MS, None);
                     }
-                    sink.swipe_move(feed.stretch);
+                    sink.swipe_move(stretch);
                 }
             }
             _ => unreachable!("filtered above"),
@@ -1215,16 +1217,17 @@ mod tests {
 
     #[test]
     fn a_tilt_notch_is_a_whole_swipe_touchpad_travel_is_scaled() {
-        use dyn_core::gesture::{Swipe, SwipeDir, SWIPE_COMMIT_PT};
-        assert_eq!(swipe_travel(120), SWIPE_COMMIT_PT);
-        assert_eq!(swipe_travel(-240), -2.0 * SWIPE_COMMIT_PT);
-        assert!((swipe_travel(60) - 13.0).abs() < 1e-9, "26 pt per 120 units");
-        // A two-finger flick: ~600 units in small deltas, then inertia, one skip.
-        let mut s = Swipe::default();
+        use dyn_style::gesture::{SwipeDir, WheelSwipe, COMMIT_PT};
+        // Scrolling right = fingers moving left.
+        assert_eq!(swipe_travel(120), -COMMIT_PT);
+        assert_eq!(swipe_travel(-240), 2.0 * COMMIT_PT);
+        assert!((swipe_travel(60) + 13.0).abs() < 1e-9, "26 pt per 120 units");
+        // A two-finger flick left (view scrolls right, ~600 units, inertia): one "next".
+        let mut s = WheelSwipe::default();
         for i in 0..40 {
             s.feed(swipe_travel(15), i * 8);
         }
-        assert_eq!(s.end(), Some(SwipeDir::Forward));
+        assert_eq!(s.end(), Some(SwipeDir::Left));
         // A nudge of ~200 units springs back.
         for i in 0..10 {
             s.feed(swipe_travel(-20), 1000 + i * 8);

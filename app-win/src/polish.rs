@@ -114,14 +114,14 @@ impl Shape {
 const STRETCH_SQUASH: f32 = 0.25;
 
 /// The island's shape for `d` in `mode` (`w` = its width, DIPs): the press
-/// swell × the peek ([`dyn_core::gesture::PEEK_SCALE`]) about the centre on
+/// swell × the peek ([`dyn_style::gesture::HOVER_BULGE`]) about the centre on
 /// a resting island, and a swipe's stretch from the far edge (so the island
 /// reaches the way the finger goes). Nothing on the fade path.
 pub fn deform(d: Deform, mode: Mode, fade: bool, w: f32) -> Shape {
-    if fade || !(w > 0.0) {
+    if fade || w.is_nan() || w <= 0.0 {
         return Shape::IDENTITY;
     }
-    let peek = if d.peeking && swells(mode) { dyn_core::gesture::PEEK_SCALE as f32 } else { 1.0 };
+    let peek = if d.peeking && swells(mode) { dyn_style::gesture::HOVER_BULGE as f32 } else { 1.0 };
     let k = swell_scale(d.pressed, mode, false) * peek;
     let s = if d.stretch.is_finite() { d.stretch } else { 0.0 };
     let f = s.abs() / w;
@@ -288,9 +288,10 @@ mod tests {
         let d = |pressed, peeking, stretch, mode, fade| deform(Deform { pressed, peeking, stretch }, mode, fade, 200.0);
         assert_eq!(d(false, false, 0.0, Mode::Compact, false), Shape::IDENTITY);
         let peek = d(false, true, 0.0, Mode::Compact, false);
-        assert!((peek.sx - 1.07).abs() < 1e-6 && peek.sx == peek.sy && peek.anchor == 0.5);
+        let bulge = dyn_style::gesture::HOVER_BULGE as f32;
+        assert!((peek.sx - bulge).abs() < 1e-6 && peek.sx == peek.sy && peek.anchor == 0.5);
         let both = d(true, true, 0.0, Mode::Idle, false);
-        assert!((both.sx - 1.07 * 1.03).abs() < 1e-5);
+        assert!((both.sx - bulge * 1.03).abs() < 1e-5);
         assert_eq!(d(false, true, 0.0, Mode::Expanded, false), Shape::IDENTITY, "the card never peeks");
         assert_eq!(d(true, true, 30.0, Mode::Compact, true), Shape::IDENTITY, "fade path: nothing moves");
         assert_eq!(deform(rest, Mode::Compact, false, 200.0), Shape::IDENTITY);

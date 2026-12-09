@@ -2993,7 +2993,7 @@ impl Island {
     }
 
     /// The two-stage hover's bulge (`on`: the pointer is over the resting
-    /// island, not open yet): `PEEK_SCALE` about its centre on the
+    /// island, not open yet): `HOVER_BULGE` about its centre on the
     /// interactive spring; off springs back. Opening ends it ([`Island::apply`]).
     pub fn peek(&self, on: bool) -> Result<()> {
         let d = self.deform.get();

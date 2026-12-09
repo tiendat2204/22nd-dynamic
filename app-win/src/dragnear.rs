@@ -15,7 +15,7 @@
 //! 0.2 s re-check only while a button is held after a capture ended (a drag
 //! that hands the capture to OLE's own window).
 
-use dyn_core::gesture::DRAG_NEAR_PT;
+use dyn_style::gesture::DRAG_NEAR_PT;
 
 use crate::placement::PxRect;
 
@@ -149,12 +149,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_zone_grows_forty_points_on_every_side() {
+    fn the_zone_grows_by_the_drag_margin_on_every_side() {
         let r = PxRect { left: 100, top: 0, right: 350, bottom: 34 };
-        let m = margin_px(1.5);
-        assert_eq!(m, 60);
-        assert_eq!(grow(r, m), PxRect { left: 40, top: -60, right: 410, bottom: 94 });
-        assert_eq!(grow(PxRect::default(), m), PxRect::default(), "a tucked island has none");
+        assert_eq!(margin_px(1.5), (DRAG_NEAR_PT * 1.5).round() as i32);
+        assert_eq!(grow(r, 60), PxRect { left: 40, top: -60, right: 410, bottom: 94 });
+        assert_eq!(grow(PxRect::default(), 60), PxRect::default(), "a tucked island has none");
     }
 
     #[test]

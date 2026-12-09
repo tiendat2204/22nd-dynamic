@@ -109,6 +109,49 @@ impl Swipe {
     }
 }
 
+/// Windows has no gesture phases: this long without an event ends a
+/// [`WheelSwipe`] (a touchpad's inertia keeps sending deltas until it stops,
+/// so this is also "inertia ended").
+pub const QUIET_MS: u32 = 140;
+
+/// A horizontal swipe from a horizontal wheel (`WM_MOUSEHWHEEL`: a precision
+/// touchpad or a tilt wheel), which has no `Began` / `Ended` phases: feed
+/// every event's finger travel ([`WheelSwipe::feed`]); when [`QUIET_MS`]
+/// pass without one, [`WheelSwipe::end`] commits at most **one** action — a
+/// flick's inertia never skips twice. Times are a wrapping ms clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelSwipe {
+    dx: f64,
+    last_ms: Option<u32>,
+}
+
+impl WheelSwipe {
+    /// `dx` points of finger travel (+ = right) at `now_ms`: how far the
+    /// island moves with it, rubber-banded to [`STRETCH_PT`]. A gap longer
+    /// than [`QUIET_MS`] starts a new gesture (in case the end was missed).
+    pub fn feed(&mut self, dx: f64, now_ms: u32) -> f64 {
+        if self.last_ms.is_some_and(|t| now_ms.wrapping_sub(t) > QUIET_MS) {
+            self.dx = 0.0;
+        }
+        self.last_ms = Some(now_ms);
+        self.dx += finite(dx);
+        rubber_band(self.dx, STRETCH_PT)
+    }
+
+    /// Fed since the last [`end`](Self::end).
+    pub fn active(&self) -> bool {
+        self.last_ms.is_some()
+    }
+
+    /// The gesture went quiet: the committed direction, if the travel passed
+    /// [`COMMIT_PT`]. Resets.
+    pub fn end(&mut self) -> Option<SwipeDir> {
+        let commit = (self.dx.abs() >= COMMIT_PT).then_some(if self.dx < 0.0 { SwipeDir::Left } else { SwipeDir::Right });
+        *self = WheelSwipe::default();
+        commit
+    }
+}
+
 fn finite(v: f64) -> f64 {
     if v.is_finite() {
         v
@@ -237,6 +280,40 @@ mod tests {
         s.cancel();
         assert!(!s.horizontal());
         assert_eq!(s.end(), None);
+    }
+
+    #[test]
+    fn a_wheel_swipe_commits_once_when_it_goes_quiet() {
+        let mut s = WheelSwipe::default();
+        // A nudge springs back.
+        for i in 0..5 {
+            s.feed(-8.0, i * 10);
+        }
+        assert!(s.active());
+        assert_eq!(s.end(), None);
+        assert!(!s.active());
+        // A flick with inertia: one commit, the stretch rubber-banded.
+        let mut last = 0.0;
+        for i in 0..40 {
+            last = s.feed(-6.0, 1000 + i * 8);
+        }
+        assert!(last < 0.0 && last > -STRETCH_PT, "{last}");
+        assert_eq!(s.end(), Some(SwipeDir::Left));
+        assert_eq!(s.end(), None);
+        s.feed(COMMIT_PT, 5000);
+        assert_eq!(s.end(), Some(SwipeDir::Right));
+    }
+
+    #[test]
+    fn a_pause_starts_a_new_wheel_swipe_and_time_wraps() {
+        let mut s = WheelSwipe::default();
+        s.feed(40.0, 0);
+        s.feed(40.0, QUIET_MS + 1);
+        assert_eq!(s.end(), None, "two short swipes, not one long one");
+        s.feed(30.0, u32::MAX - 5);
+        s.feed(30.0, 4);
+        assert_eq!(s.end(), Some(SwipeDir::Right), "10 ms across the wrap");
+        assert_eq!(s.feed(f64::NAN, 9), 0.0);
     }
 
     #[test]
