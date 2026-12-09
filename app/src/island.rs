@@ -720,6 +720,8 @@ struct ActivityView {
     text: Retained<NSTextField>,
     track: Retained<NSView>,
     fill: Retained<NSView>,
+    /// Level value ("62", mono, Secondary) right of the bar (floating pill).
+    value: Retained<NSTextField>,
 }
 
 struct CompactView {
@@ -1045,11 +1047,15 @@ impl Island {
             let fill = layer_view(mtm, NSRect::ZERO);
             layer(&fill).setCornerRadius(2.5);
             track.addSubview(&fill);
+            let value = mono_label(mtm, tokens::style(TextRole::Activity).size, Label::Secondary.alpha());
+            value.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            value.setHidden(true);
             root.addSubview(&icon);
             root.addSubview(&text);
             root.addSubview(&track);
+            root.addSubview(&value);
             clip.addSubview(&root);
-            ActivityView { root, icon, text, track, fill }
+            ActivityView { root, icon, text, track, fill, value }
         };
 
         // Minimal bubble: the media activity, split off while another activity shows.
@@ -1718,7 +1724,8 @@ impl Island {
                 self.compact.eq.setFrame(r(rects.eq));
                 self.compact.wing.setFrame(r(rects.wing));
                 self.compact.lyric.setHidden(!lyric_row);
-                self.compact.lyric.setFrame(self.align(NSRect::new(NSPoint::new(12.0, 3.0), NSSize::new(size.width - 24.0, 16.0))));
+                let lyric_y = CGFloat::from(tok_layout::NOTCH_LYRIC_BOTTOM);
+                self.compact.lyric.setFrame(self.align(NSRect::new(NSPoint::new(12.0, lyric_y), NSSize::new(size.width - 24.0, 16.0))));
                 self.compact.lyric.setAlignment(crate::settings::read(|c| match c.lyrics.align {
                     crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
                     crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
@@ -1790,9 +1797,15 @@ impl Island {
                     a.text.setHidden(false);
                     a.text.setFrame(self.align(NSRect::new(NSPoint::new(right_x - 20.0, (h - 16.0) / 2.0), NSSize::new(right_w + 20.0, 16.0))));
                 }
-                // Floating pill has room for text even with a level bar: show both.
-                if self.geo.get().notch.is_none() && has_level {
-                    a.track.setFrame(self.align(NSRect::new(NSPoint::new(size.width / 2.0 - 10.0, (h - 5.0) / 2.0), NSSize::new(size.width / 2.0 - 4.0, 5.0))));
+                // Floating pill: the bar runs from just after the icon to a
+                // mono level value (the notch wing has no room for the value).
+                let floating = self.geo.get().notch.is_none();
+                a.value.setHidden(!(floating && has_level));
+                if floating && has_level {
+                    let rects = tok_layout::activity_rects((size.width as f32, h as f32));
+                    let r = |rect| self.align(flip(rect, h));
+                    a.track.setFrame(r(rects.track));
+                    a.value.setFrame(r(rects.value));
                 }
                 self.render_activity();
             }
@@ -1970,6 +1983,7 @@ impl Island {
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         a.text.setStringValue(&NSString::from_str(&act.text));
         if let Some(level) = act.level {
+            a.value.setStringValue(&NSString::from_str(&level_value(level)));
             let tw = a.track.frame().size;
             let fl = layer(&a.fill);
             fl.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
@@ -2422,6 +2436,11 @@ fn build_eq(mtm: MainThreadMarker) -> Retained<NSView> {
     v
 }
 
+/// Level as the whole-percent value shown beside the activity bar ("62").
+fn level_value(level: f32) -> String {
+    format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32)
+}
+
 /// Progress fill: the legible accent (white Primary without one) while
 /// playing; Secondary white while paused.
 fn fill_color(playing: bool, accent: Option<(f64, f64, f64)>) -> Retained<NSColor> {
@@ -2724,6 +2743,25 @@ mod tests {
         let other_fast = Display { title: "U".into(), ..fast };
         assert!(p.observe(&other_fast, t1), "rate change re-arms");
         assert_eq!(p.plan(t1), ProgressPlan::Run { from: 0.0, secs: 100.0 });
+    }
+
+    #[test]
+    fn level_value_is_a_whole_clamped_percent() {
+        assert_eq!(level_value(0.62), "62");
+        assert_eq!(level_value(0.625), "63");
+        assert_eq!(level_value(1.4), "100");
+        assert_eq!(level_value(-0.2), "0");
+    }
+
+    #[test]
+    fn paused_fill_and_eq_are_neutral_playing_take_the_accent() {
+        let a = |c: Retained<NSColor>| (c.redComponent(), c.greenComponent(), c.blueComponent(), c.alphaComponent());
+        let accent = Some((1.0, 0.2, 0.4));
+        assert_eq!(a(fill_color(false, accent)), (1.0, 1.0, 1.0, Label::Secondary.alpha()));
+        assert_eq!(a(eq_color(false, accent)), (1.0, 1.0, 1.0, Label::Tertiary.alpha()));
+        assert_eq!(a(fill_color(true, accent)), (1.0, 0.2, 0.4, 1.0));
+        assert_eq!(a(eq_color(true, None)), (1.0, 1.0, 1.0, Label::Primary.alpha()));
+        assert!((eq_rest_scale() * 14.0 - 3.0).abs() < 1e-9);
     }
 
     #[test]
