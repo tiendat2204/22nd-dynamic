@@ -67,6 +67,17 @@ fn route(s: &Studio, msg: &mut MSG) {
         }
         WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR => {
             let was_tab = msg.message == WM_KEYDOWN && msg.wParam.0 == usize::from(VK_TAB.0);
+            // A text field types (and the shortcut field captures Alt / Ctrl
+            // combinations) itself; only Tab moves on.
+            let in_field = {
+                let ui = s.ui.borrow();
+                let f = unsafe { GetFocus() };
+                ui.ctls.iter().any(|c| c.hwnd == f && c.kind.is_field())
+            };
+            let tab_key = msg.wParam.0 == usize::from(VK_TAB.0) && matches!(msg.message, WM_KEYDOWN | WM_KEYUP | WM_CHAR);
+            if in_field && !tab_key {
+                return;
+            }
             if unsafe { IsDialogMessageW(main, msg).as_bool() } {
                 msg.message = WM_NULL;
                 if was_tab {

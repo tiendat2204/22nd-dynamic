@@ -43,6 +43,8 @@ mod controller;
 #[cfg(windows)]
 mod dock;
 #[cfg(windows)]
+mod glance;
+#[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod island;
