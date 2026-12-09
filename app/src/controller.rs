@@ -1132,7 +1132,16 @@ pub fn action(name: &str) {
     }
     // A swiped-away activity (`crate::input`): gone before its time.
     if let Some(id) = name.strip_prefix("dismiss:").and_then(|v| v.parse::<u64>().ok()) {
-        if STATE.with(|s| s.borrow_mut().arbiter.remove(id)) {
+        let removed = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            // The download pill: it stays away (the watcher keeps reporting progress).
+            if s.download_entry.as_ref().is_some_and(|(entry, _)| *entry == id) {
+                s.downloads.dismiss();
+                s.download_entry = None;
+            }
+            s.arbiter.remove(id)
+        });
+        if removed {
             refresh();
         }
         return;
