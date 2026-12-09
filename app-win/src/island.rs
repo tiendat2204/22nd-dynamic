@@ -888,6 +888,12 @@ impl AlertView {
 
 // ---------------------------------------------------------------- tab track
 
+/// The tab under `local` (the tab row's coordinates), on the track's pitch.
+fn tab_at(local: (f32, f32)) -> Option<usize> {
+    let hit = |r: Rect| local.0 >= r.x && local.0 < r.x + r.w && local.1 >= r.y && local.1 < r.y + r.h;
+    (0..4).find(|&n| hit(layout::tab_track::tab(n)))
+}
+
 /// Tab `n`'s glyph box: a 28 × 28 target centred on its capsule in the track.
 fn tab_glyph_rect(n: usize) -> Rect {
     let t = layout::tab_track::tab(n);
@@ -2484,9 +2490,7 @@ impl Island {
         let pages = pages_rect(size);
         // The tabs sit in the track (`layout::tab_track`), not on the
         // shared layout's tab pitch.
-        let local = (p.0 - pages.x, p.1 - pages.y);
-        let hit = |r: Rect| local.0 >= r.x && local.0 < r.x + r.w && local.1 >= r.y && local.1 < r.y + r.h;
-        if let Some(n) = (0..4).find(|&n| hit(layout::tab_track::tab(n))) {
+        if let Some(n) = tab_at((p.0 - pages.x, p.1 - pages.y)) {
             return Some(layout::Control::Tab(Page::ALL[n]));
         }
         let chrome = self.views.extras.chrome(&self.display.borrow(), self.media_page_h());
@@ -4039,6 +4043,15 @@ mod tests {
             assert!((g.x + g.w / 2.0 - (cap.x + cap.w / 2.0)).abs() < 1e-4, "{n}");
             assert!((g.y + g.h / 2.0 - (cap.y + cap.h / 2.0)).abs() < 1e-4, "{n}");
         }
+        // Each glyph's centre (and its whole capsule) hits its own tab.
+        for n in 0..4 {
+            let cap = layout::tab_track::capsule(n);
+            assert_eq!(tab_at((cap.x + cap.w / 2.0, cap.y + cap.h / 2.0)), Some(n));
+            assert_eq!(tab_at((cap.x + 0.5, cap.y + 0.5)), Some(n));
+            assert_eq!(tab_at((cap.x + cap.w - 0.5, cap.y + cap.h - 0.5)), Some(n));
+        }
+        assert_eq!(tab_at((5.0, 14.0)), None, "the corner is not a tab");
+        assert_eq!(tab_at((layout::gear_rect().x + 4.0, 14.0)), None);
         // Clear of the expanded card's corner (Rex `left` = 28).
         assert_eq!(tab_glyph_rect(0).x, 30.0);
         let track = layout::tab_track::rect(4);
