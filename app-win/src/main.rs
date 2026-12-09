@@ -89,6 +89,8 @@ mod ui;
 #[cfg(windows)]
 mod uia;
 #[cfg(windows)]
+mod visualizer;
+#[cfg(windows)]
 mod window;
 
 #[cfg(not(windows))]

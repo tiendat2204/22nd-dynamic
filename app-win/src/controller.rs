@@ -70,6 +70,8 @@ struct State {
     banner_press: Option<crate::banner::Hit>,
     /// Activities, idle status, privacy dots, fullscreen auto-hide.
     sys: SystemState,
+    /// Spectrum frames → equalizer levels (while the visualizer listens).
+    viz: dyn_core::visualizer::Smoother,
     /// Without the backends (demo): the id of the activity we put on screen
     /// ourselves ("Focus complete"), so its clear only removes that one.
     demo_activity: Option<u64>,
@@ -259,6 +261,13 @@ fn apply_settings(cfg: &Config) {
 fn on_settings(cfg: &Config) {
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
+    // Lock keys / brightness / USB sources; the visualizer style.
+    STATE.with(|s| {
+        if let Some(h) = s.borrow().hooks.as_ref() {
+            h.set_system_huds(cfg.system.system_huds);
+        }
+    });
+    sync_spectrum();
     let turned_on = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let on = cfg.notifications.enabled;
@@ -350,7 +359,7 @@ fn debug_event(ev: &Event) {
                 a.picker_rows().iter().map(|o| format!("{}={}{}", o.id, o.name, if o.selected { "*" } else { "" })).collect();
             eprintln!("[audio] bluetooth {} volume {:.3} outputs {outputs:?}", a.default_is_bluetooth(), a.volume)
         }
-        Event::Load(_) => {}
+        Event::Load(_) | Event::Spectrum(_) => {}
         other => eprintln!("[system] {other:?}"),
     }
 }
@@ -381,6 +390,7 @@ fn handle(ev: Event) {
         | Event::Privacy(_)
         | Event::Bluetooth(_)
         | Event::Hud(_)
+        | Event::Device(_)
         | Event::Fullscreen(_) => {
             let audio = matches!(ev, Event::Audio(_));
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
@@ -398,8 +408,7 @@ fn handle(ev: Event) {
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
         }
-        // Wired by the UI wave (device banner, visualizer bars).
-        Event::Device(_) | Event::Spectrum(_) => {}
+        Event::Spectrum(bands) => on_spectrum(bands),
     }
 }
 
@@ -504,7 +513,8 @@ fn banner_shown() -> bool {
     with_island(|i| i.banner_shown()).unwrap_or(false)
 }
 
-/// CPU/RAM is sampled only while the floating idle pill or the System page shows it.
+/// CPU/RAM is sampled only while the floating idle pill or the System page shows
+/// it (and the visualizer listens only while its equalizer moves on screen).
 fn sync_load_sampling() {
     let Some((idle, page)) = with_island(|i| (i.shows_idle_status(), i.system_page_visible())) else { return };
     STATE.with(|s| {
@@ -513,6 +523,30 @@ fn sync_load_sampling() {
             h.set_load_sampling(s.sys.wants_load_sampling(idle, page));
         }
     });
+    sync_spectrum();
+}
+
+/// Loopback capture for the visualizer: on only while a live style's
+/// equalizer moves on screen (compact, playing, not hidden); off costs nothing.
+fn sync_spectrum() {
+    let Some(running) = with_island(|i| i.eq_running()) else { return };
+    let on = system::wants_spectrum(settings::read(|c| c.media.visualizer_style), running);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if !on {
+            s.viz.reset();
+        }
+        if let Some(h) = s.hooks.as_ref() {
+            h.set_spectrum(on);
+        }
+    });
+}
+
+/// A spectrum frame (at most ~30 a second, only while listening): smoothed
+/// and handed straight to the equalizer, no refresh.
+fn on_spectrum(bands: [f32; 5]) {
+    let frame = STATE.with(|s| s.borrow_mut().viz.feed(bands));
+    log_err("visualizer", with_island(|i| i.set_spectrum(frame)).unwrap_or(Ok(())));
 }
 
 /// Scroll over the island: `steps` volume steps (+ = up), then the HUD. This
@@ -1372,6 +1406,39 @@ fn dev_action(name: &str) -> bool {
         }
         return true;
     }
+    if let Some(ev) = name.strip_prefix("hud:").and_then(dev_hud_event) {
+        handle(ev);
+        return true;
+    }
+    // `spectrum:0.9,0.4,0.6,0.2,0.1`: a visualizer frame as if the loopback had heard it.
+    if let Some(v) = name.strip_prefix("spectrum:") {
+        let vals: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if let Ok(bands) = <[f32; 5]>::try_from(vals) {
+            handle(Event::Spectrum(bands));
+        }
+        return true;
+    }
+    // `now:fake` puts a playing track on screen without touching any player
+    // (`now:none` clears it); the next real now-playing event replaces it.
+    if let Some(v) = name.strip_prefix("now:") {
+        let fake = (v == "fake").then(|| NowPlaying {
+            title: "Visualizer check".into(),
+            artist: "22nd Dynamic".into(),
+            album: String::new(),
+            duration: 240.0,
+            elapsed: 30.0,
+            timestamp: std::time::SystemTime::now(),
+            playback_rate: 1.0,
+            is_playing: true,
+            bundle_id: "dev.fake".into(),
+            artwork: None,
+            artwork_id: None,
+            shuffle: None,
+            repeat: None,
+        });
+        handle(Event::NowPlaying(fake));
+        return true;
+    }
     if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
         log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
         return true;
@@ -1382,6 +1449,31 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Debug builds: a system HUD event as if the monitor had seen it
+/// (`hud:caps-on`, `hud:num-off`, `hud:bright:0.4`, `hud:usb-in:<name>`,
+/// `hud:usb-out:<name>`), to try the HUDs without the keys / a device.
+#[cfg(debug_assertions)]
+fn dev_hud_event(spec: &str) -> Option<Event> {
+    use dyn_core::{DeviceEvent, DeviceKind, HudKind, HudState};
+    let lock = |kind, on: bool| Event::Hud(HudState { kind, level: if on { 1.0 } else { 0.0 }, muted: false });
+    let usb = |name: &str, connected| Event::Device(DeviceEvent { name: name.into(), kind: DeviceKind::Usb, connected });
+    Some(match spec {
+        "caps-on" => lock(HudKind::CapsLock, true),
+        "caps-off" => lock(HudKind::CapsLock, false),
+        "num-on" => lock(HudKind::NumLock, true),
+        "num-off" => lock(HudKind::NumLock, false),
+        _ => {
+            if let Some(level) = spec.strip_prefix("bright:").and_then(|v| v.parse::<f32>().ok()) {
+                Event::Hud(HudState { kind: HudKind::Brightness, level: level.clamp(0.0, 1.0), muted: false })
+            } else if let Some(name) = spec.strip_prefix("usb-in:") {
+                usb(name, true)
+            } else {
+                usb(spec.strip_prefix("usb-out:")?, false)
+            }
+        }
+    })
 }
 
 /// App id of the shown track when it differs from the raw now-playing app

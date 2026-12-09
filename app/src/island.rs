@@ -3118,7 +3118,9 @@ impl Island {
         }
         // Playing: bars dance in the legible accent. Paused: they rest low in Tertiary.
         let accent = d.accent.map(dyn_style::look::accent_on_dark);
-        set_eq_running(&self.compact.eq, d.playing);
+        // No spectrum source on macOS: every visualizer style loops the bars, Off stills them.
+        let eq_style = crate::settings::read(|c| c.media.visualizer_style);
+        set_eq_running(&self.compact.eq, d.playing && eq_style != dyn_settings::VisualizerStyle::Off);
         let high = crate::accessibility::increase_contrast();
         set_eq_look(&self.compact.eq, &rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high)));
         // Timer compact (the timer is attached; media, if any, is in the

@@ -373,11 +373,48 @@ pub fn track_key(artist: &str, title: &str) -> String {
 pub struct Media {
     /// Ignore short web clips / social video when picking what is "now playing".
     pub web_browsing_mode: bool,
+    /// What the compact equalizer draws while media plays.
+    pub visualizer_style: VisualizerStyle,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Media { web_browsing_mode: true }
+        Media { web_browsing_mode: true, visualizer_style: VisualizerStyle::default() }
+    }
+}
+
+/// The compact equalizer's look while media plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerStyle {
+    /// Four bars following the sound that plays (Windows: the system audio
+    /// spectrum); the looping animation until sound is heard, and on macOS.
+    #[default]
+    Bars,
+    /// A dot that swells with the beat.
+    Pulse,
+    /// The looping bar animation, without listening to the sound.
+    Classic,
+    /// Still bars.
+    Off,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [VisualizerStyle; 4] = [Self::Bars, Self::Pulse, Self::Classic, Self::Off];
+
+    /// i18n key of the style's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Bars => "media.visualizer.bars",
+            Self::Pulse => "media.visualizer.pulse",
+            Self::Classic => "media.visualizer.classic",
+            Self::Off => "media.visualizer.off",
+        }
+    }
+
+    /// The style follows the sound (Windows listens to the output only while it shows).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Bars | Self::Pulse)
     }
 }
 
@@ -422,6 +459,8 @@ pub struct System {
     pub replace_system_hud: bool,
     pub charging_activity: bool,
     pub bluetooth_activity: bool,
+    /// Caps Lock / Num Lock, laptop brightness (Windows) and USB device (Windows) activities.
+    pub system_huds: bool,
     pub launch_at_login: bool,
     pub language: Language,
 }
@@ -432,6 +471,7 @@ impl Default for System {
             replace_system_hud: true,
             charging_activity: true,
             bluetooth_activity: true,
+            system_huds: true,
             launch_at_login: false,
             language: Language::En,
         }
@@ -1160,5 +1200,30 @@ mod tests {
         c.position.top_offset = f64::INFINITY;
         c.clamp();
         assert_eq!((c.position.custom, c.position.top_offset), (None, 0.0));
+    }
+
+    #[test]
+    fn visualizer_style_defaults_to_live_bars_and_round_trips() {
+        let c = Config::default();
+        assert_eq!(c.media.visualizer_style, VisualizerStyle::Bars);
+        assert!(VisualizerStyle::Bars.is_live() && VisualizerStyle::Pulse.is_live());
+        assert!(!VisualizerStyle::Classic.is_live() && !VisualizerStyle::Off.is_live());
+        for style in VisualizerStyle::ALL {
+            let mut c = Config::default();
+            c.media.visualizer_style = style;
+            assert_eq!(Config::from_json(&c.to_json()).media.visualizer_style, style);
+        }
+        let c = Config::from_json(r#"{"media": {"visualizer_style": "pulse", "web_browsing_mode": false}}"#);
+        assert_eq!((c.media.visualizer_style, c.media.web_browsing_mode), (VisualizerStyle::Pulse, false));
+        // An unknown style costs only the style.
+        let c = Config::from_json(r#"{"media": {"visualizer_style": "spiral", "web_browsing_mode": false}}"#);
+        assert_eq!((c.media.visualizer_style, c.media.web_browsing_mode), (VisualizerStyle::Bars, false));
+    }
+
+    #[test]
+    fn system_huds_default_on() {
+        assert!(Config::default().system.system_huds);
+        let c = Config::from_json(r#"{"system": {"system_huds": false}}"#);
+        assert!(!c.system.system_huds && c.system.charging_activity);
     }
 }

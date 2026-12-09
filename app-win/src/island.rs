@@ -54,7 +54,7 @@ use dyn_style::{motion as how_to_move, speech, timing, GlassLook, Motion};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Color;
 use windows::UI::Composition::{
-    AnimationDirection, AnimationIterationBehavior, CompositionColorBrush, CompositionObject,
+    CompositionColorBrush, CompositionObject,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ExpressionAnimation, ShapeVisual, SpriteVisual,
     Visual,
 };
@@ -72,6 +72,7 @@ use crate::placement;
 use crate::split::{self, NeckExpr};
 use crate::render::{label, HAlign, ImageSurface, Overflow, Renderer, Rgba, TextStyle, TextSurface};
 use crate::transition::{self, Leg, OpacityCurve};
+use crate::visualizer::Equalizer;
 use crate::window::Panel;
 
 #[path = "media_extras.rs"]
@@ -311,11 +312,6 @@ fn compact_align(lyric_pill: bool, align: dyn_settings::Align) -> HAlign {
         (true, dyn_settings::Align::Center) => HAlign::Center,
         (true, dyn_settings::Align::Right) => HAlign::Right,
     }
-}
-
-/// Equalizer bar scale at rest: `PAUSED.eq_rest_h` of the bar height.
-fn eq_rest_scale() -> f32 {
-    (look::PAUSED.eq_rest_h as f32 / layout::eq_bar(0).h).min(1.0)
 }
 
 /// The selected-tab capsule springs (SNAPPY) between tabs only while the tab
@@ -1041,68 +1037,6 @@ fn set_slot(v: &Visual, (x, y): (f32, f32), scale: f32) -> Result<()> {
     }
     v.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
     v.SetScale(Vector3 { X: scale, Y: scale, Z: 1.0 })
-}
-
-// ---------------------------------------------------------------- equalizer
-
-struct Equalizer {
-    root: ContainerVisual,
-    bars: Vec<SpriteVisual>,
-    brushes: Vec<CompositionColorBrush>,
-    running: Cell<bool>,
-}
-
-impl Equalizer {
-    fn new(c: &Compositor, parent: &ContainerVisual) -> Result<Equalizer> {
-        let root = container(c, parent)?;
-        let mut bars = Vec::new();
-        let mut brushes = Vec::new();
-        let rest = eq_rest_scale();
-        for i in 0..4 {
-            let r = layout::eq_bar(i);
-            let (bar, brush) = solid(c, &root, label(Label::Tertiary))?;
-            bar.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
-            bar.SetSize(Vector2 { X: r.w, Y: r.h })?;
-            // Grow from the bottom.
-            bar.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: r.h, Z: 0.0 })?;
-            bar.SetScale(Vector3 { X: 1.0, Y: rest, Z: 1.0 })?;
-            round_clip(c, &bar, (r.w, r.h), r.w / 2.0)?;
-            bars.push(bar);
-            brushes.push(brush);
-        }
-        Ok(Equalizer { root, bars, brushes, running: Cell::new(false) })
-    }
-
-    fn set_tint(&self, tint: Rgba) -> Result<()> {
-        for b in &self.brushes {
-            b.SetColor(color(tint))?;
-        }
-        Ok(())
-    }
-
-    /// Looping bars (compositor keyframes) while `on`; at rest otherwise, so
-    /// nothing animates (or costs DWM work) when not playing or not visible.
-    fn set_running(&self, c: &Compositor, on: bool) -> Result<()> {
-        if self.running.replace(on) == on {
-            return Ok(());
-        }
-        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
-        for (i, bar) in self.bars.iter().enumerate() {
-            if on {
-                let a = c.CreateScalarKeyFrameAnimation()?;
-                a.InsertKeyFrame(0.0, 0.25)?;
-                a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &ease)?;
-                a.SetDuration(secs(layout::EQ_DURATIONS[i % 4]))?;
-                a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-                a.SetDirection(AnimationDirection::Alternate)?;
-                bar.StartAnimation(&HSTRING::from("Scale.Y"), &a)?;
-            } else {
-                motion::stop(bar, "Scale.Y")?;
-                bar.SetScale(Vector3 { X: 1.0, Y: eq_rest_scale(), Z: 1.0 })?;
-            }
-        }
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------- progress
@@ -1947,6 +1881,8 @@ impl Island {
             self.views.pages.set_language(cfg.system.language)?;
         }
         self.render_content()?;
+        // `media.visualizer_style`.
+        self.update_eq()?;
         if docked {
             self.apply(mode, false)?;
         } else if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
@@ -2709,7 +2645,20 @@ impl Island {
         let d = self.display.borrow();
         let timer_only = d.timer_compact();
         let on = self.mode() == Mode::Compact && d.playing && d.has_media && !timer_only;
-        self.views.compact.eq.set_running(self.compositor(), on)
+        let eq = &self.views.compact.eq;
+        eq.set_style(self.compositor(), self.cfg.borrow().media.visualizer_style)?;
+        eq.set_running(self.compositor(), on)
+    }
+
+    /// The compact equalizer moves and the island is on screen: a live
+    /// visualizer style may listen to the output.
+    pub fn eq_running(&self) -> bool {
+        self.views.compact.eq.running() && !self.suppressed.get()
+    }
+
+    /// A spectrum frame for the equalizer (`None`: silence, back to its loop).
+    pub fn set_spectrum(&self, frame: Option<dyn_core::visualizer::Frame>) -> Result<()> {
+        self.views.compact.eq.set_live(self.compositor(), frame)
     }
 
     /// Lay out `mode`'s content for an island of `size`: content rects
@@ -3552,12 +3501,6 @@ mod tests {
     #[test]
     fn lyric_tint_is_white_without_accent() {
         assert_eq!(lyric_tint(None), (1.0, 1.0, 1.0, Label::Primary.alpha() as f32));
-    }
-
-    #[test]
-    fn eq_rests_at_three_points() {
-        let h = layout::eq_bar(0).h * eq_rest_scale();
-        assert!((h - 3.0).abs() < 1e-4, "{h}");
     }
 
     #[test]
