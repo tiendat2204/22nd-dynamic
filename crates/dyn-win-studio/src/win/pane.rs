@@ -12,7 +12,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_RIGHT};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -109,6 +109,8 @@ pub struct PaneUi {
     pub hero: Option<HeroUi>,
     pub cards: Vec<RectI>,
     pub seps: Vec<RectI>,
+    /// Text field boxes (content coordinates) and the field inside each.
+    pub fields: Vec<(RectI, HWND)>,
     pub preview: Option<RectI>,
     pub hero_icon: Option<RectI>,
     pub scroll: i32,
@@ -163,10 +165,10 @@ fn dark(h: HWND, theme: PCWSTR) {
 /// A dark single-line text field holding `text` (screen readers name it from
 /// the row title, the static created just before it).
 fn make_edit(parent: HWND, text: &str, font: HFONT, kind: edit::Kind) -> HWND {
-    let h = make(parent, w!("EDIT"), text, ES_AUTOHSCROLL as u32 | WS_TABSTOP.0 | WS_BORDER.0, font);
+    // Borderless and one line tall: the pane draws the box around it (an
+    // EDIT draws its text at the top, so the box centres it instead).
+    let h = make(parent, w!("EDIT"), text, ES_AUTOHSCROLL as u32 | WS_TABSTOP.0, font);
     dark(h, w!("DarkMode_CFD"));
-    // Inner padding left and right, like the Windows 11 text box.
-    send(h, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, super::util::make_lparam(6, 6).0);
     send(h, EM_SETLIMITTEXT, 120, 0);
     edit::attach(h, kind);
     h
@@ -384,6 +386,7 @@ fn layout_once(s: &Studio) {
     let mut labels: Vec<RectI> = vec![RectI::default(); ui_rows.len()];
     let mut cards: Vec<RectI> = Vec::new();
     let mut seps: Vec<RectI> = Vec::new();
+    let mut fields: Vec<(RectI, usize)> = Vec::new();
     let mut preview = None;
     let mut hero_icon = None;
 
@@ -514,6 +517,12 @@ fn layout_once(s: &Studio) {
                     rcs[v] = RectI::new(right - value_w, row_top + (row_h - lh_body) / 2, value_w, lh_body);
                     rcs[c] = RectI::new(right - cw, row_top + (row_h - ch) / 2, slider_w, ch);
                 }
+                if matches!(row.control, Control::Text { .. } | Control::Hotkey { .. }) {
+                    // The box is painted; the borderless field is one line in its middle.
+                    let f = rcs[c];
+                    fields.push((f, c));
+                    rcs[c] = field_inner(f, lh_body, q(10));
+                }
             }
             y += row_h;
         }
@@ -532,6 +541,7 @@ fn layout_once(s: &Studio) {
         }
         ui.cards = cards;
         ui.seps = seps;
+        ui.fields = fields.iter().map(|&(f, i)| (f, ui.ctls[i].hwnd)).collect();
         ui.preview = preview;
         ui.hero_icon = hero_icon;
         ui.content_h = content_h;
@@ -543,6 +553,12 @@ fn layout_once(s: &Studio) {
     unsafe {
         let _ = InvalidateRect(Some(pane), None, true);
     }
+}
+
+/// The one-line field inside its painted box `f`: `pad` in from the sides,
+/// `line` tall, centred.
+fn field_inner(f: RectI, line: i32, pad: i32) -> RectI {
+    RectI::new(f.x + pad, f.y + (f.h - line) / 2, (f.w - 2 * pad).max(1), line)
 }
 
 fn clamp_scroll(s: &Studio, want: i32) {
@@ -1014,6 +1030,24 @@ fn paint_scene(s: &Studio, hdc: HDC, clip: &RECT) {
         g.fill_rect((r.x + 1) as f32, r.y as f32, (r.w - 2) as f32, r.h as f32, border);
     }
     let visible = |r: RectI| r.bottom() > clip.top && r.y < clip.bottom && r.right() > clip.left && r.x < clip.right;
+    // Text boxes (Windows 11 style): a hairline box, the bottom edge brighter;
+    // the focused one gets the accent underline.
+    let focus = unsafe { GetFocus() };
+    for &(f, field) in &ui.fields {
+        let r = f.offset(0, -scroll);
+        if !visible(r) {
+            continue;
+        }
+        let enabled = unsafe { IsWindowEnabled(field) }.as_bool();
+        let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+        g.fill_round_rect(x, y, w, h, q(4), card_fill);
+        g.stroke_round_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, q(4), 1.0, if enabled { argb(255, 0x48, 0x48, 0x48) } else { border });
+        if focus == field {
+            g.fill_rect(x + q(1), y + h - q(2), w - 2.0 * q(1), q(2), argb(255, 0x60, 0xCD, 0xFF));
+        } else if enabled {
+            g.fill_rect(x + q(2), y + h - 1.0, w - 2.0 * q(2), 1.0, argb(255, 0x8A, 0x8A, 0x8A));
+        }
+    }
     if let Some(rc) = ui.preview.map(|r| r.offset(0, -scroll)).filter(|r| visible(*r)) {
         let cfg = s.cfg.borrow();
         super::preview::draw(&g, hdc, &s.fonts.borrow(), &cfg, rc, dpi);
@@ -1136,6 +1170,12 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if opens_link(code) {
                 on_hero_button(&s, ctl);
             }
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                // The box's underline follows the focus.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
             on_command(&s, ctl, code);
             LRESULT(0)
         }
@@ -1147,8 +1187,17 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
+            let (x, y) = (lparam.0 as u16 as i16 as i32, (lparam.0 >> 16) as u16 as i16 as i32);
+            // A click in a text box's padding focuses its field.
+            let field = s.ui.try_borrow().ok().and_then(|ui| ui.fields.iter().find(|(f, _)| f.contains(x, y + ui.scroll)).map(|f| f.1));
+            if let Some(f) = field {
+                unsafe {
+                    let _ = SetFocus(Some(f));
+                }
+                return LRESULT(0);
+            }
             // Label statics are click-through, so a click on a switch row's label lands here.
-            label_click(&s, lparam.0 as u16 as i16 as i32, (lparam.0 >> 16) as u16 as i16 as i32);
+            label_click(&s, x, y);
             LRESULT(0)
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => {
@@ -1189,6 +1238,12 @@ pub fn focused_row(s: &Studio) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_line_sits_in_the_middle_of_its_box() {
+        let f = field_inner(RectI::new(100, 40, 220, 32), 20, 10);
+        assert_eq!((f.x, f.y, f.w, f.h), (110, 46, 200, 20));
+    }
 
     #[test]
     fn only_a_click_opens_the_link() {

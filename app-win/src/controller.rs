@@ -274,6 +274,8 @@ fn on_settings(cfg: &Config) {
     crate::backends::apply(cfg);
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
+    // The System page's Keep Awake / weather lines (language, glance off).
+    publish_live();
     // Lock keys / brightness / USB sources; the visualizer style.
     STATE.with(|s| {
         if let Some(h) = s.borrow().hooks.as_ref() {
@@ -1622,6 +1624,13 @@ fn dev_action(name: &str) -> bool {
     }
     if let Some(w) = name.strip_prefix("weather:").and_then(dev_weather) {
         handle(Event::Weather(w));
+        return true;
+    }
+    // The "Copied" look without touching the clipboard.
+    if name == "otp-copied" {
+        let id = STATE.with(|s| s.borrow().sys.banner().map(|b| b.id));
+        STATE.with(|s| s.borrow_mut().copied = id);
+        refresh();
         return true;
     }
     if name == "otp-banner" {
