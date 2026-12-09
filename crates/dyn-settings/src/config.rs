@@ -238,6 +238,9 @@ pub enum Transition {
     Slide,
     Wipe,
     Instant,
+    /// The line cross-fades in, then fills word by word with the accent
+    /// colour (by line progress without word timing).
+    Karaoke,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -815,6 +818,14 @@ mod tests {
         c.system.language = Language::Vi;
         let back = Config::from_json(&c.to_json());
         assert_eq!(c, back);
+    }
+
+    #[test]
+    fn karaoke_transition_is_stored_by_name() {
+        let mut c = Config::default();
+        c.lyrics.transition = Transition::Karaoke;
+        assert!(c.to_json().contains("\"karaoke\""));
+        assert_eq!(Config::from_json(&c.to_json()).lyrics.transition, Transition::Karaoke);
     }
 
     #[test]

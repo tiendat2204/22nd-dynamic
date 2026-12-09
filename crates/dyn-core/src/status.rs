@@ -20,6 +20,13 @@ pub fn upcoming_lines(lines: &[LyricLine], idx: Option<usize>, n: usize) -> Vec<
     lines.iter().skip(from).filter(|l| !l.text.trim().is_empty()).take(n).map(|l| l.text.clone()).collect()
 }
 
+/// Text of the last non-empty line before `idx` (the expanded lyric area's
+/// previous line); `None` before the first line.
+pub fn previous_line(lines: &[LyricLine], idx: Option<usize>) -> Option<String> {
+    let idx = idx?;
+    lines[..idx.min(lines.len())].iter().rev().find(|l| !l.text.trim().is_empty()).map(|l| l.text.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,5 +62,15 @@ mod tests {
         assert_eq!(upcoming_lines(&lines, None, 1), ["a"]);
         assert_eq!(upcoming_lines(&lines, Some(3), 2), Vec::<String>::new());
         assert_eq!(upcoming_lines(&lines, Some(0), 0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn previous_skips_breaks() {
+        let lines = vec![line(1.0, "a"), line(2.0, ""), line(3.0, "b")];
+        assert_eq!(previous_line(&lines, Some(2)).as_deref(), Some("a"));
+        assert_eq!(previous_line(&lines, Some(1)).as_deref(), Some("a"));
+        assert_eq!(previous_line(&lines, Some(0)), None);
+        assert_eq!(previous_line(&lines, None), None);
+        assert_eq!(previous_line(&lines, Some(9)).as_deref(), Some("b"));
     }
 }

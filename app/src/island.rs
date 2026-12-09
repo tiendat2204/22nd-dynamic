@@ -50,6 +50,8 @@ pub use dyn_style::layout::{Mode, Page};
 
 #[path = "media_extras.rs"]
 mod extras;
+#[path = "lyric_area.rs"]
+mod lyric_area;
 
 /// A transient live activity.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -95,6 +97,9 @@ const BUBBLE: CGFloat = tok_layout::BUBBLE as CGFloat;
 const NOTCH_EXPANDED_W: CGFloat = 440.0;
 const NOTCH_TOP_PAD: CGFloat = 8.0;
 const NOTCH_EXPANDED_PAD: CGFloat = NOTCH_TOP_PAD + 10.0;
+/// Karaoke: the current line's alpha before the fill reaches it.
+const KARAOKE_BASE_ALPHA: f64 = 0.45;
+
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
 /// The secondary-control hover band reaches this far past the controls
@@ -140,6 +145,13 @@ pub struct Display {
     pub privacy: (bool, bool),
     /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
     pub lyric_next: Vec<String>,
+    /// The expanded lyric area's previous and next lines, and the active
+    /// line's index (a step of one scrolls the area up).
+    pub lyric_prev: Option<String>,
+    pub lyric_after: Option<String>,
+    pub lyric_idx: Option<usize>,
+    /// The active line's karaoke fill (`Transition::Karaoke` only).
+    pub karaoke: Option<dyn_core::karaoke::LineFill>,
     /// What the System Monitor page shows: the latest CPU / RAM sample (only
     /// while sampling runs) and the battery, if any.
     pub monitor: dyn_style::sysmon::Reading,
@@ -241,7 +253,6 @@ pub struct Island {
     dots: Retained<NSView>,
     dot_cam: Retained<CALayer>,
     dot_mic: Retained<CALayer>,
-    shown_lyric: RefCell<String>,
     shown_translation: RefCell<String>,
     shown_playing: Cell<Option<bool>>,
     mode: Cell<Mode>,
@@ -1043,7 +1054,8 @@ struct ExpandedView {
     /// Box around `title`: trailing fade / marquee while it overflows.
     marquee: crate::marquee::TitleMarquee,
     toggle: Retained<NSButton>,
-    lyric: Retained<NSTextField>,
+    /// Previous / current / next lyric lines and the karaoke fill.
+    lyrics: lyric_area::LyricArea,
     /// The current line's translation, under the lyric.
     translation: Retained<NSTextField>,
     /// Per-track lyric offset nudge: earlier (−), the readout (resets), later (+).
@@ -1305,8 +1317,6 @@ impl Island {
             // On the page, above the track (whose view clips its sublayers).
             knob.setZPosition(10.0);
             layer(&root).addSublayer(&knob);
-            let lyric = role_label(mtm, TextRole::Lyric);
-            lyric.setAlignment(objc2_app_kit::NSTextAlignment::Center);
             let translation = role_label(mtm, TextRole::Artist);
             translation.setAlignment(objc2_app_kit::NSTextAlignment::Center);
             translation.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -1334,7 +1344,7 @@ impl Island {
             let r = |rect| flip(rect, crate::widgets::EXPANDED.height);
             let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::TITLE));
 
-            for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &lyric, &translation, &prev, &toggle, &next] {
+            for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &translation, &prev, &toggle, &next] {
                 root.addSubview(v);
             }
             for (b, rect) in nudge.iter().zip([m::NUDGE_EARLIER, m::NUDGE_VALUE, m::NUDGE_LATER]) {
@@ -1354,8 +1364,7 @@ impl Island {
             next.setFrame(r(m::NEXT));
             // Lyric row lives below the controls (negative y); the root's bounds
             // origin is shifted down when lyrics exist (see layout_content).
-            lyric.setFrame(r(m::LYRIC));
-            lyric.setWantsLayer(true);
+            let lyrics = lyric_area::LyricArea::new(mtm, &root);
             translation.setFrame(r(m::TRANSLATION));
             translation.setWantsLayer(true);
             translation.setHidden(true);
@@ -1369,7 +1378,7 @@ impl Island {
                 Retained::into_super(Retained::into_super(toggle.clone())),
                 Retained::into_super(Retained::into_super(next.clone())),
             ];
-            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyric, translation, nudge, playback_rows }
+            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -1625,7 +1634,6 @@ impl Island {
             dots,
             dot_cam,
             dot_mic,
-            shown_lyric: RefCell::new(String::new()),
             shown_translation: RefCell::new(String::new()),
             shown_playing: Cell::new(None),
             mode: Cell::new(Mode::Idle),
@@ -2666,6 +2674,7 @@ impl Island {
     }
 
     fn layout_content(&self, mode: Mode, size: NSSize) {
+        self.sync_karaoke();
         let full = NSRect::new(NSPoint::ZERO, size);
         match mode {
             Mode::Idle => {
@@ -2732,7 +2741,8 @@ impl Island {
                     v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
                 }
                 let lyric_row = has_media && lyrics && page == Page::Media;
-                self.expanded.lyric.setHidden(!lyric_row);
+                self.expanded.lyrics.set_hidden(!lyric_row);
+                self.expanded.lyrics.set_frame(lyric_row && translation);
                 self.expanded.translation.setHidden(!(lyric_row && translation));
                 for b in &self.expanded.nudge {
                     b.setHidden(!lyric_row);
@@ -3061,6 +3071,20 @@ impl Island {
 
     // ------------------------------------------------------------ content
 
+    /// Run the expanded karaoke fill while the media page is on screen
+    /// (Karaoke chosen); stop it otherwise.
+    fn sync_karaoke(&self) {
+        let karaoke = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Karaoke);
+        let on = karaoke && self.mode.get() == Mode::Expanded && self.page.get() == Page::Media;
+        let (fill, accent) = {
+            let d = self.display.borrow();
+            (d.karaoke.clone(), d.accent.map(dyn_style::look::accent_on_dark))
+        };
+        let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
+        let c = color(r, g, b, Label::Primary.alpha_for(crate::accessibility::increase_contrast()));
+        self.expanded.lyrics.set_karaoke(fill.as_ref().filter(|_| on), &c);
+    }
+
     pub fn render_content(&self) {
         let d = self.display.borrow();
         self.extras.render(&d, self.media_page_h());
@@ -3165,12 +3189,17 @@ impl Island {
         if (layer(&e.art).transform().m11 - art_scale).abs() > 1e-6 {
             motion::spring_scale(&layer(&e.art), art_scale, dyn_style::look::ART_SCALE_SPRING);
         }
-        let lyric = d.lyric.clone().unwrap_or_default();
-        if *self.shown_lyric.borrow() != lyric {
-            push_transition(&e.lyric);
-            e.lyric.setStringValue(&ns(&lyric));
-            *self.shown_lyric.borrow_mut() = lyric;
-        }
+        let on_screen = self.mode.get() == Mode::Expanded && self.page.get() == Page::Media;
+        let instant = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Instant);
+        e.lyrics.set_lines(
+            dyn_style::lyric_scroll::Lines {
+                idx: d.lyric_idx,
+                prev: d.lyric_prev.clone().unwrap_or_default(),
+                cur: d.lyric.clone().unwrap_or_default(),
+                next: d.lyric_after.clone().unwrap_or_default(),
+            },
+            on_screen && !instant,
+        );
         let translation = d.translation.clone().unwrap_or_default();
         if *self.shown_translation.borrow() != translation {
             push_transition(&e.translation);
@@ -3188,8 +3217,12 @@ impl Island {
         motion::fade_background(&e.fill, &rgba(contrast_rgba(dyn_style::look::progress_fill(d.accent, d.playing), high)).CGColor(), timing::RIM_FADE);
         let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
-        e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), Label::Primary.alpha_for(high))));
+        let karaoke = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Karaoke);
+        // Karaoke: the line waits dimmed for its accent fill.
+        let current = if karaoke { color(1.0, 1.0, 1.0, KARAOKE_BASE_ALPHA) } else { color(mix(r), mix(g), mix(b), Label::Primary.alpha_for(high)) };
+        e.lyrics.set_colors(&current, &ramp(Label::Primary));
         drop(d);
+        self.sync_karaoke();
         self.sync_progress();
         self.render_activity();
         self.render_bubble();
@@ -4472,7 +4505,8 @@ fn push_transition(v: &NSView) {
     let t = objc2_quartz_core::CATransition::new();
     unsafe {
         match kind {
-            Transition::Fade => t.setType(objc2_quartz_core::kCATransitionFade),
+            // Karaoke: the line fades in, then the accent fill runs (`KaraokeFill`).
+            Transition::Fade | Transition::Karaoke => t.setType(objc2_quartz_core::kCATransitionFade),
             Transition::Slide => {
                 t.setType(objc2_quartz_core::kCATransitionPush);
                 t.setSubtype(Some(objc2_quartz_core::kCATransitionFromTop));

@@ -1146,7 +1146,8 @@ fn lyrics_page(p: &mut Page) {
     p.toggle(t("lyrics.show_icon"), None, |c| c.lyrics.show_icon, |c, v| c.lyrics.show_icon = v);
 
     p.card(Some(t("lyrics.group.motion")));
-    const TRANSITIONS: [Transition; 4] = [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant];
+    const TRANSITIONS: [Transition; 5] =
+        [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant, Transition::Karaoke];
     let transition = p.segmented(
         t("lyrics.transition"),
         None,
@@ -1155,9 +1156,10 @@ fn lyrics_page(p: &mut Page) {
             t("lyrics.transition.slide"),
             t("lyrics.transition.wipe"),
             t("lyrics.transition.instant"),
+            t("lyrics.transition.karaoke"),
         ],
         |c| TRANSITIONS.iter().position(|x| *x == c.lyrics.transition).unwrap_or(0),
-        |c, i| c.lyrics.transition = TRANSITIONS[i.min(3)],
+        |c, i| c.lyrics.transition = TRANSITIONS[i.min(TRANSITIONS.len() - 1)],
     );
     let _ = transition;
     let (lo, hi) = Config::SPEED_RANGE;

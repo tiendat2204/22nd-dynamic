@@ -12,8 +12,12 @@ use crate::Spring;
 pub const PANEL: (f32, f32) = (640.0, 330.0);
 /// Height of the tab row on top of the expanded island.
 pub const TAB_ROW: f32 = 28.0;
-/// Extra height of the expanded island when a lyric row is shown.
+/// Extra height of the expanded island when a lyric row is shown (the
+/// legacy fixed-height layout, `SizeInput::page_state` = `None`).
 pub const LYRIC_ROW: f32 = 28.0;
+/// Extra height of the media page for its lyric area: the previous, current
+/// and next lines (`media::LYRIC_PREV` / `LYRIC` / `LYRIC_NEXT`).
+pub const LYRIC_AREA: f32 = 66.0;
 /// Extra height under the lyric row for its translation line
 /// (`lyrics.show_translation`, bilingual lyrics).
 pub const TRANSLATION_ROW: f32 = 18.0;
@@ -181,8 +185,9 @@ pub struct PageState {
 pub mod page_heights {
     /// Media page: art + title block, progress row, transport (today's 178).
     pub const MEDIA: f32 = super::EXPANDED.1;
-    /// Media page with the lyric row under the transport.
-    pub const MEDIA_LYRICS: f32 = MEDIA + super::LYRIC_ROW;
+    /// Media page with the lyric area (previous / current / next line) under
+    /// the transport.
+    pub const MEDIA_LYRICS: f32 = MEDIA + super::LYRIC_AREA;
     /// Media page with the lyric row and its translation line.
     pub const MEDIA_TRANSLATION: f32 = MEDIA_LYRICS + super::TRANSLATION_ROW;
     /// "Not playing": placeholder art + one line, no progress or transport.
@@ -567,11 +572,50 @@ pub mod media {
     pub const REPEAT: Rect = Rect::new(276.0, 124.0, 36.0, 32.0);
     /// Shuffle / repeat glyph point size.
     pub const MODE_GLYPH_PT: f32 = 14.0;
-    /// Lyric row, below the controls (only when the track has lyrics).
-    pub const LYRIC: Rect = Rect::new(22.0, 180.0, 376.0, 20.0);
-    /// The current line's translation, right under the lyric (in the
-    /// `TRANSLATION_ROW` the page grows by).
-    pub const TRANSLATION: Rect = Rect::new(22.0, 200.0, 376.0, 16.0);
+    /// The lyric area under the controls (only when the track has lyrics):
+    /// the previous line (dimmed), the current line (emphasised; the karaoke
+    /// fill runs on it) and the next line (dimmed). On a line change the
+    /// lines scroll up one row ([`lyric_scroll_from`]).
+    pub const LYRIC_PREV: Rect = Rect::new(22.0, 176.0, 376.0, 20.0);
+    pub const LYRIC: Rect = Rect::new(22.0, 196.0, 376.0, 22.0);
+    pub const LYRIC_NEXT: Rect = Rect::new(22.0, 218.0, 376.0, 20.0);
+    /// The current line's translation, right under it (in the
+    /// `TRANSLATION_ROW` the page grows by); the next line moves below it.
+    pub const TRANSLATION: Rect = Rect::new(22.0, 218.0, 376.0, 16.0);
+
+    /// The next line's rect, below the translation line when one shows.
+    pub fn lyric_next(translation: bool) -> Rect {
+        let dy = if translation { super::TRANSLATION_ROW } else { 0.0 };
+        Rect::new(LYRIC_NEXT.x, LYRIC_NEXT.y + dy, LYRIC_NEXT.w, LYRIC_NEXT.h)
+    }
+
+    /// The lyric area's clip: the previous line's top to the page bottom
+    /// (lines scroll in and out through its edges).
+    pub fn lyric_area(translation: bool) -> Rect {
+        let bottom = super::page_heights::MEDIA_LYRICS + if translation { super::TRANSLATION_ROW } else { 0.0 };
+        Rect::new(LYRIC_PREV.x, LYRIC_PREV.y, LYRIC_PREV.w, bottom - LYRIC_PREV.y)
+    }
+
+    /// Rows of the lyric area: above (the line scrolling out), previous,
+    /// current, next, below (where the next-but-one comes in from).
+    pub fn lyric_rows(translation: bool) -> [Rect; 5] {
+        let next = lyric_next(translation);
+        let pitch = LYRIC.y - LYRIC_PREV.y;
+        let above = Rect::new(LYRIC_PREV.x, LYRIC_PREV.y - pitch, LYRIC_PREV.w, LYRIC_PREV.h);
+        // Fully under the area's bottom edge (out of sight at rest).
+        let below_y = (next.y + pitch).max(lyric_area(translation).bottom());
+        let below = Rect::new(next.x, below_y, next.w, next.h);
+        [above, LYRIC_PREV, LYRIC, next, below]
+    }
+
+    /// Where each row (`lyric_rows` order) starts when the lines advance by
+    /// one: every line moves up into the row above, so a row starts where
+    /// its text was (the row below it).
+    pub fn lyric_scroll_from(translation: bool) -> [f32; 5] {
+        let r = lyric_rows(translation);
+        let pitch = LYRIC.y - LYRIC_PREV.y;
+        [r[1].y, r[2].y, r[3].y, r[4].y, r[4].y + pitch]
+    }
     /// Per-track lyric offset nudge [− value +], right of the transport and
     /// centred on it (only when the track has lyrics): earlier, the readout
     /// (a press resets it), later.
@@ -981,9 +1025,9 @@ mod tests {
     #[test]
     fn page_heights_follow_content() {
         let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false };
-        // Media unchanged: 178, +28 with the lyric row.
+        // Media unchanged: 178, + the three-line lyric area.
         assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
-        assert_eq!(page_height(Page::Media, st(true, true, 0)), 206.0);
+        assert_eq!(page_height(Page::Media, st(true, true, 0)), 178.0 + LYRIC_AREA);
         // Within 8 pt of the recon's natural sizes.
         let near = |v: f32, want: f32| (v - want).abs() <= 8.0;
         assert!(near(page_height(Page::Media, st(false, false, 0)), 120.0));
@@ -1010,7 +1054,7 @@ mod tests {
         let lyrics = PageState { lyrics: true, ..playing };
         // Media heights are today's.
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
-        assert_eq!(size_for(Mode::Expanded, &with(Page::Media, lyrics)), (420.0, 234.0));
+        assert_eq!(size_for(Mode::Expanded, &with(Page::Media, lyrics)), (420.0, 178.0 + LYRIC_AREA + TAB_ROW));
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, PageState::default())), (420.0, 120.0 + TAB_ROW));
         assert_eq!(size_for(Mode::Expanded, &with(Page::Shelf, lyrics)), (420.0, 150.0 + TAB_ROW));
         assert_eq!(size_for(Mode::Expanded, &with(Page::Timer, lyrics)), (420.0, page_heights::TIMER + TAB_ROW));
@@ -1124,12 +1168,14 @@ mod tests {
         // Only with the lyric row, only on the media page.
         assert_eq!(page_height(Page::Media, PageState { lyrics: false, ..st }), page_heights::MEDIA);
         assert_eq!(page_height(Page::Shelf, st), page_height(Page::Shelf, PageState { translation: false, ..st }));
-        // The line sits right under the lyric and fits the extra row.
+        // The line sits right under the current lyric; the next line moves
+        // below it and still fits the page.
         let t = media::TRANSLATION;
         assert_eq!((t.x, t.w), (media::LYRIC.x, media::LYRIC.w));
-        assert!(t.y >= media::LYRIC.bottom());
-        assert!(t.bottom() <= page_heights::MEDIA_TRANSLATION);
-        assert!(t.y < page_heights::MEDIA_LYRICS, "starts inside the lyric row: no gap");
+        assert_eq!(t.y, media::LYRIC.bottom());
+        assert!(media::lyric_next(true).y >= t.bottom());
+        assert!(media::lyric_next(true).bottom() <= page_heights::MEDIA_TRANSLATION);
+        assert_eq!(media::lyric_next(false), media::LYRIC_NEXT);
     }
 
     #[test]
@@ -1172,9 +1218,30 @@ mod tests {
         assert_eq!(media::ART.y, 178.0 - 92.0 - 64.0);
         assert_eq!(media::TRACK.y, 178.0 - 67.0 - 4.0);
         assert_eq!(media::TOGGLE.y, 178.0 - 18.0 - 40.0);
-        assert_eq!(media::LYRIC.y, 178.0 + 22.0 - 20.0);
-        // The lyric row fits in the extra row.
-        assert!(media::LYRIC.bottom() <= EXPANDED.1 + LYRIC_ROW);
+        // The lyric area: three lines under the transport, inside the extra height.
+        assert!(media::LYRIC_PREV.y >= media::TOGGLE.bottom());
+        assert_eq!(media::LYRIC_PREV.bottom(), media::LYRIC.y);
+        assert_eq!(media::LYRIC.bottom(), media::LYRIC_NEXT.y);
+        const { assert!(media::LYRIC_PREV.y >= page_heights::MEDIA - 2.0) };
+        assert!(media::LYRIC_NEXT.bottom() <= page_heights::MEDIA_LYRICS);
+        const { assert!(media::LYRIC.h > media::LYRIC_PREV.h, "the current line is emphasised") };
+    }
+
+    #[test]
+    fn lyric_area_scrolls_one_row_up() {
+        for tr in [false, true] {
+            let rows = media::lyric_rows(tr);
+            let from = media::lyric_scroll_from(tr);
+            // Each line starts where it was: one row lower.
+            for i in 0..4 {
+                assert_eq!(from[i], rows[i + 1].y, "row {i} translation={tr}");
+            }
+            assert!(from[4] > rows[4].y);
+            // The area clips the rows that scroll in / out.
+            let area = media::lyric_area(tr);
+            assert!(rows[0].bottom() <= area.y && rows[4].y >= area.bottom());
+            assert_eq!((area.y, area.bottom()), (rows[1].y, page_height(Page::Media, PageState { has_media: true, lyrics: true, translation: tr, ..PageState::default() })));
+        }
     }
 
     #[test]

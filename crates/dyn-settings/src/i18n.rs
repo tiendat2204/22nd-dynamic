@@ -119,6 +119,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("lyrics.transition.slide", "Slide", "Trượt", "滑动"),
     ("lyrics.transition.wipe", "Wipe", "Quét", "擦除"),
     ("lyrics.transition.instant", "Instant", "Tức thì", "即时"),
+    ("lyrics.transition.karaoke", "Karaoke", "Karaoke", "卡拉OK"),
     ("lyrics.transition_speed", "Transition speed", "Tốc độ chuyển", "过渡速度"),
     ("lyrics.global_offset", "Global offset", "Độ lệch chung", "全局偏移"),
     ("lyrics.global_offset.desc", "Positive values show lines later.", "Giá trị dương hiện lời muộn hơn.", "正值会让歌词延后显示。"),

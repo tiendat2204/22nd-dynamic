@@ -113,6 +113,13 @@ pub struct Display {
     pub lyric: Option<String>,
     /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
     pub lyric_next: Vec<String>,
+    /// The expanded lyric area's previous and next lines, and the active
+    /// line's index (a step of one scrolls the area up).
+    pub lyric_prev: Option<String>,
+    pub lyric_after: Option<String>,
+    pub lyric_idx: Option<usize>,
+    /// The active line's karaoke fill (`Transition::Karaoke` only).
+    pub karaoke: Option<dyn_core::karaoke::LineFill>,
     /// Lyrics exist for this track (expanded view gets a lyric row).
     pub has_lyrics: bool,
     /// The current line's translation (`lyrics.show_translation`), under the
@@ -286,6 +293,24 @@ fn lyric_tint(accent: Option<(f64, f64, f64)>) -> Rgba {
     let (r, g, b) = accent.map_or((1.0, 1.0, 1.0), accent_on_dark);
     let mix = |x: f64| (x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX)) as f32;
     (mix(r), mix(g), mix(b), Label::Primary.alpha() as f32)
+}
+
+/// Karaoke: the line before the fill reaches it (dimmed white).
+const KARAOKE_BASE: Rgba = (1.0, 1.0, 1.0, 0.45);
+
+/// Karaoke fill: the legible accent, white without one.
+fn karaoke_fill(accent: Option<(f64, f64, f64)>) -> Rgba {
+    let (r, g, b) = accent.map_or((1.0, 1.0, 1.0), accent_on_dark);
+    (r as f32, g as f32, b as f32, Label::Primary.alpha() as f32)
+}
+
+/// Compact text alignment: a lyric pill follows the lyric setting, a title is left-aligned.
+fn compact_align(lyric_pill: bool, align: dyn_settings::Align) -> HAlign {
+    match (lyric_pill, align) {
+        (false, _) | (true, dyn_settings::Align::Left) => HAlign::Left,
+        (true, dyn_settings::Align::Center) => HAlign::Center,
+        (true, dyn_settings::Align::Right) => HAlign::Right,
+    }
 }
 
 /// Equalizer bar scale at rest: `PAUSED.eq_rest_h` of the bar height.
@@ -779,12 +804,6 @@ impl CrossText {
     fn set_style(&self, style: TextStyle) -> Result<()> {
         self.style.set(style);
         self.labels[self.front.get()].set_style(style)
-    }
-
-    fn set_color(&self, color: Rgba) -> Result<()> {
-        let mut s = self.style.get();
-        s.color = color;
-        self.set_style(s)
     }
 
     fn set_overflow(&self, overflow: Overflow) -> Result<()> {
@@ -1324,7 +1343,8 @@ struct ExpandedView {
     prev: Button,
     toggle: Button,
     next: Button,
-    lyric: CrossText,
+    /// Previous / current / next lyric lines (and the karaoke fill).
+    lyrics: crate::lyric_area::LyricArea,
     /// The current line's translation, under the lyric.
     translation: CrossText,
     /// Per-track lyric offset nudge [− value +] (with the lyric row).
@@ -1351,6 +1371,8 @@ struct MorphView {
     title: SharedMotion,
     /// Compact title or lyric line(s), with the lyric transition; `title.slots[0]`.
     text: CrossText,
+    /// The karaoke fill over a one-line compact lyric, in `title.slots[0]`.
+    text_fill: crate::lyric_area::KaraokeFill,
     /// Expanded title (marquee); `title.slots[1]`.
     title_expanded: TextSurface,
 }
@@ -1599,7 +1621,7 @@ impl Views {
             let prev = button("backward.fill", BUTTON_SMALL, label(Label::Primary), &media_root)?;
             let toggle = button("play.fill", BUTTON_BIG, label(Label::Primary), &media_root)?;
             let next = button("forward.fill", BUTTON_SMALL, label(Label::Primary), &media_root)?;
-            let lyric = CrossText::new(r, &media_root, LYRIC)?;
+            let lyrics = crate::lyric_area::LyricArea::new(r, &media_root, LYRIC)?;
             let translation = CrossText::new(r, &media_root, TRANSLATION)?;
             translation.root.SetOpacity(0.0)?;
             let nudge = container(c, &media_root)?;
@@ -1639,7 +1661,7 @@ impl Views {
                 prev,
                 toggle,
                 next,
-                lyric,
+                lyrics,
                 translation,
                 nudge,
                 nudge_earlier,
@@ -1662,9 +1684,10 @@ impl Views {
             let title = SharedMotion::new(c, &root)?;
             let text_s = CrossText::new(r, &title.slots[0], COMPACT_TEXT)?;
             text_s.set_overflow(Overflow::Fade)?;
+            let text_fill = crate::lyric_area::KaraokeFill::new(r, &title.slots[0], COMPACT_TEXT)?;
             let title_expanded = text(TITLE, &title.slots[1])?;
             title_expanded.set_overflow(Overflow::Marquee)?;
-            MorphView { root, art, art_compact, art_expanded, title, text: text_s, title_expanded }
+            MorphView { root, art, art_compact, art_expanded, title, text: text_s, text_fill, title_expanded }
         };
         // The picker sheet: above the shared artwork / title, below the activity.
         let extras = extras::MediaExtras::build(r, &expanded._tabbar, &expanded.media, content)?;
@@ -2418,6 +2441,7 @@ impl Island {
         self.update_marquee()?;
         self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate, prev == Mode::Expanded)?;
         self.layout_morph(morph::change(prev, mode, how), mode, spring)?;
+        self.sync_karaoke()?;
         // Outgoing content fades and shrinks, incoming grows in once the
         // shape has started to open, both about the island's centre. Within
         // the same mode a running transition is left alone (a re-start would
@@ -2721,12 +2745,12 @@ impl Island {
                 e.toggle.set_frame(media::TOGGLE)?;
                 e.next.set_frame(media::NEXT)?;
                 v.extras.layout(pages_rect(size), self.media_page_h(), k, anim)?;
-                e.lyric.set_frame(media::LYRIC, k, anim)?;
-                // The row fades with the height change instead of popping:
+                e.lyrics.set_frame(translation_row, k)?;
+                // The area fades with the height change instead of popping:
                 // out before the shape has shrunk over it, in once it has
                 // grown under it (`lyric_row_fade`).
                 let (to, duration, delay) = lyric_row_fade(lyric_row);
-                fade(self.compositor(), &e.lyric.root, to, duration, delay, animate && !self.reduce_motion.get())?;
+                fade(self.compositor(), &e.lyrics.root, to, duration, delay, animate && !self.reduce_motion.get())?;
                 // The nudge comes and goes with the lyric row; the translation
                 // line with its own row under it.
                 e.nudge_earlier.set_frame(media::NUDGE_EARLIER)?;
@@ -2801,16 +2825,16 @@ impl Island {
             _ => None,
         };
         m.art_compact.set_box(Rect::new(0.0, 0.0, compact.art.w, compact.art.h), k, None)?;
-        let align = match (pill.is_some(), self.cfg.borrow().lyrics.align) {
-            (false, _) => HAlign::Left,
-            (true, dyn_settings::Align::Left) => HAlign::Left,
-            (true, dyn_settings::Align::Center) => HAlign::Center,
-            (true, dyn_settings::Align::Right) => HAlign::Right,
-        };
+        let align = compact_align(pill.is_some(), self.cfg.borrow().lyrics.align);
         let mut style = COMPACT_TEXT.align(align);
         style.lines = compact.lines;
+        // A karaoke line waits dimmed for its fill.
+        if pill.is_some() && self.compact_karaoke() {
+            style.color = KARAOKE_BASE;
+        }
         m.text.set_style(style)?;
         m.text.set_frame(morph::text_local(compact.text), k, resize.as_ref())?;
+        self.sync_compact_fill()?;
         // Expanded views.
         m.art_expanded.set_box(Rect::new(0.0, 0.0, media::ART.w, media::ART.h), k, None)?;
         m.title_expanded.set_frame(morph::text_local(media::TITLE))?;
@@ -2991,6 +3015,69 @@ impl Island {
         v.bubble.art.set_image(bytes, true)
     }
 
+    /// The compact pill runs the karaoke fill: Karaoke chosen, one-line pill.
+    fn compact_karaoke(&self) -> bool {
+        let cfg = self.cfg.borrow();
+        cfg.lyrics.transition == Transition::Karaoke && cfg.lyrics.pill_lines <= 1
+    }
+
+    /// The expanded lyric area: its lines (scrolling up on a step forward
+    /// while on screen) and colours; then the karaoke fills.
+    fn render_lyrics(&self, d: &Display, on_screen: bool) -> Result<()> {
+        let e = &self.views.expanded;
+        let (karaoke, instant) = {
+            let cfg = self.cfg.borrow();
+            (cfg.lyrics.transition == Transition::Karaoke, cfg.lyrics.transition == Transition::Instant)
+        };
+        let lines = crate::lyric_area::Lines {
+            idx: d.lyric_idx,
+            prev: d.lyric_prev.clone().unwrap_or_default(),
+            cur: d.lyric.clone().unwrap_or_default(),
+            next: d.lyric_after.clone().unwrap_or_default(),
+        };
+        let animate = on_screen && !instant && !self.reduce_motion.get();
+        e.lyrics.set_lines(self.compositor(), lines, animate)?;
+        let current = if karaoke { KARAOKE_BASE } else { lyric_tint(d.accent) };
+        e.lyrics.set_colors(current, label(Label::Primary))?;
+        self.sync_karaoke()
+    }
+
+    /// Run the karaoke fills that are on screen (the expanded current line,
+    /// the one-line compact lyric) and stop the others: a sweep never runs
+    /// on a hidden line.
+    fn sync_karaoke(&self) -> Result<()> {
+        let (fill, accent) = {
+            let d = self.display.borrow();
+            (d.karaoke.clone(), d.accent)
+        };
+        let karaoke = self.cfg.borrow().lyrics.transition == Transition::Karaoke;
+        let expanded_on = karaoke && self.mode() == Mode::Expanded && self.page.get() == Page::Media;
+        let e = &self.views.expanded;
+        e.lyrics.set_karaoke(fill.as_ref().filter(|_| expanded_on), karaoke_fill(accent))?;
+        self.sync_compact_fill()
+    }
+
+    /// The compact pill's karaoke fill, over the laid-out text box, while it
+    /// shows one lyric line that fits (no fade / scroll).
+    fn sync_compact_fill(&self) -> Result<()> {
+        let pill = self.pill()?;
+        let on = pill.is_some() && self.compact_karaoke() && self.mode() == Mode::Compact;
+        let (fill, accent) = {
+            let d = self.display.borrow();
+            let fill = d.karaoke.clone().filter(|f| on && Some(f.text.as_str()) == d.lyric.as_deref());
+            (fill, d.accent)
+        };
+        let r = layout::compact_rects(self.size_for(Mode::Compact)?, pill);
+        let frame = morph::text_local(r.text);
+        let mut style = COMPACT_TEXT.align(compact_align(true, self.cfg.borrow().lyrics.align));
+        style.color = karaoke_fill(accent);
+        let fits = match &fill {
+            Some(f) => self.renderer.measure(&f.text, &style)? <= frame.w + MEASURE_SLACK,
+            None => false,
+        };
+        self.views.morph.text_fill.show(fill.as_ref().filter(|_| fits), style, frame)
+    }
+
     /// Push the display into the labels (each redraws only if it changed).
     fn render_content(&self) -> Result<()> {
         let v = &self.views;
@@ -3037,9 +3124,8 @@ impl Island {
             e.toggle.label.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
         }
         let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
-        e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
+        self.render_lyrics(&d, lyric_on)?;
         e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, self.high_contrast.get())))?;
-        e.lyric.set_color(lyric_tint(d.accent))?;
         v.pages.set_system(&d.monitor, d.accent)?;
         e.translation.set_text(comp, d.translation.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         e.nudge_value.label.set_text(&dyn_settings::Lyrics::offset_label(d.track_offset))?;

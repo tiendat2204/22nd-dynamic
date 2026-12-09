@@ -271,6 +271,6 @@ mod tests {
 
     #[test]
     fn slots_cover_the_tallest_page() {
-        assert!(SLOTS >= picker::max_rows(tok_layout::EXPANDED.1 + tok_layout::LYRIC_ROW));
+        assert!(SLOTS >= picker::max_rows(tok_layout::page_heights::MEDIA_TRANSLATION));
     }
 }

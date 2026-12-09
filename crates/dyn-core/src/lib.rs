@@ -9,6 +9,7 @@
 pub mod activity;
 pub mod clock;
 pub mod input;
+pub mod karaoke;
 pub mod paths;
 pub mod status;
 pub mod tint;
