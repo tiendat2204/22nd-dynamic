@@ -147,6 +147,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("system.charging.desc", "Show an activity when power is connected.", "Hiện hoạt động khi cắm sạc.", "接入电源时显示活动。"),
     ("system.bluetooth", "Bluetooth devices", "Thiết bị Bluetooth", "蓝牙设备"),
     ("system.bluetooth.desc", "Show AirPods and other devices as they connect.", "Hiện AirPods và thiết bị khác khi kết nối.", "AirPods 等设备连接时显示。"),
+    ("system.downloads", "Downloads", "Tải xuống", "下载"),
+    ("system.downloads.desc", "Show downloads in progress from the Downloads folder.", "Hiện các tệp đang tải trong thư mục Tải xuống.", "显示“下载”文件夹中正在进行的下载。"),
     ("system.launch_at_login", "Launch at login", "Mở khi đăng nhập", "登录时启动"),
     ("system.language", "Language", "Ngôn ngữ", "语言"),
     ("system.reset", "Reset to defaults", "Khôi phục mặc định", "恢复默认设置"),

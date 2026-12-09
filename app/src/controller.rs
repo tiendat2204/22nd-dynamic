@@ -101,6 +101,7 @@ pub fn start() {
     let media = MediaController::start(sink.clone());
     let lyrics = LyricsService::new(cache_dir(), sink.clone());
     let system = SystemMonitor::start(sink.clone());
+    crate::backends::start(sink.clone());
     let replace_hud = crate::settings::read(|c| c.system.replace_system_hud);
     let (hud, _swallowing) = start_hud(sink.clone(), replace_hud);
     let observers = observe_fullscreen();
@@ -153,6 +154,7 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
+    crate::backends::apply(cfg);
     let (relyric, restart_hud, refilter) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
@@ -267,8 +269,9 @@ fn handle(ev: Event) {
             STATE.with(|s| s.borrow_mut().load = Some(l));
             refresh();
         }
-        // Wired by the UI wave (device banner, visualizer bars, notification banners).
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
+        // Wired by the UI wave (device banner, visualizer bars, notification banners,
+        // download activity).
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_) => {}
     }
 }
 
@@ -787,6 +790,9 @@ fn tick_progress() {
 }
 
 pub fn action(name: &str) {
+    if crate::backends::action(name) {
+        return;
+    }
     match name {
         "volume-up" => return nudge_volume(true),
         "volume-down" => return nudge_volume(false),

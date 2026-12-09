@@ -162,6 +162,7 @@ pub fn start() {
     let lyrics = LyricsService::new(cache_dir(), sink.clone());
     // Fullscreen means a fullscreen app on the island's monitor.
     let panel = with_island(|i| i.panel().hwnd().0 as isize).unwrap_or(0);
+    crate::backends::start(sink.clone());
     let hooks = SystemHooks::start(sink, panel);
     let cfg = settings::current();
     STATE.with(|s| {
@@ -193,6 +194,7 @@ pub fn shutdown() {
     for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T] {
         t.with(|t| t.cancel());
     }
+    crate::backends::shutdown();
     let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
     drop(old); // backends stop their threads
     if let Some(island) = ISLAND.with(|i| i.borrow_mut().take()) {
@@ -226,6 +228,7 @@ fn apply_settings(cfg: &Config) {
 
 /// Apply Studio settings that live in the controller.
 fn on_settings(cfg: &Config) {
+    crate::backends::apply(cfg);
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
     let (relyric, refilter) = STATE.with(|s| {
@@ -346,8 +349,9 @@ fn handle(ev: Event) {
                 refresh();
             }
         }
-        // Wired by the UI wave (device banner, visualizer bars, notification banners).
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
+        // Wired by the UI wave (device banner, visualizer bars, notification banners,
+        // download activity).
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_) => {}
     }
 }
 
@@ -1027,6 +1031,9 @@ fn set_default_output(id: u32) {
 /// `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
+    if crate::backends::action(name) {
+        return;
+    }
     match name {
         "quit" => {
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };

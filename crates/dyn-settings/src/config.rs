@@ -419,6 +419,8 @@ pub struct System {
     pub replace_system_hud: bool,
     pub charging_activity: bool,
     pub bluetooth_activity: bool,
+    /// Show downloads running in the Downloads folder (watches the folder's file names).
+    pub downloads: bool,
     pub launch_at_login: bool,
     pub language: Language,
 }
@@ -429,6 +431,7 @@ impl Default for System {
             replace_system_hud: true,
             charging_activity: true,
             bluetooth_activity: true,
+            downloads: true,
             launch_at_login: false,
             language: Language::En,
         }

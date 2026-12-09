@@ -347,3 +347,208 @@ extern "C" {
     pub fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
     pub fn CGDisplayBounds(display: u32) -> CGRect;
 }
+
+// ------------------------------------------------------------------ CoreFoundation (more)
+
+pub type CFDataRef = *const c_void;
+pub type CFTimeInterval = f64;
+
+/// Opaque; only its address is passed (`kCFTypeArrayCallBacks`).
+#[repr(C)]
+pub struct CFArrayCallBacks {
+    _private: [u8; 0],
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    pub static kCFTypeArrayCallBacks: CFArrayCallBacks;
+    pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: CFTimeInterval, return_after_source: u8) -> i32;
+    pub fn CFArrayCreate(
+        alloc: CFAllocatorRef,
+        values: *const *const c_void,
+        count: CFIndex,
+        callbacks: *const CFArrayCallBacks,
+    ) -> CFArrayRef;
+    pub fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, len: CFIndex) -> CFDataRef;
+    pub fn CFPropertyListCreateWithData(
+        alloc: CFAllocatorRef,
+        data: CFDataRef,
+        options: usize,
+        format: *mut CFIndex,
+        error: *mut *const c_void,
+    ) -> CFTypeRef;
+}
+
+// ------------------------------------------------------------------ FSEvents (CoreServices)
+
+pub type FSEventStreamRef = *mut c_void;
+
+pub const kFSEventStreamEventIdSinceNow: u64 = u64::MAX;
+pub const kFSEventStreamCreateFlagNoDefer: u32 = 0x02;
+
+#[repr(C)]
+pub struct FSEventStreamContext {
+    pub version: CFIndex,
+    pub info: *mut c_void,
+    pub retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    pub release: Option<extern "C" fn(*const c_void)>,
+    pub copy_description: Option<extern "C" fn(*const c_void) -> CFStringRef>,
+}
+
+pub type FSEventStreamCallback = extern "C" fn(
+    stream: FSEventStreamRef,
+    info: *mut c_void,
+    count: usize,
+    paths: *mut c_void,
+    flags: *const u32,
+    ids: *const u64,
+);
+
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    pub fn FSEventStreamCreate(
+        alloc: CFAllocatorRef,
+        callback: FSEventStreamCallback,
+        context: *mut FSEventStreamContext,
+        paths: CFArrayRef,
+        since: u64,
+        latency: CFTimeInterval,
+        flags: u32,
+    ) -> FSEventStreamRef;
+    pub fn FSEventStreamScheduleWithRunLoop(stream: FSEventStreamRef, rl: CFRunLoopRef, mode: CFStringRef);
+    pub fn FSEventStreamStart(stream: FSEventStreamRef) -> u8;
+    pub fn FSEventStreamStop(stream: FSEventStreamRef);
+    pub fn FSEventStreamInvalidate(stream: FSEventStreamRef);
+    pub fn FSEventStreamRelease(stream: FSEventStreamRef);
+}
+
+// ------------------------------------------------------------------ IOKit power management
+
+pub type IOPMAssertionID = u32;
+pub const kIOPMAssertionLevelOn: u32 = 255;
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    pub fn IOPMAssertionCreateWithName(
+        assertion_type: CFStringRef,
+        level: u32,
+        name: CFStringRef,
+        id: *mut IOPMAssertionID,
+    ) -> i32;
+    pub fn IOPMAssertionRelease(id: IOPMAssertionID) -> i32;
+    pub fn IOPSCopyExternalPowerAdapterDetails() -> CFDictionaryRef;
+}
+
+// ------------------------------------------------------------------ SystemConfiguration reachability
+
+pub type SCNetworkReachabilityRef = *const c_void;
+pub const kSCNetworkReachabilityFlagsReachable: u32 = 1 << 1;
+pub const kSCNetworkReachabilityFlagsConnectionRequired: u32 = 1 << 2;
+
+#[repr(C)]
+pub struct SCNetworkReachabilityContext {
+    pub version: CFIndex,
+    pub info: *mut c_void,
+    pub retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    pub release: Option<extern "C" fn(*const c_void)>,
+    pub copy_description: Option<extern "C" fn(*const c_void) -> CFStringRef>,
+}
+
+/// `struct sockaddr_in` (BSD layout, with the length byte).
+#[repr(C)]
+#[derive(Default)]
+pub struct SockAddrIn {
+    pub len: u8,
+    pub family: u8,
+    pub port: u16,
+    pub addr: u32,
+    pub zero: [u8; 8],
+}
+
+pub const AF_INET: u8 = 2;
+
+pub type SCNetworkReachabilityCallBack = extern "C" fn(SCNetworkReachabilityRef, u32, *mut c_void);
+
+#[link(name = "SystemConfiguration", kind = "framework")]
+extern "C" {
+    pub fn SCNetworkReachabilityCreateWithAddress(
+        alloc: CFAllocatorRef,
+        address: *const SockAddrIn,
+    ) -> SCNetworkReachabilityRef;
+    pub fn SCNetworkReachabilityGetFlags(target: SCNetworkReachabilityRef, flags: *mut u32) -> u8;
+    pub fn SCNetworkReachabilitySetCallback(
+        target: SCNetworkReachabilityRef,
+        callback: Option<SCNetworkReachabilityCallBack>,
+        context: *mut SCNetworkReachabilityContext,
+    ) -> u8;
+    pub fn SCNetworkReachabilityScheduleWithRunLoop(
+        target: SCNetworkReachabilityRef,
+        rl: CFRunLoopRef,
+        mode: CFStringRef,
+    ) -> u8;
+    pub fn SCNetworkReachabilityUnscheduleFromRunLoop(
+        target: SCNetworkReachabilityRef,
+        rl: CFRunLoopRef,
+        mode: CFStringRef,
+    ) -> u8;
+}
+
+// ------------------------------------------------------------------ Carbon hot keys
+
+pub type EventTargetRef = *mut c_void;
+pub type EventHotKeyRef = *mut c_void;
+pub type EventHandlerRef = *mut c_void;
+pub type EventHandlerCallRef = *mut c_void;
+pub type EventRef = *mut c_void;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct EventHotKeyID {
+    pub signature: u32,
+    pub id: u32,
+}
+
+#[repr(C)]
+pub struct EventTypeSpec {
+    pub event_class: u32,
+    pub event_kind: u32,
+}
+
+pub const kEventClassKeyboard: u32 = fourcc(b"keyb");
+pub const kEventHotKeyPressed: u32 = 5;
+pub const kEventParamDirectObject: u32 = fourcc(b"----");
+pub const typeEventHotKeyID: u32 = fourcc(b"hkid");
+
+pub type EventHandlerProc = extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> OSStatus;
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    pub fn GetApplicationEventTarget() -> EventTargetRef;
+    pub fn InstallEventHandler(
+        target: EventTargetRef,
+        handler: EventHandlerProc,
+        num_types: u32,
+        list: *const EventTypeSpec,
+        user_data: *mut c_void,
+        out: *mut EventHandlerRef,
+    ) -> OSStatus;
+    pub fn RemoveEventHandler(handler: EventHandlerRef) -> OSStatus;
+    pub fn RegisterEventHotKey(
+        key_code: u32,
+        modifiers: u32,
+        id: EventHotKeyID,
+        target: EventTargetRef,
+        options: u32,
+        out: *mut EventHotKeyRef,
+    ) -> OSStatus;
+    pub fn UnregisterEventHotKey(hot_key: EventHotKeyRef) -> OSStatus;
+    pub fn GetEventParameter(
+        event: EventRef,
+        name: u32,
+        desired_type: u32,
+        actual_type: *mut u32,
+        size: u32,
+        actual_size: *mut u32,
+        data: *mut c_void,
+    ) -> OSStatus;
+}

@@ -27,6 +27,8 @@ use dyn_core as _;
 #[cfg(windows)]
 mod accessibility;
 #[cfg(windows)]
+mod backends;
+#[cfg(windows)]
 mod compose;
 #[cfg(windows)]
 mod contrast;

@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod clock;
+pub mod download;
 pub mod input;
 pub mod paths;
 pub mod status;
@@ -51,6 +52,8 @@ pub enum Event {
     /// Another app posted a notification (a Windows toast, or a browser tab's
     /// unread count went up). Windows only for now.
     Notification(Banner),
+    /// A download in the Downloads folder started, grew, finished or was cancelled.
+    Download(download::DownloadEvent),
 }
 
 // ---------------------------------------------------------------- notifications

@@ -20,6 +20,7 @@ mod audio;
 mod bluetooth;
 mod camera;
 mod cf;
+mod downloads;
 mod ffi;
 mod fullscreen;
 mod load;
@@ -31,6 +32,7 @@ pub use audio::mic_in_use;
 pub use audio::{read_audio_state, set_default_output, set_muted, set_volume, AudioError};
 pub use bluetooth::BluetoothStatus;
 pub use camera::camera_in_use;
+pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::{is_fullscreen_app_active, is_fullscreen_for_pid};
 pub use power::read_power_state;
 
