@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use dyn_style::look::Label;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSButton, NSColor, NSColorSpace, NSImageView, NSTextField, NSView, NSWorkspace,
+    NSAccessibility, NSButton, NSColor, NSColorSpace, NSImageView, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
-use objc2_foundation::{NSNotification, NSOperationQueue};
+use objc2_foundation::{MainThreadMarker, NSNotification, NSNumber, NSOperationQueue, NSString};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -123,6 +123,105 @@ pub fn observe(on_change: impl Fn() + 'static) {
     std::mem::forget(token);
 }
 
+// ---------------------------------------------------------------- VoiceOver
+
+/// VoiceOver labels for the icon-only controls (what they do, not the SF
+/// Symbol's name). English for now: moving them into the shared
+/// `dyn_settings::i18n` table (`a11y.*`, with Windows) is a follow-up.
+pub mod label {
+    pub const PREVIOUS: &str = "Previous track";
+    pub const NEXT: &str = "Next track";
+    pub const PLAY: &str = "Play";
+    pub const PAUSE: &str = "Pause";
+    pub const TABS: [&str; 3] = ["Media", "Shelf", "Timer"];
+    pub const SETTINGS: &str = "Settings";
+    pub const POSITION: &str = "Playback position";
+    pub const TIMER_START: &str = "Start timer";
+    pub const TIMER_PAUSE: &str = "Pause timer";
+    pub const TIMER_RESTART: &str = "Restart timer";
+    pub const TIMER_RESET: &str = "Reset timer";
+    pub const TIMER_CUSTOM: &str = "Custom duration";
+    pub const AIRDROP: &str = "AirDrop";
+    pub const SHELF_CLEAR: &str = "Clear shelf";
+}
+
+/// Label `v` for VoiceOver.
+pub fn set_label(v: &NSView, text: &str) {
+    v.setAccessibilityLabel(Some(&NSString::from_str(text)));
+}
+
+/// Hide a decorative view (artwork, equalizer, glyphs) from VoiceOver.
+/// A control (image view) answers through its cell, so that goes too.
+pub fn set_decorative(v: &NSView) {
+    v.setAccessibilityElement(false);
+    if let Some(cell) = v.downcast_ref::<objc2_app_kit::NSControl>().and_then(|c| c.cell()) {
+        cell.setAccessibilityElement(false);
+    }
+}
+
+/// Hide every image view under `root` (glyphs beside a text, empty-state
+/// art) from VoiceOver; buttons keep theirs.
+pub fn hide_images(root: &NSView) {
+    for sub in root.subviews().iter() {
+        if sub.downcast_ref::<NSImageView>().is_some() {
+            set_decorative(&sub);
+        }
+        hide_images(&sub);
+    }
+}
+
+/// A seekable progress track: an adjustable slider whose value is the
+/// position (`min`…`max` seconds) and whose description reads it as times.
+pub fn set_slider(v: &NSView, position: f64, duration: f64, description: &str) {
+    v.setAccessibilityElement(true);
+    v.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilitySliderRole }));
+    set_label(v, label::POSITION);
+    unsafe {
+        v.setAccessibilityMinValue(Some(&NSNumber::new_f64(0.0)));
+        v.setAccessibilityMaxValue(Some(&NSNumber::new_f64(duration.max(0.0))));
+        v.setAccessibilityValue(Some(&NSNumber::new_f64(position.clamp(0.0, duration.max(0.0)))));
+    }
+    v.setAccessibilityValueDescription(Some(&NSString::from_str(description)));
+}
+
+/// Ask VoiceOver to speak `text` now (a HUD or status change it would not
+/// otherwise notice — the island replaces the system HUD).
+pub fn announce(text: &str) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let keys = unsafe { [objc2_app_kit::NSAccessibilityAnnouncementKey, objc2_app_kit::NSAccessibilityPriorityKey] };
+    let announcement = NSString::from_str(text);
+    let priority = NSNumber::new_isize(objc2_app_kit::NSAccessibilityPriorityLevel::High.0);
+    let values: [&objc2::runtime::AnyObject; 2] = [&announcement, &priority];
+    let info = objc2_foundation::NSDictionary::from_slices(&keys, &values);
+    unsafe {
+        objc2_app_kit::NSAccessibilityPostNotificationWithUserInfo(
+            &app,
+            objc2_app_kit::NSAccessibilityAnnouncementRequestedNotification,
+            Some(&info),
+        );
+    }
+}
+
+/// What VoiceOver says for an activity (`icon` SF Symbol, trailing `text`,
+/// optional `level` 0..=1): its purpose and value, e.g. "Volume 62%".
+pub fn activity_label(icon: &str, text: &str, level: Option<f32>) -> String {
+    let pct = level.map(|l| format!("{}%", dyn_style::text::level_value(l)));
+    let with = |what: &str| match &pct {
+        Some(p) => format!("{what} {p}"),
+        None => what.to_owned(),
+    };
+    match icon {
+        i if i.starts_with("speaker.slash") => "Muted".to_owned(),
+        i if i.starts_with("speaker") => with("Volume"),
+        i if i.starts_with("sun") => with("Brightness"),
+        i if i.starts_with("light") => with("Keyboard brightness"),
+        i if i.starts_with("battery") => format!("Charging {}", text.trim()).trim().to_owned(),
+        _ if text.trim().is_empty() => pct.unwrap_or_default(),
+        _ => text.trim().to_owned(),
+    }
+}
+
 // ---------------------------------------------------------------- contrast restyle
 
 /// The same label level on the other contrast ramp: `alpha` is a level of
@@ -223,6 +322,17 @@ mod tests {
         assert_eq!(swap_ramp(0.22, false), None);
         // Already on the high ramp: nothing to raise (no double step).
         assert_eq!(swap_ramp(0.78, true), None);
+    }
+
+    #[test]
+    fn activities_read_by_purpose_and_value() {
+        assert_eq!(activity_label("speaker.wave.2.fill", "", Some(0.62)), "Volume 62%");
+        assert_eq!(activity_label("speaker.slash.fill", "", Some(0.0)), "Muted");
+        assert_eq!(activity_label("sun.max.fill", "", Some(0.5)), "Brightness 50%");
+        assert_eq!(activity_label("light.max", "", Some(1.0)), "Keyboard brightness 100%");
+        assert_eq!(activity_label("battery.75.bolt", "85%", Some(0.85)), "Charging 85%");
+        assert_eq!(activity_label("airpods", "AirPods · 80%", None), "AirPods · 80%");
+        assert_eq!(activity_label("checkmark.circle.fill", "Copied", None), "Copied");
     }
 
     #[test]

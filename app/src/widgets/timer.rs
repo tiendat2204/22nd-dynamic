@@ -638,8 +638,16 @@ impl TimerView {
             if let Some(img) = symbol(name, 30.0) {
                 t.setImage(Some(&img));
             }
+            use crate::accessibility::label as ax;
+            let what = match phase {
+                Phase::Running { .. } => ax::TIMER_PAUSE,
+                Phase::Finished => ax::TIMER_RESTART,
+                _ => ax::TIMER_START,
+            };
+            crate::accessibility::set_label(t, what);
         }
         if let Some(r) = iv.reset.get() {
+            crate::accessibility::set_label(r, crate::accessibility::label::TIMER_RESET);
             let on = phase != Phase::Ready;
             r.setEnabled(on);
             // Disabled: Tertiary glyph on a Quaternary fill (still legible).
@@ -652,10 +660,12 @@ impl TimerView {
             let selected = chip.tag() as u32 == mins;
             preset_hit |= selected;
             style_chip(chip, &format!("{}m", chip.tag()), selected);
+            crate::accessibility::set_label(chip, &format!("{} minutes", chip.tag()));
         }
         if let Some(c) = iv.custom.get() {
             let title = if preset_hit { "···".to_string() } else { format!("{mins}m") };
             style_chip(c, &title, !preset_hit);
+            crate::accessibility::set_label(c, crate::accessibility::label::TIMER_CUSTOM);
         }
         self.sync_ring(phase, left, with_timer(|t| t.duration()));
     }

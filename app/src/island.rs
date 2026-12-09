@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
+    NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
     NSEventPhase, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
     NSStatusWindowLevel, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
@@ -346,6 +346,40 @@ impl HostView {
         }
     }
 }
+
+// ---------------------------------------------------------------- seek track
+
+define_class!(
+    /// The expanded progress track: a plain layer view that VoiceOver sees as
+    /// an adjustable slider (increment / decrement seek ±`SEEK_STEP`).
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    struct SeekTrack;
+
+    unsafe impl NSObjectProtocol for SeekTrack {}
+
+    impl SeekTrack {
+        #[unsafe(method(accessibilityPerformIncrement))]
+        fn ax_increment(&self) -> bool {
+            with(|i| i.seek_by(SEEK_STEP)).unwrap_or(false)
+        }
+
+        #[unsafe(method(accessibilityPerformDecrement))]
+        fn ax_decrement(&self) -> bool {
+            with(|i| i.seek_by(-SEEK_STEP)).unwrap_or(false)
+        }
+    }
+);
+
+/// A layer-backed [`SeekTrack`] as a plain view.
+fn seek_track(mtm: MainThreadMarker) -> Retained<NSView> {
+    let t: Retained<SeekTrack> = unsafe { msg_send![SeekTrack::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    t.setWantsLayer(true);
+    Retained::into_super(t)
+}
+
+/// VoiceOver seek step (seconds) on the progress slider.
+const SEEK_STEP: f64 = 10.0;
 
 // ---------------------------------------------------------------- content clip
 
@@ -1034,6 +1068,8 @@ impl Island {
             root.addSubview(&art);
             let eq = build_eq(mtm);
             root.addSubview(&eq);
+            crate::accessibility::set_decorative(&art);
+            crate::accessibility::set_decorative(&eq);
             let text = role_label(mtm, TextRole::Compact);
             crate::marquee::clip_text(&text);
             root.addSubview(&text);
@@ -1071,7 +1107,7 @@ impl Island {
             elapsed.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let remaining = role_label(mtm, TextRole::Times);
             remaining.setAlignment(objc2_app_kit::NSTextAlignment::Left);
-            let track = layer_view(mtm, NSRect::ZERO);
+            let track = seek_track(mtm);
             layer(&track).setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
             layer(&track).setCornerRadius(CGFloat::from(tok_layout::track_radius(false)));
             let fill = CALayer::new();
@@ -1095,6 +1131,13 @@ impl Island {
             let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
             let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
             let next = symbol_button(mtm, "forward.fill", 18.0, &host, sel!(actionNext:));
+            {
+                use crate::accessibility::{label as ax, set_decorative, set_label};
+                set_label(&prev, ax::PREVIOUS);
+                set_label(&toggle, ax::PLAY);
+                set_label(&next, ax::NEXT);
+                set_decorative(&art);
+            }
 
             // Fixed layout inside the expanded page (`EXPANDED`, origin bottom-left).
             use tok_layout::media as m;
@@ -1147,6 +1190,7 @@ impl Island {
         });
         shelf.setWantsLayer(true);
         shelf.setHidden(true);
+        shelf.label_controls();
         pages.addSubview(&shelf);
         let timer = crate::widgets::timer::TimerView::new(mtm, page_frame);
         timer.setWantsLayer(true);
@@ -1177,6 +1221,10 @@ impl Island {
         gear.setContentTintColor(Some(&ramp(Label::Tertiary)));
         gear.setFrame(flip(tok_layout::gear_rect(), TAB_ROW));
         tabbar.addSubview(&gear);
+        for (t, name) in tabs.iter().zip(crate::accessibility::label::TABS) {
+            crate::accessibility::set_label(t, name);
+        }
+        crate::accessibility::set_label(&gear, crate::accessibility::label::SETTINGS);
         pages.addSubview(&tabbar);
         clip.addSubview(&pages);
 
@@ -1201,6 +1249,12 @@ impl Island {
             root.addSubview(&text);
             root.addSubview(&track);
             root.addSubview(&value);
+            // One element read as "Volume 62%" (see `render_activity`).
+            for v in [&*icon as &NSView, &text, &track, &value] {
+                crate::accessibility::set_decorative(v);
+            }
+            root.setAccessibilityElement(true);
+            root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
             clip.addSubview(&root);
             ActivityView { root, icon, text, track, fill, value }
         };
@@ -1221,6 +1275,8 @@ impl Island {
         bubble_art.setContentTintColor(Some(&ramp(Label::Tertiary)));
         layer(&bubble_art).setMasksToBounds(true);
         bubble.addSubview(&bubble_art);
+        crate::accessibility::set_decorative(&bubble_art);
+        bubble.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityImageRole }));
         host.addSubview(&bubble);
 
         let dots = layer_view(mtm, NSRect::ZERO);
@@ -1604,6 +1660,11 @@ impl Island {
             let delay = if shown && self.mode() == Mode::Activity { 0.0 } else { c.in_delay + c.in_duration / 2.0 };
             motion::attention(&layer(&self.activity.icon), timing::ATTENTION, delay);
         }
+        // VoiceOver: the island replaces the system HUD, so speak each new
+        // activity event (a level tick too) — its purpose and value.
+        if let Some(a) = new.as_ref().filter(|n| old.as_ref().is_none_or(|o| o.id != n.id)) {
+            crate::accessibility::announce(&crate::accessibility::activity_label(&a.icon, &a.text, a.level));
+        }
     }
 
     fn update_display(&self, mut d: Display) {
@@ -1946,6 +2007,12 @@ impl Island {
         self.bubble_art.setFrame(NSRect::new(NSPoint::new(inset, inset), NSSize::new(BUBBLE - 2.0 * inset, BUBBLE - 2.0 * inset)));
         layer(&self.bubble_art).setCornerRadius((BUBBLE - 2.0 * inset) / 2.0);
         motion::fade(&bl, if show { 1.0 } else { 0.0 }, if show { timing::BUBBLE_IN } else { timing::BUBBLE_OUT }, if show { timing::BUBBLE_IN_DELAY } else { 0.0 });
+        // VoiceOver: the bubble is the now-playing item while it is out.
+        self.bubble.setAccessibilityElement(show);
+        if show {
+            let d = self.display.borrow();
+            crate::accessibility::set_label(&self.bubble, &now_playing_label(&d.title, &d.artist));
+        }
     }
 
     fn layout_content(&self, mode: Mode, size: NSSize) {
@@ -2389,10 +2456,14 @@ impl Island {
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
         e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
         layout_times(e);
+        let description = format!("{} of {}", fmt_time(d.position), fmt_time(d.duration));
+        crate::accessibility::set_slider(&e.track, d.position, d.duration, &description);
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
                 e.toggle.setImage(Some(&img));
             }
+            use crate::accessibility::label as ax;
+            crate::accessibility::set_label(&e.toggle, if d.playing { ax::PAUSE } else { ax::PLAY });
         }
         // Paused media's expanded artwork settles back a little (Apple Music;
         // `look::expanded_art_scale`, as on Windows). The compact tile and the
@@ -2486,6 +2557,7 @@ impl Island {
         }
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         a.text.setStringValue(&NSString::from_str(&act.text));
+        crate::accessibility::set_label(&a.root, &crate::accessibility::activity_label(&act.icon, &act.text, act.level));
         if let Some(level) = act.level {
             let text = tokens::level_value(level);
             let old = a.value.stringValue().to_string();
@@ -2616,6 +2688,24 @@ impl Island {
         let mut pending = self.pending_seek.borrow_mut();
         let started_on = pending.as_ref().map_or(track, |(t, _)| t.clone());
         *pending = Some((started_on, secs));
+        true
+    }
+
+    /// VoiceOver adjusted the progress slider: seek `delta` seconds (held
+    /// like a released scrub). False when there is nothing to seek.
+    fn seek_by(&self, delta: f64) -> bool {
+        let (target, id) = {
+            let d = self.display.borrow();
+            (seek_step(d.has_media, d.position, d.duration, delta), track_identity(&d))
+        };
+        let Some(to) = target else { return false };
+        self.display.borrow_mut().position = to;
+        self.progress.reset();
+        self.render_content();
+        if track_identity(&self.display.borrow()) == id {
+            self.host.fire(&format!("seek:{to:.3}"));
+            self.seek_hold.set(Some((to, std::time::Instant::now())));
+        }
         true
     }
 
@@ -3339,6 +3429,21 @@ fn pin_top_centre(rect: NSRect, from: NSSize, to: NSSize) -> NSRect {
     )
 }
 
+/// Where a VoiceOver slider step of `delta` seconds lands: clamped to the
+/// track; `None` without media or a known duration.
+fn seek_step(has_media: bool, position: f64, duration: f64, delta: f64) -> Option<f64> {
+    (has_media && duration > 0.0).then(|| (position + delta).clamp(0.0, duration))
+}
+
+/// VoiceOver label of the now-playing bubble.
+fn now_playing_label(title: &str, artist: &str) -> String {
+    match (title.trim(), artist.trim()) {
+        ("", _) => "Now playing".to_owned(),
+        (t, "") => format!("Now playing: {t}"),
+        (t, a) => format!("Now playing: {t}, {a}"),
+    }
+}
+
 /// Seconds a released scrub is held against stale playback reports.
 const SEEK_HOLD: f64 = 2.0;
 /// An observed position this close to the held one means the seek landed.
@@ -3892,6 +3997,22 @@ mod tests {
     fn union_holds_both_rects() {
         let u = union(rect(0.0, 10.0, 20.0, 5.0), rect(5.0, 0.0, 30.0, 4.0));
         assert_eq!((u.origin.x, u.origin.y, u.size.width, u.size.height), (0.0, 0.0, 35.0, 15.0));
+    }
+
+    #[test]
+    fn slider_steps_stay_on_the_track() {
+        assert_eq!(seek_step(true, 30.0, 200.0, 10.0), Some(40.0));
+        assert_eq!(seek_step(true, 5.0, 200.0, -10.0), Some(0.0));
+        assert_eq!(seek_step(true, 195.0, 200.0, 10.0), Some(200.0));
+        assert_eq!(seek_step(false, 30.0, 200.0, 10.0), None);
+        assert_eq!(seek_step(true, 0.0, 0.0, 10.0), None);
+    }
+
+    #[test]
+    fn bubble_reads_title_and_artist() {
+        assert_eq!(now_playing_label("Midnight City", "M83"), "Now playing: Midnight City, M83");
+        assert_eq!(now_playing_label("Midnight City", ""), "Now playing: Midnight City");
+        assert_eq!(now_playing_label(" ", "M83"), "Now playing");
     }
 
     fn act(icon: &str, level: Option<f32>) -> Activity {

@@ -526,6 +526,18 @@ impl ShelfView {
         Some(NSRect::new(NSPoint::new(x0, y0), NSSize::new(x1 - x0, y1 - y0)))
     }
 
+    /// VoiceOver: name the header pills by purpose (their glyphs would read
+    /// "Share" / "Close") and hide the decorative glyphs.
+    pub fn label_controls(&self) {
+        use crate::accessibility::{hide_images, label as ax, set_label};
+        let iv = self.ivars();
+        if let (Some(a), Some(c)) = (iv.airdrop.get(), iv.clear.get()) {
+            set_label(a, ax::AIRDROP);
+            set_label(c, ax::SHELF_CLEAR);
+        }
+        hide_images(self);
+    }
+
     /// Tint the header pills' glyph and title white at `alpha` (hover reveal /
     /// contrast); a change cross-fades over `fade`. The empty-shelf dimming
     /// (`alphaValue`) stays on top.
