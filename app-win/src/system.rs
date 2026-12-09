@@ -5,12 +5,15 @@
 //!
 //! - **Pure** ([`SystemState`]): folds `dyn_core::Event::{Power, Audio,
 //!   Bluetooth, Hud, Privacy, Load, Fullscreen}` and the Studio settings into
-//!   (a) the transient [`Activity`] to show (charging, Bluetooth, volume HUD)
-//!   with its one-shot expiry, (b) the idle pill `status` text and the privacy
+//!   (a) the activities to show (charging, Bluetooth, volume HUD, the
+//!   controller's "Focus complete"), ranked with media and the focus timer by
+//!   `dyn_core::activity::Arbiter` into the island's attached activity and
+//!   the split bubble, with their one-shot expiry, (b) the idle pill `status` text and the privacy
 //!   dots for [`Display`], (c) whether CPU/RAM sampling is wanted, and (d) the
 //!   fullscreen auto-hide decision. No threads, no timers, no Win32: the
-//!   controller owns the one-shot timer facility and calls
-//!   [`SystemState::expire_activity`] when it fires.
+//!   controller owns the one-shot timer facility: it arms one at
+//!   [`SystemState::next_deadline`] and calls [`SystemState::expire`] when it
+//!   fires (then re-arms).
 //! - **Windows** ([`SystemHooks`], [`nudge_volume`]): starts the
 //!   `dyn_win_system::SystemMonitor` and the event-driven foreground hook that
 //!   reports `Event::Fullscreen`; scroll-volume.
@@ -19,6 +22,7 @@
 
 mod foreground;
 
+use dyn_core::activity::{Arbiter, Kind, Media};
 use dyn_core::status::{battery_label, load_label};
 use dyn_core::{
     AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState, PrivacyState,
@@ -26,10 +30,7 @@ use dyn_core::{
 use dyn_settings::Config;
 
 use crate::island::{Activity, Display};
-
-/// How long transient activities stay before the island settles back.
-pub const ACTIVITY_SECS: f64 = 2.2;
-pub const HUD_SECS: f64 = 1.4;
+use crate::split::{self, Split};
 
 /// Volume steps of scroll-volume (1/16 of the range, like macOS).
 const VOLUME_STEP: f32 = 1.0 / 16.0;
@@ -70,21 +71,17 @@ impl Default for Settings {
     }
 }
 
-/// A one-shot timer the controller must schedule: after `secs`, call
-/// [`SystemState::expire_activity`]`(gen)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Expiry {
-    pub gen: u64,
-    pub secs: f64,
-}
-
 /// What the controller has to do after feeding the state an event or a setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Reaction {
     /// What the island shows changed: push a fresh `Display` (`SystemState::apply_to`).
     pub refresh: bool,
-    /// A new activity is showing: schedule its one-shot clear.
-    pub expire: Option<Expiry>,
+    /// An activity was pushed: re-arm the one-shot expiry at
+    /// [`SystemState::next_deadline`].
+    pub rearm: bool,
+    /// The push was an arrival (new kind, not a level tick): the cue for the
+    /// icon's attention bounce.
+    pub arrival: bool,
     /// Hide (`true`) or show (`false`) the island for a fullscreen app (`Island::set_suppressed`).
     pub suppress: Option<bool>,
     /// The default output switched to / from a Bluetooth device (the lyric offset changes:
@@ -102,11 +99,12 @@ pub struct SystemState {
     audio: Option<AudioState>,
     /// A fullscreen app is frontmost on the island's monitor.
     fullscreen: bool,
-    activity: Option<Activity>,
-    /// Last assigned activity id (ids are unique per shown activity).
-    seq: u64,
-    /// Generation of the current activity; a scheduled clear only applies to its own.
-    gen: u64,
+    /// Pushed activities ranked with media and the focus timer.
+    arbiter: Arbiter<Activity>,
+    /// Clock (seconds, any monotonic epoch) for pushes: set with [`SystemState::at`].
+    now: f64,
+    /// Id of the latest push that was an arrival (`Display::arrival`).
+    arrival: Option<u64>,
 }
 
 impl SystemState {
@@ -119,9 +117,16 @@ impl SystemState {
         self.settings
     }
 
-    /// The activity on screen, if any.
-    pub fn activity(&self) -> Option<&Activity> {
-        self.activity.as_ref()
+    /// Set the clock (seconds, monotonic) the next pushes are stamped with.
+    pub fn at(&mut self, now: f64) -> &mut SystemState {
+        self.now = now;
+        self
+    }
+
+    /// The activity attached to the island (its activity presentation), with
+    /// its id.
+    pub fn activity(&self) -> Option<Activity> {
+        self.split().activity
     }
 
     /// Latest audio state (default output, volume), for the lyric offset.
@@ -166,7 +171,7 @@ impl SystemState {
                 Reaction { audio_route_changed: was != a.default_is_bluetooth(), ..Default::default() }
             }
             Event::Bluetooth(b) => self.on_bluetooth(b),
-            Event::Hud(h) => self.show_activity(hud_activity(*h), HUD_SECS),
+            Event::Hud(h) => self.push(hud_kind(h.kind), hud_activity(*h)),
             Event::Fullscreen(on) => {
                 self.fullscreen = *on;
                 Reaction { suppress: Some(self.suppressed()), ..Default::default() }
@@ -197,7 +202,7 @@ impl SystemState {
             && prev.is_some_and(|o| !o.on_ac)
             && self.settings.charging_activity;
         if plugged_in {
-            let mut r = self.show_activity(power_activity(&p), ACTIVITY_SECS);
+            let mut r = self.push(Kind::Charging, power_activity(&p));
             r.refresh |= refresh;
             r
         } else {
@@ -209,33 +214,50 @@ impl SystemState {
         if !self.settings.bluetooth_activity {
             return Reaction::default();
         }
-        self.show_activity(bluetooth_activity(b), ACTIVITY_SECS)
+        self.push(Kind::Bluetooth, bluetooth_activity(b))
     }
 
-    // ------------------------------------------------------------ activity slot
+    // ------------------------------------------------------------ activities
 
-    /// Show `a` for `secs` (the controller's own activities, e.g. "focus timer done", go through
-    /// here too). Every call gets a fresh id so an identical activity (volume already at 100%)
-    /// still counts as new, and a fresh generation so an older scheduled clear cannot cut it
-    /// short.
-    pub fn show_activity(&mut self, mut a: Activity, secs: f64) -> Reaction {
-        self.seq += 1;
-        a.id = self.seq;
-        self.gen += 1;
-        self.activity = Some(a);
-        Reaction { refresh: true, expire: Some(Expiry { gen: self.gen, secs }), ..Default::default() }
-    }
-
-    /// The one-shot clear scheduled by a [`Reaction::expire`] fired. Returns whether the
-    /// activity was cleared (refresh then); a stale generation (a newer activity replaced it)
-    /// is ignored.
-    pub fn expire_activity(&mut self, gen: u64) -> bool {
-        if gen == self.gen && self.activity.is_some() {
-            self.activity = None;
-            true
-        } else {
-            false
+    /// Push `a` as a `kind` activity at the clock ([`SystemState::at`]) for the kind's
+    /// `dyn_core` duration (the controller's own activities, e.g. "focus timer done", go
+    /// through here too). Every push gets a fresh id (an identical HUD, volume already at
+    /// 100%, is re-shown); a push of the same slot replaces the previous one.
+    pub fn push(&mut self, kind: Kind, a: Activity) -> Reaction {
+        let p = self.arbiter.push(kind, a, self.now);
+        if p.arrival {
+            self.arrival = Some(p.id);
         }
+        Reaction { refresh: true, rearm: true, arrival: p.arrival, ..Default::default() }
+    }
+
+    /// The one-shot fired: drop what is due at `now`. Returns whether anything went (refresh
+    /// then). Re-arm at [`SystemState::next_deadline`] after **every** call.
+    pub fn expire(&mut self, now: f64) -> bool {
+        self.arbiter.expire(now)
+    }
+
+    /// When the next activity expires (clock seconds), if any.
+    pub fn next_deadline(&self) -> Option<f64> {
+        self.arbiter.next_deadline()
+    }
+
+    /// What else competes for the island: media (present / playing) and a running focus timer.
+    /// Set before [`SystemState::apply_to`].
+    pub fn set_sources(&mut self, media: Media, timer: bool) {
+        self.arbiter.set_media(media);
+        self.arbiter.set_timer(timer);
+    }
+
+    /// Id of the latest push that was an arrival (ticks keep it): the island
+    /// bounces / announces the activity with this id once.
+    pub fn arrival(&self) -> Option<u64> {
+        self.arrival
+    }
+
+    /// The arbiter's attached / detached slots in island terms (activities carry their ids).
+    pub fn split(&self) -> Split<Activity> {
+        split::split(&self.arbiter, |e| Activity { id: e.id, ..e.payload.clone() })
     }
 
     // ------------------------------------------------------------ display
@@ -263,7 +285,11 @@ impl SystemState {
 
     /// Write this module's share of the island content into `d`.
     pub fn apply_to(&self, d: &mut Display) {
-        d.activity = self.activity.clone();
+        let s = self.split();
+        d.activity = s.activity;
+        d.timer_attached = s.timer_attached;
+        d.bubble = s.bubble;
+        d.arrival = self.arrival;
         d.status = self.status_text();
         d.privacy = self.privacy_dots();
     }
@@ -302,7 +328,16 @@ pub fn volume_icon(level: f32, muted: bool) -> &'static str {
     }
 }
 
-/// The HUD activity: icon + level bar, no text (id assigned by [`SystemState::show_activity`]).
+/// The arbiter kind of a HUD.
+pub fn hud_kind(k: HudKind) -> Kind {
+    match k {
+        HudKind::Volume => Kind::Volume,
+        HudKind::Brightness => Kind::Brightness,
+        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+    }
+}
+
+/// The HUD activity: icon + level bar, no text (id assigned by the arbiter on push).
 pub fn hud_activity(h: HudState) -> Activity {
     let icon = match h.kind {
         HudKind::Volume => volume_icon(h.level, h.muted),
@@ -411,6 +446,8 @@ pub fn nudge_volume(up: bool) -> Option<HudState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::split::Bubble;
+    use dyn_core::activity::{ACTIVITY_SECS, FOCUS_DONE_SECS, HUD_SECS};
     use dyn_core::{AudioDevice, AudioDeviceKind};
 
     fn power(percent: u8, charging: bool, on_ac: bool, has_battery: bool) -> PowerState {
@@ -498,39 +535,54 @@ mod tests {
         assert_eq!(k.icon, "light.max");
     }
 
+    fn hud(level: f32) -> Event {
+        Event::Hud(HudState { kind: HudKind::Volume, level, muted: false })
+    }
+
     #[test]
     fn hud_event_shows_for_hud_secs_with_fresh_id() {
         let mut s = state();
-        let h = Event::Hud(HudState { kind: HudKind::Volume, level: 1.0, muted: false });
-        let r1 = s.handle(&h);
+        let r1 = s.at(10.0).handle(&hud(1.0));
         let id1 = s.activity().unwrap().id;
-        assert!(r1.refresh);
-        assert_eq!(r1.expire.unwrap().secs, HUD_SECS);
-        // The same HUD again (volume already at 100%) is a new activity.
-        let r2 = s.handle(&h);
+        assert!(r1.refresh && r1.rearm && r1.arrival);
+        assert_eq!(s.next_deadline(), Some(10.0 + HUD_SECS));
+        // The same HUD again (volume already at 100%) is re-shown with a new id,
+        // but it is a tick, not an arrival.
+        let r2 = s.at(10.5).handle(&hud(1.0));
         let id2 = s.activity().unwrap().id;
         assert_ne!(id1, id2);
-        assert_ne!(r1.expire.unwrap().gen, r2.expire.unwrap().gen);
+        assert!(r2.rearm && !r2.arrival);
+        assert_eq!(s.arrival(), Some(id1), "a tick keeps the arrival id");
+        assert_eq!(s.next_deadline(), Some(10.5 + HUD_SECS), "a tick extends the life");
     }
 
-    // ---- activity slot
+    #[test]
+    fn hud_kinds_map_to_the_arbiter() {
+        assert_eq!(hud_kind(HudKind::Volume), Kind::Volume);
+        assert_eq!(hud_kind(HudKind::Brightness), Kind::Brightness);
+        assert_eq!(hud_kind(HudKind::KeyboardBacklight), Kind::KeyboardBacklight);
+    }
+
+    // ---- activities (arbiter)
 
     #[test]
-    fn expiry_clears_only_its_own_generation() {
+    fn expiry_keeps_a_newer_tick_and_is_idempotent() {
         let mut s = state();
-        let first = s.handle(&Event::Hud(HudState { kind: HudKind::Volume, level: 0.2, muted: false }));
-        let second = s.handle(&Event::Hud(HudState { kind: HudKind::Volume, level: 0.4, muted: false }));
-        // The older timer fires first: the newer activity stays.
-        assert!(!s.expire_activity(first.expire.unwrap().gen));
+        s.at(0.0).handle(&hud(0.2));
+        s.at(1.0).handle(&hud(0.4));
+        // The timer armed for the first push fires: the tick extended the HUD.
+        assert!(!s.expire(HUD_SECS));
         assert!(s.activity().is_some());
-        assert!(s.expire_activity(second.expire.unwrap().gen));
+        assert_eq!(s.next_deadline(), Some(1.0 + HUD_SECS), "re-arm for the newer one");
+        assert!(s.expire(1.0 + HUD_SECS));
         assert!(s.activity().is_none());
+        assert_eq!(s.next_deadline(), None);
         // Firing twice does nothing.
-        assert!(!s.expire_activity(second.expire.unwrap().gen));
+        assert!(!s.expire(1.0 + HUD_SECS));
     }
 
     #[test]
-    fn controller_activities_share_the_slot() {
+    fn controller_activities_go_through_the_arbiter() {
         let mut s = state();
         let done = Activity {
             icon: "checkmark.circle.fill".into(),
@@ -539,10 +591,53 @@ mod tests {
             tint: (1.0, 0.7, 0.25),
             id: 0,
         };
-        let r = s.show_activity(done, 3.0);
-        assert_eq!(r.expire.unwrap().secs, 3.0);
+        let r = s.at(2.0).push(Kind::FocusDone, done);
+        assert!(r.refresh && r.rearm);
+        assert_eq!(s.next_deadline(), Some(2.0 + FOCUS_DONE_SECS));
         assert_eq!(s.activity().unwrap().text, "Done");
-        assert_ne!(s.activity().unwrap().id, 0, "the id is assigned here");
+        assert_ne!(s.activity().unwrap().id, 0, "the id is assigned by the arbiter");
+    }
+
+    #[test]
+    fn charging_with_music_playing_goes_to_the_bubble() {
+        let mut s = state();
+        s.set_sources(Media::Playing, false);
+        s.handle(&on_battery(85));
+        s.at(0.0).handle(&plugged(85));
+        let mut d = Display::default();
+        s.apply_to(&mut d);
+        assert!(d.activity.is_none(), "media keeps the island");
+        match &d.bubble {
+            Some(Bubble::Activity(a)) => assert_eq!(a.text, "85%"),
+            b => panic!("bubble {b:?}"),
+        }
+        // A HUD on top: attached, and the art takes the bubble; the charging
+        // activity comes back to the bubble when the HUD ends.
+        s.at(0.5).handle(&hud(0.5));
+        s.apply_to(&mut d);
+        assert!(d.activity.as_ref().is_some_and(|a| a.icon.starts_with("speaker")));
+        assert_eq!(d.bubble, Some(Bubble::Media));
+        assert!(s.expire(0.5 + HUD_SECS));
+        s.apply_to(&mut d);
+        assert!(d.activity.is_none());
+        assert!(matches!(d.bubble, Some(Bubble::Activity(_))));
+        assert!(s.expire(ACTIVITY_SECS + 1.0));
+        s.apply_to(&mut d);
+        assert_eq!(d.bubble, None);
+    }
+
+    #[test]
+    fn paused_media_with_a_timer_attaches_the_timer() {
+        let mut s = state();
+        let mut d = Display::default();
+        s.set_sources(Media::Paused, true);
+        s.apply_to(&mut d);
+        assert!(d.timer_attached);
+        assert_eq!(d.bubble, Some(Bubble::Media));
+        s.set_sources(Media::Playing, true);
+        s.apply_to(&mut d);
+        assert!(!d.timer_attached);
+        assert_eq!(d.bubble, Some(Bubble::Timer));
     }
 
     // ---- power
@@ -552,7 +647,7 @@ mod tests {
         let mut s = state();
         let r = s.handle(&plugged(50));
         assert!(r.refresh);
-        assert_eq!(r.expire, None);
+        assert!(!r.rearm);
         assert!(s.activity().is_none());
     }
 
@@ -566,8 +661,8 @@ mod tests {
         assert_eq!(a.text, "85%");
         assert_eq!(a.level, Some(0.85));
         assert_eq!(a.tint, dyn_style::look::SYSTEM_GREEN);
-        assert_eq!(r.expire.unwrap().secs, ACTIVITY_SECS);
-        assert!(r.refresh);
+        assert_eq!(s.next_deadline(), Some(ACTIVITY_SECS));
+        assert!(r.refresh && r.rearm);
     }
 
     #[test]
@@ -585,7 +680,7 @@ mod tests {
         let mut s = with(|c| c.charging_activity = false);
         s.handle(&on_battery(50));
         let r = s.handle(&plugged(50));
-        assert!(s.activity().is_none() && r.expire.is_none());
+        assert!(s.activity().is_none() && !r.rearm);
         // Already on AC: a percent change is not a plug-in.
         let mut s = state();
         s.handle(&plugged(50));
@@ -643,7 +738,8 @@ mod tests {
     fn bluetooth_event_respects_the_setting() {
         let mut s = state();
         let r = s.handle(&Event::Bluetooth(bt("AirPods", true, Some(90))));
-        assert_eq!(r.expire.unwrap().secs, ACTIVITY_SECS);
+        assert!(r.rearm);
+        assert_eq!(s.next_deadline(), Some(ACTIVITY_SECS));
         assert_eq!(s.activity().unwrap().text, "AirPods · 90%");
         let mut s = with(|c| c.bluetooth_activity = false);
         let r = s.handle(&Event::Bluetooth(bt("AirPods", true, None)));
@@ -826,8 +922,7 @@ mod tests {
         assert_eq!(d.status, "42%  CPU 10% · RAM 50%");
         assert_eq!(d.privacy, (false, true));
         assert_eq!(d.activity.as_ref().map(|a| a.icon.as_str()), Some("speaker.wave.2.fill"));
-        let gen = s.gen;
-        assert!(s.expire_activity(gen));
+        assert!(s.expire(HUD_SECS));
         s.apply_to(&mut d);
         assert!(d.activity.is_none());
     }
@@ -930,8 +1025,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(600));
         feed(&mut s, "after nudge");
         assert!(s.activity().is_some());
-        if let Some(e) = r.expire {
-            assert!(s.expire_activity(e.gen));
+        if r.rearm {
+            assert!(s.expire(f64::MAX));
         }
         // Restore.
         let _ = dyn_win_system::set_volume(v0);

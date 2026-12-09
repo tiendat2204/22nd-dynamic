@@ -9,7 +9,9 @@
 //! Flags: `--demo` cycles Idle → Compact → Expanded → Activity every 1.5 s
 //! with the macOS demo content; `--demo-activity` shows the demo content and a
 //! volume activity (0.62) after 0.8 s; `--demo-mode=<idle|compact|expanded|activity>`
-//! holds one mode (screenshots); `--page=<media|shelf|timer>` picks the
+//! holds one mode (screenshots); `--demo-split` shows the demo content in
+//! compact and splits / merges a charging bubble every 2.5 s (the gooey neck);
+//! `--page=<media|shelf|timer>` picks the
 //! expanded page; `--simulate-device-lost` replaces the
 //! rendering device after 3 s (device-lost recovery check).
 //! `--action=<name>` hands an action to the running instance and exits
@@ -62,6 +64,10 @@ mod reveal;
 mod render;
 #[cfg(windows)]
 mod settings;
+// Pure split-island glue: also built (and tested) off Windows.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod split;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
@@ -104,6 +110,9 @@ mod timers {
     pub const DEVICE: usize = 4;
     /// `--demo-mode=…`: enter the held mode.
     pub const HOLD: usize = 5;
+    /// `--demo-split`: split / merge the bubble.
+    pub const SPLIT: usize = 6;
+    pub const SPLIT_STEP_MS: u32 = 2500;
 }
 
 /// Local time as `HH:MM`, and milliseconds until the next minute starts.
@@ -145,6 +154,18 @@ fn volume_activity() -> island::Activity {
     }
 }
 
+/// `--demo-split`'s bubble: a charging activity beside the playing media.
+#[cfg(windows)]
+fn charging_bubble() -> island::Bubble {
+    island::Bubble::Activity(island::Activity {
+        icon: "battery.75.bolt".into(),
+        text: "85%".into(),
+        level: Some(0.85),
+        tint: dyn_style::look::SYSTEM_GREEN,
+        id: 2,
+    })
+}
+
 /// Demo artwork (not in the macOS demo, which has none): exercises the WIC path.
 #[cfg(windows)]
 const DEMO_ART: &[u8] = include_bytes!("../assets/demo-art.png");
@@ -162,8 +183,9 @@ fn run() -> windows::core::Result<()> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let hold = args.iter().find_map(|a| a.strip_prefix("--demo-mode=")).and_then(layout::Mode::from_name);
     let demo_activity = has("--demo-activity");
-    let cycle = has("--demo") && hold.is_none() && !demo_activity;
-    let demo = cycle || demo_activity || hold.is_some();
+    let demo_split = has("--demo-split");
+    let cycle = has("--demo") && hold.is_none() && !demo_activity && !demo_split;
+    let demo = cycle || demo_activity || demo_split || hold.is_some();
     if let Some(action) = args.iter().find_map(|a| a.strip_prefix("--action=")) {
         if !ui::send_action(action) {
             eprintln!("22nd Dynamic is not running (or not answering)");
@@ -205,7 +227,11 @@ fn run() -> windows::core::Result<()> {
                     let mut d = demo_display(demo_pos());
                     match next {
                         Mode::Idle => d = island::Display { clock: d.clock, ..Default::default() },
-                        Mode::Activity => d.activity = Some(volume_activity()),
+                        Mode::Activity => {
+                            d.activity = Some(volume_activity());
+                            d.arrival = Some(1);
+                            d.bubble = Some(island::Bubble::Media);
+                        }
                         _ => {}
                     }
                     island.set_display(d).and_then(|()| {
@@ -226,12 +252,23 @@ fn run() -> windows::core::Result<()> {
                 PanelEvent::Timer(timers::ACTIVITY) => {
                     let mut d = island.display_snapshot();
                     d.activity = Some(volume_activity());
+                    d.arrival = Some(1);
+                    d.bubble = Some(island::Bubble::Media);
+                    island.set_display(d)
+                }
+                PanelEvent::Timer(timers::SPLIT) => {
+                    island.panel().start_timer(timers::SPLIT, timers::SPLIT_STEP_MS);
+                    let mut d = island.display_snapshot();
+                    d.bubble = if d.bubble.is_some() { None } else { Some(charging_bubble()) };
+                    d.arrival = Some(2);
                     island.set_display(d)
                 }
                 PanelEvent::Timer(timers::HOLD) => match hold {
                     Some(Mode::Activity) => {
                         let mut d = island.display_snapshot();
                         d.activity = Some(volume_activity());
+                        d.arrival = Some(1);
+                        d.bubble = Some(island::Bubble::Media);
                         island.set_display(d)
                     }
                     Some(m) => island.apply(m, true),
@@ -283,6 +320,9 @@ fn run() -> windows::core::Result<()> {
     }
     if demo_activity {
         island.panel().start_timer(timers::ACTIVITY, 800);
+    }
+    if demo_split {
+        island.panel().start_timer(timers::SPLIT, 800);
     }
     if hold.is_some() {
         island.panel().start_timer(timers::HOLD, 600);

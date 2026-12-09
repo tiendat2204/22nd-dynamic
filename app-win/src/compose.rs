@@ -114,6 +114,12 @@ impl Shape {
         spring_frame(&self.shadow, size, offset, &anim)
     }
 
+    /// The island's container (its `Offset` / `Size` spring with the shape):
+    /// a reference for expressions that follow the island (the split neck).
+    pub fn island(&self) -> &ContainerVisual {
+        &self.island
+    }
+
     /// Jump to the shape without animating (first layout, DPI change).
     pub fn jump(&self, size: Vector2, radius: f32, offset: Vector2) -> Result<()> {
         let r = radius.min(size.X / 2.0).min(size.Y / 2.0).max(0.0);

@@ -14,9 +14,12 @@
 //! │             move between both rects on Compact <-> Expanded, see
 //! │             [`crate::morph`]
 //! └── activity  icon + level bar or text
+//! Glass.root, just under the island
+//! └── neck      black capsule bridging island and bubble while they merge /
+//!               split (compositor expressions, see [`crate::split`])
 //! Glass.overlay
-//! ├── bubble    minimal bubble (artwork) beside the island while an activity
-//! │             owns it and media plays
+//! ├── bubble    minimal bubble beside the island for the second activity
+//! │             (`Display::bubble`: artwork, timer or activity glyph)
 //! └── dots      camera / microphone in use
 //! ```
 //!
@@ -49,8 +52,9 @@ use dyn_style::{motion as how_to_move, timing, GlassLook, Motion};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Color;
 use windows::UI::Composition::{
-    AnimationDirection, AnimationIterationBehavior, CompositionColorBrush,
-    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ShapeVisual, SpriteVisual, Visual,
+    AnimationDirection, AnimationIterationBehavior, CompositionColorBrush, CompositionObject,
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ExpressionAnimation, ShapeVisual, SpriteVisual,
+    Visual,
 };
 use windows_numerics::{Vector2, Vector3};
 
@@ -63,6 +67,7 @@ pub use crate::layout::{Mode, Page};
 use crate::morph::{self, Change, CompactShows, Element, Places, Slot, Step};
 use crate::motion::{self, secs, Natural, Spring};
 use crate::placement;
+use crate::split::{self, NeckExpr};
 use crate::render::{label, HAlign, ImageSurface, Overflow, Renderer, Rgba, TextStyle, TextSurface};
 use crate::transition::{self, Leg, OpacityCurve};
 use crate::window::Panel;
@@ -81,6 +86,9 @@ pub struct Activity {
     /// Unique per event (assigned by the controller) so repeats are re-shown.
     pub id: u64,
 }
+
+/// What the split bubble shows.
+pub type Bubble = crate::split::Bubble<Activity>;
 
 /// What the island currently shows (macOS `Display`).
 #[derive(Clone, Debug, Default)]
@@ -101,7 +109,16 @@ pub struct Display {
     /// Lyrics exist for this track (expanded view gets a lyric row).
     pub has_lyrics: bool,
     pub clock: String,
+    /// The attached activity (the island's activity presentation).
     pub activity: Option<Activity>,
+    /// What the detached bubble shows (the arbiter's second slot), if anything.
+    pub bubble: Option<Bubble>,
+    /// Id of the latest activity push that was an arrival (the attention
+    /// bounce / announcement cue); ticks keep the first push's id.
+    pub arrival: Option<u64>,
+    /// The focus timer is attached over paused media: the compact pill shows
+    /// the countdown (the media is in the bubble).
+    pub timer_attached: bool,
     /// Accent for the progress bar and lyric highlight (album-art tint).
     pub accent: Option<(f64, f64, f64)>,
     /// Focus timer countdown ("24:59") while a timer is active.
@@ -110,6 +127,14 @@ pub struct Display {
     pub status: String,
     /// Camera, microphone in use (privacy dots).
     pub privacy: (bool, bool),
+}
+
+impl Display {
+    /// The compact pill shows the focus timer (icon + countdown wing), not
+    /// the media: no media, or the timer is attached over paused media.
+    pub fn timer_compact(&self) -> bool {
+        self.timer.is_some() && (!self.has_media || self.timer_attached)
+    }
 }
 
 // ---------------------------------------------------------------- styles (macOS fonts / alphas)
@@ -151,10 +176,8 @@ const BUTTON_SMALL: f32 = 18.0;
 const BUTTON_BIG: f32 = 24.0;
 // Tab row glyphs and the gear are drawn at Primary; their opacity is the
 // selection / hover reveal (`reveal::tab_opacity`, `reveal::opacity`).
-/// The minimal bubble's fill and 1 DIP border (macOS layer border); under
-/// High Contrast the fill is opaque (`HC.glass_alpha`) and the border
-/// `HC.stroke_alpha`.
-const BUBBLE_FILL: Rgba = (0.0, 0.0, 0.0, 0.92);
+/// The minimal bubble's 1 DIP border (macOS layer border; its fill is
+/// [`SPLIT_FILL`]); under High Contrast the border is `HC.stroke_alpha`.
 const BUBBLE_BORDER: Rgba = (1.0, 1.0, 1.0, 0.16);
 /// Activity icon: SF Symbol 14 pt; Segoe glyphs draw smaller per em, so 16.
 const ACTIVITY_GLYPH: f32 = 16.0;
@@ -1242,8 +1265,11 @@ struct ActivityView {
     /// Level the fill springs to (a repeat of the same level doesn't restart it).
     /// `None` while no activity shows.
     level: Cell<Option<f32>>,
-    /// Kind of the activity on screen ([`live::kind`]); `None` while none shows.
+    /// Kind of the activity on screen ([`live::kind`]); `None` while none
+    /// shows. A kind change restarts the value (no roll across kinds).
     kind: RefCell<Option<String>>,
+    /// Id of the arrival last bounced (`Display::arrival`); 0 while none shows.
+    bounced: Cell<u64>,
     /// When the value last rolled (coalescing, `ROLL.coalesce`).
     rolled: Cell<Option<Instant>>,
     /// Id and words of the activity last announced to screen readers.
@@ -1253,11 +1279,89 @@ struct ActivityView {
 struct BubbleView {
     root: ContainerVisual,
     _rim: ShapeVisual,
-    /// Fill (black 0.92) and 1 DIP border (white 0.16): opaque and stronger
-    /// under High Contrast.
-    bg_brush: CompositionColorBrush,
+    /// 1 DIP border (white 0.16; the system-colour outline under High
+    /// Contrast). The fill is [`SPLIT_FILL`] either way.
     rim_brush: CompositionColorBrush,
+    /// Media artwork ([`Bubble::Media`]).
     art: Artwork,
+    /// Timer / activity glyph (the other bubbles).
+    glyph: TextSurface,
+    /// Id of the bubble activity last announced to screen readers.
+    announced: Cell<u64>,
+}
+
+/// Fill of the split bubble and the neck: one opaque black, so where the
+/// neck runs under the bubble there is no darker overlap (no double edge).
+const SPLIT_FILL: Rgba = (0.0, 0.0, 0.0, 1.0);
+/// Glyph size in the 30 DIP bubble (the timer glyph's size).
+const BUBBLE_GLYPH_PT: f32 = layout::TIMER_GLYPH_PT;
+
+/// The bridge neck between the island and the split bubble
+/// ([`crate::split`]): a black capsule just under the island (which hides
+/// its left end), whose offset, size and corner radius - and the bubble's
+/// squash-stretch and the neck's opacity - are compositor expressions over
+/// the springing island (`Offset`, `Size`) and bubble (`Offset`, `Opacity`).
+/// Bound once per on-switch from one expression template; nothing runs on
+/// the CPU per frame. Off (reduce motion, no spring): stopped and hidden.
+struct Neck {
+    visual: ShapeVisual,
+    geometry: CompositionRoundedRectangleGeometry,
+    /// The template (reference parameters `island`, `bubble`); each start
+    /// copies it with the expression of the moment.
+    expr: ExpressionAnimation,
+    on: Cell<bool>,
+}
+
+impl Neck {
+    fn new(c: &Compositor, glass: &Glass, bubble: &ContainerVisual) -> Result<Neck> {
+        let visual = c.CreateShapeVisual()?;
+        visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let geometry = c.CreateRoundedRectangleGeometry()?;
+        geometry.SetSize(Vector2 { X: 0.0, Y: 0.0 })?;
+        let shape = c.CreateSpriteShapeWithGeometry(&geometry)?;
+        shape.SetFillBrush(&c.CreateColorBrushWithColor(color(SPLIT_FILL))?)?;
+        visual.Shapes()?.Append(&shape)?;
+        visual.SetIsVisible(false)?;
+        // Under the island (above its shadow): the island's opaque material
+        // covers the neck's left end, the bubble (overlay) its right end.
+        let island = glass.shape.island();
+        glass.root().Children()?.InsertBelow(&visual, island)?;
+        let expr = c.CreateExpressionAnimation()?;
+        expr.SetReferenceParameter(&HSTRING::from(NeckExpr::ISLAND), &island.cast::<CompositionObject>()?)?;
+        expr.SetReferenceParameter(&HSTRING::from(NeckExpr::BUBBLE), &bubble.cast::<CompositionObject>()?)?;
+        Ok(Neck { visual, geometry, expr, on: Cell::new(false) })
+    }
+
+    /// Bind (on) or release (off) the expressions; `bubble` is the bubble's
+    /// root (its `Scale` squash-stretches while on, rests at 1 when off).
+    fn set_on(&self, on: bool, bubble: &ContainerVisual) -> Result<()> {
+        if self.on.replace(on) == on {
+            return Ok(());
+        }
+        let g: CompositionObject = self.geometry.cast()?;
+        let v: CompositionObject = self.visual.cast()?;
+        let b: CompositionObject = bubble.cast()?;
+        let bound = [
+            (&g, "Offset", NeckExpr::offset()),
+            (&g, "Size", NeckExpr::size()),
+            (&g, "CornerRadius", NeckExpr::corner()),
+            (&v, "Opacity", NeckExpr::opacity()),
+            (&b, "Scale", NeckExpr::scale()),
+        ];
+        for (target, property, expression) in &bound {
+            if on {
+                self.expr.SetExpression(&HSTRING::from(expression.as_str()))?;
+                target.StartAnimation(&HSTRING::from(*property), &self.expr)?;
+            } else {
+                target.StopAnimation(&HSTRING::from(*property))?;
+            }
+        }
+        if !on {
+            bubble.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+            self.geometry.SetSize(Vector2 { X: 0.0, Y: 0.0 })?;
+        }
+        self.visual.SetIsVisible(on)
+    }
 }
 
 struct DotsView {
@@ -1273,6 +1377,7 @@ struct Views {
     morph: MorphView,
     activity: ActivityView,
     bubble: BubbleView,
+    neck: Neck,
     dots: DotsView,
     /// Shelf and Timer visuals, inside `expanded.shelf` / `.timer`.
     pages: crate::pages::Pages,
@@ -1423,6 +1528,7 @@ impl Views {
                 fill_brush,
                 level: Cell::new(None),
                 kind: RefCell::new(None),
+                bounced: Cell::new(0),
                 rolled: Cell::new(None),
                 announced: RefCell::new((0, String::new())),
             }
@@ -1433,7 +1539,10 @@ impl Views {
             root.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
             root.SetOpacity(0.0)?;
             round_clip(c, &root, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
-            let (bg, bg_brush) = solid(c, &root, BUBBLE_FILL)?;
+            // Squash-stretch (`crate::split::stretch`) pulls toward the island:
+            // about the right edge's middle.
+            root.SetCenterPoint(Vector3 { X: BUBBLE, Y: BUBBLE / 2.0, Z: 0.0 })?;
+            let (bg, _) = solid(c, &root, SPLIT_FILL)?;
             bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             // Framed for the current scale by `Island::layout_bubble_art`.
             let art = Artwork::new(r, &root, label(Label::Quaternary))?;
@@ -1448,9 +1557,12 @@ impl Views {
             stroke.SetStrokeBrush(&rim_brush)?;
             stroke.SetStrokeThickness(1.0)?;
             rim.Shapes()?.Append(&stroke)?;
+            let glyph = text(TextStyle::icon(BUBBLE_GLYPH_PT, label(Label::Primary)), &root)?;
+            glyph.set_frame(Rect::new(0.0, 0.0, BUBBLE, BUBBLE))?;
             add(&root, &rim)?;
-            BubbleView { root, _rim: rim, bg_brush, rim_brush, art }
+            BubbleView { root, _rim: rim, rim_brush, art, glyph, announced: Cell::new(0) }
         };
+        let neck = Neck::new(c, glass, &bubble.root)?;
 
         let dots = {
             let root = container(c, &glass.overlay)?;
@@ -1466,7 +1578,7 @@ impl Views {
             DotsView { root, cam, mic }
         };
 
-        Ok(Views { idle, compact, expanded, morph, activity, bubble, dots, pages })
+        Ok(Views { idle, compact, expanded, morph, activity, bubble, neck, dots, pages })
     }
 
     fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
@@ -1766,6 +1878,10 @@ impl Island {
     /// Lines of the compact text: the lyric (plus the next lines) or the title.
     fn compact_text(&self) -> String {
         let d = self.display.borrow();
+        if d.timer_compact() {
+            // The countdown is on the wing; paused media waits in the bubble.
+            return String::new();
+        }
         match d.lyric.as_deref().filter(|l| !l.is_empty()) {
             Some(l) if !d.lyric_next.is_empty() => {
                 std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n")
@@ -1786,7 +1902,7 @@ impl Island {
             return false;
         }
         let d = self.display.borrow();
-        d.has_media && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
+        d.has_media && !d.timer_compact() && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
     }
 
     fn pill(&self) -> Result<Option<LyricPill>> {
@@ -1843,15 +1959,16 @@ impl Island {
     /// New content (macOS `set_display`): redraw what changed and move to
     /// the mode it calls for.
     pub fn set_display(&self, d: Display) -> Result<()> {
-        let (old_activity, old_privacy, old_idle) = {
+        let (old_activity, old_privacy, old_idle, old_bubble) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.privacy, self.idle_text())
+            (o.activity.clone(), o.privacy, self.idle_text(), o.bubble.clone())
         };
         let old_expanded = self.size_for(Mode::Expanded)?;
         let old_compact = self.size_for(Mode::Compact)?;
         let old_idle_w = self.size_for(Mode::Idle)?.0;
         let privacy_changed = old_privacy != d.privacy;
         let activity_changed = old_activity != d.activity;
+        let bubble_changed = old_bubble != d.bubble;
         *self.display.borrow_mut() = d;
         let idle_changed = old_idle != self.idle_text();
         self.render_content()?;
@@ -1863,7 +1980,10 @@ impl Island {
         self.update_eq()?;
         // Text changed but the pill keeps its width: the label update is enough.
         let idle_changed = idle_changed && self.size_for(Mode::Idle)?.0 != old_idle_w;
-        if privacy_changed {
+        if bubble_changed {
+            // Split / merge now; a mode change below re-targets it with the island.
+            self.relayout_bubble()?;
+        } else if privacy_changed {
             let place = self.placement(mode, self.size_for(mode)?);
             self.layout_dots(mode, place, Some(Spring::SMOOTH))?;
         }
@@ -2023,7 +2143,7 @@ impl Island {
             }
         }
 
-        self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
+        self.layout_bubble(mode, place, anim.as_ref(), animate)?;
         self.layout_dots(mode, place, spring)?;
         // The hit window covers the old and the new island while the shape springs.
         crate::input::apply_zone(&self.panel, place.zone(k), spring);
@@ -2077,7 +2197,12 @@ impl Island {
     /// high-contrast ramp; brighter tracks; no hover dimming. The outline
     /// colour is re-read every time (the contrast theme may have changed).
     fn apply_contrast(&self, on: bool) -> Result<()> {
-        self.glass.set_high_contrast(on, crate::accessibility::contrast_outline())?;
+        let outline = crate::accessibility::contrast_outline();
+        self.glass.set_high_contrast(on, outline)?;
+        // The split bubble (opaque either way, `SPLIT_FILL`, like the neck):
+        // under High Contrast its border is the island's system-colour outline.
+        let bubble_rim = if on { rgb_a((outline.0.into(), outline.1.into(), outline.2.into()), 1.0) } else { BUBBLE_BORDER };
+        self.views.bubble.rim_brush.SetColor(color(bubble_rim))?;
         if self.high_contrast.replace(on) == on {
             return Ok(());
         }
@@ -2085,14 +2210,6 @@ impl Island {
         let track = color(rgb_a((1.0, 1.0, 1.0), Label::Quaternary.alpha_for(on) as f32));
         self.views.activity.track_brush.SetColor(track)?;
         self.views.expanded.progress.track_brush.SetColor(track)?;
-        // The bubble beside the island: opaque, its border in full.
-        let (bubble_bg, bubble_rim) = if on {
-            ((0.0, 0.0, 0.0, look::HC.glass_alpha as f32), (1.0, 1.0, 1.0, look::HC.stroke_alpha as f32))
-        } else {
-            (BUBBLE_FILL, BUBBLE_BORDER)
-        };
-        self.views.bubble.bg_brush.SetColor(color(bubble_bg))?;
-        self.views.bubble.rim_brush.SetColor(color(bubble_rim))?;
         self.paint_reveal(false)
     }
 
@@ -2211,7 +2328,7 @@ impl Island {
 
     fn update_eq(&self) -> Result<()> {
         let d = self.display.borrow();
-        let timer_only = !d.has_media && d.timer.is_some();
+        let timer_only = d.timer_compact();
         let on = self.mode() == Mode::Compact && d.playing && d.has_media && !timer_only;
         self.views.compact.eq.set_running(self.compositor(), on)
     }
@@ -2289,7 +2406,7 @@ impl Island {
     fn compact_shows(&self, art_tile: bool) -> CompactShows {
         let text = self.compact_text();
         let d = self.display.borrow();
-        CompactShows { art_tile, media_art: d.has_media, title: text == d.title }
+        CompactShows { art_tile, media_art: d.has_media && !d.timer_compact(), title: text == d.title }
     }
 
     /// Lay out the shared artwork and title ([`MorphView`]) for `mode` and
@@ -2370,21 +2487,78 @@ impl Island {
         e.remaining.set_frame(media::fit_time(media::REMAINING, fit_width(remaining_w), false))
     }
 
-    /// Split the media activity into a bubble beside the island while a
-    /// transient activity owns the island; merge it back afterwards.
-    fn layout_bubble(
-        &self,
-        mode: Mode,
-        island: Rect,
-        spring: Option<&Natural>,
-        animate: bool,
-    ) -> Result<()> {
-        let show = mode == Mode::Activity && self.display.borrow().has_media;
-        let r = layout::bubble_rect(island, show);
+    /// The split bubble is out beside the island (`split::bubble_out`).
+    fn bubble_shown(&self, mode: Mode, tucked: bool) -> bool {
+        split::bubble_out(mode == Mode::Expanded, self.display.borrow().bubble.is_some(), tucked)
+    }
+
+    /// Split the second activity into the bubble beside the island, or merge
+    /// it back: the bubble springs out of / into the island's right end with
+    /// the island spring while the neck (bound to both) thins / widens; on a
+    /// merge it fades once it is mostly in. Without a spring (reduce motion,
+    /// animations off) there is no neck: the bubble cross-fades in place.
+    fn layout_bubble(&self, mode: Mode, place: placement::Placement, spring: Option<&Natural>, animate: bool) -> Result<()> {
+        let show = self.bubble_shown(mode, place.tucked);
+        let goo = spring.is_some() && !self.reduce_motion.get();
         let b = &self.views.bubble;
-        move_to(&b.root, r.x, r.y, self.scale(), spring)?;
-        let (dur, delay) = if show { (timing::BUBBLE_IN, timing::BUBBLE_IN_DELAY) } else { (timing::BUBBLE_OUT, 0.0) };
+        self.views.neck.set_on(goo, &b.root)?;
+        let r = dyn_style::split::bubble_rect(place.island, if show { 1.0 } else { 0.0 });
+        // A cross-fading bubble that goes away stays where it is.
+        if show || spring.is_some() || !animate {
+            move_to(&b.root, r.x, r.y, self.scale(), spring)?;
+        }
+        let (dur, delay) = if show {
+            (timing::BUBBLE_IN, timing::BUBBLE_IN_DELAY)
+        } else {
+            (timing::BUBBLE_OUT, split::hide_fade_delay(goo, mode == Mode::Expanded))
+        };
         fade(self.compositor(), &b.root, if show { 1.0 } else { 0.0 }, dur, delay, animate)
+    }
+
+    /// The bubble's content changed (or came / went) without a mode change:
+    /// split / merge it (and move the dots) for the current mode.
+    fn relayout_bubble(&self) -> Result<()> {
+        let mode = self.mode();
+        let place = self.placement(mode, self.size_for(mode)?);
+        let spring = match how_to_move(mode.spring(), self.reduce_motion.get()) {
+            Motion::Spring(s) => Some(s),
+            _ => None,
+        };
+        let anim = match spring {
+            Some(s) => Some(motion::natural_motion(self.compositor(), s)?),
+            None => None,
+        };
+        self.layout_bubble(mode, place, anim.as_ref(), true)?;
+        self.layout_dots(mode, place, Some(spring.unwrap_or(Spring::SMOOTH)))
+    }
+
+    /// The bubble's content: the artwork, or the timer / activity glyph. A
+    /// bubble that goes away keeps its last content while it merges.
+    fn render_bubble(&self) -> Result<()> {
+        let d = self.display.borrow();
+        let Some(bubble) = d.bubble.as_ref() else { return Ok(()) };
+        let (symbol, tint) = match bubble {
+            Bubble::Media => (None, label(Label::Primary)),
+            Bubble::Timer => (Some("timer"), SYSTEM_ORANGE),
+            Bubble::Activity(a) => (Some(a.icon.as_str()), rgb_a(a.tint, 1.0)),
+        };
+        let b = &self.views.bubble;
+        b.art.root.SetIsVisible(symbol.is_none())?;
+        let text = symbol.map(glyph_str).unwrap_or_default();
+        b.glyph.set_content(&text, TextStyle::icon(BUBBLE_GLYPH_PT, tint), Rect::new(0.0, 0.0, BUBBLE, BUBBLE))?;
+        // An activity arriving straight into the bubble is announced too.
+        let words = match bubble {
+            Bubble::Activity(a) if d.arrival == Some(a.id) && b.announced.replace(a.id) != a.id => {
+                Some(live::speech(&a.icon, &a.text, a.level))
+            }
+            _ => None,
+        };
+        // Not while holding the display: UIA may pump messages.
+        drop(d);
+        if let Some(w) = words.filter(|w| !w.is_empty()) {
+            crate::uia::announce(&w);
+        }
+        Ok(())
     }
 
     /// Privacy dots just right of the island (after the bubble if shown);
@@ -2394,7 +2568,7 @@ impl Island {
         let (cam, mic) = self.display.borrow().privacy;
         let enabled = self.cfg.borrow().island.privacy_dots;
         let show = enabled && (cam || mic) && mode != Mode::Expanded && !place.tucked;
-        let bubble = mode == Mode::Activity && self.display.borrow().has_media;
+        let bubble = self.bubble_shown(mode, place.tucked);
         let r = layout::dots_rect(island, bubble, cam && mic);
         let d = &self.views.dots;
         let c = self.compositor();
@@ -2413,10 +2587,7 @@ impl Island {
 
     fn render_artwork(&self) -> Result<()> {
         let bytes = self.artwork.borrow().clone();
-        let timer_only = {
-            let d = self.display.borrow();
-            !d.has_media && d.timer.is_some()
-        };
+        let timer_only = self.display.borrow().timer_compact();
         let v = &self.views;
         v.morph.art_compact.set_image(bytes.clone(), !timer_only)?;
         v.morph.art_expanded.set_image(bytes.clone(), true)?;
@@ -2433,7 +2604,7 @@ impl Island {
 
         let d = self.display.borrow().clone();
         // Timer-only compact: timer icon on the left, countdown on the right wing.
-        let timer_only = !d.has_media && d.timer.is_some();
+        let timer_only = d.timer_compact();
         let c = &v.compact;
         c.eq.root.SetIsVisible(!timer_only)?;
         c.wing.visual().SetIsVisible(timer_only)?;
@@ -2479,6 +2650,7 @@ impl Island {
         self.update_rim()?;
         // The name first: an announcement may make a client read it.
         self.update_accessible_name();
+        self.render_bubble()?;
         self.render_activity()
     }
 
@@ -2487,8 +2659,15 @@ impl Island {
         let d = self.display.borrow();
         let activity = d.activity.as_ref().map(|a| live::speech(&a.icon, &a.text, a.level));
         let media = d.has_media.then_some((d.title.as_str(), d.artist.as_str(), d.playing));
-        let name = live::island_name(media, activity, d.timer.as_deref(), &self.idle_text());
-        crate::uia::set_name(&name);
+        // The timer attached over paused media names the island; the media
+        // is then the bubble.
+        let attached = live::island_name(media.filter(|_| !d.timer_compact()), activity, d.timer.as_deref(), &self.idle_text());
+        let bubble = d.bubble.as_ref().map(|b| match b {
+            Bubble::Media => live::island_name(media, None, None, ""),
+            Bubble::Timer => live::island_name(None, None, d.timer.as_deref(), ""),
+            Bubble::Activity(a) => live::speech(&a.icon, &a.text, a.level),
+        });
+        crate::uia::set_name(&split::accessible_name(attached, bubble));
     }
 
     /// Rim colour for what the island shows now: the accent (30 %) while it
@@ -2510,6 +2689,7 @@ impl Island {
         let Some(act) = d.activity.as_ref() else {
             // None on screen: the next one arrives afresh.
             a.kind.borrow_mut().take();
+            a.bounced.set(0);
             a.level.set(None);
             a.announced.borrow_mut().0 = 0;
             return Ok(());
@@ -2518,9 +2698,15 @@ impl Island {
         let tint = rgb_a(act.tint, 1.0);
         a.icon.set_text(&glyph_str(&act.icon))?;
         a.icon.set_color(tint)?;
-        let arrived = live::arrives(a.kind.borrow().as_deref(), &act.icon);
-        if arrived {
+        let new_kind = live::arrives(a.kind.borrow().as_deref(), &act.icon);
+        if new_kind {
             *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
+        }
+        // The attention bounce fires once per arbiter arrival (an empty slot
+        // or another kind, `dyn_core::activity::Push::arrival`), never on a
+        // level tick or on an activity that returns from under a HUD.
+        let arrived = d.arrival == Some(act.id) && a.bounced.replace(act.id) != act.id;
+        if arrived {
             // On screen already (a kind change): bounce now; else once the
             // content has started to move in.
             self.attention(self.mode() == Mode::Activity)?;
@@ -2528,7 +2714,7 @@ impl Island {
         let has_level = act.level.is_some();
         // A level bar replaces the text (an empty label hides itself).
         a.text.set_text(if has_level { "" } else { &act.text })?;
-        let shown = if arrived { None } else { a.level.get() };
+        let shown = if arrived || new_kind { None } else { a.level.get() };
         match act.level.map(|l| l.clamp(0.0, 1.0)) {
             Some(level) => {
                 let text = tokens::level_value(level);

@@ -10,8 +10,10 @@
 //!   while the island is expanded on the media page and playing (the bar
 //!   itself runs on the compositor) — a one-shot chain that stops otherwise;
 //! - the music guard and the artwork gate each get one re-check one-shot;
-//! - an activity (charging, Bluetooth, volume HUD, "Focus complete") gets one
-//!   clear one-shot; CPU/RAM is sampled only while the idle pill shows it.
+//! - activities (charging, Bluetooth, volume HUD, "Focus complete") share one
+//!   expiry one-shot, armed at the arbiter's next deadline (re-armed after
+//!   every push and every expiry); CPU/RAM is sampled only while the idle
+//!   pill shows it.
 //!
 //! System events (power, audio, Bluetooth, HUD, privacy, load, fullscreen) are
 //! folded by [`crate::system::SystemState`]; the controller applies its
@@ -23,8 +25,10 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use dyn_core::activity::Kind;
 use dyn_core::clock::LyricClock;
 use dyn_core::{active_line, Event, LyricLine, MediaCommand, NowPlaying};
 use dyn_lyrics::LyricsService;
@@ -40,8 +44,11 @@ use crate::system::{self, Reaction, SystemHooks, SystemState};
 use crate::tray::Tray;
 use crate::ui::{self, OneShot};
 
-/// How long the "Focus complete" activity stays (macOS: 3 s).
-const FOCUS_DONE_SECS: f64 = 3.0;
+/// The activity clock: seconds since the first call (monotonic).
+fn now_s() -> f64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
 
 #[derive(Default)]
 struct State {
@@ -296,7 +303,7 @@ fn handle(ev: Event) {
         | Event::Bluetooth(_)
         | Event::Hud(_)
         | Event::Fullscreen(_) => {
-            let r = STATE.with(|s| s.borrow_mut().sys.handle(&ev));
+            let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
         }
     }
@@ -309,16 +316,8 @@ fn apply_system(r: Reaction) {
     if let Some(hide) = r.suppress {
         log_err("fullscreen", with_island(|i| i.set_suppressed(hide)).unwrap_or(Ok(())));
     }
-    if let Some(e) = r.expire {
-        // One clear per activity; a newer one re-arms it (and a stale generation
-        // could not clear the newer activity anyway).
-        ACTIVITY_T.with(|t| {
-            t.schedule(e.secs, move || {
-                if STATE.with(|s| s.borrow_mut().sys.expire_activity(e.gen)) {
-                    refresh();
-                }
-            })
-        });
+    if r.rearm {
+        arm_expiry();
     }
     if r.audio_route_changed {
         // Switching to / from Bluetooth changes the lyric offset (refreshes too).
@@ -327,6 +326,26 @@ fn apply_system(r: Reaction) {
         refresh();
     } else if r.suppress.is_some() {
         sync_load_sampling();
+    }
+}
+
+/// (Re-)arm the one activity expiry one-shot at the arbiter's next deadline
+/// (or cancel it: nothing left to expire).
+fn arm_expiry() {
+    let next = STATE.with(|s| s.borrow().sys.next_deadline());
+    ACTIVITY_T.with(|t| match next {
+        Some(at) => t.schedule((at - now_s()).max(0.0), on_expiry),
+        None => t.cancel(),
+    });
+}
+
+/// The expiry one-shot fired: drop what is due, re-arm for the rest (a timer
+/// that fired a little early, or an entry pushed since, keeps its own).
+fn on_expiry() {
+    let changed = STATE.with(|s| s.borrow_mut().sys.expire(now_s()));
+    arm_expiry();
+    if changed {
+        refresh();
     }
 }
 
@@ -351,7 +370,7 @@ fn volume_steps(steps: i32) {
         }
     }
     if let Some(h) = hud {
-        let r = STATE.with(|s| s.borrow_mut().sys.handle(&Event::Hud(h)));
+        let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&Event::Hud(h)));
         apply_system(r);
     }
 }
@@ -386,14 +405,21 @@ fn on_pages_event(e: PagesEvent) {
         PagesEvent::ShelfEmptied => log_err("shelf", with_island(|i| i.refit_page()).unwrap_or(Ok(()))),
         PagesEvent::TimerFinished => {
             let done = crate::pages::focus_done_activity(settings::language(), 0);
-            let r = STATE.with(|s| s.borrow_mut().sys.show_activity(done, FOCUS_DONE_SECS));
+            let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).push(Kind::FocusDone, done));
             apply_system(r);
         }
     }
 }
 
-/// The compact countdown ("24:59") changed: patch it into the display.
+/// The compact countdown ("24:59") changed: patch it into the display. A
+/// timer that starts or ends changes what the arbiter attaches / splits off
+/// (timer vs media): a full refresh then.
 fn push_timer() {
+    let started_or_ended = with_island(|i| i.display_snapshot().timer.is_some() != i.pages().timer_compact_text().is_some());
+    if started_or_ended == Some(true) {
+        refresh();
+        return;
+    }
     let r = with_island(|i| {
         let text = i.pages().timer_compact_text();
         let mut d = i.display_snapshot();
@@ -768,11 +794,12 @@ pub fn refresh() {
             // Demo: the content is the demo's; only our own activity comes and goes.
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
-                let ours = s.sys.activity().cloned();
+                let ours = s.sys.activity();
                 let shown = d.activity.as_ref().map(|a| a.id);
                 match ours {
                     Some(a) => {
                         s.demo_activity = Some(a.id);
+                        d.arrival = s.sys.arrival();
                         d.activity = Some(a);
                     }
                     None if shown.is_some() && shown == s.demo_activity.take() => d.activity = None,
@@ -781,7 +808,13 @@ pub fn refresh() {
             });
             return i.set_display(d);
         }
-        STATE.with(|s| s.borrow().sys.apply_to(&mut d));
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            // Media and the focus timer compete with the pushed activities.
+            let media = crate::split::media_of(now.is_some(), now.as_ref().is_some_and(|n| n.is_playing));
+            s.sys.set_sources(media, d.timer.is_some());
+            s.sys.apply_to(&mut d);
+        });
         // A named accent wins; "Album art" uses the artwork tint.
         d.accent = named.or(accent);
         d.has_lyrics = has_lyrics;

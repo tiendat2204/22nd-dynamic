@@ -19,6 +19,10 @@ embed-resource = "3"
 
 # Windows-only: on macOS the crate builds to an empty binary so
 # `cargo check --workspace` keeps working there.
+# The pure `split` module is tested on every platform.
+[dev-dependencies]
+dyn-style = { path = "../crates/dyn-style" }
+
 [target.'cfg(windows)'.dependencies]
 dyn-settings = { path = "../crates/dyn-settings" }
 dyn-style = { path = "../crates/dyn-style" }
