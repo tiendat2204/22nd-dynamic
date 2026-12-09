@@ -30,6 +30,7 @@ mod adapter;
 mod applescript;
 mod dedup;
 pub mod artgate;
+pub mod browsers;
 pub mod guard;
 mod noise;
 
