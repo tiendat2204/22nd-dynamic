@@ -128,7 +128,7 @@ pub fn focus_done_activity(lang: Language, id: u64) -> Activity {
         icon: "checkmark.circle.fill".into(),
         text: strings::focus_done(lang).into(),
         level: None,
-        tint: (1.0, 0.7, 0.25),
+        tint: dyn_style::look::SYSTEM_ORANGE,
         id,
     }
 }

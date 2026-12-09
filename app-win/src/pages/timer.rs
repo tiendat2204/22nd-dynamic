@@ -29,11 +29,14 @@ use super::strings::{self, Status};
 use super::vis::{add, color, container, secs, white, Rounded};
 use crate::layout::Rect;
 use crate::motion;
-use crate::render::{HAlign, Renderer, Rgba, TextStyle, TextSurface, Weight};
+use crate::render::{label, HAlign, Renderer, Rgba, TextStyle, TextSurface, Weight};
+use dyn_style::look::{Label, SYSTEM_ORANGE};
+use dyn_style::text as tokens;
 
-/// The timer's orange (macOS `ACCENT`).
-pub const ACCENT: (f32, f32, f32) = (1.0, 0.62, 0.18);
-const RING_TRACK: Rgba = (1.0, 1.0, 1.0, 0.12);
+/// The timer's orange: the dark-mode system orange (ring, hot status).
+pub const ACCENT: (f32, f32, f32) = (SYSTEM_ORANGE.0 as f32, SYSTEM_ORANGE.1 as f32, SYSTEM_ORANGE.2 as f32);
+/// The ring's track, like every other track: Quaternary.
+const RING_TRACK: Rgba = label(Label::Quaternary);
 
 // ------------------------------------------------------------------ engine
 
@@ -196,11 +199,32 @@ pub struct TimerPage {
 }
 
 const DIGITS: TextStyle = {
-    let mut s = TextStyle::text(50.0, Weight::Regular, 0.97);
+    let mut s = TextStyle::text(50.0, Weight::Regular, Label::Primary.alpha() as f32);
     s.tabular = true;
+    s.tracking = tokens::tracking(50.0, false) as f32;
     s
 };
-const STATUS: TextStyle = TextStyle::text(11.0, Weight::Semibold, 0.5);
+/// "FOCUS · 25 MIN": the shared caps style (Tertiary, tracked).
+const STATUS: TextStyle = TextStyle::from_token(tokens::CAPS);
+
+/// Reset button (fill, glyph): a live button lightens on hover; a disabled
+/// one is a Tertiary glyph on a Quaternary fill so it stays legible.
+fn reset_look(enabled: bool, hover: bool) -> (Rgba, Rgba) {
+    if enabled {
+        (white(if hover { 0.20 } else { 0.12 }), label(Label::Primary))
+    } else {
+        (label(Label::Quaternary), label(Label::Tertiary))
+    }
+}
+
+/// Status line colour: orange while the timer is hot, else the caps Tertiary.
+fn status_color(hot: bool) -> Rgba {
+    if hot {
+        (ACCENT.0, ACCENT.1, ACCENT.2, 1.0)
+    } else {
+        STATUS.color
+    }
+}
 
 fn ring_shape(
     r: &Renderer,
@@ -251,14 +275,14 @@ impl TimerPage {
         };
 
         let toggle = Rounded::new(c, &root, lay::TOGGLE, lay::TOGGLE.w / 2.0, white(0.08), k)?;
-        let toggle_glyph = text(TextStyle::icon(30.0, white(0.95)), lay::TOGGLE)?;
+        let toggle_glyph = text(TextStyle::icon(30.0, label(Label::Primary)), lay::TOGGLE)?;
         let status = text(STATUS, lay::STATUS)?;
         let digits = text(DIGITS, lay::DIGITS)?;
         let reset = Rounded::new(c, &root, lay::RESET, lay::RESET.w / 2.0, white(0.12), k)?;
-        let reset_glyph = text(TextStyle::icon(13.0, white(0.95)), lay::RESET)?;
+        let reset_glyph = text(TextStyle::icon(13.0, label(Label::Primary)), lay::RESET)?;
         reset_glyph.set_text(super::glyph::RESET)?;
 
-        let chip_style = TextStyle::mono(12.0, 0.85).align(HAlign::Center);
+        let chip_style = TextStyle::mono(12.0, Label::Primary.alpha() as f32).align(HAlign::Center);
         let chip = |rect: Rect| -> Result<Chip> {
             let bg = Rounded::new(c, &root, rect, lay::CHIP_H / 2.0, white(0.10), k)?;
             let label = text(chip_style, rect)?;
@@ -365,18 +389,17 @@ impl TimerPage {
         let on = |h: lay::Hit| st.hover == Some(h);
         self.toggle.set_fill(white(if on(lay::Hit::Toggle) { 0.14 } else { 0.08 }))?;
 
-        let live = if vm.reset_enabled { 1.0 } else { 0.35 };
-        self.reset.set_fill(white((if on(lay::Hit::Reset) && vm.reset_enabled { 0.20 } else { 0.12 }) * live))?;
-        self.reset_glyph.set_color(white(0.95 * live))?;
+        let (fill, glyph) = reset_look(vm.reset_enabled, on(lay::Hit::Reset));
+        self.reset.set_fill(fill)?;
+        self.reset_glyph.set_color(glyph)?;
 
-        let (r, g, b) = ACCENT;
-        self.status.set_color(if vm.hot { (r, g, b, 0.95) } else { white(0.5) })?;
+        self.status.set_color(status_color(vm.hot))?;
 
         let paint_chip = |chip: &Chip, selected: bool, hover: bool| -> Result<()> {
             let (bg, fg) = if selected {
                 (white(if hover { 1.0 } else { 0.92 }), (0.0, 0.0, 0.0, 0.9))
             } else {
-                (white(if hover { 0.16 } else { 0.10 }), white(0.85))
+                (white(if hover { 0.16 } else { 0.10 }), label(Label::Primary))
             };
             chip.bg.set_fill(bg)?;
             chip.label.set_color(fg)
@@ -392,6 +415,24 @@ impl TimerPage {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn disabled_reset_stays_legible() {
+        let (fill, glyph) = reset_look(false, true);
+        assert_eq!(fill, label(Label::Quaternary));
+        assert_eq!(glyph, label(Label::Tertiary));
+        assert_eq!(reset_look(true, false).1, label(Label::Primary));
+        assert!(reset_look(true, true).0 .3 > reset_look(true, false).0 .3, "hover lightens");
+    }
+
+    #[test]
+    fn status_is_tracked_caps_and_orange_when_hot() {
+        const { assert!(STATUS.caps) };
+        assert_eq!(STATUS.tracking, 0.5);
+        assert_eq!(status_color(true), (ACCENT.0, ACCENT.1, ACCENT.2, 1.0));
+        assert_eq!(status_color(false), label(Label::Tertiary));
+        assert_eq!(ACCENT, (1.0, 0.624, 0.039));
+    }
 
     fn secs_after(base: Instant, s: u64) -> Instant {
         base + Duration::from_secs(s)

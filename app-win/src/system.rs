@@ -324,7 +324,7 @@ pub fn power_activity(p: &PowerState) -> Activity {
         icon: if p.percent >= 100 { "battery.100.bolt".into() } else { "battery.75.bolt".into() },
         text: format!("{}%", p.percent),
         level: Some(f32::from(p.percent) / 100.0),
-        tint: (0.2, 0.85, 0.4),
+        tint: dyn_style::look::SYSTEM_GREEN,
         id: 0,
     }
 }
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(a.icon, "battery.75.bolt");
         assert_eq!(a.text, "85%");
         assert_eq!(a.level, Some(0.85));
-        assert_eq!(a.tint, (0.2, 0.85, 0.4));
+        assert_eq!(a.tint, dyn_style::look::SYSTEM_GREEN);
         assert_eq!(r.expire.unwrap().secs, ACTIVITY_SECS);
         assert!(r.refresh);
     }
