@@ -16,8 +16,8 @@
 //!   only the points move. Every sub-path winds the same way, so a non-zero
 //!   fill gives the union. **Fill only**: the sub-paths overlap, so stroking
 //!   it draws the inner edges too; a high-contrast hairline must stroke
-//!   separate pill and circle outlines. At zero neck the bridge collapses to a line on the
-//!   centre (zero area) instead of disappearing.
+//!   separate pill and circle outlines. At zero neck the bridge collapses to a point at the
+//!   bubble's centre (zero area, inside the circle) instead of disappearing.
 
 use crate::layout::{Rect, BUBBLE};
 
@@ -115,14 +115,20 @@ pub fn metaball(island: Rect, radius: f32, bubble: Rect) -> [El; ELEMENTS] {
     let cy = bubble.y + bubble.h / 2.0;
     let cap = corner(radius, island);
     // Ends anchored inside each body: where the pill's cap ends, and the
-    // bubble's centre line.
+    // bubble's centre line. As the neck thins the island end slides over to
+    // the bubble's centre, so a broken neck is a point *inside the circle*:
+    // a spring interpolating towards it (Core Animation moves the points
+    // linearly) retracts the thread into the bubble, and an overshoot past
+    // it stays hidden in the circle instead of turning the bridge inside out
+    // across the gap.
     let x1 = bubble.x + bubble.w / 2.0;
-    let x0 = (island.right() - cap).min(x1);
+    let anchor = (island.right() - cap).min(x1);
+    let f = if full > 0.0 { (neck / full).clamp(0.0, 1.0) } else { 0.0 };
+    let x0 = x1 - (x1 - anchor) * f;
     let xm = ((island.right() + bubble.x) / 2.0).max(x0).min(x1);
     // Waist half and end half-heights: the ends flare to the full height as
     // the neck fills and close on the centre line with it (gooey, concave).
     let w = neck / 2.0;
-    let f = if full > 0.0 { neck / full } else { 0.0 };
     let e0 = (w + (full / 2.0 - w) * f).min(island.h / 2.0);
     let e1 = (w + (full / 2.0 - w) * f).min(bubble.h / 2.0);
     let (h0, h1) = ((xm - x0) / 2.0, (x1 - xm) / 2.0);
@@ -303,6 +309,28 @@ mod tests {
             assert!((y - cy).abs() < 1e-4, "bridge point off the centre line: {y}");
         }
         assert_eq!(winding(&p)[2], 0.0);
+    }
+
+    #[test]
+    fn broken_neck_is_a_point_inside_the_bubble() {
+        let i = island();
+        let b = bubble_rect(i, 1.0);
+        let c = (b.x + b.w / 2.0, b.y + b.h / 2.0);
+        for p in points(&metaball(i, 18.0, b)[16..]) {
+            assert!((p.0 - c.0).abs() < 1e-4 && (p.1 - c.1).abs() < 1e-4, "{p:?}");
+        }
+        // Linear interpolation from docked past split (a spring's overshoot):
+        // the bridge stays inside the circle, never across the gap.
+        let docked = points(&metaball(i, 18.0, bubble_rect(i, 0.0))[16..]);
+        let split = points(&metaball(i, 18.0, b)[16..]);
+        for p in [1.05, 1.15] {
+            let over = bubble_rect(i, p);
+            let oc = (over.x + over.w / 2.0, over.y + over.h / 2.0);
+            for (d, s) in docked.iter().zip(&split) {
+                let q = (d.0 + (s.0 - d.0) * p, d.1 + (s.1 - d.1) * p);
+                assert!((q.0 - oc.0).hypot(q.1 - oc.1) < over.w / 2.0, "p={p} {q:?}");
+            }
+        }
     }
 
     #[test]

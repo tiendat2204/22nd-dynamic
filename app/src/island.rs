@@ -73,8 +73,9 @@ pub enum Bubble {
     Media,
     /// The focus timer.
     Timer,
-    /// A pushed activity: its icon in its tint, and what VoiceOver says.
-    Activity { icon: String, tint: (f64, f64, f64), label: String },
+    /// A pushed activity: its arbiter id, whether it is the unspent arrival
+    /// (`Activity::arrival`), its icon in its tint, and what VoiceOver says.
+    Activity { id: u64, arrival: bool, icon: String, tint: (f64, f64, f64), label: String },
 }
 
 /// Panel big enough for the expanded island; the transparent rest lets clicks through.
@@ -1672,7 +1673,7 @@ impl Island {
         // Kept for the whole song (no height jump at every instrumental break);
         // breaks show the title instead, as DynamicRust does.
         let d = self.display.borrow();
-        d.has_media && d.has_lyrics
+        compact_media(&d) && d.has_lyrics
     }
 
     // ------------------------------------------------------------ state
@@ -1741,9 +1742,22 @@ impl Island {
     }
 
     pub fn set_display(&self, d: Display) {
-        let old = self.display.borrow().activity.clone();
+        let (old, old_bubble) = {
+            let o = self.display.borrow();
+            (o.activity.clone(), o.bubble.clone())
+        };
         self.update_display(d);
-        let new = self.display.borrow().activity.clone();
+        let (new, new_bubble) = {
+            let n = self.display.borrow();
+            (n.activity.clone(), n.bubble.clone())
+        };
+        if bubble_arrives(old_bubble.as_ref(), new_bubble.as_ref()) {
+            // An activity arriving straight into the bubble (charging,
+            // AirPods beside playing media): say it once.
+            if let Some(Bubble::Activity { label, .. }) = &new_bubble {
+                crate::accessibility::announce(label);
+            }
+        }
         if attention_fires(old.as_ref(), new.as_ref()) {
             // Arriving from hidden: bounce as the content lands (half-way
             // through its fade-in), not unseen under the fade.
@@ -1799,7 +1813,7 @@ impl Island {
         };
         let privacy_changed = old_privacy != d.privacy;
         let idle_changed = old_idle != idle_text(&d);
-        let activity_changed = old_activity != d.activity;
+        let activity_changed = !same_activity(old_activity.as_ref(), d.activity.as_ref());
         let bubble_changed = old_bubble != d.bubble.is_some();
         let old_compact = self.size_for(Mode::Compact);
         let old_expanded = self.size_for(Mode::Expanded);
@@ -1890,10 +1904,10 @@ impl Island {
         let travels = animate && split::travels(travel_now, travel_vel, to_t);
         let was_split = self.split_on.get();
         let attach = split::needs_mask(out, travel_now, was_split);
-        // Only the bubble moves: the activity spring (gooey); splitting caps
-        // its bounce (see `split::split_spring`).
+        // Only the bubble moves: the activity spring (gooey). Its overshoot
+        // is safe: a broken neck is a point inside the bubble
+        // (`dyn_style::split::metaball`).
         let spring = if travels && prev == mode { Spring::BOUNCY } else { spring };
-        let spring = if travels { split::split_spring(spring, out) } else { spring };
         let reach = if attach { split::REACH } else { 0.0 };
         let bounds = NSRect::new(NSPoint::ZERO, frame.size);
         let views: [(&NSView, Mode); 4] = [
@@ -2017,6 +2031,7 @@ impl Island {
                             i.glass.setFrame(NSRect::new(NSPoint::ZERO, reach));
                             i.set_glass_radius(0.0);
                         });
+                        i.bubble_hairline(crate::accessibility::increase_contrast() && !i.geo.get().has_notch());
                     } else {
                         // At rest: the glass takes the exact shape, and its
                         // own (continuous) corners so Liquid Glass lenses the edge.
@@ -2107,7 +2122,7 @@ impl Island {
             return false;
         }
         let d = self.display.borrow();
-        d.has_media && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
+        compact_media(&d) && d.lyric.as_deref().is_some_and(|l| !l.trim().is_empty())
     }
 
     /// Floating compact pill (`dyn_style::layout::compact_size`): 250×34 for a
@@ -2237,6 +2252,15 @@ impl Island {
             let (to, dur, delay) = if m.out { (1.0, timing::BUBBLE_IN, timing::BUBBLE_IN_DELAY) } else { (0.0, timing::BUBBLE_OUT, 0.0) };
             motion::fade(&bl, to, dur, delay);
         }
+        // Increase Contrast hairline: only around a bubble resting out (a
+        // second edge while it docks or travels); `apply`'s settle puts it back.
+        if m.travels || !m.out {
+            self.bubble_hairline(false);
+        }
+        if !m.attach && self.rim_cut.mask().is_some() {
+            // No bubble any more: a rim cut left by an interrupted settle goes.
+            motion::no_actions(|| unsafe { self.rim_cut.setMask(None) });
+        }
         // VoiceOver: the bubble is an element (its second activity) while out.
         self.bubble.setAccessibilityElement(m.out);
         if m.out {
@@ -2289,6 +2313,16 @@ impl Island {
                 }
             });
         });
+    }
+
+    /// The bubble's own Increase Contrast hairline (the metaball path is fill
+    /// only); never over the notch-black bubble, like the island's stroke.
+    fn bubble_hairline(&self, on: bool) {
+        let w = if on { dyn_style::look::HC.stroke_width } else { 0.0 };
+        let l = layer(&self.bubble);
+        if (l.borderWidth() - w).abs() > 1e-3 {
+            motion::no_actions(|| l.setBorderWidth(w));
+        }
     }
 
     /// The bubble's content: the artwork, or the timer / activity symbol.
@@ -2620,9 +2654,7 @@ impl Island {
         self.shelf.style_header(reveal_alpha(self.reveal.get(), high), 0.0, true);
         self.timer.restyle();
         // The bubble's material is the island's (HC dim included); its
-        // hairline is its own outline, as the island's rim stroke.
-        let l = layer(&self.bubble);
-        motion::no_actions(|| l.setBorderWidth(if high { dyn_style::look::HC.stroke_width } else { 0.0 }));
+        // hairline (its own outline) follows in `apply` / `bubble_hairline`.
         self.shelf.reload();
     }
 
@@ -3161,7 +3193,7 @@ impl Island {
         let lyric_pill = self.lyric_pill();
         let icon = crate::settings::read(|c| c.lyrics.show_icon);
         morph::Shows {
-            media: self.display.borrow().has_media,
+            media: compact_media(&self.display.borrow()),
             page: self.page.get(),
             art_tile: !(lyric_pill && !icon),
             title_text: !self.geo.get().has_notch() && !lyric_pill,
@@ -3670,6 +3702,28 @@ fn black_opacity(black: bool, solid: bool, dim: f32, high_contrast: bool) -> f32
 /// it is all there is.
 fn compact_shows_timer(d: &Display) -> bool {
     d.timer.is_some() && (d.timer_attached || !d.has_media)
+}
+
+/// A pushed activity arrives in the bubble: the unspent arrival, not shown
+/// there before.
+fn bubble_arrives(old: Option<&Bubble>, new: Option<&Bubble>) -> bool {
+    match (old, new) {
+        (Some(Bubble::Activity { id: o, .. }), Some(Bubble::Activity { id: n, arrival: true, .. })) => o != n,
+        (_, Some(Bubble::Activity { arrival: true, .. })) => true,
+        _ => false,
+    }
+}
+
+/// The same activity, `arrival` aside (a spent arrival is no change to show).
+fn same_activity(a: Option<&Activity>, b: Option<&Activity>) -> bool {
+    let plain = |x: Option<&Activity>| x.map(|x| Activity { arrival: false, ..x.clone() });
+    plain(a) == plain(b)
+}
+
+/// The compact island shows media (not the timer holding it; Windows
+/// `timer_compact()` parity).
+fn compact_media(d: &Display) -> bool {
+    d.has_media && !compact_shows_timer(d)
 }
 
 /// Colour of the black layer: black, except while the split mask is
@@ -4507,6 +4561,34 @@ mod tests {
         assert!(!attention_fires(Some(&tick(2, "speaker.wave.1.fill", Some(0.2))), None));
         assert_eq!(activity_family("speaker.wave.2.fill"), "speaker");
         assert_eq!(activity_family("airpods"), "airpods");
+    }
+
+    #[test]
+    fn a_bubble_arrival_is_announced_once() {
+        let b = |id, arrival| Bubble::Activity { id, arrival, icon: "airpods".into(), tint: (1.0, 1.0, 1.0), label: "AirPods".into() };
+        assert!(bubble_arrives(None, Some(&b(1, true))));
+        assert!(bubble_arrives(Some(&Bubble::Media), Some(&b(1, true))));
+        assert!(!bubble_arrives(Some(&b(1, true)), Some(&b(1, true))), "same arrival, later refresh");
+        assert!(!bubble_arrives(None, Some(&b(1, false))), "spent");
+        assert!(bubble_arrives(Some(&b(1, true)), Some(&b(2, true))));
+        assert!(!bubble_arrives(Some(&b(1, true)), Some(&Bubble::Timer)));
+    }
+
+    #[test]
+    fn a_spent_arrival_is_no_activity_change() {
+        let a = Activity { id: 3, arrival: true, ..act("airpods", None) };
+        let spent = Activity { arrival: false, ..a.clone() };
+        assert!(same_activity(Some(&a), Some(&spent)));
+        assert!(!same_activity(Some(&a), Some(&Activity { id: 4, ..spent })));
+        assert!(!same_activity(Some(&a), None));
+    }
+
+    #[test]
+    fn the_timer_holding_the_compact_island_is_no_media_there() {
+        let d = Display { has_media: true, timer: Some("24:00".into()), timer_attached: true, has_lyrics: true, ..Default::default() };
+        assert!(!compact_media(&d));
+        assert!(compact_media(&Display { timer_attached: false, ..d.clone() }));
+        assert!(!compact_media(&Display { has_media: false, timer: None, ..d }));
     }
 
     #[test]

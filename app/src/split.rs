@@ -14,7 +14,6 @@
 
 use dyn_style::layout::{Mode, Rect, BUBBLE};
 use dyn_style::split::{self, El as SplitEl};
-use dyn_style::Spring;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use crate::shape::{self, Corners, El, P};
@@ -129,18 +128,6 @@ pub fn travels(travel_now: f64, travel_velocity: f64, to: f64) -> bool {
     (travel_now - to).abs() > 1e-3 || travel_velocity.abs() > 1e-3
 }
 
-/// The spring for a change that moves the bubble. Splitting caps the bounce
-/// at `SNAPPY`'s: the bridge collapses to a line at the split end, and a
-/// bouncy overshoot past it would turn it inside out into a sliver across
-/// the gap. A merge overshoots into the island, where nothing shows.
-pub fn split_spring(spring: Spring, splitting: bool) -> Spring {
-    if splitting {
-        Spring { bounce: spring.bounce.min(Spring::SNAPPY.bounce), ..spring }
-    } else {
-        spring
-    }
-}
-
 /// Initial velocity of the path spring: the body's while the body moves (one
 /// shared progress keeps the outline on the springing body, glass and
 /// content), else the bubble's own carried travel velocity.
@@ -234,9 +221,10 @@ mod tests {
         let (miny, maxy) = circle.iter().fold((f64::MAX, f64::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
         assert!((minx - b.origin.x).abs() < 1e-4 && (maxx - b.origin.x - b.size.width).abs() < 1e-4);
         assert!((miny - b.origin.y).abs() < 1e-4 && (maxy - b.origin.y - b.size.height).abs() < 1e-4);
-        // Split at rest: the bridge has no area (a line on the centre).
-        for (_, y) in points(&p[OUTLINE_ELEMENTS + 6..]) {
+        // Split at rest: the bridge has no area (a point at the bubble's centre).
+        for (x, y) in points(&p[OUTLINE_ELEMENTS + 6..]) {
             assert!((y - (b.origin.y + b.size.height / 2.0)).abs() < 1e-4);
+            assert!((x - (b.origin.x + b.size.width / 2.0)).abs() < 1e-4);
         }
     }
 
@@ -280,14 +268,6 @@ mod tests {
         assert!(!travels(0.0, 0.0, 0.0), "docked at rest");
         assert!(travels(0.0, 0.0, 1.0));
         assert!(travels(1.0, 0.5, 1.0), "still springing into place");
-    }
-
-    #[test]
-    fn splitting_caps_the_bounce_merging_keeps_it() {
-        assert_eq!(split_spring(Spring::BOUNCY, true).bounce, Spring::SNAPPY.bounce);
-        assert_eq!(split_spring(Spring::BOUNCY, true).duration, Spring::BOUNCY.duration);
-        assert_eq!(split_spring(Spring::BOUNCY, false), Spring::BOUNCY);
-        assert_eq!(split_spring(Spring::SMOOTH, true), Spring::SMOOTH);
     }
 
     #[test]

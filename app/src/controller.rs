@@ -670,8 +670,9 @@ struct Fresh {
 /// moment its entry shows, in either slot, for as long as it stays there,
 /// and is spent once it leaves that slot — hidden under a HUD, or moved
 /// between island and bubble — so a returning activity never re-arrives (no
-/// second bounce or announcement). Pushed while hidden, it arrives when it
-/// first shows.
+/// second bounce or announcement). Pushed while hidden (in neither slot, e.g.
+/// charging under a HUD with media in the bubble) it is spent at once and
+/// never cues later (as Windows).
 fn consume(fresh: Option<Fresh>, shown: Shown) -> (Option<Fresh>, Option<u64>) {
     let Some(f) = fresh else { return (None, None) };
     let now = if shown.attached == Some(Slot::Activity(f.id)) {
@@ -682,7 +683,6 @@ fn consume(fresh: Option<Fresh>, shown: Shown) -> (Option<Fresh>, Option<u64>) {
         None
     };
     match (f.slot, now) {
-        (None, None) => (Some(f), None),
         (None, Some(at)) => (Some(Fresh { id: f.id, slot: Some(at) }), Some(f.id)),
         (Some(was), Some(at)) if was == at => (Some(f), Some(f.id)),
         _ => (None, None),
@@ -710,6 +710,8 @@ fn slots(shown: Shown, entry: impl Fn(u64) -> Option<Activity>, arrival: Option<
             Some(Slot::Media) => Some(Bubble::Media),
             Some(Slot::Timer) => Some(Bubble::Timer),
             Some(Slot::Activity(id)) => activity(id).map(|a| Bubble::Activity {
+                id,
+                arrival: a.arrival,
                 label: crate::accessibility::activity_label(&a.icon, &a.text, a.level),
                 icon: a.icon,
                 tint: a.tint,
@@ -889,10 +891,10 @@ mod tests {
         let mut a = Arbiter::new();
         a.set_media(arb::Media::Playing);
         let mut f = None;
-        push(&mut a, &mut f, Kind::Charging, "battery.75.bolt", 0.0);
+        push(&mut a, &mut f, Kind::Charging, "battery.100.bolt", 0.0);
         let s = shown(&a, &mut f);
         assert_eq!(s.activity, None, "media stays attached");
-        assert_eq!(s.bubble, Some(Bubble::Activity { icon: "battery.75.bolt".into(), tint: (0.1, 0.2, 0.3), label: "Charging".into() }));
+        assert!(matches!(&s.bubble, Some(Bubble::Activity { icon, arrival: true, label, .. }) if icon == "battery.100.bolt" && label == "Charging"));
         // Alone it is attached; it expires on the arbiter's clock.
         a.set_media(arb::Media::None);
         let s = shown(&a, &mut f);
@@ -920,21 +922,37 @@ mod tests {
     }
 
     #[test]
-    fn pushed_while_hidden_arrives_when_first_shown() {
+    fn pushed_while_hidden_is_spent_and_never_cues() {
         let mut a = Arbiter::new();
         a.set_media(arb::Media::Playing);
         let mut f = None;
         push(&mut a, &mut f, Kind::Volume, "speaker.wave.2.fill", 0.0);
         shown(&a, &mut f);
-        // Charging under HUD + media bubble: hidden, not yet arrived.
-        push(&mut a, &mut f, Kind::Charging, "battery.75.bolt", 0.1);
+        // Charging under HUD + media bubble: hidden, so spent at once.
+        push(&mut a, &mut f, Kind::Charging, "battery.100.bolt", 0.1);
         let s = shown(&a, &mut f);
         assert_eq!(s.bubble, Some(Bubble::Media));
-        assert_eq!(f.map(|x| x.slot), Some(None));
+        assert_eq!(f, None);
         a.expire(arb::HUD_SECS);
-        // HUD gone: media attached, charging in the bubble — its arrival, spent there.
+        // HUD gone: media attached, charging in the bubble — no cue.
         let s = shown(&a, &mut f);
-        assert!(matches!(s.bubble, Some(Bubble::Activity { .. })));
-        assert_eq!(f.map(|x| x.slot), Some(Some(false)));
+        assert!(matches!(s.bubble, Some(Bubble::Activity { arrival: false, .. })));
+    }
+
+    #[test]
+    fn an_arrival_in_the_bubble_carries_its_cue_once() {
+        let mut a = Arbiter::new();
+        a.set_media(arb::Media::Playing);
+        let mut f = None;
+        let p = push(&mut a, &mut f, Kind::Bluetooth, "airpods", 0.0);
+        let s = shown(&a, &mut f);
+        assert!(matches!(s.bubble, Some(Bubble::Activity { id, arrival: true, .. }) if id == p.id));
+        // Still there on the next refresh: the same picture (the island
+        // announces only when the id first shows).
+        assert_eq!(shown(&a, &mut f).bubble, s.bubble);
+        // Promoted to the island when media stops: already arrived.
+        a.set_media(arb::Media::None);
+        let s = shown(&a, &mut f);
+        assert_eq!(s.activity.map(|x| x.arrival), Some(false));
     }
 }
