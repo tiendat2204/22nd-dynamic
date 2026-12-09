@@ -260,8 +260,8 @@ fn handle(ev: Event) {
             STATE.with(|s| s.borrow_mut().load = Some(l));
             refresh();
         }
-        // Wired by the UI wave (device banner, visualizer bars).
-        Event::Device(_) | Event::Spectrum(_) => {}
+        // Wired by the UI wave (device banner, visualizer bars, notification banners).
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
     }
 }
 

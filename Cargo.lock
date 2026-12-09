@@ -175,6 +175,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-win-notify"
+version = "0.1.0"
+dependencies = [
+ "dyn-core",
+ "windows",
+ "windows-future",
+]
+
+[[package]]
 name = "dyn-win-studio"
 version = "0.1.0"
 dependencies = [

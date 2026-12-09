@@ -1,0 +1,218 @@
+//! The `dyn-win-notify` thread: toasts (event-driven, polled only where Windows refuses
+//! the change event) and the social-tab scan, both only while enabled. Disabled, the
+//! thread drops every listener and UIA handle and blocks until re-enabled.
+
+use crate::tabs::{collect_browser_windows, scan_all_social_tabs, UiaTabScanner};
+use crate::text::classify_brand;
+use crate::toast::{FreshToast, Toasts};
+use crate::track::{TabTracker, TabUnread};
+use dyn_core::{Banner, BannerTarget, Event, EventSink};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU8;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+/// Background browser tabs are read this often.
+const TAB_SCAN_INTERVAL: Duration = Duration::from_secs(8);
+/// Toast polling when Windows gives no change events.
+const TOAST_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Quiet re-check of a missing notification access.
+const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+
+pub(crate) enum Msg {
+    Enable(bool),
+    ToastChanged,
+    Stop,
+}
+
+struct Worker {
+    sink: EventSink,
+    access: Arc<AtomicU8>,
+    wake: Sender<Msg>,
+    enabled: bool,
+    toasts: Option<Toasts>,
+    toasts_opened: bool,
+    toast_dirty: bool,
+    last_access_check: Instant,
+    scanner: Option<UiaTabScanner>,
+    scanner_tried: bool,
+    wins: Vec<windows::Win32::Foundation::HWND>,
+    browser_cache: HashMap<isize, bool>,
+    tabs: TabTracker,
+    last_tab_scan: Option<Instant>,
+    next_id: u64,
+}
+
+pub(crate) fn run(rx: Receiver<Msg>, wake: Sender<Msg>, sink: EventSink, enabled: bool, access: Arc<AtomicU8>) {
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let mut w = Worker {
+        sink,
+        access,
+        wake,
+        enabled,
+        toasts: None,
+        toasts_opened: false,
+        toast_dirty: true,
+        last_access_check: Instant::now(),
+        scanner: None,
+        scanner_tried: false,
+        wins: Vec::with_capacity(4),
+        browser_cache: HashMap::new(),
+        tabs: TabTracker::default(),
+        last_tab_scan: None,
+        next_id: 0,
+    };
+    w.run(rx);
+    // COM objects must go before COM does.
+    drop(w);
+    if com {
+        unsafe { CoUninitialize() };
+    }
+}
+
+impl Worker {
+    fn run(&mut self, rx: Receiver<Msg>) {
+        loop {
+            if !self.enabled {
+                self.forget();
+                // Blocks in the kernel: no wakeups while disabled.
+                match rx.recv() {
+                    Ok(m) => {
+                        if self.apply(m) {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+                continue;
+            }
+            self.tick();
+            match rx.recv_timeout(self.next_wait()) {
+                Ok(m) => {
+                    if self.apply(m) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            while let Ok(m) = rx.try_recv() {
+                if self.apply(m) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// True = stop.
+    fn apply(&mut self, m: Msg) -> bool {
+        match m {
+            Msg::Enable(on) => self.enabled = on,
+            Msg::ToastChanged => self.toast_dirty = true,
+            Msg::Stop => return true,
+        }
+        false
+    }
+
+    /// Drops listeners, UIA handles and everything remembered about notifications.
+    fn forget(&mut self) {
+        self.toasts = None;
+        self.toasts_opened = false;
+        self.toast_dirty = true;
+        self.scanner = None;
+        self.scanner_tried = false;
+        self.browser_cache.clear();
+        self.tabs.reset();
+        self.last_tab_scan = None;
+    }
+
+    fn tick(&mut self) {
+        if !self.toasts_opened {
+            self.toasts_opened = true;
+            self.last_access_check = Instant::now();
+            self.toasts = Toasts::open(self.wake.clone(), || Msg::ToastChanged, &self.access);
+        }
+        let mut banner = None;
+        if let Some(t) = self.toasts.as_mut() {
+            if !t.allowed() && self.last_access_check.elapsed() >= ACCESS_RECHECK_INTERVAL {
+                self.last_access_check = Instant::now();
+                if t.recheck_access(&self.access) {
+                    self.toast_dirty = true;
+                }
+            }
+            if t.allowed() && (self.toast_dirty || !t.has_events()) {
+                self.toast_dirty = false;
+                banner = t.poll().map(|f| toast_banner(f, &mut self.next_id));
+            }
+        }
+        if self.last_tab_scan.is_none_or(|t| t.elapsed() >= TAB_SCAN_INTERVAL) {
+            self.last_tab_scan = Some(Instant::now());
+            collect_browser_windows(&mut self.wins, &mut self.browser_cache);
+            if !self.wins.is_empty() && !self.scanner_tried {
+                self.scanner_tried = true;
+                self.scanner = UiaTabScanner::new();
+            }
+            let found = scan_all_social_tabs(&self.wins, self.scanner.as_mut());
+            if let Some(tab) = self.tabs.observe(found) {
+                // One banner per tick; a toast wins.
+                if banner.is_none() {
+                    banner = Some(tab_banner(tab, &mut self.next_id));
+                }
+            }
+        }
+        if let Some(b) = banner {
+            (self.sink)(Event::Notification(b));
+        }
+    }
+
+    fn next_wait(&self) -> Duration {
+        let to_scan = self
+            .last_tab_scan
+            .map_or(Duration::ZERO, |t| TAB_SCAN_INTERVAL.saturating_sub(t.elapsed()))
+            .max(Duration::from_millis(200));
+        match &self.toasts {
+            Some(t) if t.allowed() && !t.has_events() => to_scan.min(TOAST_POLL_INTERVAL),
+            _ => to_scan,
+        }
+    }
+}
+
+fn next(id: &mut u64) -> u64 {
+    *id = id.wrapping_add(1).max(1);
+    *id
+}
+
+fn toast_banner(t: FreshToast, id: &mut u64) -> Banner {
+    let style = classify_brand(&t.app, &t.title, &t.body);
+    // A browser toast shown as its site's brand: the browser's logo would mislead.
+    let rebranded = style.brand.is_some_and(|b| !t.app.to_lowercase().contains(&b.to_lowercase()));
+    let app = style.brand.map_or(t.app, str::to_string);
+    Banner {
+        id: next(id),
+        target: BannerTarget { window: 0, hint: app.clone() },
+        app,
+        title: t.title,
+        body: t.body,
+        icon: if rebranded { None } else { t.icon },
+        accent: style.accent,
+        badge: style.badge,
+        unread: 0,
+    }
+}
+
+fn tab_banner(t: TabUnread, id: &mut u64) -> Banner {
+    let style = classify_brand(t.brand, &t.title, "");
+    Banner {
+        id: next(id),
+        app: t.brand.to_string(),
+        title: t.title,
+        body: String::new(),
+        icon: None,
+        accent: style.accent,
+        badge: style.badge,
+        unread: t.count,
+        target: BannerTarget { window: t.window, hint: t.brand.to_string() },
+    }
+}
