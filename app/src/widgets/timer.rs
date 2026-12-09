@@ -28,7 +28,10 @@ use objc2_quartz_core::{
     CAMediaTimingFunction, CAShapeLayer, CATransaction,
 };
 
-use super::{color, layer, mono_label, label, rect, round, styled, symbol, white};
+use dyn_style::look::{Label, SYSTEM_ORANGE};
+use dyn_style::text::{self as tokens, CAPS};
+
+use super::{color, label, label_white, layer, mono_label, rect, round, styled, symbol, tracked, white};
 
 // ================================================================ model
 
@@ -390,7 +393,10 @@ fn ensure_ticking() {
 
 // ================================================================ view
 
-const ACCENT: (f64, f64, f64) = (1.0, 0.62, 0.18);
+/// Ring, status and wing: the dark-mode system orange.
+const ACCENT: (f64, f64, f64) = SYSTEM_ORANGE;
+/// Countdown digits: 50 pt Light, display tracking.
+const DIGITS_PT: CGFloat = 50.0;
 const RING: NSRect = NSRect {
     origin: NSPoint { x: 26.0, y: 25.0 },
     size: objc2_foundation::NSSize { width: 128.0, height: 128.0 },
@@ -536,7 +542,7 @@ impl TimerView {
         }
         let track = CAShapeLayer::new();
         let progress = CAShapeLayer::new();
-        for (l, c) in [(&track, white(0.12)), (&progress, accent.clone())] {
+        for (l, c) in [(&track, label_white(Label::Quaternary)), (&progress, accent.clone())] {
             l.setFrame(b);
             l.setPath(Some(&path));
             l.setFillColor(None);
@@ -553,11 +559,11 @@ impl TimerView {
         self.addSubview(&toggle);
 
         // Right column: status, digits + reset, chips.
-        let status = label(mtm, 11.0, unsafe { NSFontWeightSemibold }, 0.5);
+        let status = label(mtm, CAPS.size, unsafe { NSFontWeightSemibold }, CAPS.alpha);
         status.setFrame(rect(RIGHT_X + 2.0, 140.0, 200.0, 15.0));
         self.addSubview(&status);
 
-        let digits = mono_label(mtm, 50.0, unsafe { NSFontWeightLight }, 0.97);
+        let digits = mono_label(mtm, DIGITS_PT, unsafe { NSFontWeightLight }, Label::Primary.alpha());
         digits.setFrame(rect(RIGHT_X - 2.0, 74.0, 186.0, 62.0));
         self.addSubview(&digits);
 
@@ -594,7 +600,7 @@ impl TimerView {
         let (phase, left, mins) = with_timer(|t| (t.phase(), t.remaining(), t.minutes()));
         let iv = self.ivars();
         if let Some(d) = iv.digits.get() {
-            d.setStringValue(&NSString::from_str(&format_clock(left)));
+            set_tracked(d, &format_clock(left), tokens::tracking(DIGITS_PT, false), None);
         }
         if !full {
             self.correct_ring_drift();
@@ -607,10 +613,10 @@ impl TimerView {
             Phase::Finished => "DONE".to_string(),
         };
         if let Some(s) = iv.status.get() {
-            s.setStringValue(&NSString::from_str(&status));
             let (r, g, b) = ACCENT;
-            let c = if matches!(phase, Phase::Running { .. } | Phase::Finished) { color(r, g, b, 0.95) } else { white(0.5) };
+            let c = if matches!(phase, Phase::Running { .. } | Phase::Finished) { color(r, g, b, 1.0) } else { white(CAPS.alpha) };
             s.setTextColor(Some(&c));
+            set_tracked(s, &status, CAPS.tracking, Some(&c));
         }
         if let Some(t) = iv.toggle.get() {
             let name = match phase {
@@ -625,7 +631,10 @@ impl TimerView {
         if let Some(r) = iv.reset.get() {
             let on = phase != Phase::Ready;
             r.setEnabled(on);
-            r.setAlphaValue(if on { 1.0 } else { 0.35 });
+            // Disabled: Tertiary glyph on a Quaternary fill (still legible).
+            r.setContentTintColor(Some(&label_white(if on { Label::Primary } else { Label::Tertiary })));
+            let fill = if on { white(0.12) } else { label_white(Label::Quaternary) };
+            layer(r).setBackgroundColor(Some(&fill.CGColor()));
         }
         let mut preset_hit = false;
         for chip in iv.chips.get().into_iter().flatten() {
@@ -681,12 +690,20 @@ impl TimerView {
     }
 }
 
-fn icon_button(mtm: MainThreadMarker, name: &str, points: CGFloat, target: &NSView, action: objc2::runtime::Sel) -> Retained<NSButton> {
+/// Symbol button with the island's press feedback (scale 0.92, spring back).
+fn icon_button(_mtm: MainThreadMarker, name: &str, points: CGFloat, target: &NSView, action: objc2::runtime::Sel) -> Retained<NSButton> {
     let img = symbol(name, points).expect("SF Symbol");
-    let b = unsafe { NSButton::buttonWithImage_target_action(&img, Some(target), Some(action), mtm) };
-    b.setBordered(false);
-    b.setContentTintColor(Some(&white(0.95)));
+    let b = crate::island::press_button(&img, target, action);
+    b.setContentTintColor(Some(&label_white(Label::Primary)));
     b
+}
+
+/// Set `t`'s text with `tracking` points of letter spacing, in its font and
+/// `fg` (or its text colour).
+fn set_tracked(t: &NSTextField, text: &str, tracking: f64, fg: Option<&objc2_app_kit::NSColor>) {
+    let Some(font) = t.font() else { return };
+    let Some(fg) = fg.map(objc2::Message::retain).or_else(|| t.textColor()) else { return };
+    t.setAttributedStringValue(&tracked(text, &font, &fg, tracking));
 }
 
 fn chip_button(mtm: MainThreadMarker, title: &str, target: &NSView, action: objc2::runtime::Sel) -> Retained<NSButton> {
@@ -699,7 +716,7 @@ fn chip_button(mtm: MainThreadMarker, title: &str, target: &NSView, action: objc
 
 fn style_chip(b: &NSButton, title: &str, selected: bool) {
     let font = objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
-    let fg = if selected { color(0.0, 0.0, 0.0, 0.9) } else { white(0.85) };
+    let fg = if selected { color(0.0, 0.0, 0.0, 0.9) } else { label_white(Label::Primary) };
     b.setAttributedTitle(&styled(title, &font, &fg));
     let bg = if selected { white(0.92) } else { white(0.10) };
     layer(b).setBackgroundColor(Some(&bg.CGColor()));
