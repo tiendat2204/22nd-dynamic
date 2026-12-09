@@ -18,6 +18,8 @@ use island::{Display, Island};
 #[derive(Debug, Default)]
 struct Ivars {
     status: OnceCell<Retained<NSStatusItem>>,
+    /// "Hide island" / "Show island" (re-titled on each toggle).
+    visibility: OnceCell<Retained<NSMenuItem>>,
 }
 
 define_class!(
@@ -188,6 +190,20 @@ define_class!(
         fn open_settings(&self, _sender: Option<&AnyObject>) {
             settings::open_studio(self.mtm());
         }
+
+        /// Status menu › Hide island / Show island (this session only).
+        #[unsafe(method(toggleIsland:))]
+        fn toggle_island(&self, _sender: Option<&AnyObject>) {
+            let hidden = island::with(|i| {
+                let hide = !i.user_hidden();
+                i.set_user_hidden(hide);
+                hide
+            })
+            .unwrap_or(false);
+            if let Some(item) = self.ivars().visibility.get() {
+                item.setTitle(&NSString::from_str(visibility_title(hidden)));
+            }
+        }
     }
 );
 
@@ -217,6 +233,17 @@ impl AppDelegate {
         };
         unsafe { studio.setTarget(Some(self)) };
         menu.addItem(&studio);
+        let visibility = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(visibility_title(false)),
+                Some(sel!(toggleIsland:)),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { visibility.setTarget(Some(self)) };
+        menu.addItem(&visibility);
+        let _ = self.ivars().visibility.set(visibility);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -230,6 +257,11 @@ impl AppDelegate {
         item.setMenu(Some(&menu));
         let _ = self.ivars().status.set(item);
     }
+}
+
+/// The status menu's visibility item: what choosing it does next.
+fn visibility_title(hidden: bool) -> &'static str {
+    settings::t(if hidden { "menu.show_island" } else { "menu.hide_island" })
 }
 
 /// `--demo-split`: step `n` shows (odd) or merges (even) a charging bubble

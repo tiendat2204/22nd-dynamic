@@ -230,6 +230,9 @@ pub struct Island {
     hover_inside: Cell<bool>,
     /// Cancels a pending fullscreen hide.
     suppress_gen: Cell<u64>,
+    /// Why it is hidden: a fullscreen app, the status menu's "Hide island"
+    /// (this session only). Hidden while either holds.
+    hidden_for: Cell<(bool, bool)>,
     /// Bumped by every `apply`; a pending glass trim only runs if still current.
     apply_gen: Cell<u64>,
     /// W4 shared-element morph (see `morph`): host-space layer in the
@@ -1472,6 +1475,7 @@ impl Island {
             hover_gen: Cell::new(0),
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
+            hidden_for: Cell::new((false, false)),
             apply_gen: Cell::new(0),
             morph,
             ghosts,
@@ -3124,6 +3128,29 @@ impl Island {
 
     /// Hide the island while a fullscreen app is frontmost (fades out/in).
     pub fn set_suppressed(&self, hide: bool) {
+        let (fullscreen, user) = self.hidden_for.get();
+        self.hidden_for.set((hide, user));
+        if (fullscreen || user) != (hide || user) {
+            self.sync_hidden(hide || user);
+        }
+    }
+
+    /// The status menu's "Hide island" / "Show island": off screen like for a
+    /// fullscreen app, until shown again or relaunch.
+    pub fn set_user_hidden(&self, hide: bool) {
+        let (fullscreen, user) = self.hidden_for.get();
+        self.hidden_for.set((fullscreen, hide));
+        if (fullscreen || user) != (fullscreen || hide) {
+            self.sync_hidden(fullscreen || hide);
+        }
+    }
+
+    /// Hidden from the status menu ([`Island::set_user_hidden`]).
+    pub fn user_hidden(&self) -> bool {
+        self.hidden_for.get().1
+    }
+
+    fn sync_hidden(&self, hide: bool) {
         // Never set `ignoresMouseEvents = false` explicitly: that makes the whole
         // panel (transparent areas too) swallow clicks. Fade, then take the panel
         // off screen; bring it back with orderFront.

@@ -174,6 +174,18 @@ pub fn start() {
     schedule_trim();
 }
 
+/// The island is hidden from the tray ("Hide island", this session only).
+pub fn island_hidden() -> bool {
+    with_island(|i| i.user_hidden()).unwrap_or(false)
+}
+
+/// The tray's "Hide island" / "Show island".
+pub fn set_island_hidden(hide: bool) {
+    log_err("hide island", with_island(|i| i.set_user_hidden(hide)).unwrap_or(Ok(())));
+    // The idle status sampling follows what is on screen.
+    sync_load_sampling();
+}
+
 /// Stop the backends and let go of the island (before it is torn down).
 pub fn shutdown() {
     for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T] {

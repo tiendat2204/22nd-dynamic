@@ -1706,6 +1706,9 @@ pub struct Island {
     /// lets a later show cancel a pending hide.
     suppressed: Cell<bool>,
     suppress_gen: Cell<u64>,
+    /// Why it is hidden: a fullscreen app, the tray's "Hide island" (this
+    /// session only). Hidden while either holds.
+    hidden_for: Cell<(bool, bool)>,
     shown_playing: Cell<Option<bool>>,
     /// Artwork scale last applied (paused media rests smaller).
     shown_art_scale: Cell<Option<f32>>,
@@ -1762,6 +1765,7 @@ impl Island {
             behaviour: Cell::new(None),
             suppressed: Cell::new(false),
             suppress_gen: Cell::new(0),
+            hidden_for: Cell::new((false, false)),
             shown_playing: Cell::new(None),
             shown_art_scale: Cell::new(None),
             mode_listener: RefCell::new(None),
@@ -1848,6 +1852,27 @@ impl Island {
     /// fade, then take both windows off screen so nothing is hit-tested or drawn
     /// (macOS `set_suppressed`).
     pub fn set_suppressed(self: &Rc<Self>, hide: bool) -> Result<()> {
+        let (_, user) = self.hidden_for.get();
+        self.hidden_for.set((hide, user));
+        self.sync_hidden()
+    }
+
+    /// The tray's "Hide island" / "Show island": hidden like for a fullscreen
+    /// app (off screen, no hit-testing), until shown again or relaunch.
+    pub fn set_user_hidden(self: &Rc<Self>, hide: bool) -> Result<()> {
+        let (fullscreen, _) = self.hidden_for.get();
+        self.hidden_for.set((fullscreen, hide));
+        self.sync_hidden()
+    }
+
+    /// Hidden from the tray ([`Island::set_user_hidden`]).
+    pub fn user_hidden(&self) -> bool {
+        self.hidden_for.get().1
+    }
+
+    fn sync_hidden(self: &Rc<Self>) -> Result<()> {
+        let (fullscreen, user) = self.hidden_for.get();
+        let hide = fullscreen || user;
         if self.suppressed.replace(hide) == hide {
             return Ok(());
         }
