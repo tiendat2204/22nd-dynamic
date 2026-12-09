@@ -1,9 +1,9 @@
-# Handoff — 2026-12-09
+# Handoff — 2026-12-10
 
 ## Status
 
 Working on macOS (dev box: Mac mini M4, no notch, external displays).
-`cargo clippy --workspace --all-targets -- -D warnings` clean, 466 tests pass (1 ignored);
+`cargo clippy --workspace --all-targets -- -D warnings` clean, 562 tests pass (1 ignored);
 `bash scripts/check-windows.sh` clean.
 
 Done and seen running:
@@ -433,7 +433,7 @@ Still to check:
 8. Timer page: the disabled reset glyph is legible, and the caption and digits are tracked.
 9. Seen after the final fixes: "100:00" / "-123:45" show in full. The paused expanded art is
    ~59 px against 64 px when playing, and the "Not playing" placeholder stays at 64 px.
-10. Expanded page switch where the height changes (Timer ↔ Media with the lyric row): the tab row
+10. **Fixed in round 3 (M1a).** Expanded page switch where the height changes (Timer ↔ Media with the lyric row): the tab row
    briefly jumps up about 20 pt and slides back. This is inherited from round 1 (seen on
    `ee52fd6` too); decide if it's worth fixing.
 11. The round-1 list above still applies (items 1–9).
@@ -555,7 +555,235 @@ scratch crate.
   - The outgoing lyric moves with the wrapper while it fades.
   - 12 vs 15 pt hinting gives a ~1 px mismatch mid cross-fade.
 - **Inherited (round 1):** the tab row jumps up ~20 pt during an expanded page switch that
-  changes height (macOS hand-check 9).
+  changes height (macOS hand-check 9). **Fixed in round 3.**
+
+## Round 3 — split island, liveliness, content height, hover reveal, accessibility — 2026-12-10
+
+Spec `docs/superpowers/specs/2026-12-10-round3-alive-design.md`, plan
+`docs/superpowers/plans/2026-12-10-round3.md`. Both apps, shared logic in `dyn-core` / `dyn-style`.
+Windows is type-checked only (`check-windows.sh`); everything Windows below is unverified on a
+real machine.
+
+### What changed
+- **Tab row never jumps** (macOS M1a). The tab bar and the pages are in the shape's spring group
+  and their offsets cancel, so an expanded page switch that changes height keeps the tab row
+  still. Windows lays out top-down and never had the jump.
+- **Expanded height follows content** (M1 / W1). `layout::page_height(page, PageState)` feeds
+  `size_for` on both apps (`SizeInput.page_state`; `None` = the old fixed heights). Shelf and timer
+  pages are laid out top-down. The island re-fits when the shelf goes empty ↔ full and when media
+  or the lyric row comes or goes. "Not playing" hides the times, track and transport.
+- **Split island** (T1 / M2 / W2). A pure `dyn_core::activity::Arbiter` replaces the last-wins
+  activity slot: an *attached* activity in the island and a *detached* one in a bubble beside it
+  (e.g. media + charging, media + focus timer). The bubble splits out of and merges into the
+  island's right end. It is hidden while Expanded (it merges in on expand and splits out on
+  collapse) and while tucked.
+- **Liveliness** (M3 / W3). The activity icon bounces once per arrival (`ATTENTION`). The level
+  number rolls up or down by direction (`ROLL`). The HUD fill glides with SMOOTH. macOS draws
+  speaker / brightness as `variableValue` SF Symbols. Mute reads "Muted"; volume 0 unmuted
+  reads "Volume 0%".
+- **Hover reveal** (M3 / W3). The gear, the unselected tabs and the shelf AirDrop / Clear rest at
+  Tertiary and fade to Primary over 0.15 s while the pointer is in their band (the tab row, plus
+  the shelf header on the Shelf page). Fades are cancellable. Off under Increase / High Contrast.
+- **Accessibility** (M3 / W3).
+  - Increase Contrast (macOS) / High Contrast (Windows), live: the brighter Label ramp, no glint,
+    no hover dimming.
+  - macOS: every icon-only control is labelled for VoiceOver. The progress track is an
+    adjustable slider (value, "1:24 of 4:03", increment/decrement seek ±10 s). The activity pill
+    and bubble are labelled, and HUD changes are announced (latest only).
+  - Windows: a minimal UIA provider on `WM_GETOBJECT` (Group "DynamicIsland", name = what the
+    island shows, LiveSetting Polite) with UIA notifications for HUD / activity changes.
+- **Fixed on the way:** charging never drew an icon on macOS (`battery.75.bolt` is not an SF
+  Symbol; now `battery.100.bolt`). In R: the expanded artist and source were exposed to
+  VoiceOver as unlabelled "unknown" elements and blank labels were still read
+  (`accessibility::set_text_readable` toggles the text field's cell).
+
+### Arbiter rules (`dyn_core::activity`)
+- **Ranks**, highest first: alert (HUD: volume / brightness / keyboard backlight, "Focus
+  complete") > playing media > running focus timer > paused media > transient (charging,
+  Bluetooth / AirPods). Newest wins within a rank.
+- **Attached / bubble:** the top entry is attached, the second is the bubble, anything below stays
+  alive but hidden until it expires. So charging while media plays is the bubble (media stays
+  attached; before round 3 it took over the island). A HUD over playing media attaches and the
+  artwork goes to the bubble. Media + running timer → the timer is the bubble; with the media
+  paused the timer attaches and the artwork moves to the bubble.
+- **Lifetimes:** HUD 1.4 s, charging / Bluetooth 2.2 s, "Focus complete" 3.0 s. One one-shot timer
+  at `next_deadline()` calls `expire` (idempotent). All HUD kinds share one slot, so key repeat
+  updates in place.
+- **Arrival:** `Push::arrival` is true when the slot was empty or held another kind; level ticks
+  are not arrivals. The bounce and the "Now" announcement fire only on an arrival.
+  - An arrival counts from the moment it first shows (either slot) and is spent when it leaves
+    that slot.
+  - **Hidden arrivals are spent**: an activity pushed while hidden never cues late (both apps).
+  - **Returning from under a HUD or from the bubble is silent**: no bounce, no announcement.
+  - An arrival straight into the bubble is announced once.
+
+### Token values (`crates/dyn-style`)
+| Token | Value |
+|---|---|
+| `layout::page_height` / `page_heights` | Media 178, Media + lyric row 206, Not playing 120, Shelf empty 150, Shelf 178, Timer 156 (page only) |
+| Island heights (floating, + 28 tab row) | Media 206, with lyrics 234, Not playing 148, Shelf empty 178, full 206, Timer 184; notch adds 18 (8 top pad + 10 under the page) |
+| `split::GAP` / `NECK_BREAK` | 8 (island → bubble) / 6 (neck gone at this separation) |
+| `split::bubble_rect(island, t)` | t 0 docked under the right end … 1 split, extrapolates for overshoot |
+| `split::neck_width(sep, full)` | `full` at ≤ 0, smoothstep to 0 at `NECK_BREAK` |
+| `split::metaball` / `ELEMENTS` | pill 10 + circle 6 + bridge 7 = 23 fixed elements, fill only; a broken neck is a point at the bubble's centre |
+| `look::Label::high_contrast()` | Primary 1.0, Secondary .78, Tertiary .58, Quaternary .34 (`alpha_for(hc)`) |
+| `look::HC` | rim × 1.6 (cap 1), stroke 1 pt at .4, glass alpha 1.0, glass dim ≥ .75 |
+| `timing::REVEAL` | idle Tertiary, shown Primary, fade 0.15 s |
+| `timing::ATTENTION` | scale 1.12, spring BOUNCY (none under Reduce Motion) |
+| `timing::ROLL` | 0.18 s push, at most one roll per 0.05 s |
+
+### Platform differences
+- **Split neck.** macOS: one `CAShapeLayer` metaball path (pill + circle + bridge) is the body's
+  mask and the notch-black fill, springing on the render server (`CASpringAnimation`, BOUNCY).
+  CA interpolates the path linearly, so the gooey neck shows **only while the shapes overlap**;
+  then the thread retracts into the bubble (ruling: chosen over a spring cap; a true
+  `neck_width(separation)` curve would need keyframes, follow-up). The rim is cut across the
+  right cap while the bubble travels. Windows: the bubble stays a separate visual; a black
+  "bridge neck" ShapeVisual is driven by one `ExpressionAnimation` from the springing island and
+  bubble (`neck_width` in expression form), plus a squash-stretch (`STRETCH` 0.12) while the neck
+  pinches. Merge fades the bubble after `MERGE_FADE_DELAY` 0.12 s.
+- **Bubble fill.** macOS: the island's own glass material (notch: pure black, no rim, no shadow).
+  Windows: opaque black (was 0.92; no darker band over the neck).
+- **High contrast rim.** macOS: rim × 1.6 plus a 1 pt white stroke at .4, and a bubble hairline
+  at rest. Windows: the rim is replaced by a 1 DIP outline in the theme's system colour, solid
+  fill, no shadow / tint / glint (Windows convention); the neck stays (opaque black).
+- **Reduce Motion / Animation effects off:** no neck, no squash, no bounce; the bubble and the
+  rolling number cross-fade.
+- **Screen readers.** macOS: per-control VoiceOver labels and a slider. Windows: one UIA element
+  (no fragment tree), UIA notifications (latest only) instead of a live region.
+- **Notch HUD (macOS):** the level value is not drawn (the wing has no room); unchanged.
+
+### Dev aids (new)
+- `--demo-split` (both apps): demo media in compact; a charging bubble splits out and merges back
+  every 2.5 s (macOS: `DYN_DEMO_TICK` overrides).
+- `--demo-activity=roll` (macOS): after the HUD arrives, volume ticks 62 → 81 → 62 every
+  `DYN_DEMO_TICK` s (default 2) — rolling number, no re-bounce. `--demo-activity` alone: HUD
+  attached with the media bubble.
+- `--demo-no-media[=secs]` (macOS): the demo starts on "Not playing"; with `=secs` the track
+  arrives then.
+- `--a11y-flip=secs` (macOS): flips Increase Contrast on → off → on through the live path.
+- `DYN_A11Y=contrast` (macOS, joins `motion,transparency`): Increase Contrast at launch.
+- Tip: run with `HOME=<scratch dir>` to use a scratch shelf (`Library/Application
+  Support/22nd Dynamic/shelf.json`) without touching yours.
+
+### Hand-check — macOS (owner)
+Seen in R (release build, 1× display, `--demo`, `--demo-split`, `--demo-activity[=roll]`,
+`--demo-no-media`, `--fake-notch`, `DYN_SLOW=5`, `DYN_A11Y=contrast`, `--a11y-flip`, CGEvent
+pointer, System Events label dump; no real media was playing at the time):
+- split / merge / reversal mid-flight and rapid 0.15 s toggling: joined while overlapping, clean
+  8 pt gap at rest, no leftover; rim cut while travelling;
+- `--fake-notch`: island, bubble and HUD pure black;
+- Timer → Shelf (full) and Not playing → Media at `DYN_SLOW=5`: tab row still, nothing clipped;
+- roll up 62 → 69 (new digits from below), down 81 → 75 (from above); 25 ticks at 40 ms end on
+  the right value;
+- Increase Contrast at launch and flipped live: brighter text, stroke, gear/tabs not dimmed,
+  bubble hairline; off restores;
+- VoiceOver labels (System Events): `Previous track | Pause | Next track | Media | Shelf | Timer |
+  Settings`, slider "Playback position" 84 ("1:24 of 4:03", min 0 max 243, AXIncrement /
+  AXDecrement), `Clear shelf | AirDrop`, timer `Start timer | Reset timer | 5/15/25/50 minutes |
+  Custom duration`, activity "Volume 62%; beside it: Now playing: Midnight City, M83", bubble
+  "Charging, 85%"; Not playing has no slider, transport or blank texts;
+- hover reveal (tab row / shelf header bright, page body / outside dim), five ~100 ms flicks
+  settle collapsed (120 ms recheck), idle CPU 0.0 %.
+
+Still to check:
+1. Real activities: plug in the charger and connect AirPods with music playing → the bubble
+   beside the media for 2.2 s, then merge; a volume key during it → HUD attached, the artwork in
+   the bubble, charging back afterwards if still alive.
+2. Real volume keys from idle: one bounce per press burst, none on held-key ticks; mute → "Muted"
+   and no bounce; brightness while the volume HUD shows → one bounce.
+3. Focus timer running with music: timer bubble; pause the music → the timer attaches and the
+   artwork moves to the bubble.
+4. VoiceOver actually running: labels spoken by purpose, slider increment/decrement seeks ±10 s
+   (not run: it would seek the live player), HUD announcements not chatty on key repeat, bubble
+   arrival spoken once.
+5. The real Increase Contrast switch (System Settings ▸ Accessibility ▸ Display) toggled while
+   idle, compact, expanded (all pages) and with a bubble; the paused progress fill / EQ (white
+   ramp) both ways.
+6. Shelf going empty → full by a Finder drop at `DYN_SLOW=5` (possible one-frame overhang).
+7. Bubble out at rest for a whole focus session: check Quartz Debug for offscreen passes; the
+   neck thread near the end of a split at `DYN_SLOW` 1×.
+8. Retina: the metaball edge and bubble hairline are crisp.
+
+### Hand-check — Windows (owner)
+1. **Heights** (`--demo --demo-mode=expanded`, media with lyrics): Media → Shelf → Timer → Media
+   is 234 → 178 (empty) / 206 (full) → 184 → 234. The tab row stays at the top, nothing clipped;
+   the lyric row fades out before the bottom edge passes it and in after the island grew.
+2. **Not playing:** stop all media while Expanded on Media → 148, placeholder art, no times, bar or
+   transport (clicks there do nothing). Start playback → back to 206 with controls.
+3. **Shelf:** empty shelf → drop a file: short drag-hover zone, then 178 → 206 with the tile row
+   fully visible; remove the last tile (× or Clear) → 178 with the glyph and hint centred.
+   Full shelf drag-over: the zone covers the tiles, which dim, height unchanged.
+4. **Timer page:** ring with equal space above and below, chips inside, all chips hit-test, the
+   custom menu opens below its chip. Timer-only compact → Not playing morph.
+5. **Split** (`22nd-dynamic-win --demo-split`): every 2.5 s the bubble splits from the right end,
+   the neck thins and breaks before it settles (clean 8 DIP gap), a brief stretch toward the
+   island; the merge widens the neck, then fades. Never a gap or a darker band. Animation effects
+   off: no neck, a cross-fade in place, no stretch.
+6. **Real activities:** music + charger → media stays compact, a green bolt bubble for 2.2 s, then
+   merge; a volume key during it → HUD attached, artwork to the bubble, charging back after 1.4 s.
+   Focus timer + music → timer bubble; pause → timer wing attached, artwork to the bubble.
+7. **Bubble edge cases:** hover to expand while the bubble is out → it merges away at once, nothing
+   left over the expanded island, splits out again on collapse; tucked pill shows no bubble;
+   privacy dots sit after the bubble; DPI change / monitor move keeps bubble, neck and island
+   aligned; idle CPU 0 % with the bubble out (DWM with bound expressions).
+8. **Bounce and roll:** `--demo-activity` / one volume press from idle → icon pops 1.12 and
+   settles; held key → no more bounces; brightness during the volume HUD → one bounce. Volume up
+   rolls up (from below), down rolls down; held key → no stacking, ends on the right value, bar
+   never overshoots. Animation effects off → no bounce, cross-fade.
+9. **Reveal:** expanded Media → gear and the unselected tabs dim; pointer into the tab row → fade
+   up ~0.15 s; into the page → fade back; leave → dim. Shelf with files: Clear dim, bright in the
+   header row; empty: Clear stays Tertiary. Clicks work while dim.
+10. **High Contrast** (Night sky / Aquatic / Desert / Dusk) applied idle, compact, expanded and
+    with an activity: opaque black fill, 1 DIP theme-colour outline, no rim / glint / shadow,
+    brighter text, gear/tabs not dimmed, bubble opaque with a visible border. Back to None →
+    configured glass, rim, shadow, dimming return.
+11. **Narrator** (Win+Ctrl+Enter). **Without hovering or touching the island first**, focus another
+    app and press volume keys: Narrator says "Volume 62%" (the element is created on the first
+    announcement). Then: hover reads "Midnight City, M83" ("…, paused"; clock/status when idle);
+    scan mode finds the Group; a held key speaks only the latest value; mute → "Volume muted",
+    0 unmuted → "Volume 0%"; charger → "Charging, 85%"; AirPods → "AirPods, 80%". Inspect /
+    Accessibility Insights: Name, ControlType Group, LiveSetting Polite, AutomationId
+    DynamicIsland, Notification events (`22ndDynamic.Activity`), a Name property-changed event
+    on a title change. Quit with Narrator running → no crash or hang.
+12. Reduce motion (Animation effects off) for heights: the size jumps, the lyric row appears and
+    disappears at once. Size 1.25 on a 150 % monitor: the hit zone follows the shorter shapes.
+
+### Deferred minors (round 3)
+- **Shared / both:**
+  - Spoken strings are English only (macOS labels and Windows UIA); move them to
+    `dyn_settings::i18n` as shared `a11y.*` keys.
+  - Bubble content swaps (media ↔ timer ↔ activity) are a hard cut, no cross-fade.
+  - Idle Tertiary for revealed controls is < 3:1 over glass (accepted: secondary, hover reveals,
+    off in HC).
+- **macOS split (M2):**
+  - The neck shows only while the shapes overlap (linear path interpolation); a keyframed
+    `neck_width` curve is the follow-up.
+  - The body stays masked while the bubble rests out (an offscreen render-server pass, no CPU).
+  - AppKit clipping is re-asserted only in `apply`; a body frame change elsewhere would need it.
+  - The right-cap rim stays cut (top and bottom tips) until the settle closes it.
+- **macOS liveliness / a11y (M3):**
+  - Image views in shelf tiles built later are exposed to VoiceOver.
+  - The selected timer chip fill is found by a view walk; `TimerView::restyle` finds the ring
+    track by sublayer order.
+  - Something built in opaque white while contrast was already on at launch stays 1.0 (not .92)
+    after it goes off.
+- **macOS heights (M1 / M1a):**
+  - A collapse during an in-flight page-switch spring (the children aren't in the group);
+    `align()` pixel-snap delta.
+  - Finder-drop empty → full may overhang one frame; the hidden track's tracking area stays on
+    Not playing; rows pop out instead of fading; a tautological test; a loose
+    `--demo-no-media` match.
+  - Not playing margins are uneven (22 pt above the art, ~30 below; the morph rects are kept).
+- **Windows heights (W1):** a stale height if shelf files vanish outside the app (reload in
+  show); the lyric fade is re-issued on each layout; the transport pops in when media returns;
+  the scrub isn't cleared when media stops; `ShelfEmptied` is misnamed.
+- **Windows split (W2):** a re-show mid-merge pops; promoted bubble arrival ticks aren't spoken;
+  the merged bubble sits over the compact EQ bars for ~0.3 s while it fades; `STRETCH` /
+  `MERGE_FADE_DELAY` live in app-win (move to `dyn_style::split` if macOS wants them).
+- **Windows a11y (W3):** `GetPatternProvider` returns S_OK without writing the out param (relies
+  on the caller nulling it); `update_accessible_name` holds the display borrow across the UIA
+  event.
 
 ## Verified on a real Mac (2026-12-09)
 
@@ -571,9 +799,9 @@ now re-checks the real pointer 120 ms after each swap (`recheck_hover_after_swap
 
 ## Next
 
-1. **Owner hand checks:** the round-2 and round-1 macOS and Windows lists above, then the older
-   gap-fill and Windows checklists.
-2. Pick from the deferred minors (round 2, then round 1).
+1. **Owner hand checks:** the round-3, round-2 and round-1 macOS and Windows lists above, then
+   the older gap-fill and Windows checklists. Windows round 3 has never run on Windows.
+2. Pick from the deferred minors (round 3, round 2, then round 1).
 3. Owner: add the DynamicRust entry to `THIRD_PARTY_NOTICES.md`.
 
 ## Notes
@@ -586,7 +814,7 @@ now re-checks the real pointer 120 ms after each swap (`recheck_hover_after_swap
   target without a Mac (zig as C compiler; `pip install ziglang`). Type-check only — it does not link or run.
 - GitHub Actions is blocked by an account billing lock (not a code failure).
 - The `rtk` shell hook filters cargo output; use `rtk proxy cargo …` to see raw output.
-- Dev flags: `--demo`, `--demo-activity`, `--expanded`, `--fake-notch`, `--page=media|shelf|timer`,
+- Dev flags: `--demo`, `--demo-activity[=roll]`, `--demo-split`, `--demo-no-media[=secs]`, `--a11y-flip=secs`, `--expanded`, `--fake-notch`, `--page=media|shelf|timer`,
   `--studio [section]`, `--widget-preview=shelf|timer`, env `DYN_DEBUG=1`, `DYN_SLOW`, `DYN_A11Y` (macOS, see above). Windows debug builds
   also read `DYN_SCALE=1.5` (fake DPI scale) and `DYN_INSTANCE=<tag>` (second instance); release ignores them.
 - Windows binary: `app-win` builds `22nd-dynamic-win` (`target\release\22nd-dynamic-win.exe`; process name
