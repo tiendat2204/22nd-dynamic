@@ -1791,10 +1791,21 @@ impl Island {
                 for v in [shelf_view, timer_view] {
                     v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, extra), page_size)));
                 }
-                // The capsule springs to the selected tab (Reduce Motion: cross-fade).
+                // The capsule springs to the selected tab (Reduce Motion:
+                // cross-fade) — only while the tab row is on screen. Coming
+                // in (first expand, page changed while collapsed) it is
+                // simply there, not sliding over from the old tab.
                 let capsule = flip(tok_layout::tab_capsule_rect(page as usize), TAB_ROW);
                 if self.tab_capsule.frame() != capsule {
-                    motion::spring_change(&layer(&self.tab_capsule), Spring::SNAPPY, || self.tab_capsule.setFrame(capsule));
+                    if tab_row_on_screen(self.pages.isHidden(), layer(&self.pages).opacity()) {
+                        motion::spring_change(&layer(&self.tab_capsule), Spring::SNAPPY, || self.tab_capsule.setFrame(capsule));
+                    } else {
+                        let l = layer(&self.tab_capsule);
+                        motion::no_actions(|| {
+                            l.removeAllAnimations();
+                            self.tab_capsule.setFrame(capsule);
+                        });
+                    }
                 }
                 for (n, t) in self.tabs.iter().enumerate() {
                     let alpha = if n == page as usize { Label::Primary } else { Label::Tertiary }.alpha();
@@ -2478,6 +2489,12 @@ fn build_eq(mtm: MainThreadMarker) -> Retained<NSView> {
     v
 }
 
+/// The tab row is showing (the pages container is neither hidden nor faded
+/// out), so a tab change may animate the selection capsule.
+fn tab_row_on_screen(hidden: bool, opacity: f32) -> bool {
+    !hidden && opacity > 0.01
+}
+
 /// Level as the whole-percent value shown beside the activity bar ("62").
 fn level_value(level: f32) -> String {
     format!("{}", (level.clamp(0.0, 1.0) * 100.0).round() as u32)
@@ -2785,6 +2802,13 @@ mod tests {
         let other_fast = Display { title: "U".into(), ..fast };
         assert!(p.observe(&other_fast, t1), "rate change re-arms");
         assert_eq!(p.plan(t1), ProgressPlan::Run { from: 0.0, secs: 100.0 });
+    }
+
+    #[test]
+    fn capsule_jumps_while_the_tab_row_is_away() {
+        assert!(tab_row_on_screen(false, 1.0));
+        assert!(!tab_row_on_screen(true, 1.0), "hidden after a collapse");
+        assert!(!tab_row_on_screen(false, 0.0), "faded out, about to hide");
     }
 
     #[test]
