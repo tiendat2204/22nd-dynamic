@@ -125,11 +125,58 @@ pub struct SizeInput {
     /// The track has lyrics (the expanded media page gets a lyric row).
     pub has_lyrics: bool,
     pub page: Page,
+    /// `Some`: the expanded height follows the page's content ([`page_height`]).
+    /// `None`: the fixed legacy height (`EXPANDED.1` + lyric row from
+    /// `has_lyrics`) every page had before content heights; kept until each
+    /// app's pages are laid out top-down for the shorter states.
+    pub page_state: Option<PageState>,
 }
 
 impl Default for SizeInput {
     fn default() -> Self {
-        SizeInput { idle_text_w: 0.0, lyric_pill: None, has_lyrics: false, page: Page::Media }
+        SizeInput { idle_text_w: 0.0, lyric_pill: None, has_lyrics: false, page: Page::Media, page_state: None }
+    }
+}
+
+/// What the expanded pages' natural heights depend on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageState {
+    /// Something is playing / paused (else the media page says "Not playing").
+    pub has_media: bool,
+    /// The track has lyrics (the media page gets its lyric row).
+    pub lyrics: bool,
+    /// Items on the shelf (0 = the empty drop zone).
+    pub shelf_count: usize,
+}
+
+/// Natural page heights, points, without the tab row (the macOS round-3
+/// recon). Every one is above Apple's 160 pt expanded ceiling once the tab
+/// row is added; the tab row is ours (ruling: a target, not forced).
+pub mod page_heights {
+    /// Media page: art + title block, progress row, transport (today's 178).
+    pub const MEDIA: f32 = super::EXPANDED.1;
+    /// Media page with the lyric row under the transport.
+    pub const MEDIA_LYRICS: f32 = MEDIA + super::LYRIC_ROW;
+    /// "Not playing": placeholder art + one line, no progress or transport.
+    pub const NOT_PLAYING: f32 = 120.0;
+    /// Shelf header + the drop zone.
+    pub const SHELF_EMPTY: f32 = 150.0;
+    /// Shelf header + the 112 pt tile row (today's 178).
+    pub const SHELF: f32 = super::EXPANDED.1;
+    /// Timer: the 128 pt ring with 14 pt above and below (≈ the recon's 150).
+    pub const TIMER: f32 = 156.0;
+}
+
+/// Natural height of an expanded `page` (without the tab row) in `state`.
+pub fn page_height(page: Page, state: PageState) -> f32 {
+    use page_heights::*;
+    match page {
+        Page::Media if !state.has_media => NOT_PLAYING,
+        Page::Media if state.lyrics => MEDIA_LYRICS,
+        Page::Media => MEDIA,
+        Page::Shelf if state.shelf_count == 0 => SHELF_EMPTY,
+        Page::Shelf => SHELF,
+        Page::Timer => TIMER,
     }
 }
 
@@ -157,12 +204,15 @@ pub fn compact_size(pill: Option<LyricPill>) -> (f32, f32) {
 
 /// Island size per mode (macOS `size_for`, floating case).
 pub fn size_for(mode: Mode, input: &SizeInput) -> (f32, f32) {
-    let lyric_row = if input.has_lyrics && input.page == Page::Media { LYRIC_ROW } else { 0.0 };
+    let page_h = match input.page_state {
+        Some(state) => page_height(input.page, state),
+        None => EXPANDED.1 + if input.has_lyrics && input.page == Page::Media { LYRIC_ROW } else { 0.0 },
+    };
     match mode {
         Mode::Idle => (idle_width(input.idle_text_w), 30.0),
         Mode::Compact => compact_size(input.lyric_pill),
         Mode::Activity => (290.0, 36.0),
-        Mode::Expanded => (EXPANDED.0, EXPANDED.1 + TAB_ROW + lyric_row),
+        Mode::Expanded => (EXPANDED.0, page_h + TAB_ROW),
     }
 }
 
@@ -611,6 +661,51 @@ mod tests {
         // The lyric row belongs to the media page only.
         let shelf = SizeInput { has_lyrics: true, page: Page::Shelf, ..input() };
         assert_eq!(size_for(Mode::Expanded, &shelf), (420.0, 206.0));
+    }
+
+    #[test]
+    fn page_heights_follow_content() {
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count };
+        // Media unchanged: 178, +28 with the lyric row.
+        assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
+        assert_eq!(page_height(Page::Media, st(true, true, 0)), 206.0);
+        // Within 8 pt of the recon's natural sizes.
+        let near = |v: f32, want: f32| (v - want).abs() <= 8.0;
+        assert!(near(page_height(Page::Media, st(false, false, 0)), 120.0));
+        assert!(near(page_height(Page::Media, st(false, true, 0)), 120.0), "no lyric row without media");
+        assert!(near(page_height(Page::Shelf, st(true, true, 0)), 150.0));
+        assert_eq!(page_height(Page::Shelf, st(false, false, 3)), 178.0);
+        assert!(near(page_height(Page::Timer, st(true, true, 2)), 150.0));
+        // The lyric row only belongs to the media page.
+        assert_eq!(page_height(Page::Shelf, st(true, true, 1)), page_height(Page::Shelf, st(true, false, 1)));
+        assert_eq!(page_height(Page::Timer, st(true, true, 0)), page_height(Page::Timer, st(false, false, 0)));
+        // Nothing under the "Not playing" state, nothing over media + lyrics.
+        for page in [Page::Media, Page::Shelf, Page::Timer] {
+            for s in [st(false, false, 0), st(true, true, 5), st(true, false, 1)] {
+                let h = page_height(page, s);
+                assert!((page_heights::NOT_PLAYING..=page_heights::MEDIA_LYRICS).contains(&h), "{page:?} {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn size_for_uses_the_page_height_when_given() {
+        let with = |page, s| SizeInput { page, page_state: Some(s), ..input() };
+        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0 };
+        let lyrics = PageState { lyrics: true, ..playing };
+        // Media heights are today's.
+        assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
+        assert_eq!(size_for(Mode::Expanded, &with(Page::Media, lyrics)), (420.0, 234.0));
+        assert_eq!(size_for(Mode::Expanded, &with(Page::Media, PageState::default())), (420.0, 120.0 + TAB_ROW));
+        assert_eq!(size_for(Mode::Expanded, &with(Page::Shelf, lyrics)), (420.0, 150.0 + TAB_ROW));
+        assert_eq!(size_for(Mode::Expanded, &with(Page::Timer, lyrics)), (420.0, page_heights::TIMER + TAB_ROW));
+        // The page state wins over the legacy `has_lyrics`.
+        let stale = SizeInput { has_lyrics: true, ..with(Page::Media, playing) };
+        assert_eq!(size_for(Mode::Expanded, &stale), (420.0, 206.0));
+        // Other modes ignore it.
+        for m in [Mode::Idle, Mode::Compact, Mode::Activity] {
+            assert_eq!(size_for(m, &with(Page::Shelf, PageState::default())), size_for(m, &input()));
+        }
     }
 
     #[test]

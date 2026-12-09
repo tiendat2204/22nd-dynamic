@@ -1706,6 +1706,7 @@ impl Island {
             lyric_pill: if mode == Mode::Compact { self.pill()? } else { None },
             has_lyrics: self.display.borrow().has_lyrics,
             page: self.page.get(),
+            page_state: None,
         };
         Ok(layout::size_for(mode, &input))
     }

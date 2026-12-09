@@ -1330,6 +1330,7 @@ impl Island {
             lyric_pill: self.lyric_pill_spec(),
             has_lyrics: self.display.borrow().has_lyrics,
             page: tok_page(self.page.get()),
+            page_state: None,
         }
     }
 
