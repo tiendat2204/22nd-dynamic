@@ -144,7 +144,7 @@ fn schedule_trim() {
 }
 
 /// Run `f` on the island (no controller borrow may be held).
-fn with_island<R>(f: impl FnOnce(&Rc<Island>) -> R) -> Option<R> {
+pub(crate) fn with_island<R>(f: impl FnOnce(&Rc<Island>) -> R) -> Option<R> {
     let island = ISLAND.with(|i| i.borrow().clone())?;
     Some(f(&island))
 }
@@ -168,6 +168,7 @@ pub fn attach(island: Rc<Island>) {
     #[cfg(debug_assertions)]
     log_err("pages dev flags", crate::pages::dev_flags(island.pages()));
     crate::input::install(Rc::new(Pointer));
+    crate::interact::attach();
     ISLAND.with(|i| *i.borrow_mut() = Some(island));
     match Tray::new() {
         Ok(tray) => STATE.with(|s| s.borrow_mut().tray = Some(tray)),
@@ -420,7 +421,8 @@ fn handle(ev: Event) {
         }
         Event::Spectrum(bands) => on_spectrum(bands),
         // Wired by the UI wave (download activity, alerts, Keep Awake, hotkey, weather).
-        Event::Download(_) | Event::Notice(_) | Event::KeepAwake(_) | Event::Hotkey(_) | Event::Weather(_) => {}
+        Event::Hotkey(a) => crate::interact::on_hotkey(a),
+        Event::Download(_) | Event::Notice(_) | Event::KeepAwake(_) | Event::Weather(_) => {}
     }
 }
 
@@ -523,6 +525,26 @@ fn dismiss_banner() {
 
 fn banner_shown() -> bool {
     with_island(|i| i.banner_shown()).unwrap_or(false)
+}
+
+/// Swiped away: the banner, or the attached activity / alert.
+pub(crate) fn dismiss_activity() {
+    if banner_shown() {
+        dismiss_banner();
+        return;
+    }
+    let Some(id) = with_island(|i| i.display_snapshot().activity.map(|a| a.id)).flatten() else { return };
+    let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).dismiss(id));
+    apply_system(r);
+}
+
+/// The shown track's playback position and duration (seconds), if any.
+pub(crate) fn media_position() -> Option<(f64, f64)> {
+    STATE.with(|s| {
+        let s = s.borrow();
+        let n = s.now.as_ref()?;
+        Some((s.clock.position(Instant::now()), n.duration))
+    })
 }
 
 /// CPU/RAM is sampled only while the floating idle pill or the System page shows
@@ -1260,6 +1282,7 @@ fn progress_tick_delay(media_page_visible: bool, playing: bool, rate: f64, posit
 /// current position now (the labels were last drawn whenever they were last
 /// visible), which also arms the tick; otherwise just re-sync the tick.
 fn mode_changed() {
+    crate::interact::mode_changed();
     let media_page = with_island(|i| i.mode() == Mode::Expanded && i.page() == Page::Media).unwrap_or(false);
     if media_page && STATE.with(|s| s.borrow().started) {
         refresh();
@@ -1334,6 +1357,8 @@ pub fn action(name: &str) {
         // The tray's Hide / Show island.
         "island-hide" => return set_island_hidden(true),
         "island-show" => return set_island_hidden(false),
+        // What the global hotkey does (scripts, checks).
+        "hotkey" => return handle(Event::Hotkey(dyn_core::hotkey::HotkeyAction::ToggleIsland)),
         _ => {}
     }
     // `studio[:<section>]` opens the Studio (release too, like the tray / gear).

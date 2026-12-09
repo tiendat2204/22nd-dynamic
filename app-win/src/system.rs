@@ -353,6 +353,18 @@ impl SystemState {
         self.alert = live.then_some((id, dwell));
     }
 
+    /// The activity `id` was swiped away at the clock: it goes now (the
+    /// next one, if any, shows). A banner goes through [`SystemState::dismiss_banner`].
+    pub fn dismiss(&mut self, id: u64) -> Reaction {
+        if !self.arbiter.remove(id) {
+            return Reaction::default();
+        }
+        if self.alert.is_some_and(|(a, _)| a == id) {
+            self.alert = None;
+        }
+        Reaction { refresh: true, rearm: true, ..Default::default() }
+    }
+
     /// The banner on the island (or in the bubble under a HUD), if any.
     pub fn banner(&self) -> Option<&Banner> {
         self.banners.current().map(|c| &c.banner)
@@ -873,6 +885,22 @@ mod tests {
         let mut cues = crate::split::Cues::default();
         assert!(cues.take(Some(hud_id), Some(hud_id), None).attached, "the HUD bounced");
         assert_eq!(cues.take(d.arrival, Some(charging), None), crate::split::Cue::default());
+    }
+
+    #[test]
+    fn a_swiped_away_activity_goes_at_once_and_the_next_shows() {
+        let mut s = state();
+        s.handle(&on_battery(85));
+        s.at(0.0).handle(&plugged(85));
+        let charging = s.activity().unwrap().id;
+        s.at(0.3).handle(&hud(0.5));
+        let hud_id = s.activity().unwrap().id;
+        let r = s.at(0.4).dismiss(hud_id);
+        assert!(r.refresh && r.rearm);
+        assert_eq!(s.activity().map(|a| a.id), Some(charging), "the one under it comes back");
+        assert_eq!(s.dismiss(hud_id), Reaction::default(), "already gone");
+        s.dismiss(charging);
+        assert!(s.activity().is_none());
     }
 
     #[test]

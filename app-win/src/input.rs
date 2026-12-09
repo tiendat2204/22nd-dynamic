@@ -623,6 +623,11 @@ mod win {
         INPUT.with(|i| i.borrow().raw.is_some())
     }
 
+    /// The pointer is over the island's hit window.
+    pub fn pointer_inside() -> bool {
+        INPUT.with(|i| i.borrow().hover.inside())
+    }
+
     /// The zone applied last (`None` before the island was placed).
     pub fn zone() -> Option<Zone> {
         INPUT.with(|i| i.borrow().zone)
