@@ -433,7 +433,9 @@ impl Config {
             Err(_) => return Config::default(),
         };
         // `clamp` overwrites `version`, so read the stored one from the raw JSON first.
-        let from_version = value.get("version").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let from_version = value.get("version").and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1);
         let mut c: Config = lenient(&Config::default(), &value);
         migrate(&mut c, from_version);
         c.clamp();
@@ -476,8 +478,6 @@ pub fn default_path() -> Option<PathBuf> {
     Some(dyn_core::paths::data_dir()?.join("config.json"))
 }
 
-/// Overlay `input` onto `default` one leaf at a time, keeping only the leaves
-/// that still produce a valid `T`. A bad field therefore costs only that field.
 /// Upgrade values saved by an older version. Only values still equal to the old
 /// defaults (serialised verbatim, so exact comparison is safe) are replaced.
 fn migrate(c: &mut Config, from_version: u32) {
@@ -491,6 +491,8 @@ fn migrate(c: &mut Config, from_version: u32) {
     }
 }
 
+/// Overlay `input` onto `default` one leaf at a time, keeping only the leaves
+/// that still produce a valid `T`. A bad field therefore costs only that field.
 fn lenient<T: Serialize + DeserializeOwned + Clone>(default: &T, input: &Value) -> T {
     let Ok(mut base) = serde_json::to_value(default) else {
         return default.clone();
