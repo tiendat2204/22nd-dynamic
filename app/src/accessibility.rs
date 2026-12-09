@@ -170,6 +170,23 @@ pub fn set_decorative(v: &NSView) {
     }
 }
 
+/// Show or hide a text label for VoiceOver by what it says: a blank one is
+/// nothing to read. An `NSTextField` answers through its cell; marking the
+/// view itself an element would read as an unlabelled "unknown" instead.
+pub fn set_text_readable(t: &objc2_app_kit::NSTextField, text: &str) {
+    let on = readable(text);
+    if let Some(cell) = t.cell() {
+        if cell.isAccessibilityElement() != on {
+            cell.setAccessibilityElement(on);
+        }
+    }
+}
+
+/// Whether a label's text is worth reading (not blank).
+fn readable(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
 /// Hide every image view under `root` (glyphs beside a text, empty-state
 /// art) from VoiceOver; buttons keep theirs.
 pub fn hide_images(root: &NSView) {
@@ -285,6 +302,13 @@ pub fn restyle_tree(root: &NSView, high: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_labels_are_not_read() {
+        assert!(readable("M83"));
+        assert!(!readable(""));
+        assert!(!readable("  \n"));
+    }
 
     #[test]
     fn ramp_swaps_level_for_level_both_ways() {

@@ -2801,9 +2801,7 @@ impl Island {
         set_role_text(&e.source, TextRole::Source, &d.source);
         // Blank labels (no artist / source) are nothing to read.
         for (t, s) in [(&e.artist, &d.artist), (&e.source, &d.source)] {
-            if t.isAccessibilityElement() == s.trim().is_empty() {
-                t.setAccessibilityElement(!s.trim().is_empty());
-            }
+            crate::accessibility::set_text_readable(t, s);
         }
         // The bubble's label follows the track while it is out.
         if self.bubble.isAccessibilityElement() {
