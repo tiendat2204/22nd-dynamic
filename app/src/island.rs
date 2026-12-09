@@ -151,6 +151,8 @@ pub struct Island {
     pages: Retained<NSView>,
     tabbar: Retained<NSView>,
     tabs: [Retained<NSButton>; 3],
+    /// Neutral capsule behind the selected tab (springs between tabs).
+    tab_capsule: Retained<NSView>,
     shelf: Retained<crate::widgets::shelf::ShelfView>,
     timer: Retained<crate::widgets::timer::TimerView>,
     page: Cell<Page>,
@@ -1004,16 +1006,27 @@ impl Island {
         timer.setHidden(true);
         pages.addSubview(&timer);
         let tabbar = layer_view(mtm, NSRect::ZERO);
+        // Selection: a neutral capsule behind the selected tab (accent is for state only).
+        let tab_capsule = layer_view(mtm, flip(tok_layout::tab_capsule_rect(0), TAB_ROW));
+        {
+            let l = layer(&tab_capsule);
+            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::TAB_CAPSULE_WHITE).CGColor()));
+            l.setCornerRadius(CGFloat::from(tok_layout::TAB_CAPSULE_RADIUS));
+            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        }
+        tabbar.addSubview(&tab_capsule);
+        // Per-glyph point sizes so the three glyphs read optically equal.
+        let pt = |n: usize| CGFloat::from(tok_layout::TAB_GLYPH_PT[n]);
         let tabs = [
-            symbol_button(mtm, "music.note", 13.0, &host, sel!(actionTabMedia:)),
-            symbol_button(mtm, "tray.full.fill", 13.0, &host, sel!(actionTabShelf:)),
-            symbol_button(mtm, "timer", 13.0, &host, sel!(actionTabTimer:)),
+            symbol_button(mtm, "music.note", pt(0), &host, sel!(actionTabMedia:)),
+            symbol_button(mtm, "tray.full.fill", pt(1), &host, sel!(actionTabShelf:)),
+            symbol_button(mtm, "timer", pt(2), &host, sel!(actionTabTimer:)),
         ];
         for (n, t) in tabs.iter().enumerate() {
             t.setFrame(flip(tok_layout::tab_rect(n), TAB_ROW));
             tabbar.addSubview(t);
         }
-        let gear = symbol_button(mtm, "gearshape.fill", 13.0, &host, sel!(actionSettings:));
+        let gear = symbol_button(mtm, "gearshape.fill", CGFloat::from(tok_layout::GEAR_GLYPH_PT), &host, sel!(actionSettings:));
         gear.setContentTintColor(Some(&ramp(Label::Tertiary)));
         gear.setFrame(flip(tok_layout::gear_rect(), TAB_ROW));
         tabbar.addSubview(&gear);
@@ -1110,6 +1123,7 @@ impl Island {
             pages,
             tabbar,
             tabs,
+            tab_capsule,
             shelf,
             timer,
             page: Cell::new(Page::Media),
@@ -1742,6 +1756,11 @@ impl Island {
                 let timer_view: &NSView = &self.timer;
                 for v in [shelf_view, timer_view] {
                     v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, extra), page_size)));
+                }
+                // The capsule springs to the selected tab (Reduce Motion: cross-fade).
+                let capsule = flip(tok_layout::tab_capsule_rect(page as usize), TAB_ROW);
+                if self.tab_capsule.frame() != capsule {
+                    motion::spring_change(&layer(&self.tab_capsule), Spring::SNAPPY, || self.tab_capsule.setFrame(capsule));
                 }
                 for (n, t) in self.tabs.iter().enumerate() {
                     let alpha = if n == page as usize { Label::Primary } else { Label::Tertiary }.alpha();
