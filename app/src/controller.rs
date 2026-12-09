@@ -304,8 +304,12 @@ fn handle(ev: Event) {
         // download activity).
         Event::Notice(n) => on_notice(&n),
         Event::Download(d) => on_download(&d),
+        // The idle pill's cup, the System page row (the menu reads it as it opens).
+        Event::KeepAwake(_) => {
+            refresh();
+            crate::settings::refresh_studio();
+        }
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_)
-        | Event::KeepAwake(_)
         | Event::Hotkey(_)
         | Event::Weather(_) => {}
     }
@@ -933,9 +937,11 @@ pub fn refresh() {
     });
     let (lyric_next, outputs) = lyric_next;
     let peek = STATE.with(|s| s.borrow().peek.clone());
+    let idle_glance = crate::glance::IdleGlance { awake: crate::backends::keep_awake().on, weather: None };
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
         d.peek = peek;
+        d.idle_glance = idle_glance;
         d.activity = view.activity;
         d.bubble = view.bubble;
         d.timer_attached = view.timer_attached;

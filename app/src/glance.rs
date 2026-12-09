@@ -180,9 +180,106 @@ pub fn ring_rolls_up(old: &str, new: &str) -> Option<bool> {
     (o != n).then_some(n > o)
 }
 
+// ---------------------------------------------------------------- idle pill glyphs
+
+/// Side of an idle-pill glyph box (cup, weather), points.
+pub const IDLE_GLYPH: f32 = 13.0;
+/// Gap between the idle pill's parts.
+pub const IDLE_GAP: f32 = 6.0;
+/// Gap between the weather glyph and its temperature.
+pub const TEMP_GAP: f32 = 3.0;
+
+/// What the floating idle pill shows beside its clock / status text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IdleGlance {
+    /// Keep Awake is on: a small cup leads the line.
+    pub awake: bool,
+    /// The weather glance: SF Symbol and temperature ("24°"), at the end.
+    pub weather: Option<(String, String)>,
+}
+
+/// Where the idle pill's parts start (x from the pill's left edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdleXs {
+    pub cup: f32,
+    pub text: f32,
+    pub sky: f32,
+    pub temp: f32,
+}
+
+/// The parts' widths in order (cup, text, weather glyph + temperature); 0 = absent.
+fn idle_parts(g: &IdleGlance, text_w: f32, temp_w: f32) -> [f32; 3] {
+    [
+        if g.awake { IDLE_GLYPH } else { 0.0 },
+        text_w.max(0.0),
+        if g.weather.is_some() { IDLE_GLYPH + TEMP_GAP + temp_w.max(0.0) } else { 0.0 },
+    ]
+}
+
+/// The whole line's width: the parts present, a gap between each two.
+pub fn idle_line_w(g: &IdleGlance, text_w: f32, temp_w: f32) -> f32 {
+    let parts = idle_parts(g, text_w, temp_w);
+    let present = parts.iter().filter(|w| **w > 0.0).count();
+    parts.iter().sum::<f32>() + IDLE_GAP * present.saturating_sub(1) as f32
+}
+
+/// The line centred in a pill `width` wide.
+pub fn idle_xs(width: f32, g: &IdleGlance, text_w: f32, temp_w: f32) -> IdleXs {
+    let parts = idle_parts(g, text_w, temp_w);
+    let mut x = (width - idle_line_w(g, text_w, temp_w)) / 2.0;
+    let mut at = [0.0; 3];
+    for (i, w) in parts.iter().enumerate() {
+        at[i] = x;
+        if *w > 0.0 {
+            x += w + IDLE_GAP;
+        }
+    }
+    IdleXs { cup: at[0], text: at[1], sky: at[2], temp: at[2] + IDLE_GLYPH + TEMP_GAP }
+}
+
+// ---------------------------------------------------------------- keep awake
+
+/// The Keep Awake row's description: its i18n key, and whether `{n}` takes
+/// the end time.
+pub fn awake_key(on: bool, timed: bool) -> &'static str {
+    match (on, timed) {
+        (false, _) => "system.keep_awake.desc",
+        (true, false) => "system.keep_awake.on",
+        (true, true) => "system.keep_awake.until",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_line_centres_cup_text_and_weather() {
+        let none = IdleGlance::default();
+        assert_eq!(idle_line_w(&none, 40.0, 0.0), 40.0);
+        let xs = idle_xs(100.0, &none, 40.0, 0.0);
+        assert_eq!(xs.text, 30.0);
+        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        // 13 + 6 + 40 + 6 + (13 + 3 + 20)
+        assert_eq!(idle_line_w(&all, 40.0, 20.0), 101.0);
+        let xs = idle_xs(121.0, &all, 40.0, 20.0);
+        assert_eq!((xs.cup, xs.text, xs.sky, xs.temp), (10.0, 29.0, 75.0, 91.0));
+        // No text (clock off): the glyphs alone, one gap.
+        let cup_only = IdleGlance { awake: true, weather: None };
+        assert_eq!(idle_line_w(&cup_only, 0.0, 0.0), IDLE_GLYPH);
+        let w = IdleGlance { awake: false, weather: Some(("x".into(), "1°".into())) };
+        assert_eq!(idle_line_w(&w, 30.0, 10.0), 30.0 + IDLE_GAP + IDLE_GLYPH + TEMP_GAP + 10.0);
+    }
+
+    #[test]
+    fn keep_awake_reads_off_on_and_until() {
+        assert_eq!(awake_key(false, true), "system.keep_awake.desc");
+        assert_eq!(awake_key(true, false), "system.keep_awake.on");
+        assert_eq!(awake_key(true, true), "system.keep_awake.until");
+        for k in [awake_key(false, false), awake_key(true, false), awake_key(true, true)] {
+            assert!(dyn_settings::i18n::has_key(k), "{k}");
+        }
+    }
 
     fn ev(name: &str, state: DownloadState, progress: Option<f32>, bytes: u64) -> DownloadEvent {
         DownloadEvent { name: name.into(), progress, bytes, state }

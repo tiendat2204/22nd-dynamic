@@ -98,7 +98,6 @@ pub fn action(name: &str) -> bool {
 }
 
 /// Keep Awake as it is now (for a menu check mark / the System page).
-#[allow(dead_code)]
 pub fn keep_awake() -> dyn_core::awake::KeepAwakeState {
     B.with(|b| b.borrow().as_ref().map(|b| b.awake.state()).unwrap_or_default())
 }

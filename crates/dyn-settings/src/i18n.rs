@@ -318,6 +318,13 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.online", "Back Online", "Đã có kết nối", "已恢复联网"),
     ("island.online.desc", "Internet connection restored", "Đã khôi phục kết nối Internet", "网络连接已恢复"),
     ("island.adapter", "{n} W adapter", "Bộ sạc {n} W", "{n} W 电源适配器"),
+    ("menu.keep_awake", "Keep Awake", "Giữ máy thức", "保持唤醒"),
+    ("menu.keep_awake_hour", "Keep Awake for 1 Hour", "Giữ máy thức trong 1 giờ", "保持唤醒 1 小时"),
+    ("system.keep_awake", "Keep awake", "Giữ máy thức", "保持唤醒"),
+    ("system.keep_awake.desc", "Stop the Mac from sleeping. Ends when the app quits.", "Không cho máy ngủ. Tự tắt khi thoát ứng dụng.", "阻止 Mac 进入睡眠。退出应用时结束。"),
+    ("system.keep_awake.on", "On until you turn it off.", "Đang bật cho đến khi bạn tắt.", "已开启，直到你将其关闭。"),
+    ("system.keep_awake.until", "On until {n}.", "Đang bật đến {n}.", "已开启，直到 {n}。"),
+    ("system.keep_awake.hour", "For 1 hour", "Trong 1 giờ", "1 小时"),
     ("island.download", "Download", "Tệp tải xuống", "下载项"),
     ("island.download.done", "Downloaded · Click to show in Finder", "Đã tải xong · Nhấn để xem trong Finder", "已下载 · 点按在访达中显示"),
     // ---- System Monitor page

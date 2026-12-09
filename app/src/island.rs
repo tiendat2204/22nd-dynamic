@@ -52,6 +52,8 @@ pub use dyn_style::layout::{Mode, Page};
 mod extras;
 #[path = "lyric_area.rs"]
 mod lyric_area;
+#[path = "idle_glance.rs"]
+mod idle_glance;
 
 /// A transient live activity.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -182,6 +184,8 @@ pub struct Display {
     /// the compact pill widens to it (floating) or shows it in the row under
     /// the notch.
     pub peek: Option<String>,
+    /// Keep Awake cup and weather glyph + temperature beside the idle clock.
+    pub idle_glance: crate::glance::IdleGlance,
 }
 
 pub struct Island {
@@ -210,6 +214,8 @@ pub struct Island {
     black: Retained<NSView>,
     rim: Rim,
     idle: Retained<NSView>,
+    /// Keep Awake cup and weather beside the idle clock (`idle_glance`).
+    idle_glance: idle_glance::IdleGlanceView,
     compact: CompactView,
     expanded: ExpandedView,
     activity: ActivityView,
@@ -1588,6 +1594,7 @@ impl Island {
         idle_clock.setAlignment(objc2_app_kit::NSTextAlignment::Center);
         idle_clock.setTag(1);
         idle.addSubview(&idle_clock);
+        let idle_glance = idle_glance::IdleGlanceView::build(mtm, &idle);
         clip.addSubview(&idle);
 
         let compact = {
@@ -1947,6 +1954,7 @@ impl Island {
             black,
             rim,
             idle,
+            idle_glance,
             compact,
             expanded,
             activity,
@@ -2297,9 +2305,16 @@ impl Island {
         CGFloat::from(tok_layout::idle_width(self.idle_text_w()))
     }
 
-    /// Measured width of the idle clock / status text.
+    /// Measured width of the idle line: the clock / status text and the
+    /// glyphs beside it (`idle_glance`).
     fn idle_text_w(&self) -> f32 {
-        self.idle.viewWithTag(1).map_or(0.0, |v| v.fittingSize().width) as f32
+        self.idle_glance.line_w(self.idle_clock_w())
+    }
+
+    /// Measured width of the idle clock / status text alone (0 when empty).
+    fn idle_clock_w(&self) -> f32 {
+        let label = self.idle.viewWithTag(1).and_then(|v| v.downcast::<NSTextField>().ok());
+        label.filter(|l| l.stringValue().length() > 0).map_or(0.0, |l| l.fittingSize().width as f32)
     }
 
     /// Line count and alignment of the compact text: a lyric pill
@@ -2719,10 +2734,10 @@ impl Island {
         d.position = scrub_position(d.position, dragging.filter(|_| same_track), held.filter(|_| same_track));
         let (old_activity, old_privacy, old_idle, old_bubble) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.privacy, idle_text(&o), o.bubble.is_some())
+            (o.activity.clone(), o.privacy, (idle_text(&o), o.idle_glance.clone()), o.bubble.is_some())
         };
         let privacy_changed = old_privacy != d.privacy;
-        let idle_changed = old_idle != idle_text(&d);
+        let idle_changed = old_idle != (idle_text(&d), d.idle_glance.clone());
         let activity_changed = !same_activity(old_activity.as_ref(), d.activity.as_ref());
         let bubble_changed = old_bubble != d.bubble.is_some();
         let old_compact = self.size_for(Mode::Compact);
@@ -3371,6 +3386,8 @@ impl Island {
                 self.idle.setFrame(full);
                 if let Some(c) = self.idle.viewWithTag(1) {
                     c.setFrame(self.align(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0))));
+                    // The cup / weather glyphs, when shown, take their places beside it.
+                    self.idle_glance.layout(size, &c, self.idle_clock_w(), |r| self.align(r));
                 }
                 self.clock_roll.relayout(&ramp(Label::Primary));
             }
@@ -3806,6 +3823,11 @@ impl Island {
             let on_screen = self.mode() == Mode::Idle && !old.is_empty();
             let dir = (on_screen && old != text).then(|| dyn_style::roll::direction(&old, &text));
             self.clock_roll.set(&text, &ramp(Label::Primary), dir);
+            // Keep Awake cup / weather (floating pill only). A pill that keeps
+            // its width is laid out here; a resize lays out in `apply`.
+            if self.idle_glance.set(&d.idle_glance, !self.geo.get().has_notch()) && self.mode() == Mode::Idle {
+                self.layout_content(Mode::Idle, self.idle.frame().size);
+            }
         }
         let ns = |s: &str| NSString::from_str(s);
         let lyric = d.lyric.as_deref().filter(|l| !l.is_empty());

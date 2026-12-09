@@ -8,8 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSImage, NSMenu,
-    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSControlStateValueOff,
+    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSString};
 
@@ -20,6 +21,8 @@ struct Ivars {
     status: OnceCell<Retained<NSStatusItem>>,
     /// "Hide island" / "Show island" (re-titled on each toggle).
     visibility: OnceCell<Retained<NSMenuItem>>,
+    /// "Keep Awake" and "Keep Awake for 1 Hour" (checked as the menu opens).
+    awake: OnceCell<[Retained<NSMenuItem>; 2]>,
 }
 
 define_class!(
@@ -190,7 +193,35 @@ define_class!(
         }
     }
 
+    unsafe impl NSMenuDelegate for AppDelegate {
+        /// The status menu opens: Keep Awake's check marks follow the live state.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            if let Some([on, hour]) = self.ivars().awake.get() {
+                let st = crate::backends::keep_awake();
+                let state = |b: bool| if b { NSControlStateValueOn } else { NSControlStateValueOff };
+                on.setState(state(st.on && st.until.is_none()));
+                hour.setState(state(st.on && st.until.is_some()));
+            }
+        }
+    }
+
     impl AppDelegate {
+        /// Status menu › Keep Awake (toggle; on until turned off).
+        #[unsafe(method(keepAwake:))]
+        fn keep_awake(&self, _sender: Option<&AnyObject>) {
+            let st = crate::backends::keep_awake();
+            // A timed Keep Awake turns into "until turned off", not off.
+            controller::action(if st.on && st.until.is_none() { "keep-awake:off" } else { "keep-awake:on" });
+        }
+
+        /// Status menu › Keep Awake for 1 Hour (again: off).
+        #[unsafe(method(keepAwakeHour:))]
+        fn keep_awake_hour(&self, _sender: Option<&AnyObject>) {
+            let st = crate::backends::keep_awake();
+            controller::action(if st.on && st.until.is_some() { "keep-awake:off" } else { "keep-awake:60" });
+        }
+
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
             settings::open_studio(self.mtm());
@@ -250,6 +281,22 @@ impl AppDelegate {
         menu.addItem(&visibility);
         let _ = self.ivars().visibility.set(visibility);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let awake = [("menu.keep_awake", sel!(keepAwake:)), ("menu.keep_awake_hour", sel!(keepAwakeHour:))].map(|(key, action)| {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(settings::t(key)),
+                    Some(action),
+                    &NSString::from_str(""),
+                )
+            };
+            unsafe { item.setTarget(Some(self)) };
+            menu.addItem(&item);
+            item
+        });
+        let _ = self.ivars().awake.set(awake);
+        menu.setDelegate(Some(ProtocolObject::from_ref(self)));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -290,11 +337,21 @@ fn demo_split_step(tick: f64, n: u64) {
 }
 
 fn clock_string() -> String {
-    // Local time via libc to avoid a date crate.
     let mut t: libc_time::time_t = 0;
+    unsafe { libc_time::time(&mut t) };
+    clock_of(t)
+}
+
+/// `at` as the clock reads it ("21:30" / "9:30 PM", the clock setting).
+pub fn clock_at(at: std::time::SystemTime) -> String {
+    let secs = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc_time::time_t;
+    clock_of(secs)
+}
+
+fn clock_of(t: libc_time::time_t) -> String {
+    // Local time via libc to avoid a date crate.
     let mut tm = std::mem::MaybeUninit::<libc_time::tm>::zeroed();
     unsafe {
-        libc_time::time(&mut t);
         libc_time::localtime_r(&t, tm.as_mut_ptr());
         let tm = tm.assume_init();
         let h24 = settings::read(|c| c.island.clock_24h);

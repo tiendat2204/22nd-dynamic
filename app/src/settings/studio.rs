@@ -259,6 +259,13 @@ define_class!(
             }
         }
 
+        /// System › Keep awake › For 1 hour.
+        #[unsafe(method(keepAwakeHour:))]
+        fn keep_awake_hour(&self, _sender: Option<&AnyObject>) {
+            crate::controller::action("keep-awake:60");
+            refresh_live();
+        }
+
         #[unsafe(method(clearOffsets:))]
         fn clear_offsets(&self, _sender: Option<&AnyObject>) {
             super::update(|c| c.lyrics.per_track_offsets.clear());
@@ -430,6 +437,13 @@ pub fn open_section(mtm: MainThreadMarker, name: &str) {
         }
     }
     open(mtm);
+}
+
+/// Live state changed (Keep Awake, the weather): re-sync the open window.
+pub fn refresh_live() {
+    if let Some(s) = studio() {
+        s.sync(&super::current());
+    }
 }
 
 pub fn open(mtm: MainThreadMarker) {
@@ -1271,6 +1285,7 @@ fn system_page(p: &mut Page) {
         c.system.system_huds = v
     });
     p.toggle(t("system.downloads"), Some(t("system.downloads.desc")), |c| c.system.downloads, |c, v| c.system.downloads = v);
+    keep_awake_row(p);
 
     p.card(Some(t("system.group.alerts")));
     p.toggle(t("system.notify_output"), Some(t("system.notify_output.desc")), |c| c.system.notify_output, |c, v| {
@@ -1336,6 +1351,52 @@ fn system_page(p: &mut Page) {
     reset.setBezelStyle(NSBezelStyle::Push);
     reset.setFrameSize(reset.fittingSize());
     p.row(t("system.reset"), Some(t("system.reset.desc")), Some(&reset));
+}
+
+/// Keep Awake: not a setting (it ends with the app) but live state. A
+/// "For 1 hour" button beside the switch; the description says until when.
+fn keep_awake_row(p: &mut Page) {
+    let mtm = p.mtm;
+    let sw = NSSwitch::new(mtm);
+    sw.setControlSize(NSControlSize::Small);
+    sw.setFrameSize(sw.fittingSize());
+    let tag = p.studio.bind(Binding::Toggle {
+        get: |_| crate::backends::keep_awake().on,
+        set: |_, _| {},
+        after: Some(|on| crate::controller::action(if on { "keep-awake:on" } else { "keep-awake:off" })),
+        view: sw.clone(),
+    });
+    p.wire(&sw, tag);
+    let hour = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(t("system.keep_awake.hour")),
+            Some(p.target()),
+            Some(sel!(keepAwakeHour:)),
+            mtm,
+        )
+    };
+    hour.setControlSize(NSControlSize::Small);
+    hour.setBezelStyle(NSBezelStyle::Push);
+    hour.setFrameSize(hour.fittingSize());
+    let (hs, ss) = (hour.frame().size, sw.frame().size);
+    let h = hs.height.max(ss.height);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(hs.width + 10.0 + ss.width, h)), Fill::Clear);
+    hour.setFrameOrigin(NSPoint::new(0.0, ((h - hs.height) / 2.0).round()));
+    sw.setFrameOrigin(NSPoint::new(hs.width + 10.0, ((h - ss.height) / 2.0).round()));
+    box_v.addSubview(&hour);
+    box_v.addSubview(&sw);
+    if let Some(desc) = p.row(t("system.keep_awake"), Some(""), Some(&box_v)) {
+        p.studio.bind(Binding::Text { get: |_| keep_awake_text(), view: desc });
+    }
+}
+
+fn keep_awake_text() -> String {
+    let st = crate::backends::keep_awake();
+    let text = t(crate::glance::awake_key(st.on, st.until.is_some()));
+    match st.until {
+        Some(until) if st.on => text.replace("{n}", &crate::app::clock_at(until)),
+        _ => text.to_string(),
+    }
 }
 
 /// Description label of the last row of the open card.
