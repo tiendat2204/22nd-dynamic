@@ -41,6 +41,9 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "timer" => 0xE916,                        // Stopwatch
         "tray.full.fill" => 0xE7B8,               // Archive box (Shelf tab)
         "gearshape" | "gearshape.fill" => 0xE713, // Settings
+        // Notification banners.
+        "bell.fill" => 0xEA8F, // Ringer
+        "xmark" => 0xE711,     // Cancel
         _ => return None,
     };
     char::from_u32(cp)
@@ -57,7 +60,9 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 28] = [
+    const USED: [&str; 30] = [
+        "bell.fill",
+        "xmark",
         "shuffle",
         "repeat",
         "repeat.1",

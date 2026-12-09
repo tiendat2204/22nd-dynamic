@@ -47,6 +47,8 @@ mod win;
 #[cfg(windows)]
 use std::rc::Rc;
 
+pub use model::{notification_access, set_notification_access, NotificationAccess};
+
 /// A settings mutation handed to [`StudioHost::update`].
 #[cfg(windows)]
 pub type ConfigEdit = Box<dyn FnOnce(&mut dyn_settings::Config)>;

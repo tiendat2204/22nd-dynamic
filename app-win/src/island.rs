@@ -76,6 +76,8 @@ use crate::window::Panel;
 
 #[path = "media_extras.rs"]
 mod extras;
+#[path = "banner_view.rs"]
+mod banner_view;
 
 /// A transient live activity.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +147,9 @@ pub struct Display {
     pub repeat: Option<dyn_core::RepeatMode>,
     /// Audio outputs for the picker (`AudioState::picker_rows`).
     pub outputs: Vec<dyn_core::OutputRow>,
+    /// The notification banner, drawn while the attached activity is its
+    /// ([`crate::banner::ICON`]); under a HUD it waits in the bubble.
+    pub banner: Option<dyn_core::Banner>,
 }
 
 impl Display {
@@ -1367,6 +1372,9 @@ struct ActivityView {
     rolled: Cell<Option<Instant>>,
     /// What was last announced to screen readers ([`split::Spoken`]).
     spoken: RefCell<split::Spoken>,
+    /// The notification banner (drawn instead of the parts above while the
+    /// attached activity is a banner).
+    banner: banner_view::BannerView,
 }
 
 struct BubbleView {
@@ -1656,6 +1664,7 @@ impl Views {
             let (fill, fill_brush) = solid(c, &track, label(Label::Primary))?;
             fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
+            let banner = banner_view::BannerView::build(r, &root)?;
             ActivityView {
                 root,
                 icon_root,
@@ -1671,6 +1680,7 @@ impl Views {
                 kind: RefCell::new(None),
                 rolled: Cell::new(None),
                 spoken: RefCell::new(split::Spoken::default()),
+                banner,
             }
         };
 
@@ -2097,6 +2107,11 @@ impl Island {
     }
 
     fn size_for(&self, mode: Mode) -> Result<(f32, f32)> {
+        if mode == Mode::Activity {
+            if let Some(l) = self.banner_layout()? {
+                return Ok(l.size);
+            }
+        }
         let input = SizeInput {
             idle_text_w: if mode == Mode::Idle { self.renderer.measure(&self.idle_text(), &IDLE_CLOCK)? } else { 0.0 },
             lyric_pill: if mode == Mode::Compact { self.pill()? } else { None },
@@ -2105,6 +2120,33 @@ impl Island {
             page_state: Some(self.page_state()),
         };
         Ok(layout::size_for(mode, &input))
+    }
+
+    /// The notification banner, while the attached activity is one.
+    fn banner_on(&self) -> Option<dyn_core::Banner> {
+        let d = self.display.borrow();
+        d.activity.as_ref().filter(|a| a.icon == crate::banner::ICON).and(d.banner.clone())
+    }
+
+    /// The island shows a notification banner (attached).
+    pub fn banner_shown(&self) -> bool {
+        self.banner_on().is_some()
+    }
+
+    /// The banner's layout (its body measured for 1 or 2 lines), while one shows.
+    fn banner_layout(&self) -> Result<Option<crate::banner::Layout>> {
+        let Some(b) = self.banner_on() else { return Ok(None) };
+        let lang = self.cfg.borrow().system.language;
+        let lines = banner_view::BannerView::lines_for(&self.renderer, &b, lang)?;
+        Ok(Some(crate::banner::Layout::new(lines)))
+    }
+
+    /// What a press at `p` (island DIPs) hits on the banner, while it is on screen.
+    pub fn banner_hit(&self, p: (f32, f32)) -> Option<crate::banner::Hit> {
+        if self.mode() != Mode::Activity {
+            return None;
+        }
+        self.banner_layout().ok().flatten()?.hit(p)
     }
 
     /// Height of the media page under the tab row (the output picker's room).
@@ -2658,6 +2700,9 @@ impl Island {
                 frame(&a.track, r.track, k, anim)?;
                 // Fully round caps.
                 set_round(&a.track_clip, (r.track.w, r.track.h), r.track.h / 2.0)?;
+                if let Some(l) = self.banner_layout()? {
+                    a.banner.layout(&l)?;
+                }
                 self.render_activity(false)?;
             }
         }
@@ -3012,6 +3057,26 @@ impl Island {
             a.spoken.borrow_mut().clear();
             return Ok(());
         };
+        let banner = d.banner.as_ref().filter(|_| act.icon == crate::banner::ICON);
+        a.banner.set_visible(banner.is_some())?;
+        for v in [a.icon_root.cast::<Visual>()?, a.text.visual().cast()?, a.value.root.cast()?] {
+            v.SetIsVisible(banner.is_none())?;
+        }
+        if let Some(b) = banner {
+            // The banner replaces the icon / text / level parts.
+            a.track.SetIsVisible(false)?;
+            let lang = self.cfg.borrow().system.language;
+            a.banner.render(b, lang)?;
+            a.level.set(None);
+            *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
+            let words = crate::banner::spoken(b, lang);
+            let fresh = a.spoken.borrow_mut().should(cue, live::kind(&act.icon), &words);
+            drop(d);
+            if fresh {
+                crate::uia::announce(&words);
+            }
+            return Ok(());
+        }
         let c = self.compositor();
         let tint = rgb_a(act.tint, 1.0);
         a.icon.set_text(&glyph_str(&act.icon))?;

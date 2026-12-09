@@ -431,6 +431,34 @@ impl Default for System {
     }
 }
 
+// ------------------------------------------------------------------ notifications
+
+/// Notification banners in the island (Windows: toasts and social-tab messages).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notifications {
+    pub enabled: bool,
+    /// How long a banner stays before it dismisses itself, milliseconds.
+    pub duration_ms: u32,
+}
+
+impl Notifications {
+    pub const DURATION_RANGE_MS: (u32, u32) = (2000, 15000);
+    pub const DEFAULT_DURATION_MS: u32 = 5000;
+
+    /// The banner's life in seconds, clamped to the allowed range.
+    pub fn duration_secs(&self) -> f64 {
+        let (lo, hi) = Self::DURATION_RANGE_MS;
+        f64::from(self.duration_ms.clamp(lo, hi)) / 1000.0
+    }
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Notifications { enabled: true, duration_ms: Self::DEFAULT_DURATION_MS }
+    }
+}
+
 // ------------------------------------------------------------------ position
 
 /// Where the island docks (no-notch displays; a notch Mac keeps it in the notch).
@@ -516,6 +544,7 @@ pub struct Config {
     pub media: Media,
     pub system: System,
     pub position: Position,
+    pub notifications: Notifications,
 }
 
 impl Default for Config {
@@ -529,6 +558,7 @@ impl Default for Config {
             media: Media::default(),
             system: System::default(),
             position: Position::default(),
+            notifications: Notifications::default(),
         }
     }
 }
@@ -583,6 +613,10 @@ impl Config {
         }
         // A zero per-track offset carries no information.
         l.per_track_offsets.retain(|_, v| *v != 0.0);
+
+        let n = &mut self.notifications;
+        let (lo, hi) = Notifications::DURATION_RANGE_MS;
+        n.duration_ms = n.duration_ms.clamp(lo, hi);
 
         let p = &mut self.position;
         let (lo, hi) = Position::TOP_OFFSET_RANGE;
@@ -916,6 +950,25 @@ mod tests {
         assert_eq!(c.lyrics.pill_lines, 1);
         assert_eq!(c.glass.dim, GlassPreset::Liquid.default_dim());
         assert_eq!(c.island.scale, 1.0);
+    }
+
+    #[test]
+    fn notifications_default_and_clamp() {
+        let d = Config::default();
+        assert!(d.notifications.enabled);
+        assert_eq!(d.notifications.duration_ms, 5000);
+        assert_eq!(d.notifications.duration_secs(), 5.0);
+        let c = Config::from_json(r#"{"notifications": {"duration_ms": 90000}}"#);
+        assert_eq!(c.notifications.duration_ms, 15000);
+        assert!(c.notifications.enabled, "missing field keeps its default");
+        let c = Config::from_json(r#"{"notifications": {"enabled": false, "duration_ms": 10}}"#);
+        assert_eq!((c.notifications.enabled, c.notifications.duration_ms), (false, 2000));
+        // Unclamped values still give a valid life.
+        let n = Notifications { enabled: true, duration_ms: 1 };
+        assert_eq!(n.duration_secs(), 2.0);
+        let n = Notifications { enabled: true, duration_ms: u32::MAX };
+        assert_eq!(n.duration_secs(), 15.0);
+        assert_eq!(Config::from_json(&d.to_json()).notifications, d.notifications);
     }
 
     #[test]
