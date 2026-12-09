@@ -47,10 +47,13 @@ pub const ID_WEB: u32 = 3;
 pub const ID_LYRICS: u32 = 4;
 pub const ID_QUIT: u32 = 5;
 pub const ID_VISIBLE: u32 = 6;
+/// Keep Awake on / off (checked while on), and on for an hour.
+pub const ID_AWAKE: u32 = 7;
+pub const ID_AWAKE_HOUR: u32 = 8;
 
 /// The tray menu for the current settings, in the settings' language;
 /// `hidden`: the island is hidden from this menu (the item shows it again).
-pub fn menu_items(cfg: &Config, hidden: bool) -> Vec<Item> {
+pub fn menu_items(cfg: &Config, hidden: bool, awake: bool) -> Vec<Item> {
     let lang = cfg.system.language;
     vec![
         Item::new(ID_STUDIO, format!("{}…", t_in(lang, "studio.title")), false),
@@ -59,6 +62,9 @@ pub fn menu_items(cfg: &Config, hidden: bool) -> Vec<Item> {
         Item::new(ID_HOVER, t_in(lang, "island.hover_open"), cfg.island.hover_open),
         Item::new(ID_WEB, t_in(lang, "media.web_browsing_mode"), cfg.media.web_browsing_mode),
         Item::new(ID_LYRICS, t_in(lang, "section.lyrics"), cfg.lyrics.enabled),
+        Item::separator(),
+        Item::new(ID_AWAKE, t_in(lang, "keep_awake"), awake),
+        Item::new(ID_AWAKE_HOUR, t_in(lang, "keep_awake.hour"), false),
         Item::separator(),
         Item::new(ID_QUIT, t_in(lang, "menu.quit"), false),
     ]
@@ -136,12 +142,15 @@ fn add(hwnd: HWND) {
 
 fn show_menu(hwnd: HWND, at: POINT) {
     let hidden = crate::controller::island_hidden();
-    let items = menu_items(&settings::current(), hidden);
+    let awake = crate::backends::keep_awake().on;
+    let items = menu_items(&settings::current(), hidden, awake);
     // No borrow of any app state is held while the menu runs its loop.
     match popup_menu(hwnd, &items, at, Place::Above) {
         Some(ID_STUDIO) => settings::open_studio(None),
         Some(ID_VISIBLE) => crate::controller::set_island_hidden(!hidden),
         Some(ID_QUIT) => unsafe { PostQuitMessage(0) },
+        Some(ID_AWAKE) => crate::controller::action(if awake { "keep-awake:off" } else { "keep-awake:on" }),
+        Some(ID_AWAKE_HOUR) => crate::controller::action("keep-awake:60"),
         Some(id) => {
             if let Some(edit) = toggle_edit(id) {
                 settings::update(edit);
@@ -300,19 +309,21 @@ mod tests {
 
     #[test]
     fn menu_has_the_documented_rows() {
-        let items = menu_items(&cfg(), false);
+        let items = menu_items(&cfg(), false, false);
         let ids: Vec<u32> = items.iter().map(|i| i.id).collect();
-        assert_eq!(ids, [ID_STUDIO, ID_VISIBLE, 0, ID_HOVER, ID_WEB, ID_LYRICS, 0, ID_QUIT]);
-        assert!(items[2].separator && items[6].separator);
+        assert_eq!(ids, [ID_STUDIO, ID_VISIBLE, 0, ID_HOVER, ID_WEB, ID_LYRICS, 0, ID_AWAKE, ID_AWAKE_HOUR, 0, ID_QUIT]);
+        assert!(items[2].separator && items[6].separator && items[9].separator);
+        assert_eq!(items[7].text, "Keep Awake");
+        assert_eq!(items[8].text, "Keep Awake for 1 hour");
         assert_eq!(items[0].text, "Studio…");
         assert_eq!(items[1].text, "Hide island");
         assert_eq!(items[3].text, "Open on hover");
         assert_eq!(items[4].text, "Web Browsing Mode");
         assert_eq!(items[5].text, "Lyrics");
-        assert_eq!(items[7].text, "Quit 22nd Dynamic");
+        assert_eq!(items[10].text, "Quit 22nd Dynamic");
         // Hidden: the same item shows it again.
-        assert_eq!(menu_items(&cfg(), true)[1].text, "Show island");
-        assert!(!menu_items(&cfg(), true)[1].checked);
+        assert_eq!(menu_items(&cfg(), true, false)[1].text, "Show island");
+        assert!(!menu_items(&cfg(), true, false)[1].checked);
     }
 
     #[test]
@@ -321,8 +332,9 @@ mod tests {
         c.island.hover_open = true;
         c.media.web_browsing_mode = false;
         c.lyrics.enabled = true;
-        let items = menu_items(&c, false);
+        let items = menu_items(&c, false, true);
         let checked = |id| items.iter().find(|i| i.id == id).unwrap().checked;
+        assert!(checked(ID_AWAKE) && !checked(ID_AWAKE_HOUR));
         assert!(checked(ID_HOVER));
         assert!(!checked(ID_WEB));
         assert!(checked(ID_LYRICS));
@@ -333,15 +345,16 @@ mod tests {
     fn menu_is_localized() {
         let mut c = cfg();
         c.system.language = Language::Vi;
-        let items = menu_items(&c, false);
+        let items = menu_items(&c, false, false);
         assert_eq!(items[0].text, "Studio…");
         assert_eq!(items[1].text, "Ẩn đảo");
         assert_eq!(items[3].text, "Mở khi di chuột");
         assert_eq!(items[5].text, "Lời bài hát");
-        assert_eq!(items[7].text, "Thoát 22nd Dynamic");
+        assert_eq!(items[7].text, "Giữ máy thức");
+        assert_eq!(items[10].text, "Thoát 22nd Dynamic");
         c.system.language = Language::Zh;
-        assert_eq!(menu_items(&c, true)[1].text, "显示灵动岛");
-        assert_eq!(menu_items(&c, false)[7].text, "退出 22nd Dynamic");
+        assert_eq!(menu_items(&c, true, false)[1].text, "显示灵动岛");
+        assert_eq!(menu_items(&c, false, false)[10].text, "退出 22nd Dynamic");
     }
 
     #[test]

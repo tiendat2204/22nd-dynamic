@@ -64,6 +64,42 @@ pub fn notification_access() -> NotificationAccess {
     NotificationAccess::from_u8(NOTIFICATION_ACCESS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// App state the System page shows that is not a setting: Keep Awake and the
+/// latest weather reading (the host publishes it, already in the UI language).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveStatus {
+    pub keep_awake: bool,
+    /// "On until 14:30", "Off".
+    pub keep_awake_line: String,
+    /// "Hanoi · Cloudy · 24°C · H:26° L:18°"; `None` before the first reading.
+    pub weather_line: Option<String>,
+}
+
+thread_local! {
+    static LIVE: std::cell::RefCell<LiveStatus> = std::cell::RefCell::new(LiveStatus::default());
+    /// What is wrong with the shortcut last typed (an i18n key), until a good one.
+    static HOTKEY_ERROR: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record the app state the System page shows (call on the UI thread).
+pub fn set_live_status(s: LiveStatus) {
+    LIVE.with(|l| *l.borrow_mut() = s);
+}
+
+/// The app state last recorded with [`set_live_status`].
+pub fn live_status() -> LiveStatus {
+    LIVE.with(|l| l.borrow().clone())
+}
+
+/// The shortcut field's error (an i18n key), shown in its row until fixed.
+pub fn set_hotkey_error(key: Option<&'static str>) {
+    HOTKEY_ERROR.with(|e| e.set(key));
+}
+
+pub fn hotkey_error() -> Option<&'static str> {
+    HOTKEY_ERROR.with(|e| e.get())
+}
+
 pub type GetB = fn(&Config) -> bool;
 pub type SetB = fn(&mut Config, bool);
 pub type GetF = fn(&Config) -> f64;
@@ -71,6 +107,8 @@ pub type SetF = fn(&mut Config, f64);
 pub type GetI = fn(&Config) -> usize;
 pub type SetI = fn(&mut Config, usize);
 pub type TextFn = fn(&Config, Language) -> String;
+pub type GetS = fn(&Config) -> String;
+pub type SetS = fn(&mut Config, &str);
 
 /// What sits at the right-hand side of a row.
 pub enum Control {
@@ -91,6 +129,17 @@ pub enum Control {
     /// "Reset…" button: asks first ([`ResetConfirm`]), then every setting
     /// but the language goes back to its default.
     Reset { label: &'static str, confirm: ResetConfirm },
+    /// A switch for app state that is not a setting (Keep Awake): shows
+    /// `get()`, sends the host action `on` / `off` when flipped.
+    ActionToggle { get: fn() -> bool, on: &'static str, off: &'static str },
+    /// A button that sends a host action.
+    Action { label: &'static str, action: &'static str },
+    /// A single-line text field, saved on Enter or when it loses focus; with
+    /// a button that saves it, then sends a host action ("Look up").
+    Text { get: GetS, set: SetS, button: Option<(&'static str, &'static str)> },
+    /// The shortcut field: press the keys or type them; checked with the
+    /// hotkey parser ([`crate::field`]), errors shown in the row.
+    Hotkey { get: GetS, set: SetS },
 }
 
 /// The confirm step of [`Control::Reset`], in the page's language.
@@ -301,6 +350,15 @@ fn island(lang: Language) -> Vec<Group> {
                     |c| c.island.hotkey().is_some(),
                     |c, v| c.island.set_hotkey_enabled(v),
                 ),
+                Row::new(
+                    t("island.hotkey.field"),
+                    Desc::Live(|_, lang| match hotkey_error() {
+                        Some(key) => format!("\u{26A0} {}", tr(lang, key)),
+                        None => tr(lang, "island.hotkey.field.desc").to_string(),
+                    }),
+                    Control::Hotkey { get: |c| c.island.hotkey.clone(), set: |c, v| c.island.hotkey = v.to_string() },
+                )
+                .when(|c| c.island.hotkey().is_some()),
                 number(
                     t("island.scale"),
                     Desc::None,
@@ -658,17 +716,27 @@ fn system(lang: Language) -> Vec<Group> {
         group(
             Some(t("system.group.weather")),
             vec![
-                toggle(
-                    t("weather.enabled"),
-                    // The city comes from the settings file / `--action=settings:` until the
-                    // Studio has a text field.
-                    Desc::Live(|c, lang| match c.weather.city.trim() {
-                        "" => tr(lang, "weather.city.none").to_string(),
-                        city => format!("{} · {city}", tr(lang, "weather.enabled.desc")),
+                toggle(t("weather.enabled"), text(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v),
+                Row::new(
+                    t("weather.city"),
+                    text(t("weather.city.desc")),
+                    Control::Text {
+                        get: |c| c.weather.city.clone(),
+                        set: |c, v| c.weather.city = crate::field::clean_city(v, dyn_settings::config::Weather::CITY_MAX),
+                        button: Some((t("weather.lookup"), "weather-refresh")),
+                    },
+                )
+                .when(|c| c.weather.enabled),
+                Row::new(
+                    t("weather.now"),
+                    Desc::Live(|c, lang| match live_status().weather_line {
+                        Some(line) => line,
+                        None if c.weather.city.trim().is_empty() => tr(lang, "weather.city.none").to_string(),
+                        None => tr(lang, "weather.waiting").to_string(),
                     }),
-                    |c| c.weather.enabled,
-                    |c, v| c.weather.enabled = v,
-                ),
+                    Control::None,
+                )
+                .when(|c| c.weather.enabled),
                 choice(
                     t("weather.units"),
                     Desc::None,
@@ -677,6 +745,17 @@ fn system(lang: Language) -> Vec<Group> {
                     |c, i| c.weather.units = TempUnit::ALL[i.min(TempUnit::ALL.len() - 1)],
                 )
                 .when(|c| c.weather.enabled),
+            ],
+        ),
+        group(
+            Some(t("keep_awake")),
+            vec![
+                Row::new(
+                    t("keep_awake"),
+                    Desc::Live(|_, _| live_status().keep_awake_line),
+                    Control::ActionToggle { get: || live_status().keep_awake, on: "keep-awake:on", off: "keep-awake:off" },
+                ),
+                Row::new(t("keep_awake.hour"), text(t("keep_awake.desc")), Control::Action { label: t("keep_awake.start"), action: "keep-awake:60" }),
             ],
         ),
         group(
@@ -787,14 +866,65 @@ mod tests {
         // plus the Windows-only System › Replace Windows volume flyout and Notifications group.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 4, 1]);
-        assert_eq!(shape(Section::Island), [6, 5, 3, 5]);
+        // + Island › Behavior › Shortcut (the text field).
+        assert_eq!(shape(Section::Island), [7, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1, 1]);
-        assert_eq!(shape(Section::System), [5, 4, 4, 2, 3]);
+        // Weather: switch, city, the reading, units; then Keep Awake (switch, for an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
         assert_eq!(headings(Section::Lyrics)[0], None);
+    }
+
+    #[test]
+    fn text_fields_write_and_check() {
+        let p = en(Section::System);
+        let Control::Text { get, set, button } = &find(&p, "City").control else { panic!("city is a text field") };
+        let mut c = Config::default();
+        set(&mut c, "  Hanoi ");
+        assert_eq!(get(&c), "Hanoi");
+        set(&mut c, &"x".repeat(500));
+        assert_eq!(get(&c).chars().count(), dyn_settings::config::Weather::CITY_MAX);
+        assert_eq!(button.map(|b| b.1), Some("weather-refresh"));
+        let p = en(Section::Island);
+        let row = find(&p, "Shortcut");
+        let Control::Hotkey { get, set } = &row.control else { panic!("shortcut field") };
+        set(&mut c, "Ctrl+Shift+Space");
+        assert_eq!(get(&c), "Ctrl+Shift+Space");
+        assert!(row.enabled.is_some_and(|f| f(&c)), "on while a shortcut is set");
+        c.island.hotkey.clear();
+        assert!(!row.enabled.unwrap()(&c));
+        // Its line shows what is wrong with the last one typed.
+        let Desc::Live(line) = row.desc else { panic!("live line") };
+        set_hotkey_error(Some("island.hotkey.error.modifier"));
+        assert_eq!(line(&c, Language::En), "\u{26A0} Needs Ctrl, Alt or Win.");
+        set_hotkey_error(None);
+        assert!(line(&c, Language::En).starts_with("Click the box"));
+    }
+
+    #[test]
+    fn keep_awake_and_weather_read_the_live_status() {
+        let p = en(Section::System);
+        let row = find(&p, "Keep Awake");
+        let Control::ActionToggle { get, on, off } = row.control else { panic!("action switch") };
+        assert_eq!((on, off), ("keep-awake:on", "keep-awake:off"));
+        set_live_status(LiveStatus { keep_awake: true, keep_awake_line: "On until 14:30".into(), weather_line: None });
+        assert!(get());
+        let Desc::Live(line) = row.desc else { panic!() };
+        assert_eq!(line(&Config::default(), Language::En), "On until 14:30");
+        let Control::Action { action, .. } = find(&p, "Keep Awake for 1 hour").control else { panic!() };
+        assert_eq!(action, "keep-awake:60");
+        let now = find(&p, "Now");
+        let Desc::Live(weather) = now.desc else { panic!() };
+        let mut c = Config::default();
+        assert_eq!(weather(&c, Language::En), "No city set.");
+        c.weather.city = "Hanoi".into();
+        assert_eq!(weather(&c, Language::En), "Looking up the weather…");
+        set_live_status(LiveStatus { weather_line: Some("Hanoi · Cloudy · 24°C · H:26° L:18°".into()), ..LiveStatus::default() });
+        assert_eq!(weather(&c, Language::En), "Hanoi · Cloudy · 24°C · H:26° L:18°");
+        set_live_status(LiveStatus::default());
     }
 
     #[test]

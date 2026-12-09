@@ -102,6 +102,11 @@ pub fn open_studio(section: Option<&str>) {
         static HOST: Rc<dyn_win_studio::StudioHost> = Rc::new(dyn_win_studio::StudioHost {
             current: Box::new(current),
             update: Box::new(|f| update(f)),
+            // After the current message: the action may refresh the Studio.
+            action: Box::new(|name| {
+                let name = name.to_string();
+                crate::ui::post(move || crate::controller::action(&name));
+            }),
         });
     }
     crate::controller::studio_opening();

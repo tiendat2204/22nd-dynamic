@@ -50,6 +50,18 @@ pub fn glyph(symbol: &str) -> Option<char> {
         // Notification banners.
         "bell.fill" => 0xEA8F, // Ringer
         "xmark" => 0xE711,     // Cancel
+        // Downloads, system notices, Keep Awake, the banner's Copy code.
+        "arrow.down.circle" => 0xE896,  // Download
+        "mic.fill" => 0xE720,           // Microphone
+        "mic.slash.fill" => 0xEC54,     // MicOff
+        "battery.25" => 0xE851,         // Battery1 (low)
+        "battery.100" => 0xE83F,        // Battery10 (full)
+        "bolt.fill" => 0xE945,          // LightningBolt
+        "network" => 0xE774,            // Globe
+        "network.slash" => 0xF384,      // NetworkOffline (globe crossed out)
+        "cup.and.saucer.fill" => 0xEC32, // Coffee
+        "doc.on.doc" => 0xE8C8,         // Copy
+        "folder" => 0xE838,             // FolderOpen
         // Keep expanded (the pin): outline when off, filled when on.
         "pin" => 0xE718,      // Pin
         "pin.fill" => 0xE842, // PinnedFill
@@ -69,7 +81,18 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 39] = [
+    const USED: [&str; 50] = [
+        "arrow.down.circle",
+        "mic.fill",
+        "mic.slash.fill",
+        "battery.25",
+        "battery.100",
+        "bolt.fill",
+        "network",
+        "network.slash",
+        "cup.and.saucer.fill",
+        "doc.on.doc",
+        "folder",
         "capslock.fill",
         "capslock",
         "number.square.fill",

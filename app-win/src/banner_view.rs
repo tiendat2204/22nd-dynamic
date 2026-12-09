@@ -30,6 +30,11 @@ const BADGE_MORE: f32 = 13.5;
 const CLOSE_GLYPH: f32 = 9.0;
 /// The × button's disc: white at this alpha over the glass.
 const CLOSE_DISC: f32 = 0.14;
+/// "Copy code": label and glyph sizes, and the padding around them.
+const COPY_TEXT: TextStyle = TextStyle::text(11.5, Weight::Semibold, Label::Primary.alpha() as f32);
+const COPY_GLYPH: f32 = 11.0;
+const COPY_PAD: f32 = 10.0;
+const COPY_GAP: f32 = 6.0;
 
 pub(super) struct BannerView {
     root: ContainerVisual,
@@ -44,6 +49,12 @@ pub(super) struct BannerView {
     close_disc: SpriteVisual,
     close_clip: CompositionRoundedRectangleGeometry,
     close: TextSurface,
+    /// "Copy code" (a banner with a one-time code): pill, glyph, label.
+    copy_pill: SpriteVisual,
+    copy_brush: CompositionColorBrush,
+    copy_clip: CompositionRoundedRectangleGeometry,
+    copy_glyph: TextSurface,
+    copy_label: TextSurface,
     /// The icon bytes last handed to the image (by pointer), so a re-render
     /// doesn't copy them again.
     icon_of: Cell<usize>,
@@ -72,6 +83,10 @@ impl BannerView {
         let close_clip = round_clip(c, &close_disc, (banner::CLOSE_SIDE, banner::CLOSE_SIDE), banner::CLOSE_SIDE / 2.0)?;
         let close = text(TextStyle::icon(CLOSE_GLYPH, label(Label::Primary)))?;
         close.set_text(&glyph_str("xmark"))?;
+        let (copy_pill, copy_brush) = solid(c, &root, (1.0, 1.0, 1.0, CLOSE_DISC))?;
+        let copy_clip = round_clip(c, &copy_pill, (80.0, banner::COPY_H), banner::COPY_H / 2.0)?;
+        let copy_glyph = text(TextStyle::icon(COPY_GLYPH, label(Label::Primary)))?;
+        let copy_label = text(COPY_TEXT)?;
         Ok(BannerView {
             root,
             badge,
@@ -85,6 +100,11 @@ impl BannerView {
             close_disc,
             close_clip,
             close,
+            copy_pill,
+            copy_brush,
+            copy_clip,
+            copy_glyph,
+            copy_label,
             icon_of: Cell::new(0),
         })
     }
@@ -104,6 +124,13 @@ impl BannerView {
         Ok(banner::body_lines(r.measure(&l.body, &one)?, Layout::text_w()))
     }
 
+    /// The "Copy code" button's width for its label in `lang`.
+    pub(super) fn copy_width(r: &Renderer, lang: Language) -> Result<f32> {
+        let label_w = r.measure(dyn_settings::i18n::t_in(lang, "notification.copy_code"), &COPY_TEXT)?;
+        let done_w = r.measure(dyn_settings::i18n::t_in(lang, "notification.copied"), &COPY_TEXT)?;
+        Ok(2.0 * COPY_PAD + COPY_GLYPH + COPY_GAP + label_w.max(done_w).ceil() + 2.0)
+    }
+
     /// Place the parts for `l`.
     pub(super) fn layout(&self, l: &Layout) -> Result<()> {
         let i = l.icon;
@@ -119,11 +146,39 @@ impl BannerView {
         self.close_disc.SetOffset(Vector3 { X: x.x, Y: x.y, Z: 0.0 })?;
         self.close_disc.SetSize(Vector2 { X: x.w, Y: x.h })?;
         set_round(&self.close_clip, (x.w, x.h), x.w / 2.0)?;
-        self.close.set_frame(x)
+        self.close.set_frame(x)?;
+        let copy = l.copy.is_some();
+        for v in [self.copy_pill.cast::<Visual>()?, self.copy_glyph.visual().cast()?, self.copy_label.visual().cast()?] {
+            v.SetIsVisible(copy)?;
+        }
+        if let Some(c) = l.copy {
+            self.copy_pill.SetOffset(Vector3 { X: c.x, Y: c.y, Z: 0.0 })?;
+            self.copy_pill.SetSize(Vector2 { X: c.w, Y: c.h })?;
+            set_round(&self.copy_clip, (c.w, c.h), c.h / 2.0)?;
+            let g = Rect::new(c.x + COPY_PAD, c.y + (c.h - 14.0) / 2.0, COPY_GLYPH + 2.0, 14.0);
+            self.copy_glyph.set_frame(g)?;
+            let lx = g.x + COPY_GLYPH + COPY_GAP;
+            self.copy_label.set_frame(Rect::new(lx, c.y + (c.h - 15.0) / 2.0, c.x + c.w - lx - COPY_PAD / 2.0, 15.0))?;
+        }
+        Ok(())
     }
 
-    /// Draw `b` in `lang`.
-    pub(super) fn render(&self, b: &Banner, lang: Language) -> Result<()> {
+    /// Draw `b` in `lang`; `copied`: its code was just copied (the button
+    /// says so, in the done green).
+    pub(super) fn render(&self, b: &Banner, lang: Language, copied: bool) -> Result<()> {
+        if b.otp.is_some() {
+            let (glyph, key, tint) = if copied {
+                (dyn_style::status::Status::Done.symbol(), "notification.copied", dyn_style::status::Status::Done.tint())
+            } else {
+                ("doc.on.doc", "notification.copy_code", (1.0, 1.0, 1.0, Label::Primary.alpha()))
+            };
+            self.copy_glyph.set_text(&glyph_str(glyph))?;
+            self.copy_glyph.set_color(rgba(tint))?;
+            self.copy_label.set_text(dyn_settings::i18n::t_in(lang, key))?;
+            self.copy_label.set_color(if copied { rgba(tint) } else { label(Label::Primary) })?;
+            let fill = if copied { (tint.0, tint.1, tint.2, 0.22) } else { (1.0, 1.0, 1.0, CLOSE_DISC as f64) };
+            self.copy_brush.SetColor(color(rgba(fill)))?;
+        }
         let l = banner::lines(b, lang);
         let rgb = banner::accent_rgb(b.accent);
         self.header.set_color(rgb_a(accent_on_dark(rgb), 0.95))?;

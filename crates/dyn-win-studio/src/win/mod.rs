@@ -17,6 +17,7 @@
 //! description into controls and carries values both ways. Everything runs on
 //! the caller's UI thread; state lives in a `thread_local!`.
 
+mod edit;
 mod gfx;
 mod keys;
 mod pane;
@@ -135,7 +136,7 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx;
 
     fn host() -> Rc<StudioHost> {
-        Rc::new(StudioHost { current: Box::new(Config::default), update: Box::new(|_| {}) })
+        Rc::new(StudioHost { current: Box::new(Config::default), update: Box::new(|_| {}), action: Box::new(|_| {}) })
     }
 
     #[test]
