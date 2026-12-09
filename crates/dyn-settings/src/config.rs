@@ -152,6 +152,8 @@ pub struct Island {
     /// Overall size multiplier of the island.
     pub scale: f64,
     pub show_clock: bool,
+    /// 24-hour clock ("21:30"); off = 12-hour ("9:30 PM").
+    pub clock_24h: bool,
     pub show_battery: bool,
     pub show_cpu_ram: bool,
     /// Camera / microphone in-use dots.
@@ -172,6 +174,7 @@ impl Default for Island {
             hover_delay_ms: 90,
             scale: 1.0,
             show_clock: true,
+            clock_24h: true,
             show_battery: true,
             show_cpu_ram: false,
             privacy_dots: true,
@@ -180,6 +183,19 @@ impl Default for Island {
             auto_hide_top_edge: false,
             fake_notch: false,
         }
+    }
+}
+
+/// The idle clock at `hour`:`minute` (local time): "21:30" (24-hour) or
+/// "9:30 PM" (12-hour).
+pub fn format_clock(hour: u32, minute: u32, h24: bool) -> String {
+    let (h, m) = (hour % 24, minute % 60);
+    if h24 {
+        format!("{h:02}:{m:02}")
+    } else {
+        let suffix = if h >= 12 { "PM" } else { "AM" };
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        format!("{h12}:{m:02} {suffix}")
     }
 }
 
@@ -237,8 +253,12 @@ pub struct Lyrics {
     /// (and `auto_bluetooth_offset` is on): Bluetooth audio lags.
     pub bluetooth_offset_s: f64,
     pub auto_bluetooth_offset: bool,
-    /// Extra offset per track, keyed by [`track_key`].
+    /// Extra offset per track, keyed by [`track_key`] (set with the island's
+    /// [− offset +] nudge, see [`Lyrics::nudge_track_offset`]).
     pub per_track_offsets: BTreeMap<String, f64>,
+    /// Show a line's translation (NetEase bilingual lyrics) under it in the
+    /// expanded lyric row.
+    pub show_translation: bool,
 }
 
 impl Default for Lyrics {
@@ -255,6 +275,7 @@ impl Default for Lyrics {
             bluetooth_offset_s: Lyrics::DEFAULT_BLUETOOTH_OFFSET_S,
             auto_bluetooth_offset: true,
             per_track_offsets: BTreeMap::new(),
+            show_translation: false,
         }
     }
 }
@@ -262,6 +283,62 @@ impl Default for Lyrics {
 impl Lyrics {
     pub const OFFSET_RANGE: (f64, f64) = (-5.0, 5.0);
     pub const DEFAULT_BLUETOOTH_OFFSET_S: f64 = 0.22;
+    /// One press of the island's per-track nudge.
+    pub const NUDGE_STEP_S: f64 = 0.1;
+    /// Most per-track offsets kept; nudging a new track past it drops the
+    /// first (alphabetical) entry.
+    pub const MAX_PER_TRACK: usize = 200;
+
+    /// The per-track offset of a track (0 when none is set).
+    pub fn track_offset(&self, artist: &str, title: &str) -> f64 {
+        self.per_track_offsets.get(&track_key(artist, title)).copied().unwrap_or(0.0)
+    }
+
+    /// Move a track's own offset by `delta` seconds (rounded to 0.1 s, clamped
+    /// to [`Lyrics::OFFSET_RANGE`]; back at 0 the entry goes) and return it.
+    pub fn nudge_track_offset(&mut self, artist: &str, title: &str, delta: f64) -> f64 {
+        let key = track_key(artist, title);
+        let current = self.per_track_offsets.get(&key).copied().unwrap_or(0.0);
+        let (lo, hi) = Self::OFFSET_RANGE;
+        let next = ((current + delta) * 10.0).round() / 10.0;
+        let next = if next.is_finite() { next.clamp(lo, hi) } else if delta > 0.0 { hi } else { lo };
+        if next.abs() < 0.05 {
+            self.per_track_offsets.remove(&key);
+            return 0.0;
+        }
+        if !self.per_track_offsets.contains_key(&key) && self.per_track_offsets.len() >= Self::MAX_PER_TRACK {
+            if let Some(first) = self.per_track_offsets.keys().next().cloned() {
+                self.per_track_offsets.remove(&first);
+            }
+        }
+        self.per_track_offsets.insert(key, next);
+        next
+    }
+
+    /// The nudge's readout: "0.0s", "+0.3s", "−1.2s" (a true minus sign).
+    pub fn offset_label(v: f64) -> String {
+        let v = (v * 10.0).round() / 10.0;
+        if v.abs() < 0.05 {
+            "0.0s".to_string()
+        } else if v > 0.0 {
+            format!("+{v:.1}s")
+        } else {
+            format!("\u{2212}{:.1}s", -v)
+        }
+    }
+
+    /// The translation to show under `line` (the active line), if the setting
+    /// is on and it adds something: not blank, not a repeat of the line, not
+    /// under an instrumental break.
+    pub fn translation_of(&self, line: Option<&dyn_core::LyricLine>) -> Option<String> {
+        if !self.show_translation {
+            return None;
+        }
+        let line = line?;
+        let text = line.text.trim();
+        let tr = line.translation.as_deref()?.trim();
+        (!text.is_empty() && !tr.is_empty() && !tr.eq_ignore_ascii_case(text)).then(|| tr.to_string())
+    }
 
     /// Total lyric offset for a track (positive = later): the Bluetooth offset
     /// replaces the global one while on Bluetooth; the per-track one is added.
@@ -395,6 +472,14 @@ impl Config {
     pub const HOVER_DELAY_MAX_MS: u32 = 600;
     pub const SCALE_RANGE: (f64, f64) = (0.85, 1.25);
     pub const SPEED_RANGE: (f64, f64) = (0.3, 2.5);
+
+    /// "Reset to defaults": every setting back to its default except the
+    /// language.
+    pub fn reset_keeping_language(&self) -> Config {
+        let mut c = Config::default();
+        c.system.language = self.system.language;
+        c
+    }
 
     /// Force every value into its valid range.
     pub fn clamp(&mut self) {
@@ -775,6 +860,93 @@ mod tests {
         c.lyrics.bluetooth_offset_s = f64::NAN;
         c.clamp();
         assert_eq!(c.lyrics.bluetooth_offset_s, 0.22);
+    }
+
+    #[test]
+    fn nudge_steps_rounds_and_clamps_per_track() {
+        let mut l = Lyrics::default();
+        assert_eq!(l.track_offset("M83", "Midnight City"), 0.0);
+        // Steps of 0.1 s without float drift.
+        for _ in 0..3 {
+            l.nudge_track_offset("M83", "Midnight City", Lyrics::NUDGE_STEP_S);
+        }
+        assert_eq!(l.track_offset("m83", "midnight city"), 0.3);
+        assert_eq!(l.per_track_offsets.get(&track_key("M83", "Midnight City")), Some(&0.3));
+        assert_eq!(l.nudge_track_offset("M83", "Midnight City", -0.45), -0.2);
+        // Back to zero removes the entry.
+        assert_eq!(l.nudge_track_offset("M83", "Midnight City", 0.2), 0.0);
+        assert!(l.per_track_offsets.is_empty());
+        // Clamped to the offset range.
+        assert_eq!(l.nudge_track_offset("a", "b", 99.0), Lyrics::OFFSET_RANGE.1);
+        assert_eq!(l.nudge_track_offset("a", "b", -99.0), Lyrics::OFFSET_RANGE.0);
+        assert_eq!(l.nudge_track_offset("a", "b", f64::NAN), Lyrics::OFFSET_RANGE.0);
+        // The total offset follows.
+        assert_eq!(l.offset_for("a", "b", false), -5.0);
+    }
+
+    #[test]
+    fn nudge_keeps_the_table_bounded() {
+        let mut l = Lyrics::default();
+        for n in 0..Lyrics::MAX_PER_TRACK + 5 {
+            l.nudge_track_offset("artist", &format!("song {n:03}"), 0.1);
+        }
+        assert_eq!(l.per_track_offsets.len(), Lyrics::MAX_PER_TRACK);
+        // The newest entry is kept.
+        assert_eq!(l.track_offset("artist", &format!("song {:03}", Lyrics::MAX_PER_TRACK + 4)), 0.1);
+        // Changing an existing entry evicts nothing.
+        let before = l.per_track_offsets.len();
+        l.nudge_track_offset("artist", &format!("song {:03}", Lyrics::MAX_PER_TRACK + 4), 0.1);
+        assert_eq!(l.per_track_offsets.len(), before);
+    }
+
+    #[test]
+    fn offset_labels() {
+        assert_eq!(Lyrics::offset_label(0.0), "0.0s");
+        assert_eq!(Lyrics::offset_label(0.3), "+0.3s");
+        assert_eq!(Lyrics::offset_label(-1.2), "\u{2212}1.2s");
+        assert_eq!(Lyrics::offset_label(-0.04), "0.0s");
+    }
+
+    #[test]
+    fn clock_formats() {
+        assert_eq!(format_clock(9, 5, true), "09:05");
+        assert_eq!(format_clock(21, 30, true), "21:30");
+        assert_eq!(format_clock(0, 7, false), "12:07 AM");
+        assert_eq!(format_clock(12, 0, false), "12:00 PM");
+        assert_eq!(format_clock(21, 30, false), "9:30 PM");
+        assert_eq!(format_clock(11, 59, false), "11:59 AM");
+        assert!(Island::default().clock_24h);
+    }
+
+    #[test]
+    fn translation_selection() {
+        let line = |text: &str, tr: Option<&str>| dyn_core::LyricLine { start: 0.0, text: text.into(), translation: tr.map(Into::into) };
+        let mut l = Lyrics::default();
+        assert!(!l.show_translation);
+        let a = line("你好", Some("hello"));
+        assert_eq!(l.translation_of(Some(&a)), None, "off by default");
+        l.show_translation = true;
+        assert_eq!(l.translation_of(Some(&a)).as_deref(), Some("hello"));
+        assert_eq!(l.translation_of(None), None);
+        assert_eq!(l.translation_of(Some(&line("x", None))), None);
+        assert_eq!(l.translation_of(Some(&line("x", Some("  ")))), None);
+        // A translation that only repeats the line is not shown.
+        assert_eq!(l.translation_of(Some(&line("Hello", Some(" hello ")))), None);
+        // No translation under an instrumental break.
+        assert_eq!(l.translation_of(Some(&line(" ", Some("hi")))), None);
+        assert_eq!(l.translation_of(Some(&line("a", Some(" b ")))).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn reset_keeps_only_the_language() {
+        let mut c = Config::default();
+        c.system.language = Language::Zh;
+        c.accent = Accent::Red;
+        c.island.clock_24h = false;
+        c.lyrics.per_track_offsets.insert("a — b".into(), 1.0);
+        let r = c.reset_keeping_language();
+        assert_eq!(r.system.language, Language::Zh);
+        assert_eq!(Config { system: System { language: Language::En, ..r.system.clone() }, ..r }, Config::default());
     }
 
     #[test]
