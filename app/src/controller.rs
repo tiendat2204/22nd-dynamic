@@ -83,6 +83,18 @@ struct State {
     /// "Replace system HUD" as last applied (the interceptor is restarted when it changes).
     hud_replace: bool,
     sink: Option<EventSink>,
+    // ---- Wave C (`crate::glance`)
+    /// The "Up Next" line while the peek shows.
+    peek: Option<String>,
+    /// Next / previous last pressed on the island (no peek right after).
+    user_skip_at: Option<Instant>,
+    /// Downloads in flight (`system.downloads`), the progress pill's arbiter
+    /// entry and what it shows, and the last finished file (its card's click).
+    downloads: crate::glance::DownloadBoard,
+    download_entry: Option<(u64, crate::glance::DownloadShown)>,
+    last_download: Option<PathBuf>,
+    /// The latest weather (`weather.*`) and the city it was asked for.
+    weather: Option<crate::glance::WeatherSeen>,
 }
 
 thread_local! {
@@ -95,6 +107,7 @@ thread_local! {
     static EPOCH: Instant = Instant::now();
     static ART_GEN: Cell<u64> = const { Cell::new(0) };
     static GUARD_GEN: Cell<u64> = const { Cell::new(0) };
+    static PEEK_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Sink that hops every event onto the main queue.
@@ -169,6 +182,9 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
     crate::backends::apply(cfg);
+    if !cfg.system.downloads {
+        clear_downloads();
+    }
     let (relyric, restart_hud, refilter) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
@@ -289,9 +305,20 @@ fn handle(ev: Event) {
         // Wired by the UI wave (device banner, visualizer bars, notification banners,
         // download activity).
         Event::Notice(n) => on_notice(&n),
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_)
-        | Event::KeepAwake(_)
-        | Event::Weather(_) => {}
+        Event::Download(d) => on_download(&d),
+        // The idle pill's cup, the System page row (the menu reads it as it opens).
+        Event::KeepAwake(_) => {
+            refresh();
+            crate::settings::refresh_studio();
+        }
+        // The idle pill's glance and the System page's weather row.
+        Event::Weather(w) => {
+            let city = crate::settings::read(|c| c.weather.city.clone());
+            STATE.with(|s| s.borrow_mut().weather = Some(crate::glance::WeatherSeen { city, now: w }));
+            refresh();
+            crate::settings::refresh_studio();
+        }
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
         Event::Hotkey(h) => crate::input::hotkey(h),
     }
 }
@@ -300,6 +327,7 @@ fn handle(ev: Event) {
 
 fn on_now_playing(np: Option<NowPlaying>) {
     let now = Instant::now();
+    let mut peek_input = None;
     let (np, track_changed, recheck, guard_expiry) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.raw_now = np.clone();
@@ -315,6 +343,17 @@ fn on_now_playing(np: Option<NowPlaying>) {
         if let Some(n) = &np {
             let last = s.last_track.take();
             let changed_for_art = last.as_ref().map(|l| l.track_key()) != Some(n.track_key());
+            // "Up Next": the last track seen survives `None` gaps between tracks.
+            peek_input = Some((
+                crate::glance::PeekInput {
+                    had_track: last.is_some(),
+                    changed: changed_for_art,
+                    playing: n.is_playing,
+                    since_user_skip: s.user_skip_at.map(|t| t.elapsed().as_secs_f64()),
+                    ..Default::default()
+                },
+                crate::glance::peek_text(&n.title, &n.artist),
+            ));
             let d = s.art_gate.observe(last.as_ref(), n, changed_for_art, now);
             apply_art(&mut s, d, n);
             s.clock.observe(&n.track_key(), n.position_now(), n.playback_rate, n.is_playing, n.duration, now);
@@ -330,6 +369,11 @@ fn on_now_playing(np: Option<NowPlaying>) {
         (np, changed, s.art_gate.recheck_at(), guard_expiry)
     });
     schedule_guard_recheck(guard_expiry);
+    if let Some((input, text)) = peek_input {
+        if input.changed {
+            start_peek(input, text);
+        }
+    }
     if track_changed {
         if let Some(n) = &np {
             if STATE.with(|s| s.borrow().lyrics_enabled) {
@@ -343,6 +387,30 @@ fn on_now_playing(np: Option<NowPlaying>) {
     push_artwork();
     schedule_lyrics();
     refresh();
+}
+
+/// A new track: show "Title · Artist" for `glance::PEEK_SECS` when
+/// `glance::peeks` says so (island closed and on screen, not just skipped
+/// from the island); any older peek ends either way. `refresh` follows.
+fn start_peek(mut input: crate::glance::PeekInput, text: Option<String>) {
+    let (expanded, hidden) = island::with(|i| (i.mode() == island::Mode::Expanded, i.hidden())).unwrap_or((true, true));
+    input.expanded = expanded;
+    input.hidden = hidden;
+    let peek = text.filter(|_| crate::glance::peeks(input));
+    let gen = PEEK_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    let on = peek.is_some();
+    STATE.with(|s| s.borrow_mut().peek = peek);
+    if on {
+        island::dispatch_after(crate::glance::PEEK_SECS, move || {
+            if PEEK_GEN.with(|g| g.get()) == gen {
+                STATE.with(|s| s.borrow_mut().peek = None);
+                refresh();
+            }
+        });
+    }
 }
 
 /// While the guard holds a track, nothing may arrive from the source (a clip
@@ -529,40 +597,149 @@ fn clock() -> f64 {
 }
 
 /// A system alert (already gated by `system.notify_*`): the alert card in
-/// the Rex status vocabulary (`polish::notice_card`).
+/// the Rex status vocabulary (`polish::notice_card`). It ranks as a banner
+/// (`Kind::Notification`, unused otherwise on macOS): over media and the
+/// timer, under a HUD, for the card's dwell.
 fn on_notice(n: &dyn_core::notice::SysNotice) {
-    use crate::polish::Text;
     let card = crate::polish::notice_card(n);
-    let text = |t: Text| match t {
-        Text::Key(k) => crate::settings::t(k).to_owned(),
-        Text::Literal(s) => s,
-    };
+    let text = |t: &crate::polish::Text| crate::polish::text_of(t, |k| crate::settings::t(k).to_owned());
     let (r, g, b, _) = card.status.tint();
-    show_activity(
-        Kind::Device,
+    show_activity_for(
+        Kind::Notification,
         Activity {
             icon: card.icon.into(),
-            text: text(card.title),
+            text: text(&card.title),
             tint: (r, g, b),
             status: Some(card.status),
-            detail: card.subtitle.map(text),
+            detail: card.subtitle.as_ref().map(text),
             ..Default::default()
         },
+        dyn_style::alert::DWELL,
     );
+}
+
+/// A download started, grew, finished or was cancelled (`system.downloads`):
+/// the newest one in flight is a transient pill with a progress ring (the
+/// bubble beside media); a finished one is the Done card, whose click shows
+/// the file in Finder; a cancelled one simply goes.
+fn on_download(ev: &dyn_core::download::DownloadEvent) {
+    if !crate::settings::read(|c| c.system.downloads) {
+        return clear_downloads();
+    }
+    let (done, shown) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let done = s.downloads.apply(ev);
+        (done, s.downloads.shown())
+    });
+    // The card first: the island goes from the pill straight to it (no
+    // collapse in between when the pill is taken away).
+    if let Some(name) = done {
+        show_download_done(name);
+    }
+    show_download_progress(shown);
+}
+
+/// Downloads turned off: forget them and take the pill away.
+fn clear_downloads() {
+    STATE.with(|s| s.borrow_mut().downloads = crate::glance::DownloadBoard::default());
+    show_download_progress(None);
+}
+
+/// Seconds the progress pill lasts without news (re-pushed on every change).
+const DOWNLOAD_PILL_SECS: f64 = dyn_core::download::STALE_SECS as f64;
+
+fn show_download_progress(shown: Option<crate::glance::DownloadShown>) {
+    let prev = STATE.with(|s| s.borrow().download_entry.clone());
+    let Some(sh) = shown else {
+        if let Some((id, _)) = prev {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.arbiter.remove(id);
+                s.download_entry = None;
+            });
+            arm_expiry();
+            refresh();
+        }
+        return;
+    };
+    // The watcher samples twice a second: push only what the pill shows changing.
+    if prev.as_ref().is_some_and(|(_, p)| *p == sh) {
+        return;
+    }
+    let tint = dyn_style::status::ATTENTION_BLUE;
+    let id = show_activity_for(
+        Kind::Device,
+        Activity {
+            icon: "arrow.down".into(),
+            text: crate::glance::download_title(&sh, crate::settings::t("island.download")),
+            tint,
+            ring: Some(sh.ring.clone()),
+            ..Default::default()
+        },
+        DOWNLOAD_PILL_SECS,
+    );
+    STATE.with(|s| s.borrow_mut().download_entry = Some((id, sh)));
+}
+
+fn show_download_done(name: String) {
+    let path = dyn_mac_system::downloads_dir().and_then(|d| crate::glance::reveal_target(&d, &name));
+    STATE.with(|s| s.borrow_mut().last_download = path);
+    let text = if name.is_empty() { crate::settings::t("island.download").to_owned() } else { name };
+    show_activity_for(
+        Kind::Notification,
+        Activity {
+            icon: "arrow.down.circle.fill".into(),
+            text,
+            tint: dyn_style::look::SYSTEM_GREEN,
+            status: Some(dyn_style::status::Status::Done),
+            detail: Some(crate::settings::t("island.download.done").to_owned()),
+            click: Some("reveal-download".into()),
+            ..Default::default()
+        },
+        dyn_style::alert::DWELL,
+    );
+}
+
+/// The Done card was clicked: select the file in Finder (or open the
+/// Downloads folder when it moved on).
+fn reveal_download() {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSArray, NSURL};
+    let file = STATE.with(|s| s.borrow().last_download.clone()).filter(|p| p.exists());
+    let ws = NSWorkspace::sharedWorkspace();
+    match file {
+        Some(p) => {
+            if let Some(url) = NSURL::from_file_path(&p) {
+                ws.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+            }
+        }
+        None => {
+            if let Some(url) = dyn_mac_system::downloads_dir().and_then(|d| NSURL::from_directory_path(&d)) {
+                ws.openURL(&url);
+            }
+        }
+    }
 }
 
 /// Push an activity into the arbiter (it lasts its kind's time, see
 /// `dyn_core::activity`) and show what that changes.
 fn show_activity(kind: Kind, a: Activity) {
-    STATE.with(|s| {
+    show_activity_for(kind, a, kind.secs());
+}
+
+/// [`show_activity`] for `secs` seconds.
+fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
+    let id = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let push = s.arbiter.push(kind, a, clock());
+        let push = s.arbiter.push_for(kind, a, clock(), secs);
         if push.arrival {
             s.fresh = Some(Fresh { id: push.id, slot: None });
         }
+        push.id
     });
     arm_expiry();
     refresh();
+    id
 }
 
 /// One one-shot timer at the arbiter's next deadline; after every expiry it
@@ -769,8 +946,15 @@ pub fn refresh() {
         (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs), monitor)
     });
     let (lyric_next, outputs) = lyric_next;
+    let peek = STATE.with(|s| s.borrow().peek.clone());
+    let idle_glance = crate::glance::IdleGlance {
+        awake: crate::backends::keep_awake().on,
+        weather: weather_now().as_ref().map(crate::glance::idle_weather),
+    };
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
+        d.peek = peek;
+        d.idle_glance = idle_glance;
         d.activity = view.activity;
         d.bubble = view.bubble;
         d.timer_attached = view.timer_attached;
@@ -815,6 +999,13 @@ pub fn refresh() {
         i.set_display(d);
     });
     update_load_sampling();
+}
+
+/// The latest weather, while it still answers the settings (on, same city
+/// and unit; `glance::weather_current`).
+pub fn weather_now() -> Option<dyn_core::weather::WeatherNow> {
+    let (enabled, city, unit) = crate::settings::read(|c| (c.weather.enabled, c.weather.city.clone(), c.weather.units));
+    STATE.with(|s| crate::glance::weather_current(s.borrow().weather.as_ref(), enabled, &city, unit).cloned())
 }
 
 /// What the island draws for the arbiter's answer.
@@ -932,6 +1123,7 @@ pub fn action(name: &str) {
         // The island's mode, page or visibility changed: sample CPU / RAM only while shown.
         "sampling" => return update_load_sampling(),
         "picker" => return island::with(|i| i.toggle_picker()).unwrap_or(()),
+        "reveal-download" => return reveal_download(),
         "shuffle" | "repeat" => return play_mode(name == "shuffle"),
         "lyrics-earlier" => return nudge_lyrics(Some(-crate::settings::config::Lyrics::NUDGE_STEP_S)),
         "lyrics-later" => return nudge_lyrics(Some(crate::settings::config::Lyrics::NUDGE_STEP_S)),
@@ -969,6 +1161,10 @@ pub fn action(name: &str) {
         });
         schedule_lyrics();
         return;
+    }
+    if matches!(name, "prev" | "next") {
+        // Skipped from the island: the new track needs no peek.
+        STATE.with(|s| s.borrow_mut().user_skip_at = Some(Instant::now()));
     }
     let cmd = match name {
         "prev" => Some(MediaCommand::Previous),

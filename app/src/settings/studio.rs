@@ -259,6 +259,30 @@ define_class!(
             }
         }
 
+        /// System › Weather › Look up: take the typed city and fetch now.
+        #[unsafe(method(weatherLookup:))]
+        fn weather_lookup(&self, _sender: Option<&AnyObject>) {
+            if let Some(field) = CITY_FIELD.with(|f| f.borrow().clone()) {
+                let text = field.stringValue().to_string();
+                super::update(|c| set_city(c, text));
+            }
+            crate::controller::action("weather-refresh");
+            refresh_live();
+        }
+
+        /// Island › Keyboard shortcut: start (or stop) listening for a combination.
+        #[unsafe(method(recordHotkey:))]
+        fn record_hotkey(&self, _sender: Option<&AnyObject>) {
+            toggle_recording();
+        }
+
+        /// System › Keep awake › For 1 hour.
+        #[unsafe(method(keepAwakeHour:))]
+        fn keep_awake_hour(&self, _sender: Option<&AnyObject>) {
+            crate::controller::action("keep-awake:60");
+            refresh_live();
+        }
+
         #[unsafe(method(clearOffsets:))]
         fn clear_offsets(&self, _sender: Option<&AnyObject>) {
             super::update(|c| c.lyrics.per_track_offsets.clear());
@@ -382,6 +406,10 @@ enum Binding {
     Swatch { accent: Accent, ring: Retained<CALayer> },
     Enabled { when: GetB, views: Vec<Retained<NSControl>> },
     Text { get: fn(&Config) -> String, view: Retained<NSTextField> },
+    /// An editable text setting (the weather city).
+    Field { get: fn(&Config) -> String, set: fn(&mut Config, String), view: Retained<NSTextField> },
+    /// A button whose title is live (the shortcut recorder).
+    Title { get: fn(&Config) -> String, view: Retained<NSButton> },
 }
 
 // ================================================================== studio
@@ -414,6 +442,12 @@ thread_local! {
     static LOGIN_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Section shown when the window is first built.
     static INITIAL: Cell<Section> = const { Cell::new(Section::Glass) };
+    /// The System page's city field (Look up reads it before it is committed).
+    static CITY_FIELD: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
+    /// The shortcut recorder's key monitor while it listens.
+    static RECORDER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    /// Why the last recorded combination was refused (an i18n key).
+    static HOTKEY_ERROR: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
 fn studio() -> Option<Rc<Studio>> {
@@ -430,6 +464,13 @@ pub fn open_section(mtm: MainThreadMarker, name: &str) {
         }
     }
     open(mtm);
+}
+
+/// Live state changed (Keep Awake, the weather): re-sync the open window.
+pub fn refresh_live() {
+    if let Some(s) = studio() {
+        s.sync(&super::current());
+    }
 }
 
 pub fn open(mtm: MainThreadMarker) {
@@ -656,6 +697,13 @@ impl Studio {
                     }
                 }
                 Binding::Text { get, view } => view.setStringValue(&NSString::from_str(&get(cfg))),
+                Binding::Field { get, view, .. } => {
+                    // Never under the user's typing.
+                    if view.currentEditor().is_none() {
+                        view.setStringValue(&NSString::from_str(&get(cfg)));
+                    }
+                }
+                Binding::Title { get, view } => view.setTitle(&NSString::from_str(&get(cfg))),
             }
         }
         if let Some(p) = self.preview.borrow().as_ref() {
@@ -679,6 +727,7 @@ fn on_control(tag: usize, sender: Option<&AnyObject>) {
         Float(SetF, f64),
         Index(SetI, usize),
         Accent(Accent),
+        Text(fn(&mut Config, String), String),
         Resync,
     }
     let job = {
@@ -705,6 +754,7 @@ fn on_control(tag: usize, sender: Option<&AnyObject>) {
                 if i < 0 { Job::Resync } else { Job::Index(*set, i as usize) }
             }
             Some(Binding::Swatch { accent, .. }) => Job::Accent(*accent),
+            Some(Binding::Field { set, view, .. }) => Job::Text(*set, view.stringValue().to_string()),
             _ => return,
         }
     };
@@ -718,6 +768,7 @@ fn on_control(tag: usize, sender: Option<&AnyObject>) {
         Job::Float(set, v) => super::update(|c| set(c, v)),
         Job::Index(set, i) => super::update(|c| set(c, i)),
         Job::Accent(a) => super::update(|c| c.accent = a),
+        Job::Text(set, text) => super::update(|c| set(c, text)),
         Job::Resync => {}
     }
     // Reformat the edited field even if the value did not change (e.g. "abc" → "0.55").
@@ -1029,9 +1080,7 @@ fn island_page(p: &mut Page) {
         |c| c.island.keep_expanded,
         |c, v| c.island.keep_expanded = v,
     );
-    p.toggle(t("island.hotkey"), Some(t("island.hotkey.desc")), |c| c.island.hotkey().is_some(), |c, v| {
-        c.island.set_hotkey_enabled(v)
-    });
+    hotkey_row(p);
     let (lo, hi) = Config::SCALE_RANGE;
     p.number(
         t("island.scale"),
@@ -1271,6 +1320,7 @@ fn system_page(p: &mut Page) {
         c.system.system_huds = v
     });
     p.toggle(t("system.downloads"), Some(t("system.downloads.desc")), |c| c.system.downloads, |c, v| c.system.downloads = v);
+    keep_awake_row(p);
 
     p.card(Some(t("system.group.alerts")));
     p.toggle(t("system.notify_output"), Some(t("system.notify_output.desc")), |c| c.system.notify_output, |c, v| {
@@ -1287,8 +1337,9 @@ fn system_page(p: &mut Page) {
     });
 
     p.card(Some(t("system.group.weather")));
-    // The city comes from the settings file until the Studio has a text field.
     p.toggle(t("weather.enabled"), Some(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v);
+    let city = city_row(p);
+    p.enable_when(|c| c.weather.enabled, city);
     let units: Vec<&str> = crate::settings::config::TempUnit::ALL.iter().map(|u| u.suffix()).collect();
     let units_row = p.segmented(
         t("weather.units"),
@@ -1298,6 +1349,9 @@ fn system_page(p: &mut Page) {
         |c, i| c.weather.units = crate::settings::config::TempUnit::ALL[i.min(1)],
     );
     p.enable_when(|c| c.weather.enabled, vec![units_row]);
+    if let Some(desc) = p.row(t("weather.now"), Some(""), None) {
+        p.studio.bind(Binding::Text { get: |_| weather_status_text(), view: desc });
+    }
 
     p.card(Some(t("system.group.general")));
     p.toggle_with(
@@ -1336,6 +1390,218 @@ fn system_page(p: &mut Page) {
     reset.setBezelStyle(NSBezelStyle::Push);
     reset.setFrameSize(reset.fittingSize());
     p.row(t("system.reset"), Some(t("system.reset.desc")), Some(&reset));
+}
+
+/// Keep Awake: not a setting (it ends with the app) but live state. A
+/// "For 1 hour" button beside the switch; the description says until when.
+fn keep_awake_row(p: &mut Page) {
+    let mtm = p.mtm;
+    let sw = NSSwitch::new(mtm);
+    sw.setControlSize(NSControlSize::Small);
+    sw.setFrameSize(sw.fittingSize());
+    let tag = p.studio.bind(Binding::Toggle {
+        get: |_| crate::backends::keep_awake().on,
+        set: |_, _| {},
+        after: Some(|on| crate::controller::action(if on { "keep-awake:on" } else { "keep-awake:off" })),
+        view: sw.clone(),
+    });
+    p.wire(&sw, tag);
+    let hour = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str(t("system.keep_awake.hour")),
+            Some(p.target()),
+            Some(sel!(keepAwakeHour:)),
+            mtm,
+        )
+    };
+    hour.setControlSize(NSControlSize::Small);
+    hour.setBezelStyle(NSBezelStyle::Push);
+    hour.setFrameSize(hour.fittingSize());
+    let (hs, ss) = (hour.frame().size, sw.frame().size);
+    let h = hs.height.max(ss.height);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(hs.width + 10.0 + ss.width, h)), Fill::Clear);
+    hour.setFrameOrigin(NSPoint::new(0.0, ((h - hs.height) / 2.0).round()));
+    sw.setFrameOrigin(NSPoint::new(hs.width + 10.0, ((h - ss.height) / 2.0).round()));
+    box_v.addSubview(&hour);
+    box_v.addSubview(&sw);
+    if let Some(desc) = p.row(t("system.keep_awake"), Some(""), Some(&box_v)) {
+        p.studio.bind(Binding::Text { get: |_| keep_awake_text(), view: desc });
+    }
+}
+
+/// `weather.city` from the field: trimmed, at most `CITY_MAX` characters.
+fn set_city(c: &mut Config, text: String) {
+    c.weather.city = text.trim().chars().take(super::config::Weather::CITY_MAX).collect();
+}
+
+/// Weather › City: a text field (Return or leaving it saves) and Look up
+/// (saves and fetches now). Returns both controls (enabled with the glance).
+fn city_row(p: &mut Page) -> Vec<Retained<NSControl>> {
+    let mtm = p.mtm;
+    let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+    field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    field.setControlSize(NSControlSize::Small);
+    field.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    field.setPlaceholderString(Some(&NSString::from_str("Hanoi")));
+    if let Some(cell) = field.cell() {
+        cell.setSendsActionOnEndEditing(true);
+        cell.setScrollable(true);
+    }
+    let tag = p.studio.bind(Binding::Field { get: |c| c.weather.city.clone(), set: set_city, view: field.clone() });
+    p.wire(&field, tag);
+    let look = unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(t("weather.lookup")), Some(p.target()), Some(sel!(weatherLookup:)), mtm)
+    };
+    look.setControlSize(NSControlSize::Small);
+    look.setBezelStyle(NSBezelStyle::Push);
+    look.setFrameSize(look.fittingSize());
+    let (fw, ls) = (180.0, look.frame().size);
+    let h = ls.height.max(20.0);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(fw + 8.0 + ls.width, h)), Fill::Clear);
+    field.setFrame(NSRect::new(NSPoint::new(0.0, ((h - 20.0) / 2.0).round()), NSSize::new(fw, 20.0)));
+    look.setFrameOrigin(NSPoint::new(fw + 8.0, ((h - ls.height) / 2.0).round()));
+    box_v.addSubview(&field);
+    box_v.addSubview(&look);
+    p.row(t("weather.city"), Some(t("weather.city.desc")), Some(&box_v));
+    CITY_FIELD.with(|f| *f.borrow_mut() = Some(field.clone()));
+    vec![Retained::into_super(field), Retained::into_super(look)]
+}
+
+/// Island › Keyboard shortcut: a recorder button (click, then press the
+/// combination; checked by the shared parser) beside the on / off switch.
+/// The description names the shortcut, or says why one was refused.
+fn hotkey_row(p: &mut Page) {
+    let mtm = p.mtm;
+    let rec = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(p.target()), Some(sel!(recordHotkey:)), mtm) };
+    rec.setControlSize(NSControlSize::Small);
+    rec.setBezelStyle(NSBezelStyle::Push);
+    rec.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    rec.setTitle(&NSString::from_str(t("island.hotkey.record")));
+    let rs = NSSize::new(rec.fittingSize().width.max(110.0), rec.fittingSize().height);
+    rec.setFrameSize(rs);
+    p.studio.bind(Binding::Title { get: |c| hotkey_title(c), view: rec.clone() });
+    let sw = NSSwitch::new(mtm);
+    sw.setControlSize(NSControlSize::Small);
+    sw.setFrameSize(sw.fittingSize());
+    let tag = p.studio.bind(Binding::Toggle {
+        get: |c| c.island.hotkey().is_some(),
+        set: |c, v| c.island.set_hotkey_enabled(v),
+        after: None,
+        view: sw.clone(),
+    });
+    p.wire(&sw, tag);
+    let ss = sw.frame().size;
+    let h = rs.height.max(ss.height);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(rs.width + 10.0 + ss.width, h)), Fill::Clear);
+    rec.setFrameOrigin(NSPoint::new(0.0, ((h - rs.height) / 2.0).round()));
+    sw.setFrameOrigin(NSPoint::new(rs.width + 10.0, ((h - ss.height) / 2.0).round()));
+    box_v.addSubview(&rec);
+    box_v.addSubview(&sw);
+    if let Some(desc) = p.row(t("island.hotkey"), Some(t("island.hotkey.desc")), Some(&box_v)) {
+        p.studio.bind(Binding::Text { get: |c| hotkey_desc(c), view: desc });
+    }
+}
+
+fn recording() -> bool {
+    RECORDER.with(|r| r.borrow().is_some())
+}
+
+/// The recorder button: "Type shortcut…" while listening, else the shortcut ("⌥⌘I").
+fn hotkey_title(c: &Config) -> String {
+    if recording() {
+        return t("island.hotkey.record").to_string();
+    }
+    crate::glance::hotkey_label(&c.island.hotkey).unwrap_or_else(|| t("island.hotkey.none").to_string())
+}
+
+fn hotkey_desc(c: &Config) -> String {
+    if let Some(err) = HOTKEY_ERROR.with(Cell::get) {
+        return t(err).to_string();
+    }
+    if recording() {
+        return t("island.hotkey.recording").to_string();
+    }
+    // Every language's description names the default (⌥⌘I): name the real one.
+    match crate::glance::hotkey_label(&c.island.hotkey) {
+        Some(label) => t("island.hotkey.desc").replace("⌥⌘I", &label),
+        None => t("island.hotkey.desc").to_string(),
+    }
+}
+
+/// Start listening for a combination (a local key-down monitor: only key
+/// presses sent to this app, while the Studio is the key window), or stop.
+fn toggle_recording() {
+    HOTKEY_ERROR.with(|e| e.set(None));
+    if recording() {
+        stop_recording();
+        refresh_live();
+        return;
+    }
+    let block = block2::RcBlock::new(|e: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit hands the monitor a live event.
+        let ev = unsafe { e.as_ref() };
+        let studio_key = studio().is_some_and(|s| s.window.isKeyWindow());
+        if !studio_key {
+            // The Studio went away: stop, and let the key through.
+            super::dispatch_after(0.0, || {
+                stop_recording();
+                refresh_live();
+            });
+            return e.as_ptr();
+        }
+        match crate::glance::record(ev.modifierFlags().0, ev.keyCode()) {
+            crate::glance::Recorded::Invalid(why) => {
+                HOTKEY_ERROR.with(|h| h.set(Some(why)));
+                refresh_live();
+                return std::ptr::null_mut();
+            }
+            crate::glance::Recorded::Cancel => {}
+            crate::glance::Recorded::Clear => super::update(|c| c.island.hotkey.clear()),
+            crate::glance::Recorded::Set(text) => super::update(|c| c.island.hotkey = text),
+        }
+        HOTKEY_ERROR.with(|h| h.set(None));
+        // Not from inside the monitor's own handler.
+        super::dispatch_after(0.0, || {
+            stop_recording();
+            refresh_live();
+        });
+        std::ptr::null_mut()
+    });
+    // SAFETY: the block returns the event or nil, as the monitor expects.
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(objc2_app_kit::NSEventMask::KeyDown, &block) };
+    RECORDER.with(|r| *r.borrow_mut() = monitor);
+    refresh_live();
+}
+
+fn stop_recording() {
+    if let Some(m) = RECORDER.with(|r| r.borrow_mut().take()) {
+        // SAFETY: a monitor this module added and has not removed.
+        unsafe { NSEvent::removeMonitor(&m) };
+    }
+}
+
+/// The weather row: the latest reading, or why there is none.
+fn weather_status_text() -> String {
+    let (enabled, city) = super::read(|c| (c.weather.enabled, c.weather.city.trim().to_string()));
+    if !enabled {
+        return t("weather.off").to_string();
+    }
+    if city.is_empty() {
+        return t("weather.city.none").to_string();
+    }
+    match crate::controller::weather_now() {
+        Some(w) => crate::glance::weather_line(&w, t(w.condition.key())),
+        None => t("weather.waiting").to_string(),
+    }
+}
+
+fn keep_awake_text() -> String {
+    let st = crate::backends::keep_awake();
+    let text = t(crate::glance::awake_key(st.on, st.until.is_some()));
+    match st.until {
+        Some(until) if st.on => text.replace("{n}", &crate::app::clock_at(until)),
+        _ => text.to_string(),
+    }
 }
 
 /// Description label of the last row of the open card.
