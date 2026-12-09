@@ -502,9 +502,8 @@ pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
 /// transient activity owns the island and media plays, else docked (hidden)
 /// under the island's right end.
 pub fn bubble_rect(island: Rect, out: bool) -> Rect {
-    let y = island.y + (island.h - BUBBLE) / 2.0;
-    let x = if out { island.right() + 8.0 } else { island.right() - BUBBLE };
-    Rect::new(x, y, BUBBLE, BUBBLE)
+    // One source of truth for the gap and centring: the split travel's ends.
+    crate::split::bubble_rect(island, if out { 1.0 } else { 0.0 })
 }
 
 /// Privacy dots right of the island (after the bubble when it is out).

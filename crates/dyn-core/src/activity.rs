@@ -41,6 +41,9 @@ pub const HUD_SECS: f64 = 1.4;
 /// Seconds the "Focus complete" alert stays.
 pub const FOCUS_DONE_SECS: f64 = 3.0;
 
+/// A one-shot timer may fire this early (seconds) and still expire its entry.
+pub const EXPIRE_SLACK: f64 = 0.005;
+
 /// What a pushed activity is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -174,7 +177,8 @@ impl<T> Arbiter<T> {
         self.media
     }
 
-    /// A focus timer is running (counting or paused mid-session).
+    /// A focus timer is running (counting or paused mid-session). Either way
+    /// it ranks above paused media (ruling: the session is the live thing).
     pub fn set_timer(&mut self, running: bool) {
         self.timer = running;
     }
@@ -208,10 +212,14 @@ impl<T> Arbiter<T> {
         Push { id, arrival }
     }
 
-    /// Drop every entry due at `now`. Returns whether anything was removed.
+    /// Drop every entry due at `now` (within [`EXPIRE_SLACK`], so a one-shot
+    /// timer firing a little early still clears it). Returns whether anything
+    /// was removed. After **every** call, re-arm the one-shot at
+    /// [`Arbiter::next_deadline`] (if any): a timer that fired too early for an
+    /// entry, or for an entry pushed since, must not be the last one armed.
     pub fn expire(&mut self, now: f64) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|e| e.deadline > now);
+        self.entries.retain(|e| e.deadline > now + EXPIRE_SLACK);
         self.entries.len() != before
     }
 
@@ -446,6 +454,31 @@ mod tests {
         // Negative durations clamp to "due now".
         a.push_for(Kind::Bluetooth, "y", 2.0, -1.0);
         assert!(a.expire(2.0));
+    }
+
+    #[test]
+    fn an_early_timer_still_expires() {
+        let mut a = A::new();
+        a.push(Kind::Volume, "v", 0.0);
+        assert!(a.expire(HUD_SECS - 0.004));
+        a.push(Kind::Volume, "v", 10.0);
+        assert!(!a.expire(10.0 + HUD_SECS - 0.02), "too early: keep it, re-arm");
+        assert_eq!(a.next_deadline(), Some(10.0 + HUD_SECS));
+    }
+
+    #[test]
+    fn same_rank_same_time_is_deterministic() {
+        for _ in 0..3 {
+            let mut a = A::new();
+            let c = a.push(Kind::Charging, "c", 1.0);
+            let b = a.push(Kind::Bluetooth, "b", 1.0);
+            // Push order breaks the tie: the later push is newer.
+            assert_eq!(a.shown(), shown(Some(Slot::Activity(b.id)), Some(Slot::Activity(c.id))));
+            let mut a = A::new();
+            let b = a.push(Kind::Bluetooth, "b", 1.0);
+            let c = a.push(Kind::Charging, "c", 1.0);
+            assert_eq!(a.shown(), shown(Some(Slot::Activity(c.id)), Some(Slot::Activity(b.id))));
+        }
     }
 
     #[test]

@@ -14,7 +14,9 @@
 //!   a **fixed** element list ([`ELEMENTS`]), so Core Animation can spring a
 //!   `CAShapeLayer.path` between any two states: same element count and types,
 //!   only the points move. Every sub-path winds the same way, so a non-zero
-//!   fill gives the union. At zero neck the bridge collapses to a line on the
+//!   fill gives the union. **Fill only**: the sub-paths overlap, so stroking
+//!   it draws the inner edges too; a high-contrast hairline must stroke
+//!   separate pill and circle outlines. At zero neck the bridge collapses to a line on the
 //!   centre (zero area) instead of disappearing.
 
 use crate::layout::{Rect, BUBBLE};
@@ -66,8 +68,15 @@ pub fn neck_width(separation: f32, full: f32) -> f32 {
     full * (1.0 - smooth)
 }
 
+/// Corner radius limited to half the short side; never panics: negative or
+/// NaN sizes and radii (spring overshoot, presentation values) give 0.
+fn corner(radius: f32, r: Rect) -> f32 {
+    let max = (r.w.min(r.h) / 2.0).max(0.0);
+    radius.max(0.0).min(max)
+}
+
 fn rounded_rect(r: Rect, radius: f32, out: &mut Vec<El>) {
-    let rad = radius.clamp(0.0, r.w.min(r.h) / 2.0);
+    let rad = corner(radius, r);
     let k = rad * KAPPA;
     let (l, t, rt, b) = (r.x, r.y, r.right(), r.bottom());
     // Clockwise on screen (y down): top edge left → right.
@@ -104,12 +113,12 @@ pub fn metaball(island: Rect, radius: f32, bubble: Rect) -> [El; ELEMENTS] {
     let full = bubble.h.min(island.h);
     let neck = neck_width(separation(island, bubble), full);
     let cy = bubble.y + bubble.h / 2.0;
-    let cap = radius.clamp(0.0, island.w.min(island.h) / 2.0);
+    let cap = corner(radius, island);
     // Ends anchored inside each body: where the pill's cap ends, and the
     // bubble's centre line.
     let x1 = bubble.x + bubble.w / 2.0;
     let x0 = (island.right() - cap).min(x1);
-    let xm = ((island.right() + bubble.x) / 2.0).clamp(x0, x1);
+    let xm = ((island.right() + bubble.x) / 2.0).max(x0).min(x1);
     // Waist half and end half-heights: the ends flare to the full height as
     // the neck fills and close on the centre line with it (gooey, concave).
     let w = neck / 2.0;
@@ -182,6 +191,25 @@ mod tests {
             }
         }
         areas
+    }
+
+    #[test]
+    fn degenerate_sizes_never_panic() {
+        let bad = [
+            (Rect::new(0.0, 0.0, -10.0, -4.0), 18.0),
+            (Rect::new(0.0, 0.0, f32::NAN, 36.0), 18.0),
+            (Rect::new(0.0, 0.0, f32::NAN, f32::NAN), f32::NAN),
+            (Rect::new(0.0, 0.0, 290.0, 36.0), -5.0),
+            (Rect::new(0.0, 0.0, 290.0, 36.0), f32::NAN),
+        ];
+        for (isl, r) in bad {
+            for b in [bubble_rect(isl, 0.5), Rect::new(f32::NAN, 0.0, -30.0, f32::NAN)] {
+                assert_eq!(metaball(isl, r, b).len(), ELEMENTS);
+            }
+        }
+        assert_eq!(corner(f32::NAN, Rect::new(0.0, 0.0, 10.0, 10.0)), 0.0);
+        assert_eq!(corner(4.0, Rect::new(0.0, 0.0, -10.0, 10.0)), 0.0);
+        assert_eq!(corner(4.0, Rect::new(0.0, 0.0, f32::NAN, 10.0)), 4.0);
     }
 
     #[test]
