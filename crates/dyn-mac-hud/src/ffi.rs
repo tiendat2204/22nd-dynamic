@@ -22,6 +22,7 @@ pub const kCGEventTapOptionDefault: u32 = 0;
 pub const kCGEventTapOptionListenOnly: u32 = 1;
 pub const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
 pub const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
+pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 
 #[repr(C)]
 pub struct Opaque {
@@ -40,6 +41,8 @@ extern "C" {
     ) -> CFMachPortRef;
     pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     pub fn CGEventGetFlags(event: CGEventRef) -> u64;
+    /// `stateID`: [`kCGEventSourceStateHIDSystemState`].
+    pub fn CGEventSourceFlagsState(state_id: i32) -> u64;
     pub fn CGMainDisplayID() -> CGDirectDisplayID;
     pub fn CGGetActiveDisplayList(
         max: u32,
