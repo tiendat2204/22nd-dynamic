@@ -1,38 +1,55 @@
-//! System display accessibility options: Reduce Motion and Reduce Transparency.
+//! System display accessibility options: Reduce Motion, Reduce Transparency
+//! and Increase Contrast.
 //!
-//! Both are read once and cached; [`observe`] refreshes the cache when the
-//! user flips either switch (System Settings ▸ Accessibility ▸ Display) and
-//! lets the island re-apply its state at once.
+//! All are read once and cached; [`observe`] refreshes the cache when the
+//! user flips a switch (System Settings ▸ Accessibility ▸ Display) and lets
+//! the island re-apply its state at once.
 //!
-//! `DYN_A11Y=motion,transparency` (either or both) forces an option on — the
-//! system switches can't be scripted, so this is how the reduced paths are
-//! checked by hand.
+//! `DYN_A11Y=motion,transparency,contrast` (any of them) forces an option on —
+//! the system switches can't be scripted, so this is how the reduced and
+//! high-contrast paths are checked by hand.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
+use dyn_style::look::Label;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSButton, NSColor, NSColorSpace, NSImageView, NSTextField, NSView, NSWorkspace,
+    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+};
 use objc2_foundation::{NSNotification, NSOperationQueue};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
+    pub increase_contrast: bool,
 }
 
 const KNOWN: u8 = 1;
 const MOTION: u8 = 2;
 const TRANSPARENCY: u8 = 4;
+const CONTRAST: u8 = 8;
 
 /// Cached options (`KNOWN` set once read).
 static CACHE: AtomicU8 = AtomicU8::new(0);
 
 impl Options {
     fn bits(self) -> u8 {
-        KNOWN | if self.reduce_motion { MOTION } else { 0 } | if self.reduce_transparency { TRANSPARENCY } else { 0 }
+        KNOWN
+            | if self.reduce_motion { MOTION } else { 0 }
+            | if self.reduce_transparency { TRANSPARENCY } else { 0 }
+            | if self.increase_contrast { CONTRAST } else { 0 }
     }
 
     fn from_bits(b: u8) -> Options {
-        Options { reduce_motion: b & MOTION != 0, reduce_transparency: b & TRANSPARENCY != 0 }
+        Options {
+            reduce_motion: b & MOTION != 0,
+            reduce_transparency: b & TRANSPARENCY != 0,
+            increase_contrast: b & CONTRAST != 0,
+        }
     }
 }
 
@@ -44,6 +61,12 @@ pub fn reduce_motion() -> bool {
 /// The user prefers reduced transparency: a solid fill instead of glass.
 pub fn reduce_transparency() -> bool {
     current().reduce_transparency
+}
+
+/// The user wants more contrast: the high-contrast label ramp and look
+/// (`dyn_style::look::HC`), no hover dimming, no glint.
+pub fn increase_contrast() -> bool {
+    current().increase_contrast
 }
 
 fn current() -> Options {
@@ -61,6 +84,7 @@ fn refresh() -> bool {
     let system = Options {
         reduce_motion: ws.accessibilityDisplayShouldReduceMotion(),
         reduce_transparency: ws.accessibilityDisplayShouldReduceTransparency(),
+        increase_contrast: ws.accessibilityDisplayShouldIncreaseContrast(),
     };
     let now = resolve(system, std::env::var("DYN_A11Y").ok().as_deref()).bits();
     CACHE.swap(now, Ordering::Relaxed) != now
@@ -72,11 +96,13 @@ fn resolve(system: Options, force: Option<&str>) -> Options {
     Options {
         reduce_motion: system.reduce_motion || forced("motion"),
         reduce_transparency: system.reduce_transparency || forced("transparency"),
+        increase_contrast: system.increase_contrast || forced("contrast"),
     }
 }
 
-/// Call `on_change` (main thread) whenever Reduce Motion or Reduce
-/// Transparency is switched, after the cache has been refreshed.
+/// Call `on_change` (main thread) whenever Reduce Motion, Reduce
+/// Transparency or Increase Contrast is switched, after the cache has been
+/// refreshed.
 pub fn observe(on_change: impl Fn() + 'static) {
     let block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
         if refresh() {
@@ -97,15 +123,120 @@ pub fn observe(on_change: impl Fn() + 'static) {
     std::mem::forget(token);
 }
 
+// ---------------------------------------------------------------- contrast restyle
+
+/// The same label level on the other contrast ramp: `alpha` is a level of
+/// the ramp in use before (`!to_high`), the result its level on the other.
+/// `None` for colours off the ramp (accents, capsule fills, …): left alone.
+fn swap_ramp(alpha: f64, to_high: bool) -> Option<f64> {
+    Label::ALL
+        .into_iter()
+        .find(|l| (l.alpha_for(!to_high) - alpha).abs() < 1e-3)
+        .map(|l| l.alpha_for(to_high))
+}
+
+/// Whether an off-switch may map `alpha` back down: the high-contrast
+/// Primary (1.0) is also plain opaque white, so only a colour this module
+/// raised itself goes back; the other high levels are unique to the ramp.
+fn lowers(alpha: f64, raised_here: bool) -> bool {
+    (alpha - Label::Primary.high_contrast()).abs() >= 1e-3 || raised_here
+}
+
+/// Which colour of a view a ramp swap touched.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot {
+    Text,
+    Tint,
+    Background,
+}
+
+thread_local! {
+    /// (view address, slot) raised to the high-contrast Primary by
+    /// [`restyle_tree`] — the ones an off-switch lowers back (see [`lowers`]).
+    static RAISED: RefCell<HashSet<(usize, Slot)>> = RefCell::new(HashSet::new());
+}
+
+/// White `alpha` of `c` if it is a white (any alpha), else `None`.
+fn white_alpha(c: &NSColor) -> Option<f64> {
+    let c = c.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    let (r, g, b) = (c.redComponent(), c.greenComponent(), c.blueComponent());
+    (r > 0.99 && g > 0.99 && b > 0.99).then(|| c.alphaComponent())
+}
+
+/// Increase Contrast switched (or on at launch): move every white label-ramp
+/// colour under `root` — text, symbol tints, layer fills (progress / level
+/// tracks) — to the same level of the other ramp (`Label::alpha_for`).
+/// Colours set later go through the contrast-aware ramp helpers.
+pub fn restyle_tree(root: &NSView, high: bool) {
+    let mut raised = RAISED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    walk(root, high, &mut raised);
+    if high {
+        RAISED.with(|r| *r.borrow_mut() = raised);
+    }
+}
+
+fn walk(v: &NSView, high: bool, raised: &mut HashSet<(usize, Slot)>) {
+    let addr = v as *const NSView as usize;
+    let mut swap = |slot: Slot, current: Option<Retained<NSColor>>, set: &dyn Fn(&NSColor)| {
+        let Some(a) = current.as_deref().and_then(white_alpha) else { return };
+        let key = (addr, slot);
+        if !high && !lowers(a, raised.contains(&key)) {
+            return;
+        }
+        if let Some(to) = swap_ramp(a, high) {
+            set(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, to));
+            if high && (to - Label::Primary.high_contrast()).abs() < 1e-3 {
+                raised.insert(key);
+            }
+        }
+    };
+    if let Some(t) = v.downcast_ref::<NSTextField>() {
+        swap(Slot::Text, t.textColor(), &|c| t.setTextColor(Some(c)));
+    }
+    if let Some(b) = v.downcast_ref::<NSButton>() {
+        swap(Slot::Tint, b.contentTintColor(), &|c| b.setContentTintColor(Some(c)));
+    }
+    if let Some(i) = v.downcast_ref::<NSImageView>() {
+        swap(Slot::Tint, i.contentTintColor(), &|c| i.setContentTintColor(Some(c)));
+    }
+    if let Some(l) = v.layer() {
+        let bg = l.backgroundColor().and_then(|c| NSColor::colorWithCGColor(&c));
+        swap(Slot::Background, bg, &|c| l.setBackgroundColor(Some(&c.CGColor())));
+    }
+    for sub in v.subviews().iter() {
+        walk(&sub, high, raised);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const OFF: Options = Options { reduce_motion: false, reduce_transparency: false };
+    #[test]
+    fn ramp_swaps_level_for_level_both_ways() {
+        for l in Label::ALL {
+            assert_eq!(swap_ramp(l.alpha(), true), Some(l.high_contrast()));
+            assert_eq!(swap_ramp(l.high_contrast(), false), Some(l.alpha()));
+        }
+        // Off-ramp colours (capsule 0.12, drop zone 0.22) stay as they are.
+        assert_eq!(swap_ramp(0.12, true), None);
+        assert_eq!(swap_ramp(0.22, false), None);
+        // Already on the high ramp: nothing to raise (no double step).
+        assert_eq!(swap_ramp(0.78, true), None);
+    }
+
+    #[test]
+    fn opaque_white_lowers_only_if_raised_here() {
+        assert!(!lowers(1.0, false));
+        assert!(lowers(1.0, true));
+        assert!(lowers(0.58, false));
+    }
+
+    const OFF: Options = Options { reduce_motion: false, reduce_transparency: false, increase_contrast: false };
 
     #[test]
     fn system_options_pass_through() {
-        let on = Options { reduce_motion: true, reduce_transparency: true };
+        let on = Options { reduce_motion: true, reduce_transparency: true, increase_contrast: true };
         assert_eq!(resolve(on, None), on);
         assert_eq!(resolve(OFF, None), OFF);
         assert_eq!(resolve(OFF, Some("")), OFF);
@@ -113,11 +244,15 @@ mod tests {
 
     #[test]
     fn env_forces_options_on() {
-        assert_eq!(resolve(OFF, Some("motion")), Options { reduce_motion: true, reduce_transparency: false });
-        assert_eq!(resolve(OFF, Some("Transparency")), Options { reduce_motion: false, reduce_transparency: true });
-        assert_eq!(resolve(OFF, Some("motion, transparency")), Options { reduce_motion: true, reduce_transparency: true });
+        assert_eq!(resolve(OFF, Some("motion")), Options { reduce_motion: true, ..OFF });
+        assert_eq!(resolve(OFF, Some("Transparency")), Options { reduce_transparency: true, ..OFF });
+        assert_eq!(resolve(OFF, Some("contrast")), Options { increase_contrast: true, ..OFF });
+        assert_eq!(
+            resolve(OFF, Some("motion, transparency,CONTRAST")),
+            Options { reduce_motion: true, reduce_transparency: true, increase_contrast: true }
+        );
         // It can't switch a system option off.
-        let rm = Options { reduce_motion: true, reduce_transparency: false };
+        let rm = Options { reduce_motion: true, ..OFF };
         assert!(resolve(rm, Some("transparency")).reduce_motion);
     }
 
@@ -125,9 +260,11 @@ mod tests {
     fn bits_round_trip() {
         for m in [false, true] {
             for t in [false, true] {
-                let o = Options { reduce_motion: m, reduce_transparency: t };
-                assert_eq!(Options::from_bits(o.bits()), o);
-                assert_ne!(o.bits() & KNOWN, 0);
+                for c in [false, true] {
+                    let o = Options { reduce_motion: m, reduce_transparency: t, increase_contrast: c };
+                    assert_eq!(Options::from_bits(o.bits()), o);
+                    assert_ne!(o.bits() & KNOWN, 0);
+                }
             }
         }
     }

@@ -78,6 +78,12 @@ const NOTCH_TOP_PAD: CGFloat = 8.0;
 const NOTCH_EXPANDED_PAD: CGFloat = NOTCH_TOP_PAD + 10.0;
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
+/// Minimal bubble: black fill alpha and white border alpha (`look::HC`
+/// replaces both under Increase Contrast).
+const BUBBLE_FILL: f64 = 0.92;
+const BUBBLE_BORDER: f64 = 0.16;
+/// The secondary-control hover band reaches this far past the controls.
+const REVEAL_SLOP: CGFloat = 8.0;
 
 /// What the island currently shows. Filled by `app` from feature events.
 #[derive(Clone, Debug, Default)]
@@ -139,6 +145,13 @@ pub struct Island {
     pages: Retained<NSView>,
     tabbar: Retained<NSView>,
     tabs: [Retained<NSButton>; 3],
+    gear: Retained<NSButton>,
+    /// Pointer in the secondary-control band (tab row, shelf header):
+    /// gear, unselected tabs and shelf pills fade up (`timing::REVEAL`).
+    reveal: Cell<bool>,
+    reveal_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    /// Increase Contrast as last styled (see [`Island::accessibility_changed`]).
+    high_contrast: Cell<bool>,
     /// Neutral capsule behind the selected tab (springs between tabs).
     tab_capsule: Retained<NSView>,
     shelf: Retained<crate::widgets::shelf::ShelfView>,
@@ -224,12 +237,28 @@ define_class!(
     impl HostView {
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, e: &NSEvent) {
-            with(|i| if i.is_track_area(e) { i.set_track_hover(true) } else { i.hover(true) });
+            with(|i| {
+                if i.is_track_area(e) {
+                    i.set_track_hover(true)
+                } else if i.is_reveal_area(e) {
+                    i.set_reveal(true)
+                } else {
+                    i.hover(true)
+                }
+            });
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, e: &NSEvent) {
-            with(|i| if i.is_track_area(e) { i.set_track_hover(false) } else { i.hover(false) });
+            with(|i| {
+                if i.is_track_area(e) {
+                    i.set_track_hover(false)
+                } else if i.is_reveal_area(e) {
+                    i.set_reveal(false)
+                } else {
+                    i.hover(false)
+                }
+            });
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -409,9 +438,10 @@ fn color(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
 }
 
-/// White at a level of the shared label ramp.
+/// White at a level of the shared label ramp (the high-contrast ramp under
+/// Increase Contrast).
 fn ramp(level: Label) -> Retained<NSColor> {
-    color(1.0, 1.0, 1.0, level.alpha())
+    color(1.0, 1.0, 1.0, level.alpha_for(crate::accessibility::increase_contrast()))
 }
 
 /// Set a role label's text in its style: all caps and letter spacing
@@ -581,6 +611,9 @@ struct Rim {
     edge: Retained<CAGradientLayer>,
     mask: Retained<CALayer>,
     glint: Retained<CAGradientLayer>,
+    /// Increase Contrast hairline (`look::HC`): a solid border on the shape,
+    /// independent of the rim-light setting; hidden otherwise.
+    stroke: Retained<CALayer>,
     /// Edge light colour now (sRGB), see [`dyn_style::look::rim_color`].
     color: Cell<(f64, f64, f64)>,
 }
@@ -622,12 +655,33 @@ impl Rim {
         mask.setCornerCurve(unsafe { kCACornerCurveContinuous });
         unsafe { container.setMask(Some(&mask)) };
 
-        Rim { container, edge, mask, glint, color: Cell::new(white) }
+        let stroke = CALayer::new();
+        stroke.setZPosition(101.0);
+        stroke.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        stroke.setBorderWidth(dyn_style::look::HC.stroke_width);
+        stroke.setBorderColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::HC.stroke_alpha).CGColor()));
+        stroke.setOpacity(0.0);
+
+        Rim { container, edge, mask, glint, stroke, color: Cell::new(white) }
     }
 
     /// Layers that spring with the body (see [`Island::apply`]).
-    fn layers(&self) -> [&CALayer; 3] {
-        [&self.container, &self.edge, &self.mask]
+    fn layers(&self) -> [&CALayer; 4] {
+        [&self.container, &self.edge, &self.mask, &self.stroke]
+    }
+
+    /// Increase Contrast switched: edge light stops at `HC.rim` strength
+    /// (see [`rim_stops`]), at once.
+    fn restyle(&self) {
+        motion::no_actions(|| set_gradient_colors(&self.edge, &rim_stops(self.color.get())));
+    }
+
+    /// The Increase Contrast hairline on (not over the notch-black island).
+    fn set_stroke(&self, on: bool) {
+        let to = if on { 1.0 } else { 0.0 };
+        if (self.stroke.opacity() - to).abs() > 1e-3 {
+            motion::fade(&self.stroke, to, timing::RIM_FADE, 0.0);
+        }
     }
 
     /// Model geometry for the island `bounds`; the caller springs it.
@@ -638,6 +692,9 @@ impl Rim {
         self.mask.setFrame(local);
         self.mask.setCornerRadius(radius);
         self.mask.setMaskedCorners(corners);
+        self.stroke.setFrame(bounds);
+        self.stroke.setCornerRadius(radius);
+        self.stroke.setMaskedCorners(corners);
     }
 
     /// Brightness of the edge light (0..1), faded over `RIM_FADE`.
@@ -716,9 +773,16 @@ impl Rim {
     }
 }
 
-/// Edge light gradient colours (bottom → top, see `Rim::new`) in `rgb`.
+/// Edge light gradient colours (bottom → top, see `Rim::new`) in `rgb`;
+/// stronger (`HC.rim`) under Increase Contrast.
 fn rim_stops((r, g, b): (f64, f64, f64)) -> Vec<Retained<NSColor>> {
-    RIM.stops.iter().rev().map(|&(_, alpha)| color(r, g, b, alpha)).collect()
+    let high = crate::accessibility::increase_contrast();
+    RIM.stops.iter().rev().map(|&(_, alpha)| color(r, g, b, rim_alpha(alpha, high))).collect()
+}
+
+/// A rim stop alpha for the contrast setting.
+fn rim_alpha(alpha: f64, high_contrast: bool) -> f64 {
+    if high_contrast { dyn_style::look::HC.rim(alpha) } else { alpha }
 }
 
 /// `startPoint` / `endPoint` (unit coordinates) for a glint layer `w` × `h`
@@ -814,6 +878,7 @@ impl Island {
     pub fn install(mtm: MainThreadMarker, geo: Geometry) -> std::rc::Rc<Island> {
         let island = std::rc::Rc::new(Self::build(mtm, geo));
         ISLAND.with(|i| *i.borrow_mut() = Some(island.clone()));
+        island.restyle_contrast();
         island.apply(Mode::Idle, false);
         island.panel.orderFrontRegardless();
         island
@@ -853,7 +918,8 @@ impl Island {
         let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
         let solid = crate::accessibility::reduce_transparency();
         if dim_changed && !black && !solid {
-            motion::fade(&layer(&self.black), black_opacity(black, solid, self.glass_dim.get()), timing::RIM_FADE, 0.0);
+            let dim = black_opacity(black, solid, self.glass_dim.get(), crate::accessibility::increase_contrast());
+            motion::fade(&layer(&self.black), dim, timing::RIM_FADE, 0.0);
         }
     }
 
@@ -1143,8 +1209,8 @@ impl Island {
         let bubble = layer_view(mtm, NSRect::ZERO);
         {
             let l = layer(&bubble);
-            l.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.92).CGColor()));
-            l.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.16).CGColor()));
+            l.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, BUBBLE_FILL).CGColor()));
+            l.setBorderColor(Some(&color(1.0, 1.0, 1.0, BUBBLE_BORDER).CGColor()));
             l.setBorderWidth(1.0);
             l.setMasksToBounds(true);
             l.setOpacity(0.0);
@@ -1186,6 +1252,7 @@ impl Island {
         // of the content roots' layers), clipped to the shape with them.
         let rim = Rim::new();
         layer(&clip).addSublayer(&rim.container);
+        layer(&clip).addSublayer(&rim.stroke);
         // Shared-element ghosts fly above the content roots, under the rim,
         // clipped to the shape with them.
         let morph = CALayer::new();
@@ -1220,6 +1287,10 @@ impl Island {
             pages,
             tabbar,
             tabs,
+            gear,
+            reveal: Cell::new(false),
+            reveal_area: RefCell::new(None),
+            high_contrast: Cell::new(false),
             tab_capsule,
             shelf,
             timer,
@@ -1749,17 +1820,20 @@ impl Island {
         let black = self.geo.get().has_notch() && mode != Mode::Expanded;
         let solid = crate::accessibility::reduce_transparency();
         self.set_solid(solid);
-        motion::fade(&kl, black_opacity(black, solid, self.glass_dim.get()), timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
+        let high_contrast = crate::accessibility::increase_contrast();
+        let dim = black_opacity(black, solid, self.glass_dim.get(), high_contrast);
+        motion::fade(&kl, dim, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
         let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
         // Shadow only under glass (the notch-black island merges with the bezel).
         self.layout_shadow(frame, radius, spring, velocity, shadow_on && !black && !self.tucked(mode));
         self.rim.set_visible(!black && rim_on);
+        self.rim.set_stroke(high_contrast && !black);
         self.update_rim_color();
         let new_activity = mode == Mode::Activity && prev != Mode::Activity;
-        let reduce_motion = crate::accessibility::reduce_motion();
-        if glint_fires(animate && (expanding || new_activity), rim_on && glint_on && !black, reduce_motion) {
+        let still = crate::accessibility::reduce_motion() || high_contrast;
+        if glint_fires(animate && (expanding || new_activity), rim_on && glint_on && !black, still) {
             self.rim.sweep(bounds, radius);
-        } else if reduce_motion {
+        } else if still {
             self.rim.stop_sweep();
         }
 
@@ -1960,14 +2034,7 @@ impl Island {
                         });
                     }
                 }
-                for (n, t) in self.tabs.iter().enumerate() {
-                    let alpha = if n == page as usize { Label::Primary } else { Label::Tertiary }.alpha();
-                    let was = t.contentTintColor().map(|c| c.alphaComponent());
-                    if was.is_some_and(|a| (a - alpha).abs() > 1e-3) {
-                        cross_fade(t, timing::RIM_FADE);
-                    }
-                    t.setContentTintColor(Some(&color(1.0, 1.0, 1.0, alpha)));
-                }
+                self.style_secondary(timing::RIM_FADE);
             }
             Mode::Activity => {
                 let a = &self.activity;
@@ -2030,6 +2097,7 @@ impl Island {
         self.host.addTrackingArea(&area);
         *self.tracking.borrow_mut() = Some(area);
         self.update_track_area(mode);
+        self.update_reveal_area(mode);
         self.recheck_hover_after_swap(r);
     }
 
@@ -2095,6 +2163,102 @@ impl Island {
     fn is_track_area(&self, e: &NSEvent) -> bool {
         let area = e.trackingArea();
         area.is_some() && self.track_area.borrow().as_deref().map(|a| a as *const NSTrackingArea) == area.as_deref().map(|a| a as *const NSTrackingArea)
+    }
+
+    /// The secondary-control band's own hover area (expanded only): the tab
+    /// row plus `REVEAL_SLOP`, and on the shelf page down over its header.
+    fn update_reveal_area(&self, mode: Mode) {
+        if let Some(old) = self.reveal_area.borrow_mut().take() {
+            self.host.removeTrackingArea(&old);
+        }
+        if mode != Mode::Expanded {
+            self.set_reveal(false);
+            return;
+        }
+        let mut r = self.tabbar.convertRect_toView(self.tabbar.bounds(), Some(&self.host));
+        if self.page.get() == Page::Shelf {
+            if let Some(h) = self.shelf.header_rect() {
+                r = union(r, self.shelf.convertRect_toView(h, Some(&self.host)));
+            }
+        }
+        let r = NSRect::new(
+            NSPoint::new(r.origin.x - REVEAL_SLOP, r.origin.y - REVEAL_SLOP),
+            NSSize::new(r.size.width + 2.0 * REVEAL_SLOP, r.size.height + 2.0 * REVEAL_SLOP),
+        );
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                r,
+                NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+                Some(&self.host),
+                None,
+            )
+        };
+        self.host.addTrackingArea(&area);
+        *self.reveal_area.borrow_mut() = Some(area);
+        // A new area sends no "entered" for a pointer already inside it.
+        let p = self.host.convertPoint_fromView(self.panel.mouseLocationOutsideOfEventStream(), None);
+        self.set_reveal(shape_hit(p, r));
+    }
+
+    fn is_reveal_area(&self, e: &NSEvent) -> bool {
+        let area = e.trackingArea();
+        area.is_some() && self.reveal_area.borrow().as_deref().map(|a| a as *const NSTrackingArea) == area.as_deref().map(|a| a as *const NSTrackingArea)
+    }
+
+    /// Pointer entered / left the secondary-control band: fade them over
+    /// `REVEAL.fade` (a reversal mid-fade starts from what is on screen).
+    fn set_reveal(&self, on: bool) {
+        if self.reveal.replace(on) != on {
+            self.style_secondary(timing::REVEAL.fade);
+        }
+    }
+
+    /// Tint the tab glyphs, the gear and the shelf header pills for the
+    /// selected page, the reveal state and the contrast setting; a changed
+    /// tint cross-fades over `fade` (GPU only).
+    fn style_secondary(&self, fade: f64) {
+        let high = crate::accessibility::increase_contrast();
+        let secondary = reveal_alpha(self.reveal.get(), high);
+        let page = self.page.get() as usize;
+        let gear: &NSButton = &self.gear;
+        let tabs = self.tabs.iter().enumerate().map(|(n, t)| (&**t, if n == page { Label::Primary.alpha_for(high) } else { secondary }));
+        for (b, alpha) in tabs.chain([(gear, secondary)]) {
+            let was = b.contentTintColor().map(|c| c.alphaComponent());
+            if was.is_some_and(|a| (a - alpha).abs() < 1e-3) {
+                continue;
+            }
+            if was.is_some() && fade > 0.0 {
+                cross_fade(b, fade);
+            }
+            b.setContentTintColor(Some(&color(1.0, 1.0, 1.0, alpha)));
+        }
+        self.shelf.style_header(secondary, fade);
+    }
+
+    /// Increase Contrast switched (and once at launch): restyle everything
+    /// built with the label ramp, the rim and the bubble.
+    pub fn accessibility_changed(&self) {
+        self.restyle_contrast();
+        self.render_content();
+        self.style_secondary(0.0);
+        self.apply(self.mode(), false);
+    }
+
+    fn restyle_contrast(&self) {
+        let high = crate::accessibility::increase_contrast();
+        if self.high_contrast.replace(high) == high {
+            return;
+        }
+        crate::accessibility::restyle_tree(&self.host, high);
+        self.rim.restyle();
+        let hc = dyn_style::look::HC;
+        let l = layer(&self.bubble);
+        motion::no_actions(|| {
+            l.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, if high { hc.glass_alpha } else { BUBBLE_FILL }).CGColor()));
+            l.setBorderColor(Some(&color(1.0, 1.0, 1.0, if high { hc.stroke_alpha } else { BUBBLE_BORDER }).CGColor()));
+        });
+        self.shelf.reload();
     }
 
     fn set_track_hover(&self, on: bool) {
@@ -3069,19 +3233,39 @@ fn glass_corner_radius(at_rest: bool, radius: CGFloat, all_corners: bool) -> CGF
 }
 
 /// Opacity of the black layer: 1 in the notch-black state; otherwise the
-/// glass dim, or nothing over the solid (Reduce Transparency) fill.
-fn black_opacity(black: bool, solid: bool, dim: f32) -> f32 {
+/// glass dim (at least `HC.dim` under Increase Contrast — more opaque glass
+/// behind fine text), or nothing over the solid (Reduce Transparency) fill.
+fn black_opacity(black: bool, solid: bool, dim: f32, high_contrast: bool) -> f32 {
     match (black, solid) {
         (true, _) => 1.0,
         (false, true) => 0.0,
+        (false, false) if high_contrast => dyn_style::look::HC.glass_dim(f64::from(dim)) as f32,
         (false, false) => dim,
     }
 }
 
 /// The glint sweeps when the island `opens` (expands, or a new activity
-/// arrives) with the rim and glint `enabled` and visible — never with Reduce Motion.
-fn glint_fires(opens: bool, enabled: bool, reduce_motion: bool) -> bool {
-    opens && enabled && !reduce_motion
+/// arrives) with the rim and glint `enabled` and visible — never when the
+/// island must hold `still` (Reduce Motion, Increase Contrast).
+fn glint_fires(opens: bool, enabled: bool, still: bool) -> bool {
+    opens && enabled && !still
+}
+
+/// Tint alpha of a secondary control (gear, unselected tab, shelf pill):
+/// `REVEAL.idle` at rest, `REVEAL.shown` while the pointer is in its band;
+/// always shown under Increase Contrast (no hover dimming), on that ramp.
+fn reveal_alpha(revealed: bool, high_contrast: bool) -> f64 {
+    let r = timing::REVEAL;
+    if revealed || high_contrast { r.shown } else { r.idle }.alpha_for(high_contrast)
+}
+
+/// Smallest rect holding both.
+fn union(a: NSRect, b: NSRect) -> NSRect {
+    let x0 = a.origin.x.min(b.origin.x);
+    let y0 = a.origin.y.min(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    NSRect::new(NSPoint::new(x0, y0), NSSize::new(x1 - x0, y1 - y0))
 }
 
 /// The symbol an activity draws and its variable value: the speaker and
@@ -3218,7 +3402,7 @@ fn track_identity(d: &Display) -> String {
 
 /// Cross-fade whatever `v` draws next (a tint change AppKit can't animate)
 /// over `duration` seconds (slowed by `DYN_SLOW`).
-fn cross_fade(v: &NSView, duration: f64) {
+pub(crate) fn cross_fade(v: &NSView, duration: f64) {
     let Some(l) = v.layer() else { return };
     let t = objc2_quartz_core::CATransition::new();
     unsafe {
@@ -3666,22 +3850,48 @@ mod tests {
 
     #[test]
     fn notch_black_stays_black() {
-        assert_eq!(black_opacity(true, false, 0.4), 1.0);
-        assert_eq!(black_opacity(true, true, 0.4), 1.0);
+        for hc in [false, true] {
+            assert_eq!(black_opacity(true, false, 0.4, hc), 1.0);
+            assert_eq!(black_opacity(true, true, 0.4, hc), 1.0);
+        }
     }
 
     #[test]
     fn solid_fill_drops_the_dim() {
-        assert_eq!(black_opacity(false, true, 0.4), 0.0);
-        assert_eq!(black_opacity(false, false, 0.4), 0.4);
+        assert_eq!(black_opacity(false, true, 0.4, false), 0.0);
+        assert_eq!(black_opacity(false, true, 0.4, true), 0.0);
+        assert_eq!(black_opacity(false, false, 0.4, false), 0.4);
     }
 
     #[test]
-    fn glint_never_with_reduce_motion() {
+    fn increase_contrast_thickens_the_glass_and_the_rim() {
+        assert_eq!(black_opacity(false, false, 0.4, true), 0.75);
+        assert_eq!(black_opacity(false, false, 0.9, true), 0.9);
+        assert_eq!(rim_alpha(0.5, false), 0.5);
+        assert_eq!(rim_alpha(0.5, true), 0.8);
+        assert_eq!(rim_alpha(0.9, true), 1.0);
+    }
+
+    #[test]
+    fn glint_never_while_still() {
         assert!(glint_fires(true, true, false));
         assert!(!glint_fires(true, true, true));
         assert!(!glint_fires(false, true, false));
         assert!(!glint_fires(true, false, false));
+    }
+
+    #[test]
+    fn secondary_controls_rest_dim_and_reveal_unless_high_contrast() {
+        assert_eq!(reveal_alpha(false, false), Label::Tertiary.alpha());
+        assert_eq!(reveal_alpha(true, false), Label::Primary.alpha());
+        assert_eq!(reveal_alpha(false, true), Label::Primary.high_contrast());
+        assert_eq!(reveal_alpha(true, true), Label::Primary.high_contrast());
+    }
+
+    #[test]
+    fn union_holds_both_rects() {
+        let u = union(rect(0.0, 10.0, 20.0, 5.0), rect(5.0, 0.0, 30.0, 4.0));
+        assert_eq!((u.origin.x, u.origin.y, u.size.width, u.size.height), (0.0, 0.0, 35.0, 15.0));
     }
 
     fn act(icon: &str, level: Option<f32>) -> Activity {

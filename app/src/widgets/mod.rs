@@ -45,9 +45,10 @@ pub(crate) fn white(a: f64) -> Retained<NSColor> {
     color(1.0, 1.0, 1.0, a)
 }
 
-/// White at a level of the shared label ramp (`dyn_style::look::Label`).
+/// White at a level of the shared label ramp (`dyn_style::look::Label`;
+/// the high-contrast ramp under Increase Contrast).
 pub(crate) fn label_white(level: dyn_style::look::Label) -> Retained<NSColor> {
-    white(level.alpha())
+    white(level.alpha_for(crate::accessibility::increase_contrast()))
 }
 
 /// `text` in `font` / `fg` with `tracking` points of letter spacing (kern),

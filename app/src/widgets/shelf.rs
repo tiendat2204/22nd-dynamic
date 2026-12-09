@@ -513,6 +513,39 @@ impl ShelfView {
     }
 }
 
+impl ShelfView {
+    /// The header pills' area (AirDrop … Clear) in this view's coordinates,
+    /// for the island's hover-reveal band.
+    pub fn header_rect(&self) -> Option<NSRect> {
+        let iv = self.ivars();
+        let (a, c) = (iv.airdrop.get()?.frame(), iv.clear.get()?.frame());
+        let x0 = a.origin.x.min(c.origin.x);
+        let y0 = a.origin.y.min(c.origin.y);
+        let x1 = (a.origin.x + a.size.width).max(c.origin.x + c.size.width);
+        let y1 = (a.origin.y + a.size.height).max(c.origin.y + c.size.height);
+        Some(NSRect::new(NSPoint::new(x0, y0), NSSize::new(x1 - x0, y1 - y0)))
+    }
+
+    /// Tint the header pills' glyph and title white at `alpha` (hover reveal /
+    /// contrast); a change cross-fades over `fade`. The empty-shelf dimming
+    /// (`alphaValue`) stays on top.
+    pub fn style_header(&self, alpha: f64, fade: f64) {
+        let iv = self.ivars();
+        for b in [iv.airdrop.get(), iv.clear.get()].into_iter().flatten() {
+            let was = b.contentTintColor().map(|c| c.alphaComponent());
+            if was.is_some_and(|a| (a - alpha).abs() < 1e-3) {
+                continue;
+            }
+            if fade > 0.0 {
+                crate::island::cross_fade(b, fade);
+            }
+            let fg = white(alpha);
+            b.setAttributedTitle(&styled(&b.title().to_string(), &medium_font(12.0), &fg));
+            b.setContentTintColor(Some(&fg));
+        }
+    }
+}
+
 fn pill_button(mtm: MainThreadMarker, title: &str, icon: &str, target: &NSView, action: objc2::runtime::Sel) -> Retained<NSButton> {
     let img = symbol(icon, 11.0).expect("SF Symbol");
     let b = unsafe { NSButton::buttonWithTitle_image_target_action(&NSString::from_str(title), &img, Some(target), Some(action), mtm) };
