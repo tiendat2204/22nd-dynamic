@@ -16,6 +16,46 @@ Done and seen running:
 Built, not yet hand-tested: Studio window, shelf drag-drop + AirDrop,
 charging / AirPods activities, HUD key replacement, fullscreen auto-hide, seek bar.
 
+## Wave C (macOS) — UI for the Wave A backends, needs a Mac test
+
+Type-checked only (`bash scripts/check-macos.sh` clean; pure rules in `app/src/glance.rs` and
+`polish::notice_card` unit-tested on Windows). New files: `app/src/glance.rs` (pure),
+`app/src/ring.rs` (download ring), `app/src/idle_glance.rs` (idle pill glyphs).
+
+Hand-check (action → expected):
+
+1. **Up Next peek.** Let a Spotify / Music track end (or skip from the app / media keys) with the
+   island closed → the compact pill widens to "Title · Artist" for ~2.5 s, then shrinks back
+   (springs both ways). Notch Mac (`--fake-notch`): the row under the notch shows it instead.
+   No peek: when skipping with the island's own ⏭ / ⏮ (within 3 s), while expanded, in a
+   fullscreen app / "Hide island", for the first track after launch, or when paused.
+2. **Download pill.** Studio › System › Downloads on. Download a large file in Chrome / Safari
+   → a pill with a blue ring around a small arrow, the file name, and "46%" rolling up (size
+   unknown: a spinning arc and "12.3 MB"). Beside playing music it is the bubble. Two at once →
+   "name +1". Cancel it → the pill goes. Finish → the green Done card ("Downloaded · Click to
+   show in Finder"); click the card → Finder selects the file (file moved → opens Downloads).
+   Check the ring starts at 12 o'clock and fills **clockwise** (layer y-up assumption), is
+   crisp on Retina, and Reduce Motion stops the spin / arc spring.
+3. **System alert cards** (Studio › System › Alerts). Switch output (AirPods ↔ speakers), mute
+   / unmute the mic, Wi-Fi off / on, plug in a charger (watts), battery at 20 % / full → each
+   is the alert card with its own title + subtitle, in en / vi / zh (System › Language). Over
+   playing media the card takes the island; press a volume key during a card → the HUD wins,
+   the notice waits in the bubble, comes back after.
+4. **Keep Awake.** Status menu › Keep Awake → check mark; floating idle pill shows a small cup
+   left of the clock (nothing to see on a notch display). `pmset -g assertions` lists it.
+   Keep Awake for 1 Hour → that item checked, Studio › System › Keep awake reads "On until
+   <time>" (clock setting 12 / 24 h). Studio switch / "For 1 hour" button do the same; the menu
+   follows. Quit the app → assertion gone.
+5. **Weather.** Studio › System › Weather on, City "Hanoi", Look up → within seconds the "Now"
+   row reads "24°C · Partly Cloudy · H:26° L:18° · Hanoi" and the idle pill ends with the SF
+   weather glyph + "24°". °C ↔ °F → row says "Looking up…" until the new fetch, then the new
+   unit. Off → glyph and temperature leave the pill. Unknown city → stays "Looking up…".
+6. **Shortcut recorder.** Studio › Island › Keyboard shortcut: click "⌥⌘I" → it says "Type
+   shortcut…"; press ⌃⇧Space → saved, button shows it, the new shortcut toggles the island
+   from another app. ⇧A alone → the row explains it needs ⌃/⌥/⌘ and keeps listening; Esc →
+   stops, old shortcut kept; Delete → no shortcut (switch off). ⌘W while listening is recorded,
+   not "close window". Click into another app while listening → typing there is unaffected.
+
 ## macOS gap fill — merged to `main` 2026-12-08, needs a Mac test
 
 Plan: `docs/superpowers/plans/2026-12-08-mac-gap-fill.md`. Verified on Windows only:
@@ -995,3 +1035,41 @@ now re-checks the real pointer 120 ms after each swap (`recheck_hover_after_swap
 - Windows: auto-hide at the top edge watches the reveal band with Raw Input (registered only
   while the setting is on) instead of covering it with a window, so clicks there reach the app
   below. The Studio hides the macOS-only rows (Replace system HUD, Fake notch).
+
+## Wave C input (macOS) — 2026-12-10, type-checked only, needs a Mac test
+
+What changed: `app/src/input.rs` (AppKit side), `app/src/gestures.rs` (pure, tested on every host),
+`crates/dyn-style/src/gesture.rs` (shared maths: rubber band, `Swipe` axis lock / commit, `DragWatch`,
+haptic pacing, `HOVER_BULGE` 1.06, `COMMIT_PT` 56, `STRETCH_PT` 22, `DRAG_NEAR_PT` 64). Island hooks in
+`island.rs` (panel is now `input::IslandPanel`, `bulged` swell, input hooks block); controller handles
+`Event::Hotkey` and a `dismiss:<id>` action (arbiter `remove`).
+
+### Hand-check — macOS (owner)
+
+- [ ] Hotkey (default ⌥⌘I) opens the island with no pointer over it; the panel takes keys: ←/→ seek −/+10 s
+      (hold repeats), Space play/pause, Tab / Shift+Tab cycle Media → Shelf → Timer → System, Esc closes and the
+      previously frontmost app is active again with its window key (type into it right away).
+- [ ] Hotkey again while open closes it the same way. Pinned (Keep expanded): hotkey only takes / gives back the
+      keyboard, the island stays open.
+- [ ] Hotkey-open, then click another app: the island gives up the keyboard and rests once the pointer is away.
+- [ ] Pointer-opened island never steals focus (type in another app while hovering it: keys go there).
+- [ ] Two-stage hover: pointer onto the resting island → small bulge (~6 %) + a light trackpad tap (Force Touch
+      trackpad), then it opens after the hover delay or on click; leave during the bulge → it springs back. With
+      "Open on hover" off it bulges but only a click / press-and-hold opens. Delay 0: opens at once (no bulge).
+      Reduce Motion: no bulge.
+- [ ] Two-finger horizontal swipe: compact media → the island follows the fingers on a rubber band; past ~56 pt it
+      commits with a tap + bounce (fingers left = next track, right = previous); short swipe springs back.
+      Expanded → previous / next page. Alert card / activity HUD → swiped away (gone before its dwell).
+      Vertical two-finger scroll still steps the volume exactly as before; a mouse wheel too.
+- [ ] Check the swipe direction with natural scrolling on and off (fingers left must be "next" in both).
+- [ ] The Shelf tile row still scrolls sideways with two fingers (it takes its own scroll events).
+- [ ] Drag a file from Finder towards the island: within ~64 pt it opens on the Shelf; drop on it → added; drag
+      away again → it rests; drop elsewhere → it rests. Window drags / text-selection drags do nothing.
+- [ ] Shelf tile right-click: Open, Share… (system services submenu: AirDrop, Mail, Messages…), Show in Finder,
+      Remove from Shelf.
+
+### Risks to look at first
+
+- Swipe stretch moves the host view's `sublayerTransform` (AppKit could reset it on a layer-backed content view).
+- Key focus: `NSApp.activate()` under macOS 14 cooperative activation from a Carbon hotkey; if it is refused the
+  non-activating panel still becomes key, but Esc's hand-back to the previous app may then not restore its key window.

@@ -149,7 +149,7 @@ pub fn download_parts(a: &Activity) -> (String, String) {
 pub fn download_done(ev: &DownloadEvent, lang: Language) -> Activity {
     Activity {
         icon: dyn_style::status::Status::Done.symbol().into(),
-        text: format!("{}{SEP}{}", t_in(lang, "island.download.done"), download_name(ev, lang)),
+        text: format!("{}{SEP}{}", t_in(lang, "island.download.finished"), download_name(ev, lang)),
         level: None,
         tint: SYSTEM_GREEN,
         id: 0,

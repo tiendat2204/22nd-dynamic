@@ -921,7 +921,7 @@ mod tests {
         let mut c = Config::default();
         assert_eq!(weather(&c, Language::En), "No city set.");
         c.weather.city = "Hanoi".into();
-        assert_eq!(weather(&c, Language::En), "Waiting for the first reading…");
+        assert_eq!(weather(&c, Language::En), "Looking up the weather…");
         set_live_status(LiveStatus { weather_line: Some("Hanoi · Cloudy · 24°C · H:26° L:18°".into()), ..LiveStatus::default() });
         assert_eq!(weather(&c, Language::En), "Hanoi · Cloudy · 24°C · H:26° L:18°");
         set_live_status(LiveStatus::default());

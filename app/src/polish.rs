@@ -199,11 +199,25 @@ pub struct NoticeCard {
     pub subtitle: Option<Text>,
 }
 
-/// A string on the card: an i18n key, or literal text (a device name).
+/// A string on the card: an i18n key, literal text (a device name), or the
+/// charger's watts in [`WATTS_KEY`]'s wording.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Text {
     Key(&'static str),
     Literal(String),
+    Watts(u32),
+}
+
+/// i18n key of the adapter line ("{n} W adapter").
+pub const WATTS_KEY: &str = "island.adapter";
+
+/// The words of `t`, with `tr` looking an i18n key up.
+pub fn text_of(t: &Text, tr: impl Fn(&'static str) -> String) -> String {
+    match t {
+        Text::Key(k) => tr(k),
+        Text::Literal(s) => s.clone(),
+        Text::Watts(w) => tr(WATTS_KEY).replace("{n}", &w.to_string()),
+    }
 }
 
 /// System notice → card (Rex vocabulary): changes the user made or wanted
@@ -223,11 +237,17 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
             };
             NoticeCard { icon, status: Status::Done, title: Literal(name.clone()), subtitle: Some(Key("system.notify_output")) }
         }
-        SysNotice::MicMuted(m) => NoticeCard {
-            icon: if *m { "mic.slash.fill" } else { "mic.fill" },
+        SysNotice::MicMuted(true) => NoticeCard {
+            icon: "mic.slash.fill",
             status: Status::Done,
-            title: Key("system.notify_mic"),
-            subtitle: m.then_some(Key("island.muted")),
+            title: Key("island.mic_muted"),
+            subtitle: Some(Key("island.mic_muted.desc")),
+        },
+        SysNotice::MicMuted(false) => NoticeCard {
+            icon: "mic.fill",
+            status: Status::Done,
+            title: Key("island.mic_on"),
+            subtitle: Some(Key("island.mic_on.desc")),
         },
         SysNotice::BatteryLow { percent, .. } => NoticeCard {
             icon: if *percent <= 10 { "battery.0percent" } else { "battery.25percent" },
@@ -240,13 +260,19 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
             icon: "bolt.fill",
             status: Status::Done,
             title: Key("island.charging"),
-            subtitle: Some(Literal(format!("{w} W"))),
+            subtitle: Some(Text::Watts(*w)),
         },
-        SysNotice::Network { online } => NoticeCard {
-            icon: if *online { "wifi" } else { "wifi.slash" },
-            status: if *online { Status::Done } else { Status::Error },
-            title: Key("system.notify_network"),
-            subtitle: None,
+        SysNotice::Network { online: true } => NoticeCard {
+            icon: "wifi",
+            status: Status::Done,
+            title: Key("island.online"),
+            subtitle: Some(Key("island.online.desc")),
+        },
+        SysNotice::Network { online: false } => NoticeCard {
+            icon: "wifi.slash",
+            status: Status::Error,
+            title: Key("island.offline"),
+            subtitle: Some(Key("island.offline.desc")),
         },
     }
 }
@@ -401,11 +427,22 @@ mod tests {
         let low = notice_card(&SysNotice::BatteryLow { percent: 10, threshold: 10 });
         assert_eq!((low.status, low.icon), (Status::Blocked, "battery.0percent"));
         assert_eq!(low.subtitle, Some(Text::Literal("10%".into())));
-        assert_eq!(notice_card(&SysNotice::Network { online: false }).status, Status::Error);
-        assert_eq!(notice_card(&SysNotice::Network { online: true }).status, Status::Done);
-        assert_eq!(notice_card(&SysNotice::MicMuted(true)).icon, "mic.slash.fill");
-        assert_eq!(notice_card(&SysNotice::MicMuted(false)).subtitle, None);
-        assert_eq!(notice_card(&SysNotice::ChargingWatts(96)).subtitle, Some(Text::Literal("96 W".into())));
+        let off = notice_card(&SysNotice::Network { online: false });
+        assert_eq!((off.status, off.icon, off.title), (Status::Error, "wifi.slash", Text::Key("island.offline")));
+        assert_eq!(off.subtitle, Some(Text::Key("island.offline.desc")));
+        let on = notice_card(&SysNotice::Network { online: true });
+        assert_eq!((on.status, on.title), (Status::Done, Text::Key("island.online")));
+        let muted = notice_card(&SysNotice::MicMuted(true));
+        assert_eq!((muted.icon, muted.title), ("mic.slash.fill", Text::Key("island.mic_muted")));
+        let live = notice_card(&SysNotice::MicMuted(false));
+        assert_eq!((live.icon, live.title), ("mic.fill", Text::Key("island.mic_on")));
+        // Every card has its own subtitle: never the bare status word ("Done").
+        assert!(live.subtitle.is_some() && on.subtitle.is_some());
+        // The adapter's watts, in the card's own wording (`{n}` filled by the app).
+        assert_eq!(notice_card(&SysNotice::ChargingWatts(96)).subtitle, Some(Text::Watts(96)));
+        assert_eq!(text_of(&Text::Watts(96), |_| "{n} W adapter".into()), "96 W adapter");
+        assert_eq!(text_of(&Text::Key("x"), |k| format!("<{k}>")), "<x>");
+        assert_eq!(text_of(&Text::Literal("AirPods".into()), |_| unreachable!()), "AirPods");
         // Every key the cards use exists in the shared table.
         for n in [
             SysNotice::OutputChanged { name: "x".into() },
@@ -417,8 +454,10 @@ mod tests {
         ] {
             let c = notice_card(&n);
             for t in [Some(c.title), c.subtitle].into_iter().flatten() {
-                if let Text::Key(k) = t {
-                    assert!(dyn_settings::i18n::has_key(k), "{k}");
+                match t {
+                    Text::Key(k) => assert!(dyn_settings::i18n::has_key(k), "{k}"),
+                    Text::Watts(_) => assert!(dyn_settings::i18n::has_key(WATTS_KEY)),
+                    Text::Literal(_) => {}
                 }
             }
         }

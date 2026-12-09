@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
+    NSAccessibility, NSAutoresizingMaskOptions, NSButton, NSColor, NSEvent, NSFont,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
     NSEventPhase, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
     NSStatusWindowLevel, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
@@ -52,6 +52,8 @@ pub use dyn_style::layout::{Mode, Page};
 mod extras;
 #[path = "lyric_area.rs"]
 mod lyric_area;
+#[path = "idle_glance.rs"]
+mod idle_glance;
 
 /// A transient live activity.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -75,6 +77,12 @@ pub struct Activity {
     pub detail: Option<String>,
     /// The glyph's effect on arrival, instead of the status's own.
     pub effect: Option<dyn_style::symbol::SymbolEffect>,
+    /// A progress ring around the glyph instead of the level bar (downloads):
+    /// `text` beside it, the ring's label at the right end.
+    pub ring: Option<crate::glance::Ring>,
+    /// Action fired by a click on the island while this activity (or its
+    /// card) shows, instead of opening it ("reveal-download").
+    pub click: Option<String>,
 }
 
 /// What the detached bubble beside the island shows (the arbiter's second
@@ -108,6 +116,11 @@ const KARAOKE_BASE_ALPHA: f64 = 0.45;
 
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
+/// Download pill: ring diameter, the glyph inside it, and the label's width
+/// ("100%", "12.3 MB").
+const RING_D: CGFloat = 20.0;
+const RING_GLYPH_PT: CGFloat = 9.0;
+const RING_VALUE_W: f32 = 56.0;
 /// The secondary-control hover band reaches this far past the controls
 /// (`timing::REVEAL.slack`, shared with Windows).
 const REVEAL_SLOP: CGFloat = dyn_style::timing::REVEAL.slack;
@@ -166,6 +179,13 @@ pub struct Display {
     pub repeat: Option<dyn_core::RepeatMode>,
     /// Audio outputs for the picker (`AudioState::picker_rows`).
     pub outputs: Vec<dyn_core::OutputRow>,
+    // ---- Wave C (`crate::glance`)
+    /// "Up Next" peek: "Title · Artist" for a moment after a track change —
+    /// the compact pill widens to it (floating) or shows it in the row under
+    /// the notch.
+    pub peek: Option<String>,
+    /// Keep Awake cup and weather glyph + temperature beside the idle clock.
+    pub idle_glance: crate::glance::IdleGlance,
 }
 
 pub struct Island {
@@ -194,6 +214,8 @@ pub struct Island {
     black: Retained<NSView>,
     rim: Rim,
     idle: Retained<NSView>,
+    /// Keep Awake cup and weather beside the idle clock (`idle_glance`).
+    idle_glance: idle_glance::IdleGlanceView,
     compact: CompactView,
     expanded: ExpandedView,
     activity: ActivityView,
@@ -310,6 +332,9 @@ pub struct Island {
     pressed: Cell<bool>,
     /// Cancels a pending press-and-hold expand.
     press_gen: Cell<u64>,
+    /// The pointer is over the resting island: it bulges before it opens
+    /// (`dyn_style::gesture::HOVER_BULGE`).
+    bulged: Cell<bool>,
     /// Spring for the next `apply` (a press swell / release), taken once.
     press_spring: Cell<Option<Spring>>,
     /// A press on the island waiting for its release to click (open).
@@ -419,8 +444,10 @@ define_class!(
             if e.phase().contains(NSEventPhase::Began) {
                 with(|i| i.scroll.borrow_mut().reset());
             }
+            // A two-finger sideways swipe is taken by `input` (stretch, commit).
+            let dyn_style::gesture::SwipeStep::Vertical(dy) = crate::input::scroll(e) else { return };
             let momentum = e.momentumPhase() != NSEventPhase::None;
-            let steps = with(|i| i.scroll.borrow_mut().feed(e.scrollingDeltaY(), e.hasPreciseScrollingDeltas(), momentum))
+            let steps = with(|i| i.scroll.borrow_mut().feed(dy, e.hasPreciseScrollingDeltas(), momentum))
                 .unwrap_or(0);
             // Over the open output picker the wheel scrolls its rows.
             if steps != 0 && with(|i| i.scroll_picker(-steps)).unwrap_or(false) {
@@ -542,7 +569,7 @@ impl HostView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn fire(&self, action: &str) {
+    pub(crate) fn fire(&self, action: &str) {
         if let Some(cb) = self.ivars().on_action.borrow().as_ref() {
             cb(action);
         }
@@ -1350,6 +1377,8 @@ struct ActivityView {
     fill: Retained<NSView>,
     /// Level value ("62", mono, Secondary) right of the bar (floating pill).
     value: Retained<NSTextField>,
+    /// Progress ring around the glyph (`Activity::ring`).
+    ring: crate::ring::ProgressRing,
 }
 
 struct CompactView {
@@ -1481,12 +1510,11 @@ impl Island {
     }
 
     fn build(mtm: MainThreadMarker, geo: Geometry) -> Island {
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            NSPanel::alloc(mtm),
+        // Key only while the hotkey gave it the keyboard (`crate::input`).
+        let panel = crate::input::new_panel(
+            mtm,
             panel_frame(&geo),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            false,
         );
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setOpaque(false);
@@ -1570,6 +1598,7 @@ impl Island {
         idle_clock.setAlignment(objc2_app_kit::NSTextAlignment::Center);
         idle_clock.setTag(1);
         idle.addSubview(&idle_clock);
+        let idle_glance = idle_glance::IdleGlanceView::build(mtm, &idle);
         clip.addSubview(&idle);
 
         let compact = {
@@ -1809,7 +1838,8 @@ impl Island {
             root.setAccessibilityElement(true);
             root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
             clip.addSubview(&root);
-            ActivityView { root, icon, text, track, fill, value }
+            let ring = crate::ring::ProgressRing::new(&layer(&root));
+            ActivityView { root, icon, text, track, fill, value, ring }
         };
         let alert_view = build_alert_view(mtm);
         clip.addSubview(&alert_view.root);
@@ -1928,6 +1958,7 @@ impl Island {
             black,
             rim,
             idle,
+            idle_glance,
             compact,
             expanded,
             activity,
@@ -1991,6 +2022,7 @@ impl Island {
             wing_roll,
             clock_roll,
             pressed: Cell::new(false),
+            bulged: Cell::new(false),
             press_gen: Cell::new(0),
             press_spring: Cell::new(None),
             click_pending: Cell::new(false),
@@ -2029,11 +2061,11 @@ impl Island {
     /// `r` swollen by a press on the island (`timing::ISLAND_PRESS`): about
     /// its centre, or (hanging from the notch) its top edge.
     fn swollen(&self, r: NSRect, mode: Mode, hangs: bool) -> NSRect {
-        if !self.pressed.get() || mode == Mode::Expanded {
+        let k = crate::gestures::swell_scale(self.pressed.get(), self.bulged.get());
+        if k == 1.0 || mode == Mode::Expanded {
             return r;
         }
-        let (w, h) = timing::ISLAND_PRESS.swell_size((r.size.width as f32, r.size.height as f32));
-        let (w, h) = (CGFloat::from(w), CGFloat::from(h));
+        let (w, h) = (r.size.width * k, r.size.height * k);
         let dy = if hangs { h - r.size.height } else { (h - r.size.height) / 2.0 };
         NSRect::new(NSPoint::new(r.origin.x - (w - r.size.width) / 2.0, r.origin.y - dy), NSSize::new(w, h))
     }
@@ -2186,6 +2218,10 @@ impl Island {
     fn size_for(&self, mode: Mode) -> NSSize {
         match (self.geo.get().notch, mode) {
             (Some(n), Mode::Idle) => n,
+            (Some(n), Mode::Compact) if self.peek_shows() => {
+                // The peek's row is wider than the lyric's: a title and artist.
+                NSSize::new(n.width + 2.0 * 90.0, n.height + COMPACT_LYRIC_ROW)
+            }
             (Some(n), Mode::Compact) if self.compact_lyric_visible() => {
                 NSSize::new(n.width + 2.0 * 46.0, n.height + COMPACT_LYRIC_ROW)
             }
@@ -2274,9 +2310,16 @@ impl Island {
         CGFloat::from(tok_layout::idle_width(self.idle_text_w()))
     }
 
-    /// Measured width of the idle clock / status text.
+    /// Measured width of the idle line: the clock / status text and the
+    /// glyphs beside it (`idle_glance`).
     fn idle_text_w(&self) -> f32 {
-        self.idle.viewWithTag(1).map_or(0.0, |v| v.fittingSize().width) as f32
+        self.idle_glance.line_w(self.idle_clock_w())
+    }
+
+    /// Measured width of the idle clock / status text alone (0 when empty).
+    fn idle_clock_w(&self) -> f32 {
+        let label = self.idle.viewWithTag(1).and_then(|v| v.downcast::<NSTextField>().ok());
+        label.filter(|l| l.stringValue().length() > 0).map_or(0.0, |l| l.fittingSize().width as f32)
     }
 
     /// Line count and alignment of the compact text: a lyric pill
@@ -2298,7 +2341,12 @@ impl Island {
         if !self.lyric_pill() {
             return None;
         }
-        let (lines, width, icon) = crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon));
+        let (lines, width, icon) = if self.peek_shows() {
+            // The peek: one line, as wide as it reads, with the artwork.
+            (1, crate::settings::config::PillWidth::Auto, true)
+        } else {
+            crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon))
+        };
         // Measure in the mode the pill draws in: a centred line needs a few
         // points more than a natural-aligned one.
         self.set_compact_text_mode(Some(lines.max(1)));
@@ -2332,6 +2380,9 @@ impl Island {
     /// Notch displays can't show text in the compact pill (the notch hides the
     /// centre), so the lyric goes in a row below the notch.
     fn compact_lyric_visible(&self) -> bool {
+        if self.peek_shows() {
+            return true;
+        }
         if !self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
             return false;
         }
@@ -2378,9 +2429,12 @@ impl Island {
             self.rim.spot_leave();
             self.release_press();
         }
+        let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
+        // Two-stage hover: the resting island bulges (and taps the trackpad), then opens
+        // after the delay or on a click; leaving first springs it back.
+        self.set_bulge(inside && !(open && delay_ms == 0));
         match (inside, self.mode()) {
             (true, Mode::Idle | Mode::Compact | Mode::Activity) => {
-                let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
                 if !open {
                     return;
                 }
@@ -2407,7 +2461,90 @@ impl Island {
         }
     }
 
+    /// Bulge the resting island under the pointer, or spring it back.
+    fn set_bulge(&self, on: bool) {
+        let mode = self.mode();
+        let on = on && mode != Mode::Expanded;
+        if self.bulged.replace(on) == on {
+            return;
+        }
+        if on {
+            crate::input::hover_haptic();
+        }
+        if crate::gestures::bulges(mode, motion::springs().elastic) {
+            let springs = motion::springs();
+            self.press_spring.set(Some(if on { springs.interactive } else { springs.pop }));
+            self.apply(mode, true);
+        }
+    }
+
+    // ------------------------------------------------------------ input hooks (`crate::input`)
+
+    pub fn panel(&self) -> &NSPanel {
+        &self.panel
+    }
+
+    /// Keep expanded (the pin) is on.
+    pub fn pinned(&self) -> bool {
+        self.pinned.get()
+    }
+
+    /// Hidden (a fullscreen app, "Hide island").
+    pub fn hidden(&self) -> bool {
+        self.suppressed.get()
+    }
+
+    pub fn page(&self) -> Page {
+        self.page.get()
+    }
+
+    pub fn has_media(&self) -> bool {
+        self.display.borrow().has_media
+    }
+
+    /// The island's frame on screen (screen points).
+    pub fn screen_rect(&self) -> NSRect {
+        self.panel.convertRectToScreen(self.host.convertRect_toView(self.rect_for(self.mode()), None))
+    }
+
+    /// The hotkey opened the island.
+    pub fn open_from_key(&self) {
+        self.open_on_click();
+    }
+
+    /// Esc / the hotkey closed it: it rests (a pinned island stays open).
+    pub fn close_from_key(&self) {
+        if self.mode() == Mode::Expanded && dyn_style::pin::collapses_on_leave(self.pinned.get()) {
+            self.hover_gen.set(self.hover_gen.get() + 1);
+            self.apply(self.resting_mode(), true);
+        }
+    }
+
+    /// The alert card or activity was swiped away: it goes now, not at its deadline.
+    pub fn dismiss_activity(&self) {
+        let id = self.alert.borrow().as_ref().map(|c| c.act.id).or_else(|| self.display.borrow().activity.as_ref().map(|a| a.id));
+        self.drop_alert();
+        if let Some(id) = id {
+            self.host.fire(&format!("dismiss:{id}"));
+        }
+        if self.mode() == Mode::Activity {
+            self.apply(self.resting_mode(), true);
+        }
+    }
+
     fn open_on_click(&self) {
+        // An activity with its own click (a finished download: show it in
+        // Finder) takes the click instead of opening the island.
+        if self.mode() == Mode::Activity {
+            let click = self.alert.borrow().as_ref().map_or_else(
+                || self.display.borrow().activity.as_ref().and_then(|a| a.click.clone()),
+                |c| c.act.click.clone(),
+            );
+            if let Some(action) = click {
+                self.host.fire(&action);
+                return;
+            }
+        }
         if self.mode() != Mode::Expanded {
             self.hover_gen.set(self.hover_gen.get() + 1);
             self.apply(Mode::Expanded, true);
@@ -2676,10 +2813,10 @@ impl Island {
         d.position = scrub_position(d.position, dragging.filter(|_| same_track), held.filter(|_| same_track));
         let (old_activity, old_privacy, old_idle, old_bubble) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.privacy, idle_text(&o), o.bubble.is_some())
+            (o.activity.clone(), o.privacy, (idle_text(&o), o.idle_glance.clone()), o.bubble.is_some())
         };
         let privacy_changed = old_privacy != d.privacy;
-        let idle_changed = old_idle != idle_text(&d);
+        let idle_changed = old_idle != (idle_text(&d), d.idle_glance.clone());
         let activity_changed = !same_activity(old_activity.as_ref(), d.activity.as_ref());
         let bubble_changed = old_bubble != d.bubble.is_some();
         let old_compact = self.size_for(Mode::Compact);
@@ -3057,9 +3194,22 @@ impl Island {
         }
     }
 
-    /// A lyric line is showing in the floating compact pill.
+    /// The "Up Next" peek is on (media in the compact island).
+    fn peek_shows(&self) -> bool {
+        let d = self.display.borrow();
+        compact_media(&d) && d.peek.is_some()
+    }
+
+    /// A lyric line (or the peek, sized the same way) is showing in the
+    /// floating compact pill.
     fn lyric_pill(&self) -> bool {
-        if self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
+        if self.geo.get().has_notch() {
+            return false;
+        }
+        if self.peek_shows() {
+            return true;
+        }
+        if !crate::settings::read(|c| c.lyrics.enabled) {
             return false;
         }
         let d = self.display.borrow();
@@ -3072,6 +3222,8 @@ impl Island {
     fn floating_compact_size(&self) -> NSSize {
         use crate::settings::config::PillWidth;
         let (w, h) = tok_layout::compact_size(self.lyric_pill_spec());
+        // The peek widens the pill, never narrows it below the title pill.
+        let w = if self.peek_shows() { w.max(tok_layout::compact_size(None).0) } else { w };
         // Keep room for the shadow and privacy dots inside the *scaled* panel too.
         let max = (self.space().width - 80.0).max(PillWidth::MIN);
         NSSize::new(CGFloat::from(w).min(max), CGFloat::from(h))
@@ -3313,6 +3465,8 @@ impl Island {
                 self.idle.setFrame(full);
                 if let Some(c) = self.idle.viewWithTag(1) {
                     c.setFrame(self.align(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0))));
+                    // The cup / weather glyphs, when shown, take their places beside it.
+                    self.idle_glance.layout(size, &c, self.idle_clock_w(), |r| self.align(r));
                 }
                 self.clock_roll.relayout(&ramp(Label::Primary));
             }
@@ -3445,6 +3599,7 @@ impl Island {
                     a.track.setFrame(r(rects.track));
                     a.value.setFrame(r(rects.value));
                 }
+                self.layout_ring(size, floating);
                 self.render_activity();
                 self.value_roll.relayout(&ramp(Label::Secondary));
             }
@@ -3747,14 +3902,21 @@ impl Island {
             let on_screen = self.mode() == Mode::Idle && !old.is_empty();
             let dir = (on_screen && old != text).then(|| dyn_style::roll::direction(&old, &text));
             self.clock_roll.set(&text, &ramp(Label::Primary), dir);
+            // Keep Awake cup / weather (floating pill only). A pill that keeps
+            // its width is laid out here; a resize lays out in `apply`.
+            if self.idle_glance.set(&d.idle_glance, !self.geo.get().has_notch()) && self.mode() == Mode::Idle {
+                self.layout_content(Mode::Idle, self.idle.frame().size);
+            }
         }
         let ns = |s: &str| NSString::from_str(s);
         let lyric = d.lyric.as_deref().filter(|l| !l.is_empty());
         // Multi-line lyric pill: the current line plus the next ones.
-        let compact_text = match lyric {
-            Some(l) if !d.lyric_next.is_empty() => std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n"),
-            Some(l) => l.to_string(),
-            None => d.title.clone(),
+        let peek = d.peek.as_deref().filter(|_| compact_media(&d));
+        let compact_text = match (peek, lyric) {
+            (Some(p), _) => p.to_string(),
+            (None, Some(l)) if !d.lyric_next.is_empty() => std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n"),
+            (None, Some(l)) => l.to_string(),
+            (None, None) => d.title.clone(),
         };
         let mut faded_text_changed = false;
         if self.compact.text.stringValue().to_string() != compact_text {
@@ -3762,7 +3924,7 @@ impl Island {
             self.compact.text.setStringValue(&ns(&compact_text));
             faded_text_changed = true;
         }
-        let notch_lyric = d.lyric.as_deref().filter(|l| !l.trim().is_empty()).unwrap_or(&d.title);
+        let notch_lyric = peek.or(d.lyric.as_deref().filter(|l| !l.trim().is_empty())).unwrap_or(&d.title);
         if self.compact.lyric.stringValue().to_string() != notch_lyric {
             push_transition(&self.compact.lyric);
             self.compact.lyric.setStringValue(&ns(notch_lyric));
@@ -3963,6 +4125,8 @@ impl Island {
         let (r, g, b) = act.tint;
         let img = match activity_symbol(&act.icon, act.level) {
             (name, Some(v)) => variable_symbol(name, 14.0, v),
+            // Inside a progress ring the glyph is small.
+            (name, None) if act.ring.is_some() => symbol(name, RING_GLYPH_PT),
             (name, None) => symbol(name, 14.0),
         };
         // Only a different glyph or variable value (images are cached, so the
@@ -4004,6 +4168,51 @@ impl Island {
                 a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
             });
         }
+        match &act.ring {
+            Some(ring) => {
+                // Under the notch the right wing has room for the label only.
+                if self.geo.get().notch.is_some() {
+                    a.text.setStringValue(&NSString::from_str(&ring.label));
+                }
+                let old = a.value.stringValue().to_string();
+                let on_screen = self.mode() == Mode::Activity
+                    && same_kind
+                    && unsafe { layer(&a.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
+                if old != ring.label {
+                    let dir = crate::glance::ring_rolls_up(&old, &ring.label)
+                        .filter(|_| on_screen)
+                        .map(|up| if up { dyn_style::roll::RollDir::Up } else { dyn_style::roll::RollDir::Down });
+                    self.value_roll.set(&ring.label, &ramp(Label::Secondary), dir);
+                }
+                a.ring.set(ring.progress, act.tint, on_screen);
+                crate::accessibility::set_label(&a.root, &format!("{}, {}", act.text, ring.label));
+            }
+            None => a.ring.hide(),
+        }
+    }
+
+    /// The download pill (`Activity::ring`): the ring around the glyph, the
+    /// name after it (floating pill), the ring's label at the right end.
+    fn layout_ring(&self, size: NSSize, floating: bool) {
+        let a = &self.activity;
+        let on = self.display.borrow().activity.as_ref().is_some_and(|x| x.ring.is_some());
+        a.text.setAlignment(if on && floating { objc2_app_kit::NSTextAlignment::Left } else { objc2_app_kit::NSTextAlignment::Right });
+        if !on {
+            a.ring.hide();
+            return;
+        }
+        let h = size.height;
+        if floating {
+            let rects = tok_layout::activity_rects((size.width as f32, h as f32));
+            let r = |rect| self.align(flip(rect, h));
+            let value = tok_layout::Rect::new(size.width as f32 - 12.0 - RING_VALUE_W, rects.value.y, RING_VALUE_W, rects.value.h);
+            let text_x = rects.icon.right() + 10.0;
+            let text = tok_layout::Rect::new(text_x, rects.text.y, (value.x - 8.0 - text_x).max(0.0), rects.text.h);
+            a.value.setHidden(false);
+            a.value.setFrame(r(value));
+            a.text.setFrame(r(text));
+        }
+        a.ring.layout(a.icon.frame(), RING_D, self.panel.backingScaleFactor());
     }
 
     pub fn set_page(&self, page: Page) {
@@ -4128,7 +4337,7 @@ impl Island {
 
     /// VoiceOver adjusted the progress slider: seek `delta` seconds (held
     /// like a released scrub). False when there is nothing to seek.
-    fn seek_by(&self, delta: f64) -> bool {
+    pub(crate) fn seek_by(&self, delta: f64) -> bool {
         let target = {
             let d = self.display.borrow();
             seek_step(d.has_media, d.position, d.duration, delta)
@@ -4157,7 +4366,7 @@ impl Island {
         self.seek_hold.set(Some((secs, std::time::Instant::now())));
     }
 
-    fn collapse_when_mouse_leaves(&self) {
+    pub(crate) fn collapse_when_mouse_leaves(&self) {
         let inside = self.mouse_inside();
         if !inside {
             if self.mode() == Mode::Expanded && dyn_style::pin::collapses_on_leave(self.pinned.get()) {
