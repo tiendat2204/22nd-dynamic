@@ -32,6 +32,8 @@ mod polish;
 #[cfg(target_os = "macos")]
 mod power;
 #[cfg(target_os = "macos")]
+mod ring;
+#[cfg(target_os = "macos")]
 mod screen;
 #[cfg(target_os = "macos")]
 mod shape;

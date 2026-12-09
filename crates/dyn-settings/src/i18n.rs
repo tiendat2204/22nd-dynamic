@@ -318,6 +318,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.online", "Back Online", "Đã có kết nối", "已恢复联网"),
     ("island.online.desc", "Internet connection restored", "Đã khôi phục kết nối Internet", "网络连接已恢复"),
     ("island.adapter", "{n} W adapter", "Bộ sạc {n} W", "{n} W 电源适配器"),
+    ("island.download", "Download", "Tệp tải xuống", "下载项"),
+    ("island.download.done", "Downloaded · Click to show in Finder", "Đã tải xong · Nhấn để xem trong Finder", "已下载 · 点按在访达中显示"),
     // ---- System Monitor page
     ("monitor.cpu", "CPU", "CPU", "CPU"),
     ("monitor.ram", "RAM", "RAM", "内存"),

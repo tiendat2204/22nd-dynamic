@@ -88,6 +88,11 @@ struct State {
     peek: Option<String>,
     /// Next / previous last pressed on the island (no peek right after).
     user_skip_at: Option<Instant>,
+    /// Downloads in flight (`system.downloads`), the progress pill's arbiter
+    /// entry and what it shows, and the last finished file (its card's click).
+    downloads: crate::glance::DownloadBoard,
+    download_entry: Option<(u64, crate::glance::DownloadShown)>,
+    last_download: Option<PathBuf>,
 }
 
 thread_local! {
@@ -175,6 +180,9 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
     crate::backends::apply(cfg);
+    if !cfg.system.downloads {
+        clear_downloads();
+    }
     let (relyric, restart_hud, refilter) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
@@ -295,7 +303,8 @@ fn handle(ev: Event) {
         // Wired by the UI wave (device banner, visualizer bars, notification banners,
         // download activity).
         Event::Notice(n) => on_notice(&n),
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_)
+        Event::Download(d) => on_download(&d),
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_)
         | Event::KeepAwake(_)
         | Event::Hotkey(_)
         | Event::Weather(_) => {}
@@ -595,6 +604,107 @@ fn on_notice(n: &dyn_core::notice::SysNotice) {
         },
         dyn_style::alert::DWELL,
     );
+}
+
+/// A download started, grew, finished or was cancelled (`system.downloads`):
+/// the newest one in flight is a transient pill with a progress ring (the
+/// bubble beside media); a finished one is the Done card, whose click shows
+/// the file in Finder; a cancelled one simply goes.
+fn on_download(ev: &dyn_core::download::DownloadEvent) {
+    if !crate::settings::read(|c| c.system.downloads) {
+        return clear_downloads();
+    }
+    let (done, shown) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let done = s.downloads.apply(ev);
+        (done, s.downloads.shown())
+    });
+    show_download_progress(shown);
+    if let Some(name) = done {
+        show_download_done(name);
+    }
+}
+
+/// Downloads turned off: forget them and take the pill away.
+fn clear_downloads() {
+    STATE.with(|s| s.borrow_mut().downloads = crate::glance::DownloadBoard::default());
+    show_download_progress(None);
+}
+
+/// Seconds the progress pill lasts without news (re-pushed on every change).
+const DOWNLOAD_PILL_SECS: f64 = dyn_core::download::STALE_SECS as f64;
+
+fn show_download_progress(shown: Option<crate::glance::DownloadShown>) {
+    let prev = STATE.with(|s| s.borrow().download_entry.clone());
+    let Some(sh) = shown else {
+        if let Some((id, _)) = prev {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.arbiter.remove(id);
+                s.download_entry = None;
+            });
+            arm_expiry();
+            refresh();
+        }
+        return;
+    };
+    // The watcher samples twice a second: push only what the pill shows changing.
+    if prev.as_ref().is_some_and(|(_, p)| *p == sh) {
+        return;
+    }
+    let tint = dyn_style::status::ATTENTION_BLUE;
+    let id = show_activity_for(
+        Kind::Device,
+        Activity {
+            icon: "arrow.down".into(),
+            text: crate::glance::download_title(&sh, crate::settings::t("island.download")),
+            tint,
+            ring: Some(sh.ring.clone()),
+            ..Default::default()
+        },
+        DOWNLOAD_PILL_SECS,
+    );
+    STATE.with(|s| s.borrow_mut().download_entry = Some((id, sh)));
+}
+
+fn show_download_done(name: String) {
+    let path = dyn_mac_system::downloads_dir().and_then(|d| crate::glance::reveal_target(&d, &name));
+    STATE.with(|s| s.borrow_mut().last_download = path);
+    let text = if name.is_empty() { crate::settings::t("island.download").to_owned() } else { name };
+    show_activity_for(
+        Kind::Notification,
+        Activity {
+            icon: "arrow.down.circle.fill".into(),
+            text,
+            tint: dyn_style::look::SYSTEM_GREEN,
+            status: Some(dyn_style::status::Status::Done),
+            detail: Some(crate::settings::t("island.download.done").to_owned()),
+            click: Some("reveal-download".into()),
+            ..Default::default()
+        },
+        dyn_style::alert::DWELL,
+    );
+}
+
+/// The Done card was clicked: select the file in Finder (or open the
+/// Downloads folder when it moved on).
+fn reveal_download() {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSArray, NSURL};
+    let file = STATE.with(|s| s.borrow().last_download.clone()).filter(|p| p.exists());
+    let ws = NSWorkspace::sharedWorkspace();
+    match file {
+        Some(p) => {
+            if let Some(url) = NSURL::from_file_path(&p) {
+                ws.activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+            }
+        }
+        None => {
+            if let Some(url) = dyn_mac_system::downloads_dir().and_then(|d| NSURL::from_directory_path(&d)) {
+                ws.openURL(&url);
+            }
+        }
+    }
 }
 
 /// Push an activity into the arbiter (it lasts its kind's time, see
@@ -987,6 +1097,7 @@ pub fn action(name: &str) {
         // The island's mode, page or visibility changed: sample CPU / RAM only while shown.
         "sampling" => return update_load_sampling(),
         "picker" => return island::with(|i| i.toggle_picker()).unwrap_or(()),
+        "reveal-download" => return reveal_download(),
         "shuffle" | "repeat" => return play_mode(name == "shuffle"),
         "lyrics-earlier" => return nudge_lyrics(Some(-crate::settings::config::Lyrics::NUDGE_STEP_S)),
         "lyrics-later" => return nudge_lyrics(Some(crate::settings::config::Lyrics::NUDGE_STEP_S)),

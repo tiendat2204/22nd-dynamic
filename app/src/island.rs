@@ -75,6 +75,12 @@ pub struct Activity {
     pub detail: Option<String>,
     /// The glyph's effect on arrival, instead of the status's own.
     pub effect: Option<dyn_style::symbol::SymbolEffect>,
+    /// A progress ring around the glyph instead of the level bar (downloads):
+    /// `text` beside it, the ring's label at the right end.
+    pub ring: Option<crate::glance::Ring>,
+    /// Action fired by a click on the island while this activity (or its
+    /// card) shows, instead of opening it ("reveal-download").
+    pub click: Option<String>,
 }
 
 /// What the detached bubble beside the island shows (the arbiter's second
@@ -108,6 +114,11 @@ const KARAOKE_BASE_ALPHA: f64 = 0.45;
 
 /// Extra height of the compact notch island when it shows the lyric line.
 const COMPACT_LYRIC_ROW: CGFloat = 22.0;
+/// Download pill: ring diameter, the glyph inside it, and the label's width
+/// ("100%", "12.3 MB").
+const RING_D: CGFloat = 20.0;
+const RING_GLYPH_PT: CGFloat = 9.0;
+const RING_VALUE_W: f32 = 56.0;
 /// The secondary-control hover band reaches this far past the controls
 /// (`timing::REVEAL.slack`, shared with Windows).
 const REVEAL_SLOP: CGFloat = dyn_style::timing::REVEAL.slack;
@@ -1355,6 +1366,8 @@ struct ActivityView {
     fill: Retained<NSView>,
     /// Level value ("62", mono, Secondary) right of the bar (floating pill).
     value: Retained<NSTextField>,
+    /// Progress ring around the glyph (`Activity::ring`).
+    ring: crate::ring::ProgressRing,
 }
 
 struct CompactView {
@@ -1814,7 +1827,8 @@ impl Island {
             root.setAccessibilityElement(true);
             root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
             clip.addSubview(&root);
-            ActivityView { root, icon, text, track, fill, value }
+            let ring = crate::ring::ProgressRing::new(&layer(&root));
+            ActivityView { root, icon, text, track, fill, value, ring }
         };
         let alert_view = build_alert_view(mtm);
         clip.addSubview(&alert_view.root);
@@ -2425,6 +2439,18 @@ impl Island {
     }
 
     fn open_on_click(&self) {
+        // An activity with its own click (a finished download: show it in
+        // Finder) takes the click instead of opening the island.
+        if self.mode() == Mode::Activity {
+            let click = self.alert.borrow().as_ref().map_or_else(
+                || self.display.borrow().activity.as_ref().and_then(|a| a.click.clone()),
+                |c| c.act.click.clone(),
+            );
+            if let Some(action) = click {
+                self.host.fire(&action);
+                return;
+            }
+        }
         if self.mode() != Mode::Expanded {
             self.hover_gen.set(self.hover_gen.get() + 1);
             self.apply(Mode::Expanded, true);
@@ -3477,6 +3503,7 @@ impl Island {
                     a.track.setFrame(r(rects.track));
                     a.value.setFrame(r(rects.value));
                 }
+                self.layout_ring(size, floating);
                 self.render_activity();
                 self.value_roll.relayout(&ramp(Label::Secondary));
             }
@@ -3997,6 +4024,8 @@ impl Island {
         let (r, g, b) = act.tint;
         let img = match activity_symbol(&act.icon, act.level) {
             (name, Some(v)) => variable_symbol(name, 14.0, v),
+            // Inside a progress ring the glyph is small.
+            (name, None) if act.ring.is_some() => symbol(name, RING_GLYPH_PT),
             (name, None) => symbol(name, 14.0),
         };
         // Only a different glyph or variable value (images are cached, so the
@@ -4038,6 +4067,51 @@ impl Island {
                 a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
             });
         }
+        match &act.ring {
+            Some(ring) => {
+                // Under the notch the right wing has room for the label only.
+                if self.geo.get().notch.is_some() {
+                    a.text.setStringValue(&NSString::from_str(&ring.label));
+                }
+                let old = a.value.stringValue().to_string();
+                let on_screen = self.mode() == Mode::Activity
+                    && same_kind
+                    && unsafe { layer(&a.root).presentationLayer() }.is_some_and(|p| p.opacity() > 0.5);
+                if old != ring.label {
+                    let dir = crate::glance::ring_rolls_up(&old, &ring.label)
+                        .filter(|_| on_screen)
+                        .map(|up| if up { dyn_style::roll::RollDir::Up } else { dyn_style::roll::RollDir::Down });
+                    self.value_roll.set(&ring.label, &ramp(Label::Secondary), dir);
+                }
+                a.ring.set(ring.progress, act.tint, on_screen);
+                crate::accessibility::set_label(&a.root, &format!("{}, {}", act.text, ring.label));
+            }
+            None => a.ring.hide(),
+        }
+    }
+
+    /// The download pill (`Activity::ring`): the ring around the glyph, the
+    /// name after it (floating pill), the ring's label at the right end.
+    fn layout_ring(&self, size: NSSize, floating: bool) {
+        let a = &self.activity;
+        let on = self.display.borrow().activity.as_ref().is_some_and(|x| x.ring.is_some());
+        a.text.setAlignment(if on && floating { objc2_app_kit::NSTextAlignment::Left } else { objc2_app_kit::NSTextAlignment::Right });
+        if !on {
+            a.ring.hide();
+            return;
+        }
+        let h = size.height;
+        if floating {
+            let rects = tok_layout::activity_rects((size.width as f32, h as f32));
+            let r = |rect| self.align(flip(rect, h));
+            let value = tok_layout::Rect::new(size.width as f32 - 12.0 - RING_VALUE_W, rects.value.y, RING_VALUE_W, rects.value.h);
+            let text_x = rects.icon.right() + 10.0;
+            let text = tok_layout::Rect::new(text_x, rects.text.y, (value.x - 8.0 - text_x).max(0.0), rects.text.h);
+            a.value.setHidden(false);
+            a.value.setFrame(r(value));
+            a.text.setFrame(r(text));
+        }
+        a.ring.layout(a.icon.frame(), RING_D, self.panel.backingScaleFactor());
     }
 
     pub fn set_page(&self, page: Page) {
