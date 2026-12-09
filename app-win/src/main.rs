@@ -21,7 +21,8 @@
 //! `--action=<name>` hands an action to the running instance and exits
 //! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`, `volume-up`,
 //! `volume-down`, `hotkey` (as if the global hotkey was pressed), `quit`; debug builds add `mode:<name>`, `page:<name>`,
-//! `settings:<json>`, `studio[:<section>]`; see `controller::action`).
+//! `settings:<json>`, `studio[:<section>]`, `peek:on|off` (hover bulge), `drag-zone:on|off`
+//! (the grown drop target); see `controller::action`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
