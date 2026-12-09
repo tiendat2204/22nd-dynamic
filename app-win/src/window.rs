@@ -584,6 +584,9 @@ extern "system" fn hit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     if let Some(r) = crate::uia::message(hwnd, msg, wparam, lparam) {
         return r;
     }
+    if let Some(r) = crate::keys::message(hwnd, msg, wparam, lparam) {
+        return r;
+    }
     if let Some(r) = crate::input::hit_message(hwnd, msg, wparam, lparam) {
         return r;
     }

@@ -42,6 +42,7 @@ mod dnd;
 mod files;
 mod layout;
 mod png;
+mod share;
 mod shelf;
 mod strings;
 mod sys;
@@ -69,7 +70,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, SetCoalescableTimer, SetCursor, HTCLIENT, IDC_HAND, MB_OK, TIMERV_NO_COALESCING,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER,
 };
 
 use self::dnd::DropSink;
@@ -345,6 +347,16 @@ impl Pages {
     pub fn add_files(&self, paths: Vec<PathBuf>) -> Result<()> {
         self.inner.dropped(paths);
         Ok(())
+    }
+
+    /// Dev (`share:<path>`): the Share sheet for `path`, as the tile menu's Share… does.
+    #[cfg(debug_assertions)]
+    pub fn dev_share(&self, path: PathBuf) {
+        let Some(a) = self.inner.attached.get() else { return };
+        let title = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        if let Err(e) = share::share(a.hwnd, &[path], &title) {
+            eprintln!("22nd Dynamic: share: {e}");
+        }
     }
 
     /// Dev: `ms` from now, drag `path` onto the island through real OLE (see
@@ -753,6 +765,36 @@ impl Inner {
         popup_menu(hwnd, &items, at, Place::Below)
     }
 
+    /// Right click on a shelf tile: Share… / Show in folder. True when a
+    /// tile took it (the island's own right click does nothing then).
+    fn on_right(&self, hwnd: HWND, px: (i32, i32)) -> bool {
+        let Some(Target::Shelf(shelf_lay::Hit::Tile(i))) = self.page_point(px).and_then(|p| self.target_at(p)) else {
+            return false;
+        };
+        let Some(path) = self.store.borrow().items().get(i).cloned() else { return false };
+        let mut at = POINT { x: px.0, y: px.1 };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut at);
+        }
+        self.set_hover(None);
+        // No borrow is held across the menu's own message loop.
+        match share::choice(popup_menu(hwnd, &share::menu(self.lang.get()), at, Place::Below)) {
+            Some(share::Choice::Share) => {
+                let title = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                if let Err(e) = share::share(hwnd, std::slice::from_ref(&path), &title) {
+                    eprintln!("22nd Dynamic: share {}: {e}", path.display());
+                }
+            }
+            Some(share::Choice::ShowInFolder) => {
+                if let Err(e) = share::show_in_folder(&path) {
+                    eprintln!("22nd Dynamic: show in folder {}: {e}", path.display());
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
     /// Drag the tile out of the island (copy only).
     fn start_drag(&self, i: usize) {
         let path = self.store.borrow().items().get(i).cloned();
@@ -903,6 +945,11 @@ unsafe extern "system" fn subclass_proc(
                 return LRESULT(0);
             }
         }
+        WM_RBUTTONUP => {
+            if inner.on_right(hwnd, point_of(lparam)) {
+                return LRESULT(0);
+            }
+        }
         WM_MOUSEWHEEL => {
             // The position is in screen coordinates; the wheel acts anywhere on the page.
             let mut p = POINT { x: i32::from(lparam.0 as i16), y: i32::from((lparam.0 >> 16) as i16) };
@@ -936,6 +983,7 @@ unsafe extern "system" fn subclass_proc(
             // The window is going away before `Pages`: let go of it.
             if let Some(a) = inner.attached.take() {
                 dnd::revoke(a.hwnd);
+                share::unregister();
                 let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
                 drop(inner);
                 drop(Box::from_raw(a.data));

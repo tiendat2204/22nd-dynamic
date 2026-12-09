@@ -121,6 +121,19 @@ impl Scroll {
     }
 }
 
+/// One `WM_MOUSEHWHEEL` delta as finger travel in points (+ = right, the
+/// `dyn_style::gesture` convention). Windows reports where the view scrolls
+/// (+ = right), which the fingers do the opposite of under the default
+/// (natural) touchpad direction. A touchpad's travel is at the volume scale
+/// ([`POINTS_PER_DELTA`]); a tilt-wheel notch is a whole swipe (its repeats
+/// while held stay one gesture, one commit).
+pub fn swipe_travel(delta: i16) -> f64 {
+    -match classify_wheel(delta) {
+        Wheel::Notches(n) => f64::from(n) * dyn_style::gesture::COMMIT_PT,
+        Wheel::Precise(points) => points,
+    }
+}
+
 // ====================================================================== hover
 
 /// What the hover state machine needs to know about the island right now.
@@ -214,6 +227,14 @@ impl Hover {
     }
 }
 
+/// The two-stage hover's first stage: entering the resting island bulges it
+/// ([`dyn_style::gesture::HOVER_BULGE`]) until it opens (the hover delay or a
+/// click) or the pointer leaves. Not when hovering opens it at once, nor
+/// on the open card. With "Open on hover" off it only bulges (a click opens).
+pub fn peeks(s: InputState) -> bool {
+    matches!(s.mode, Mode::Idle | Mode::Compact | Mode::Activity) && !(s.hover_open && s.hover_delay_ms == 0)
+}
+
 // ===================================================================== login
 
 /// What to do with the Run-key entry: `Some(on)` = call `set_start_with_windows(on)`.
@@ -302,7 +323,7 @@ mod win {
         GetCursorPos, GetMessageTime, KillTimer, SetTimer, SetWindowDisplayAffinity, WindowFromPoint,
         WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONUP,
-        WM_INPUT, WM_MOUSEWHEEL, WM_TIMER,
+        WM_INPUT, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_TIMER,
     };
 
     use super::*;
@@ -316,6 +337,8 @@ mod win {
 
     /// Hover-open timer, on the hit window (`crate::pages` owns 0x2201..0x2203).
     pub const HOVER_TIMER: usize = 0x2101;
+    /// Ends a horizontal swipe after `SWIPE_QUIET_MS` without an event.
+    pub const SWIPE_TIMER: usize = 0x2102;
 
     /// `WM_MOUSELEAVE` (`TrackMouseEvent`); `windows` keeps it in `Win32_UI_Controls`.
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -352,6 +375,16 @@ mod win {
         fn right_click(&self) {}
         /// Scroll over the island: signed volume steps (+ = up).
         fn scroll_steps(&self, steps: i32);
+        /// A horizontal swipe over the island is under way: stretch it by
+        /// `pts` the way the fingers go (+ = right; the travel so far,
+        /// rubber-banded by `dyn_style::gesture::WheelSwipe`).
+        fn swipe_move(&self, _pts: f64) {}
+        /// The swipe ended (no event for `gesture::QUIET_MS`, inertia
+        /// included): commit `dir` if it went far enough, spring the stretch back.
+        fn swipe_end(&self, _dir: Option<dyn_style::gesture::SwipeDir>) {}
+        /// The two-stage hover's bulge on (the pointer came onto the resting
+        /// island, [`peeks`]) or off (it left). Opening replaces it.
+        fn peek(&self, _on: bool) {}
 
         /// Left button pressed on the island at `p`. Return true when a control
         /// takes it (a button, a tab, the progress bar): no open-on-click then,
@@ -453,7 +486,13 @@ mod win {
     struct Input {
         hover: Hover,
         scroll: Scroll,
+        swipe: dyn_style::gesture::WheelSwipe,
         zone: Option<Zone>,
+        /// The hit window ([`apply_zone`]), to re-place it for a drag nearby.
+        hit: Option<Weak<HitWindow>>,
+        /// A drag may be nearing: the hit window reaches this many pixels past
+        /// the zone on every side ([`set_drag_near`]); 0 otherwise.
+        drag_px: i32,
         /// The panel window (pointer positions for auto-hide are in its client pixels).
         panel: Option<HWND>,
         /// Raw Input is registered on this hit window (auto-hide on, island visible).
@@ -520,7 +559,11 @@ mod win {
         let current = INPUT.with(|i| i.borrow().zone);
         let plan = crate::placement::plan_hit(current, zone, spring);
         place_hit(&panel.hit_window(), plan.now);
-        INPUT.with(|i| i.borrow_mut().panel = Some(panel.hwnd()));
+        INPUT.with(|i| {
+            let mut i = i.borrow_mut();
+            i.panel = Some(panel.hwnd());
+            i.hit = Some(panel.hit_window());
+        });
         // The springing zone watches the target's reveal zone: one sync covers both.
         sync_raw_input(panel);
         if let Some((secs, settled)) = plan.settle {
@@ -533,16 +576,36 @@ mod win {
     /// panel is gone).
     fn place_hit(hit: &Weak<HitWindow>, zone: Zone) {
         let Some(hit) = hit.upgrade() else { return };
-        hit.set_rect(
-            windows::Win32::Foundation::RECT {
-                left: zone.hit.left,
-                top: zone.hit.top,
-                right: zone.hit.right,
-                bottom: zone.hit.bottom,
-            },
-            zone.corner,
-        );
+        // A drag may be nearing: reach past the island (`crate::dragnear`).
+        let by = INPUT.with(|i| i.borrow().drag_px);
+        let r = crate::dragnear::grow(zone.hit, by);
+        let corner = if r == zone.hit { zone.corner } else { zone.corner + by };
+        hit.set_rect(windows::Win32::Foundation::RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, corner);
         INPUT.with(|i| i.borrow_mut().zone = Some(zone));
+    }
+
+    /// Grow the hit window (the drop target) by `dragnear`'s margin while a
+    /// drag may be nearing (`on`), or shrink it back.
+    pub fn set_drag_near(on: bool) {
+        let (zone, hit, was) = INPUT.with(|i| {
+            let i = i.borrow();
+            (i.zone, i.hit.clone(), i.drag_px)
+        });
+        let Some(zone) = zone else { return };
+        let want = if on { crate::dragnear::margin_px(zone.k) } else { 0 };
+        if want == was {
+            return;
+        }
+        INPUT.with(|i| i.borrow_mut().drag_px = want);
+        if let Some(hit) = hit {
+            place_hit(&hit, zone);
+        }
+    }
+
+    /// Client pixels of the hit window → panel-client pixels.
+    fn client_origin(i: &Input, z: &Zone) -> (i32, i32) {
+        let by = if z.hit.is_empty() { 0 } else { i.drag_px };
+        (z.hit.left - by, z.hit.top - by)
     }
 
     /// The island is hidden for a fullscreen app (or shown again): stop watching the
@@ -623,6 +686,11 @@ mod win {
         INPUT.with(|i| i.borrow().raw.is_some())
     }
 
+    /// The pointer is over the island's hit window.
+    pub fn pointer_inside() -> bool {
+        INPUT.with(|i| i.borrow().hover.inside())
+    }
+
     /// The zone applied last (`None` before the island was placed).
     pub fn zone() -> Option<Zone> {
         INPUT.with(|i| i.borrow().zone)
@@ -644,7 +712,13 @@ mod win {
     /// A point in hit-window client pixels in the island's design DIPs (origin
     /// at its top-left), once the island has been placed.
     pub fn island_point(x: i32, y: i32) -> Option<Point> {
-        INPUT.with(|i| i.borrow().zone.map(|z| z.island_point(z.hit.left + x, z.hit.top + y)))
+        INPUT.with(|i| {
+            let i = i.borrow();
+            i.zone.map(|z| {
+                let (ox, oy) = client_origin(&i, &z);
+                z.island_point(ox + x, oy + y)
+            })
+        })
     }
 
     /// The signed low word of a mouse message's `lParam` (GET_X_LPARAM).
@@ -663,7 +737,8 @@ mod win {
     fn locate(x: i32, y: i32) -> (bool, Point) {
         INPUT.with(|i| match i.borrow().zone {
             Some(z) => {
-                let (px, py) = (z.hit.left + x, z.hit.top + y);
+                let (ox, oy) = client_origin(&i.borrow(), &z);
+                let (px, py) = (ox + x, oy + y);
                 (z.on_island(px, py), z.island_point(px, py))
             }
             None => (true, (x as f32, y as f32)),
@@ -679,6 +754,9 @@ mod win {
         let action = INPUT.with(|i| i.borrow_mut().hover.enter(s));
         if !auto_hide_on() {
             sink.hover(true);
+        }
+        if peeks(s) {
+            sink.peek(true);
         }
         run(hwnd, sink, action);
     }
@@ -698,6 +776,7 @@ mod win {
         if !auto_hide_on() {
             sink.hover(false);
         }
+        sink.peek(false);
         run(hwnd, sink, action);
     }
 
@@ -752,10 +831,11 @@ mod win {
     pub fn hit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN
-            | WM_MBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED | WM_INPUT => {}
+            | WM_MBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_TIMER | WM_CAPTURECHANGED
+            | WM_INPUT => {}
             _ => return None,
         }
-        if msg == WM_TIMER && wparam.0 != HOVER_TIMER {
+        if msg == WM_TIMER && wparam.0 != HOVER_TIMER && wparam.0 != SWIPE_TIMER {
             return None;
         }
         let Some(sink) = sink() else { return (msg != WM_INPUT).then_some(LRESULT(0)) };
@@ -806,6 +886,13 @@ mod win {
                     sink.pointer_move(None);
                     leave(hwnd, sink);
                 }
+            }
+            WM_TIMER if wparam.0 == SWIPE_TIMER => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), SWIPE_TIMER);
+                }
+                let dir = INPUT.with(|i| i.borrow_mut().swipe.end());
+                sink.swipe_end(dir);
             }
             WM_TIMER => {
                 unsafe {
@@ -898,6 +985,22 @@ mod win {
                     if steps != 0 {
                         sink.scroll_steps(steps);
                     }
+                }
+            }
+            WM_MOUSEHWHEEL => {
+                // Horizontal: a two-finger swipe or a tilt wheel. lParam is on screen.
+                let mut at = POINT { x: x_of(lparam), y: y_of(lparam) };
+                // SAFETY: `at` is a valid point; `hwnd` is our window.
+                let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+                if locate(at.x, at.y).0 {
+                    let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                    let now = unsafe { GetMessageTime() } as u32;
+                    let stretch = INPUT.with(|i| i.borrow_mut().swipe.feed(swipe_travel(delta), now));
+                    // One-shot, replaced by every event: fires once the gesture is quiet.
+                    unsafe {
+                        SetTimer(Some(hwnd), SWIPE_TIMER, dyn_style::gesture::QUIET_MS, None);
+                    }
+                    sink.swipe_move(stretch);
                 }
             }
             _ => unreachable!("filtered above"),
@@ -1113,6 +1216,26 @@ mod tests {
     }
 
     #[test]
+    fn a_tilt_notch_is_a_whole_swipe_touchpad_travel_is_scaled() {
+        use dyn_style::gesture::{SwipeDir, WheelSwipe, COMMIT_PT};
+        // Scrolling right = fingers moving left.
+        assert_eq!(swipe_travel(120), -COMMIT_PT);
+        assert_eq!(swipe_travel(-240), 2.0 * COMMIT_PT);
+        assert!((swipe_travel(60) + 13.0).abs() < 1e-9, "26 pt per 120 units");
+        // A two-finger flick left (view scrolls right, ~600 units, inertia): one "next".
+        let mut s = WheelSwipe::default();
+        for i in 0..40 {
+            s.feed(swipe_travel(15), i * 8);
+        }
+        assert_eq!(s.end(), Some(SwipeDir::Left));
+        // A nudge of ~200 units springs back.
+        for i in 0..10 {
+            s.feed(swipe_travel(-20), 1000 + i * 8);
+        }
+        assert_eq!(s.end(), None);
+    }
+
+    #[test]
     fn wheel_multiples_of_120_are_notches() {
         assert_eq!(classify_wheel(120), Wheel::Notches(1));
         assert_eq!(classify_wheel(-120), Wheel::Notches(-1));
@@ -1224,6 +1347,18 @@ mod tests {
 
     fn st(mode: Mode) -> InputState {
         InputState { mode, hover_open: true, hover_delay_ms: 90, keep_expanded: false }
+    }
+
+    #[test]
+    fn the_resting_island_peeks_before_it_opens() {
+        assert!(peeks(st(Mode::Compact)));
+        assert!(peeks(st(Mode::Idle)));
+        assert!(peeks(st(Mode::Activity)));
+        assert!(!peeks(st(Mode::Expanded)));
+        // Opening at once leaves no time for a first stage.
+        assert!(!peeks(InputState { hover_delay_ms: 0, ..st(Mode::Compact) }));
+        // Hover-open off: the peek is all hovering does.
+        assert!(peeks(InputState { hover_open: false, hover_delay_ms: 0, ..st(Mode::Compact) }));
     }
 
     #[test]

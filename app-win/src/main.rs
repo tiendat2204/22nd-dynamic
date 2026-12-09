@@ -20,8 +20,9 @@
 //! `--demo-roll` ticks a volume level every 0.9 s (digit roll).
 //! `--action=<name>` hands an action to the running instance and exits
 //! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`, `volume-up`,
-//! `volume-down`, `quit`; debug builds add `mode:<name>`, `page:<name>`,
-//! `settings:<json>`, `studio[:<section>]`; see `controller::action`).
+//! `volume-down`, `hotkey` (as if the global hotkey was pressed), `quit`; debug builds add `mode:<name>`, `page:<name>`,
+//! `settings:<json>`, `studio[:<section>]`, `peek:on|off` (hover bulge), `drag-zone:on|off`
+//! (the grown drop target); see `controller::action`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -43,11 +44,17 @@ mod controller;
 #[cfg(windows)]
 mod dock;
 #[cfg(windows)]
+mod dragnear;
+#[cfg(windows)]
 mod glance;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
+mod interact;
+#[cfg(windows)]
 mod island;
+#[cfg(windows)]
+mod keys;
 #[cfg(windows)]
 mod live;
 #[cfg(windows)]

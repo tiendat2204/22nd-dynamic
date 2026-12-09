@@ -154,7 +154,7 @@ fn schedule_trim() {
 }
 
 /// Run `f` on the island (no controller borrow may be held).
-fn with_island<R>(f: impl FnOnce(&Rc<Island>) -> R) -> Option<R> {
+pub(crate) fn with_island<R>(f: impl FnOnce(&Rc<Island>) -> R) -> Option<R> {
     let island = ISLAND.with(|i| i.borrow().clone())?;
     Some(f(&island))
 }
@@ -178,6 +178,7 @@ pub fn attach(island: Rc<Island>) {
     #[cfg(debug_assertions)]
     log_err("pages dev flags", crate::pages::dev_flags(island.pages()));
     crate::input::install(Rc::new(Pointer));
+    crate::interact::attach();
     ISLAND.with(|i| *i.borrow_mut() = Some(island));
     match Tray::new() {
         Ok(tray) => STATE.with(|s| s.borrow_mut().tray = Some(tray)),
@@ -238,6 +239,7 @@ pub fn shutdown() {
         t.with(|t| t.cancel());
     }
     crate::backends::shutdown();
+    crate::interact::shutdown();
     let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
     drop(old); // backends stop their threads
     if let Some(island) = ISLAND.with(|i| i.borrow_mut().take()) {
@@ -443,7 +445,7 @@ fn handle(ev: Event) {
                 publish_live();
             }
         }
-        Event::Hotkey(_) => {}
+        Event::Hotkey(a) => crate::interact::on_hotkey(a),
     }
 }
 
@@ -627,6 +629,26 @@ fn dismiss_banner() {
 
 fn banner_shown() -> bool {
     with_island(|i| i.banner_shown()).unwrap_or(false)
+}
+
+/// Swiped away: the banner, or the attached activity / alert.
+pub(crate) fn dismiss_activity() {
+    if banner_shown() {
+        dismiss_banner();
+        return;
+    }
+    let Some(id) = with_island(|i| i.display_snapshot().activity.map(|a| a.id)).flatten() else { return };
+    let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).dismiss(id));
+    apply_system(r);
+}
+
+/// The shown track's playback position and duration (seconds), if any.
+pub(crate) fn media_position() -> Option<(f64, f64)> {
+    STATE.with(|s| {
+        let s = s.borrow();
+        let n = s.now.as_ref()?;
+        Some((s.clock.position(Instant::now()), n.duration))
+    })
 }
 
 /// CPU/RAM is sampled only while the floating idle pill or the System page shows
@@ -830,6 +852,24 @@ impl InputSink for Pointer {
         if banner_shown() {
             dismiss_banner();
         }
+    }
+
+    fn swipe_move(&self, pts: f64) {
+        // The island leans the way the fingers go, where a swipe acts.
+        if crate::interact::swipes() {
+            log_err("swipe", with_island(|i| i.stretch(pts as f32)).unwrap_or(Ok(())));
+        }
+    }
+
+    fn swipe_end(&self, dir: Option<dyn_style::gesture::SwipeDir>) {
+        log_err("swipe", with_island(|i| i.release_stretch(dir.is_some())).unwrap_or(Ok(())));
+        if let (Some(dir), Some(mode)) = (dir, with_island(|i| i.mode())) {
+            crate::interact::swipe(dir, mode);
+        }
+    }
+
+    fn peek(&self, on: bool) {
+        log_err("peek", with_island(|i| i.peek(on)).unwrap_or(Ok(())));
     }
 
     fn scroll_steps(&self, steps: i32) {
@@ -1406,6 +1446,7 @@ fn progress_tick_delay(media_page_visible: bool, playing: bool, rate: f64, posit
 /// current position now (the labels were last drawn whenever they were last
 /// visible), which also arms the tick; otherwise just re-sync the tick.
 fn mode_changed() {
+    crate::interact::mode_changed();
     let media_page = with_island(|i| i.mode() == Mode::Expanded && i.page() == Page::Media).unwrap_or(false);
     if media_page && STATE.with(|s| s.borrow().started) {
         refresh();
@@ -1480,6 +1521,8 @@ pub fn action(name: &str) {
         // The tray's Hide / Show island.
         "island-hide" => return set_island_hidden(true),
         "island-show" => return set_island_hidden(false),
+        // What the global hotkey does (scripts, checks).
+        "hotkey" => return handle(Event::Hotkey(dyn_core::hotkey::HotkeyAction::ToggleIsland)),
         _ => {}
     }
     // `studio[:<section>]` opens the Studio (release too, like the tray / gear).
@@ -1684,6 +1727,22 @@ fn dev_action(name: &str) -> bool {
     }
     if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
         log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
+        return true;
+    }
+    // `peek:on|off`: the two-stage hover's bulge (a posted mouse move is
+    // followed at once by WM_MOUSELEAVE when the real pointer is elsewhere).
+    if let Some(v) = name.strip_prefix("peek:") {
+        log_err("peek", with_island(|i| i.peek(v == "on")).unwrap_or(Ok(())));
+        return true;
+    }
+    // `share:<path>`: the Share sheet for a file (as the shelf tile's menu does).
+    if let Some(p) = name.strip_prefix("share:") {
+        with_island(|i| i.pages().dev_share(PathBuf::from(p)));
+        return true;
+    }
+    // `drag-zone:on|off`: grow the drop target as if a drag were nearing.
+    if let Some(v) = name.strip_prefix("drag-zone:") {
+        crate::input::set_drag_near(v == "on");
         return true;
     }
     if let Some(p) = name.strip_prefix("page:") {

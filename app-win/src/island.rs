@@ -2184,6 +2184,8 @@ pub struct Island {
     /// Last pointer position over the island (island DIPs), `None` when
     /// it left: the reveal is recomputed from it on a mode or page change.
     pointer: Cell<Option<(f32, f32)>>,
+    /// Press swell, hover peek and swipe stretch on the shape ([`Island::reshape`]).
+    deform: Cell<polish::Deform>,
 }
 
 impl Island {
@@ -2228,6 +2230,7 @@ impl Island {
             neck_merging: Cell::new(false),
             reveal: Cell::new(Bands::default()),
             pointer: Cell::new(None),
+            deform: Cell::new(polish::Deform::default()),
             springs: Cell::new(Springs::NATURAL),
             sys_reduce: Cell::new(!crate::accessibility::animations_enabled()),
             low_power: Cell::new(compose::energy_saver()),
@@ -2828,6 +2831,14 @@ impl Island {
             self.glass.sweep(size.0, radius.min(size.1 / 2.0))?;
         }
         self.update_rim()?;
+        // Opening ends the peek; a new mode drops a swipe's stretch. A bent
+        // shape that changed size re-centres its bend.
+        let d = self.deform.get();
+        let nd = polish::Deform { peeking: d.peeking && polish::swells(mode), stretch: if prev == mode { d.stretch } else { 0.0 }, ..d };
+        if nd != d || (nd != polish::Deform::default() && from != size) {
+            self.deform.set(nd);
+            self.reshape(spring.unwrap_or(springs.interactive))?;
+        }
 
         let c = self.compositor();
         let anim = match spring {
@@ -3016,10 +3027,50 @@ impl Island {
     /// and springs back on release ([`polish::swell_scale`]).
     pub fn swell(&self, on: bool) -> Result<()> {
         let springs = self.springs.get();
-        let k = polish::swell_scale(on, self.mode(), springs.fade);
+        let d = self.deform.get();
+        self.deform.set(polish::Deform { pressed: on, ..d });
+        self.reshape(if on { springs.interactive } else { springs.expand })
+    }
+
+    /// The two-stage hover's bulge (`on`: the pointer is over the resting
+    /// island, not open yet): `HOVER_BULGE` about its centre on the
+    /// interactive spring; off springs back. Opening ends it ([`Island::apply`]).
+    pub fn peek(&self, on: bool) -> Result<()> {
+        let d = self.deform.get();
+        if d.peeking == on {
+            return Ok(());
+        }
+        self.deform.set(polish::Deform { peeking: on, ..d });
+        self.reshape(self.springs.get().interactive)
+    }
+
+    /// A swipe's stretch (points, + = towards the right) following the
+    /// finger on the interactive spring.
+    pub fn stretch(&self, pts: f32) -> Result<()> {
+        let d = self.deform.get();
+        self.deform.set(polish::Deform { stretch: pts, ..d });
+        self.reshape(self.springs.get().interactive)
+    }
+
+    /// The swipe ended: the stretch springs back, with a small bounce (the
+    /// pop spring) when it `committed`.
+    pub fn release_stretch(&self, committed: bool) -> Result<()> {
+        let d = self.deform.get();
+        if d.stretch == 0.0 {
+            return Ok(());
+        }
+        self.deform.set(polish::Deform { stretch: 0.0, ..d });
+        let springs = self.springs.get();
+        self.reshape(if committed { springs.pop } else { springs.expand })
+    }
+
+    /// Spring the shape to what [`Island::deform`] says now.
+    fn reshape(&self, spring: Spring) -> Result<()> {
+        let springs = self.springs.get();
         let (w, h) = self.shown_size.get();
-        let spring = (!springs.fade).then_some(if on { springs.interactive } else { springs.expand });
-        self.glass.shape.swell(k, Vector2 { X: w, Y: h }, spring)
+        let s = polish::deform(self.deform.get(), self.mode(), springs.fade, w);
+        let spring = (!springs.fade).then_some(spring);
+        self.glass.shape.deform(s.sx, s.sy, s.tx, Vector2 { X: w, Y: h }, spring)
     }
 
     /// The motion budget for the current style, Reduce Motion and Energy
