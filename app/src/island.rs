@@ -33,7 +33,7 @@ use objc2_quartz_core::{
     CACornerMask, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction,
 };
 
-use dyn_style::look::{GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, TIMER_ORANGE};
+use dyn_style::look::{Label, GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, TIMER_ORANGE};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::layout::ProgressPlan;
 use dyn_style::{layout as tok_layout, timing};
@@ -389,6 +389,24 @@ fn color(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
 }
 
+/// White at a level of the shared label ramp.
+fn ramp(level: Label) -> Retained<NSColor> {
+    color(1.0, 1.0, 1.0, level.alpha())
+}
+
+/// Set a role label's text in its style: all caps and letter spacing
+/// (`TextStyle::caps` / `tracking`) need an attributed string.
+fn set_role_text(t: &NSTextField, role: TextRole, text: &str) {
+    let s = tokens::style(role);
+    if !s.caps && s.tracking == 0.0 {
+        t.setStringValue(&NSString::from_str(text));
+        return;
+    }
+    let text = if s.caps { text.to_uppercase() } else { text.to_owned() };
+    let (Some(font), Some(fg)) = (t.font(), t.textColor()) else { return };
+    t.setAttributedStringValue(&crate::widgets::tracked(&text, &font, &fg, s.tracking));
+}
+
 fn layer_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
     let v = NSView::initWithFrame(NSView::alloc(mtm), frame);
     v.setWantsLayer(true);
@@ -496,11 +514,18 @@ impl PressButton {
 
 fn symbol_button(_mtm: MainThreadMarker, name: &str, points: CGFloat, target: &HostView, action: Sel) -> Retained<NSButton> {
     let img = symbol(name, points).expect("SF Symbol");
+    let b = press_button(&img, target, action);
+    b.setContentTintColor(Some(&ramp(Label::Primary)));
+    b
+}
+
+/// Borderless image button with press feedback (scale 0.92, spring back),
+/// shared with the widgets (timer controls).
+pub(crate) fn press_button(img: &NSImage, target: &NSView, action: Sel) -> Retained<NSButton> {
     let b: Retained<PressButton> =
-        unsafe { msg_send![<PressButton as objc2::ClassType>::class(), buttonWithImage: &*img, target: target, action: action] };
+        unsafe { msg_send![<PressButton as objc2::ClassType>::class(), buttonWithImage: img, target: target, action: action] };
     let b: Retained<NSButton> = Retained::into_super(b);
     b.setBordered(false);
-    b.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.95)));
     b
 }
 
@@ -882,17 +907,17 @@ impl Island {
             let art = NSImageView::imageViewWithImage(&symbol("music.note", 12.0).unwrap(), mtm);
             art.setWantsLayer(true);
             art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.8)));
+            art.setContentTintColor(Some(&ramp(Label::Tertiary)));
             let al = layer(&art);
             al.setCornerRadius(6.0);
             al.setMasksToBounds(true);
-            al.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.08).CGColor()));
+            al.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
             root.addSubview(&art);
             let eq = build_eq(mtm);
             root.addSubview(&eq);
             let text = role_label(mtm, TextRole::Compact);
             root.addSubview(&text);
-            let wing = mono_label(mtm, 11.0, 0.95);
+            let wing = mono_label(mtm, 11.0, Label::Primary.alpha());
             wing.setTextColor(Some(&color(TIMER_ORANGE.0, TIMER_ORANGE.1, TIMER_ORANGE.2, 1.0)));
             wing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             wing.setHidden(true);
@@ -909,28 +934,27 @@ impl Island {
             let art = NSImageView::imageViewWithImage(&symbol("music.note", 26.0).unwrap(), mtm);
             art.setWantsLayer(true);
             art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.7)));
+            art.setContentTintColor(Some(&ramp(Label::Tertiary)));
             let al = layer(&art);
             al.setCornerRadius(14.0);
             al.setCornerCurve(unsafe { kCACornerCurveContinuous });
             al.setMasksToBounds(true);
-            al.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.08).CGColor()));
+            al.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
             root.addSubview(&art);
 
             let title = role_label(mtm, TextRole::Title);
             let artist = role_label(mtm, TextRole::Artist);
             let source = role_label(mtm, TextRole::Source);
-            source.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let elapsed = role_label(mtm, TextRole::Times);
             let remaining = role_label(mtm, TextRole::Times);
             remaining.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let track = layer_view(mtm, NSRect::ZERO);
-            layer(&track).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.16).CGColor()));
+            layer(&track).setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
             layer(&track).setCornerRadius(2.0);
             let fill = CALayer::new();
             fill.setAnchorPoint(CGPoint::ZERO);
             fill.setPosition(CGPoint::ZERO);
-            fill.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.92).CGColor()));
+            fill.setBackgroundColor(Some(&ramp(Label::Primary).CGColor()));
             fill.setCornerRadius(2.0);
             layer(&track).addSublayer(&fill);
             let lyric = role_label(mtm, TextRole::Lyric);
@@ -990,7 +1014,7 @@ impl Island {
             tabbar.addSubview(t);
         }
         let gear = symbol_button(mtm, "gearshape.fill", 13.0, &host, sel!(actionSettings:));
-        gear.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.45)));
+        gear.setContentTintColor(Some(&ramp(Label::Tertiary)));
         gear.setFrame(flip(tok_layout::gear_rect(), TAB_ROW));
         tabbar.addSubview(&gear);
         pages.addSubview(&tabbar);
@@ -999,11 +1023,11 @@ impl Island {
         let activity = {
             let root = layer_view(mtm, NSRect::ZERO);
             let icon = NSImageView::imageViewWithImage(&symbol("speaker.wave.2.fill", 14.0).unwrap(), mtm);
-            icon.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.95)));
+            icon.setContentTintColor(Some(&ramp(Label::Primary)));
             let text = role_label(mtm, TextRole::Activity);
             text.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             let track = layer_view(mtm, NSRect::ZERO);
-            layer(&track).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.18).CGColor()));
+            layer(&track).setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
             layer(&track).setCornerRadius(2.5);
             let fill = layer_view(mtm, NSRect::ZERO);
             layer(&fill).setCornerRadius(2.5);
@@ -1028,7 +1052,7 @@ impl Island {
         let bubble_art = NSImageView::imageViewWithImage(&symbol("music.note", 11.0).unwrap(), mtm);
         bubble_art.setWantsLayer(true);
         bubble_art.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        bubble_art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.85)));
+        bubble_art.setContentTintColor(Some(&ramp(Label::Tertiary)));
         layer(&bubble_art).setMasksToBounds(true);
         bubble.addSubview(&bubble_art);
         host.addSubview(&bubble);
@@ -1720,7 +1744,7 @@ impl Island {
                     v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, extra), page_size)));
                 }
                 for (n, t) in self.tabs.iter().enumerate() {
-                    let alpha = if n == page as usize { 0.95 } else { 0.38 };
+                    let alpha = if n == page as usize { Label::Primary } else { Label::Tertiary }.alpha();
                     let was = t.contentTintColor().map(|c| c.alphaComponent());
                     if was.is_some_and(|a| (a - alpha).abs() > 1e-3) {
                         cross_fade(t, timing::RIM_FADE);
@@ -1824,13 +1848,13 @@ impl Island {
             }
             self.compact.art.setContentTintColor(Some(&color(TIMER_ORANGE.0, TIMER_ORANGE.1, TIMER_ORANGE.2, 1.0)));
         } else {
-            self.compact.art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.8)));
+            self.compact.art.setContentTintColor(Some(&ramp(Label::Tertiary)));
         }
 
         let e = &self.expanded;
         e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
         e.artist.setStringValue(&ns(&d.artist));
-        e.source.setStringValue(&ns(&d.source));
+        set_role_text(&e.source, TextRole::Source, &d.source);
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
         e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
@@ -1847,7 +1871,7 @@ impl Island {
         let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
         motion::no_actions(|| e.fill.setBackgroundColor(Some(&color(r, g, b, 0.95).CGColor())));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
-        e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), 0.95)));
+        e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), Label::Primary.alpha())));
         drop(d);
         self.sync_progress();
         self.render_activity();
@@ -2330,7 +2354,7 @@ fn build_eq(mtm: MainThreadMarker) -> Retained<NSView> {
     let root = layer(&v);
     for i in 0..4 {
         let bar = CALayer::new();
-        bar.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.9).CGColor()));
+        bar.setBackgroundColor(Some(&ramp(Label::Primary).CGColor()));
         bar.setCornerRadius(1.25);
         bar.setAnchorPoint(CGPoint::new(0.5, 0.0));
         bar.setFrame(CGRect::new(CGPoint::new(i as f64 * 5.5, 0.0), CGSize::new(2.5, 14.0)));

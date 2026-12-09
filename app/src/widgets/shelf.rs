@@ -32,7 +32,9 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CAShapeLayer;
 
-use super::{label, layer, layer_view, medium_font, rect, round, styled, symbol, white};
+use dyn_style::look::Label;
+
+use super::{label, label_white, layer, layer_view, medium_font, rect, round, styled, symbol, white};
 
 // ================================================================ model
 
@@ -258,16 +260,16 @@ impl ShelfView {
 
         // Header: tray glyph + "Shelf" + count ............ [AirDrop] [Clear]
         let glyph = NSImageView::imageViewWithImage(&symbol("tray.full.fill", 13.0).expect("SF Symbol"), mtm);
-        glyph.setContentTintColor(Some(&white(0.85)));
+        glyph.setContentTintColor(Some(&label_white(Label::Secondary)));
         glyph.setFrame(rect(22.0, HEADER_Y + 4.0, 20.0, 18.0));
         self.addSubview(&glyph);
 
-        let title = label(mtm, 14.0, unsafe { NSFontWeightSemibold }, 0.96);
+        let title = label(mtm, 14.0, unsafe { NSFontWeightSemibold }, Label::Primary.alpha());
         title.setStringValue(&NSString::from_str("Shelf"));
         title.setFrame(rect(46.0, HEADER_Y + 4.0, 50.0, 18.0));
         self.addSubview(&title);
 
-        let count = label(mtm, 12.0, unsafe { NSFontWeightMedium }, 0.45);
+        let count = label(mtm, 12.0, unsafe { NSFontWeightMedium }, Label::Tertiary.alpha());
         count.setFrame(rect(94.0, HEADER_Y + 5.0, 90.0, 16.0));
         self.addSubview(&count);
 
@@ -302,10 +304,10 @@ impl ShelfView {
         // Empty state, centred in the drop zone.
         let empty = layer_view(mtm, zone_view.frame());
         let tray = NSImageView::imageViewWithImage(&symbol("tray.and.arrow.down", 26.0).expect("SF Symbol"), mtm);
-        tray.setContentTintColor(Some(&white(0.55)));
+        tray.setContentTintColor(Some(&label_white(Label::Tertiary)));
         tray.setFrame(rect(0.0, 52.0, zb.size.width, 34.0));
         empty.addSubview(&tray);
-        let hint = label(mtm, 13.0, unsafe { NSFontWeightMedium }, 0.6);
+        let hint = label(mtm, 13.0, unsafe { NSFontWeightMedium }, Label::Secondary.alpha());
         hint.setStringValue(&NSString::from_str("Drop files here"));
         hint.setAlignment(NSTextAlignment::Center);
         hint.setFrame(rect(0.0, 26.0, zb.size.width, 18.0));
@@ -436,8 +438,8 @@ fn pill_button(mtm: MainThreadMarker, title: &str, icon: &str, target: &NSView, 
     b.setBordered(false);
     b.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
     b.setImageHugsTitle(true);
-    b.setAttributedTitle(&styled(&format!(" {title}"), &medium_font(12.0), &white(0.92)));
-    b.setContentTintColor(Some(&white(0.92)));
+    b.setAttributedTitle(&styled(&format!(" {title}"), &medium_font(12.0), &label_white(Label::Primary)));
+    b.setContentTintColor(Some(&label_white(Label::Primary)));
     round(&b, HEADER_H / 2.0, Some(&white(0.12)));
     b
 }
@@ -626,7 +628,7 @@ impl TileView {
 
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
         let shown = display_name(&name);
-        let text = label(mtm, 11.0, unsafe { NSFontWeightMedium }, 0.88);
+        let text = label(mtm, 11.0, unsafe { NSFontWeightMedium }, Label::Primary.alpha());
         text.setStringValue(&NSString::from_str(&shown));
         text.setAlignment(NSTextAlignment::Center);
         text.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);

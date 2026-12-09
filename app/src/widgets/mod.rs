@@ -19,12 +19,12 @@ use objc2::runtime::AnyObject;
 use objc2::MainThreadOnly;
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSKernAttributeName, NSImageSymbolConfiguration,
     NSLineBreakMode, NSScreen, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
-    MainThreadMarker, NSAttributedString, NSDictionary, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSAttributedString, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{kCACornerCurveContinuous, CALayer};
 
@@ -43,6 +43,21 @@ pub(crate) fn color(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
 
 pub(crate) fn white(a: f64) -> Retained<NSColor> {
     color(1.0, 1.0, 1.0, a)
+}
+
+/// White at a level of the shared label ramp (`dyn_style::look::Label`).
+pub(crate) fn label_white(level: dyn_style::look::Label) -> Retained<NSColor> {
+    white(level.alpha())
+}
+
+/// `text` in `font` / `fg` with `tracking` points of letter spacing (kern),
+/// for `dyn_style::text::TextStyle::tracking`.
+pub(crate) fn tracked(text: &str, font: &NSFont, fg: &NSColor, tracking: f64) -> Retained<NSAttributedString> {
+    let keys = [unsafe { NSFontAttributeName }, unsafe { NSForegroundColorAttributeName }, unsafe { NSKernAttributeName }];
+    let kern = NSNumber::new_f64(tracking);
+    let values: [&AnyObject; 3] = [font, fg, &kern];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(text), &attrs) }
 }
 
 pub(crate) fn rect(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat) -> NSRect {
