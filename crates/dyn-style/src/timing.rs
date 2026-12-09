@@ -34,12 +34,6 @@ pub const PRESS: Press = Press { scale: 0.92, opacity: 0.7, down: 0.08 };
 /// Cross-fade length used instead of a spring under Reduce Motion.
 pub const REDUCED_FADE: f64 = 0.2;
 
-/// Outgoing mode content fades out this fast. Superseded by [`CONTENT`], removed in Tasks 4/8.
-pub const CONTENT_OUT: f64 = 0.10;
-/// Incoming mode content fades in over this long… (superseded by [`CONTENT`])
-pub const CONTENT_IN: f64 = 0.28;
-/// …after waiting for the shape to start opening.
-pub const CONTENT_IN_DELAY: f64 = 0.10;
 /// Black (notch merge) / glass dim cross-fade.
 pub const BLACK_FADE: f64 = 0.22;
 pub const BLACK_FADE_DELAY: f64 = 0.12;

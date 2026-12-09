@@ -827,7 +827,8 @@ impl Island {
         let mut glass_effect: Option<Retained<NSGlassEffectView>> = None;
         let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some() {
             let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, PANEL));
-            g.setTintColor(Some(&color(0.0, 0.0, 0.0, 0.82)));
+            let (tr, tg, tb, ta) = dyn_settings::GlassPreset::Liquid.tint();
+            g.setTintColor(Some(&color(tr, tg, tb, ta)));
             // Its own corner radius is set at rest only (see `apply`).
             g.setCornerRadius(0.0);
             glass_effect = Some(g.clone());
@@ -1089,7 +1090,7 @@ impl Island {
             mode: Cell::new(Mode::Idle),
             display: RefCell::new(Display::default()),
             tracking: RefCell::new(None),
-            glass_dim: Cell::new(0.55),
+            glass_dim: Cell::new(dyn_settings::Glass::default().dim as f32),
             glass_effect,
             scroll: RefCell::new(dyn_core::input::ScrollAccumulator::default()),
             hover_gen: Cell::new(0),

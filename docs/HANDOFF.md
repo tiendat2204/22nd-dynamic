@@ -223,7 +223,9 @@ Reduce Motion / Transparency, notch black merge, idle CPU 0.0 %. Still to check:
 6. Real System Settings ▸ Accessibility ▸ Display: Reduce motion and Reduce transparency,
    toggled while the app runs, apply at once and switch back.
 7. Lyric line changes at rest (Slide / Wipe): the sliding text stays inside its row and never
-   draws outside the island.
+   draws outside the island. Lyric / title glyphs (incl. tall Vietnamese diacritics such as
+   `Ể`, `Ỗ`) are not clipped at the label edge — `push_transition` sets `masksToBounds` on
+   lyric labels.
 8. Real media playing for a few minutes: the progress fill glides without visible jumps on the
    2 Hz tick; idle CPU stays about 0 %.
 9. Retina display, `NSVisualEffectView` fallback (macOS < 26) and the Size setting ≠ 1.0. None of
@@ -276,7 +278,6 @@ Type-checked only (`check-windows.sh`); never run on Windows.
 - **Tidy:**
   - Weak or change-detector tests: `switches_can_be_read`, `content_ease`, `press_and_fade`,
     glint / content timing tests that could be const asserts, loose zeta clamp bounds.
-  - `timing::CONTENT_OUT` / `CONTENT_IN` / `CONTENT_IN_DELAY` are unused since `CONTENT`; remove them.
   - The controller's `None` branch doesn't reset `Display.rate`.
 - **Windows corners:** squircle needs an animatable path (see above).
 
