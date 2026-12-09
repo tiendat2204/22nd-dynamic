@@ -305,6 +305,8 @@ pub fn placeholder_glyph(tile: f32) -> f32 {
 /// Progress track height at rest and while hovered (spring between them).
 pub const TRACK_REST: f32 = 4.0;
 pub const TRACK_HOVER: f32 = 7.0;
+/// Scrub knob diameter, shown only while dragging (centred on the fill's end).
+pub const KNOB: f32 = 12.0;
 
 /// Progress track rect, growing about its centre on hover.
 pub fn track_rect(hover: bool) -> Rect {
@@ -785,6 +787,8 @@ mod tests {
         // Caps = h / 2.
         assert_eq!(track_radius(false), 2.0);
         assert_eq!(track_radius(true), 3.5);
+        // The knob (12) stands proud of the hovered track (7).
+        assert_eq!(KNOB, 12.0);
     }
 
     #[test]
