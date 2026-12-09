@@ -41,8 +41,50 @@ pub enum Event {
     Bluetooth(BluetoothEvent),
     /// Frontmost app entered / left fullscreen on the island's screen.
     Fullscreen(bool),
-    /// A system HUD key was handled (volume, brightness, keyboard backlight).
+    /// A system HUD key was handled (volume, brightness, keyboard backlight, Caps / Num Lock).
     Hud(HudState),
+    /// A removable device (USB) was plugged in or removed.
+    Device(DeviceEvent),
+    /// Audio spectrum of what is playing: five bands (bass .. treble), each 0.0..=1.0.
+    /// Only sent while the visualizer backend is active, at most ~30 times a second.
+    Spectrum([f32; 5]),
+    /// Another app posted a notification (a Windows toast, or a browser tab's
+    /// unread count went up). Windows only for now.
+    Notification(Banner),
+}
+
+// ---------------------------------------------------------------- notifications
+
+/// One notification to show as a banner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Banner {
+    /// Increases with every banner from one monitor (never 0).
+    pub id: u64,
+    /// Source app or brand (`"Instagram"`, `"Zalo"`, `"Google Chrome"`).
+    pub app: String,
+    /// First line (sender / tab title), sanitised and length-capped.
+    pub title: String,
+    /// Remaining lines joined with `" · "`; may be empty.
+    pub body: String,
+    /// Source app logo (PNG), when the system exposes one. Shared to avoid copies.
+    pub icon: Option<Arc<Vec<u8>>>,
+    /// Brand accent colour, `0xRRGGBB`.
+    pub accent: u32,
+    /// Short glyph for the badge when there is no icon (`"IG"`, `"f"`, `"!"`).
+    pub badge: &'static str,
+    /// Unread count for a browser-tab banner (`"(3) Instagram"`); 0 for toasts.
+    pub unread: u32,
+    /// What clicking the banner should bring to the front.
+    pub target: BannerTarget,
+}
+
+/// Where a banner came from, for bringing it to the front on click.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BannerTarget {
+    /// Source top-level window (a Windows `HWND` as `isize`); 0 = unknown, find it by `hint`.
+    pub window: isize,
+    /// Text the source window or browser tab title contains (brand or app name).
+    pub hint: String,
 }
 
 // ---------------------------------------------------------------- hud
@@ -52,12 +94,23 @@ pub enum HudKind {
     Volume,
     Brightness,
     KeyboardBacklight,
+    /// Caps Lock toggled: `level` 1.0 = on, 0.0 = off.
+    CapsLock,
+    /// Num Lock toggled (Windows only): `level` 1.0 = on, 0.0 = off.
+    NumLock,
+}
+
+impl HudKind {
+    /// Caps / Num Lock: an on/off state rather than a level bar.
+    pub fn is_lock_key(self) -> bool {
+        matches!(self, HudKind::CapsLock | HudKind::NumLock)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudState {
     pub kind: HudKind,
-    /// 0.0..=1.0 after the change.
+    /// 0.0..=1.0 after the change (lock keys: 1.0 = on, 0.0 = off).
     pub level: f32,
     /// Volume only: output is muted.
     pub muted: bool,
@@ -169,13 +222,28 @@ pub enum MediaCommand {
 
 // ---------------------------------------------------------------- lyrics
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LyricLine {
     /// Start time in seconds from track start.
     pub start: f64,
     pub text: String,
     /// Optional translation / romanization line (bilingual sources).
     pub translation: Option<String>,
+    /// Per-word (or per-syllable) timings, sorted by `start`; empty when the
+    /// source only has line timing. Concatenating the word texts and collapsing
+    /// whitespace gives `text`; a word's text keeps its trailing space, if any.
+    pub words: Vec<LyricWord>,
+}
+
+/// One timed word / syllable of a [`LyricLine`] (karaoke sources: NetEase YRC,
+/// enhanced LRC `<mm:ss.xx>` tags, word-timed TTML).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LyricWord {
+    /// Seconds from track start.
+    pub start: f64,
+    /// Seconds from track start; `>= start`.
+    pub end: f64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -317,12 +385,26 @@ pub struct BluetoothEvent {
     pub battery: Option<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Usb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceEvent {
+    /// Friendly name (e.g. "SanDisk Cruzer Blade", "USB Receiver").
+    pub name: String,
+    pub kind: DeviceKind,
+    /// `true` = plugged in, `false` = removed.
+    pub connected: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn l(start: f64) -> LyricLine {
-        LyricLine { start, text: String::new(), translation: None }
+        LyricLine { start, ..Default::default() }
     }
 
     #[test]

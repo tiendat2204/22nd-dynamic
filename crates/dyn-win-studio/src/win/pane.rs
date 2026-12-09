@@ -261,7 +261,7 @@ pub fn build(s: &Studio) {
                     let h = swatch::create(pane, row.title);
                     (Some(add(h, CtlKind::Swatch)), None)
                 }
-                Control::ClearOffsets { label } => {
+                Control::ClearOffsets { label } | Control::Reset { label, .. } => {
                     let h = make(pane, w!("BUTTON"), label, BS_PUSHBUTTON as u32 | tab, fonts.body);
                     dark(h, w!("DarkMode_Explorer"));
                     (Some(add(h, CtlKind::Button)), None)
@@ -427,7 +427,7 @@ fn layout_once(s: &Studio) {
                     (layout::fit_cluster((widest + q(52)).max(q(136)), budget, dpi), q(32), 0, 0)
                 }
                 Control::Accent => (layout::fit_cluster(swatch::width(dpi), budget, dpi), q(32), 0, 0),
-                Control::ClearOffsets { label } => {
+                Control::ClearOffsets { label } | Control::Reset { label, .. } => {
                     (layout::fit_cluster((fonts.measure(fonts.body, label, None).0 + q(36)).max(q(84)), budget, dpi), q(32), 0, 0)
                 }
             };
@@ -646,7 +646,7 @@ pub fn sync(s: &Studio) {
                         }
                     }
                     Control::Accent => swatch::set_selected(c.hwnd, cfg.accent),
-                    Control::ClearOffsets { .. } | Control::None => {}
+                    Control::ClearOffsets { .. } | Control::Reset { .. } | Control::None => {}
                 }
                 unsafe {
                     let now = IsWindowEnabled_(c.hwnd);
@@ -741,6 +741,17 @@ fn on_command(s: &Rc<Studio>, ctl: HWND, code: u32) {
         }
         Control::ClearOffsets { .. } if code == BN_CLICKED => {
             commit(s, |c| c.lyrics.per_track_offsets.clear());
+        }
+        Control::Reset { confirm, .. } if code == BN_CLICKED => {
+            // The confirm step: a modal question owned by the Studio window.
+            let text = wide(&format!("{}\n\n{}", confirm.question, confirm.detail));
+            let caption = wide(dyn_settings::i18n::t_in(s.lang.get(), "system.reset"));
+            let answer = unsafe {
+                MessageBoxW(Some(s.hwnd.get()), PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2)
+            };
+            if answer == IDOK {
+                commit(s, model::reset);
+            }
         }
         _ => {}
     }

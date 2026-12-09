@@ -57,6 +57,8 @@ struct State {
     lyric: Option<String>,
     /// Lines after `lyric` for a multi-line lyric pill (only meaningful while `lyric` is set).
     lyric_next: Vec<String>,
+    /// The active line's translation (`lyrics.show_translation`).
+    translation: Option<String>,
     power: Option<PowerState>,
     load: Option<dyn_core::LoadSample>,
     privacy: dyn_core::PrivacyState,
@@ -265,6 +267,8 @@ fn handle(ev: Event) {
             STATE.with(|s| s.borrow_mut().load = Some(l));
             refresh();
         }
+        // Wired by the UI wave (device banner, visualizer bars, notification banners).
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
     }
 }
 
@@ -401,6 +405,7 @@ fn schedule_lyrics() {
     });
     let next_in = STATE.with(|s| {
         let mut s = s.borrow_mut();
+        s.translation = None;
         let Some(now) = s.now.clone() else {
             s.lyric = None;
             return None;
@@ -416,6 +421,7 @@ fn schedule_lyrics() {
         s.lyric = idx.map(|i| s.lines[i].text.clone()).filter(|t| !t.trim().is_empty());
         let extra = usize::from(crate::settings::read(|c| c.lyrics.pill_lines)).saturating_sub(1);
         s.lyric_next = dyn_core::status::upcoming_lines(&s.lines, idx, extra);
+        s.translation = crate::settings::read(|c| c.lyrics.translation_of(idx.map(|i| &s.lines[i])));
         if !now.is_playing || now.playback_rate <= 0.0 {
             return None;
         }
@@ -523,6 +529,8 @@ fn on_bluetooth(b: BluetoothEvent) {
 
 fn on_hud(h: HudState) {
     let icon = match h.kind {
+        // Lock-key HUDs get their own glyph in the UI wave; until then they show nothing.
+        HudKind::CapsLock | HudKind::NumLock => return,
         // Slashed only when actually muted (VoiceOver: "Volume muted");
         // volume 0 is the wave symbol filled to 0 ("Volume 0%").
         HudKind::Volume if h.muted => "speaker.slash.fill",
@@ -535,7 +543,7 @@ fn on_hud(h: HudState) {
     let kind = match h.kind {
         HudKind::Volume => Kind::Volume,
         HudKind::Brightness => Kind::Brightness,
-        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+        HudKind::KeyboardBacklight | HudKind::CapsLock | HudKind::NumLock => Kind::KeyboardBacklight,
     };
     show_activity(
         kind,
@@ -583,6 +591,7 @@ fn nudge_volume(up: bool) {
 /// Push current state into the island.
 pub fn refresh() {
     let timer_active = crate::widgets::timer::is_active();
+    let mut translation = (None, false);
     let (now, lyric, accent, view, has_lyrics, position, status, privacy, lyric_next) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let media = match &s.now {
@@ -612,6 +621,9 @@ pub fn refresh() {
         let privacy = if show_dots { (s.privacy.camera_in_use, s.privacy.mic_in_use) } else { (false, false) };
         let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
         let outputs = s.audio.as_ref().map(|a| a.picker_rows()).unwrap_or_default();
+        // The translation row stays for the whole track once any line has one.
+        let bilingual = has && crate::settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
+        translation = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
         (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs))
     });
     let (lyric_next, outputs) = lyric_next;
@@ -628,6 +640,8 @@ pub fn refresh() {
         d.lyric = lyric;
         d.lyric_next = lyric_next;
         d.outputs = outputs;
+        (d.translation, d.has_translation) = translation;
+        d.track_offset = now.as_ref().map_or(0.0, |n| crate::settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
         d.timer = timer_active.then(crate::widgets::timer::compact_text);
         match &now {
             Some(n) => {
@@ -765,6 +779,9 @@ pub fn action(name: &str) {
         "volume-down" => return nudge_volume(false),
         "picker" => return island::with(|i| i.toggle_picker()).unwrap_or(()),
         "shuffle" | "repeat" => return play_mode(name == "shuffle"),
+        "lyrics-earlier" => return nudge_lyrics(Some(-crate::settings::config::Lyrics::NUDGE_STEP_S)),
+        "lyrics-later" => return nudge_lyrics(Some(crate::settings::config::Lyrics::NUDGE_STEP_S)),
+        "lyrics-offset-reset" => return nudge_lyrics(None),
         _ => {}
     }
     if let Some(id) = name.strip_prefix("output:").and_then(|v| v.parse::<u32>().ok()) {
@@ -863,6 +880,23 @@ fn set_default_output(id: u32) {
             if let Err(e) = m.set_default_output(id) {
                 eprintln!("22nd Dynamic: output {id}: {e:?}");
             }
+        }
+    });
+}
+
+/// The expanded nudge: move the shown track's own lyric offset by `delta`
+/// seconds (`None`: back to 0), saved in `lyrics.per_track_offsets`. The
+/// settings change re-times the lyrics at once (`on_settings`).
+fn nudge_lyrics(delta: Option<f64>) {
+    let Some((artist, title)) = STATE.with(|s| s.borrow().now.as_ref().map(|n| (n.artist.clone(), n.title.clone()))) else {
+        return;
+    };
+    crate::settings::update(|c| match delta {
+        Some(d) => {
+            c.lyrics.nudge_track_offset(&artist, &title, d);
+        }
+        None => {
+            c.lyrics.per_track_offsets.remove(&crate::settings::track_key(&artist, &title));
         }
     });
 }
