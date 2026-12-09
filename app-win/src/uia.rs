@@ -24,6 +24,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::core::{implement, Error, IUnknown, Result, BSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -102,6 +103,8 @@ thread_local! {
     static NAME: RefCell<String> = const { RefCell::new(String::new()) };
     /// The hit window the element belongs to ([`init`]); 0 = none yet.
     static HIT: Cell<isize> = const { Cell::new(0) };
+    /// When the last Name-changed event was raised ([`set_name`]).
+    static LAST_EVENT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Remember the hit window (the island's element), so activities can be
@@ -154,8 +157,11 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
     }
 }
 
-/// What the island shows, as its accessible name; listening clients get a
-/// Name property-changed event.
+/// What the island shows, as its accessible name (always current: a client
+/// reading it gets the live countdown, like VoiceOver's label on macOS).
+/// Listening clients get a Name property-changed event — for a change that
+/// only moves numbers (the focus timer's countdown, every second) at most
+/// every [`NAME_EVENT_EVERY`] (see [`raise_name_event`]).
 pub fn set_name(name: &str) {
     let old = NAME.with(|n| {
         let mut n = n.borrow_mut();
@@ -169,13 +175,51 @@ pub fn set_name(name: &str) {
         })
     });
     let Some(provider) = provider else { return };
+    let since = LAST_EVENT.with(|t| t.get()).map(|t| t.elapsed());
+    if !raise_name_event(&old, name, since) {
+        return;
+    }
     // SAFETY: plain UIA calls with our own provider.
     unsafe {
         if UiaClientsAreListening().as_bool() {
+            LAST_EVENT.with(|t| t.set(Some(Instant::now())));
             let (old, new) = (VARIANT::from(BSTR::from(old)), VARIANT::from(BSTR::from(name)));
             let _ = UiaRaiseAutomationPropertyChangedEvent(&provider, UIA_NamePropertyId, &old, &new);
         }
     }
+}
+
+/// The least time between two Name-changed events for a change that only
+/// moves numbers.
+const NAME_EVENT_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether the name going from `old` to `new` raises a Name-changed event,
+/// `since` the last one (`None`: none yet). Only the numbers moved (the
+/// countdown ticking, a clock, a level): at most every [`NAME_EVENT_EVERY`],
+/// so listening clients aren't woken every second (activities are spoken
+/// by [`announce`] anyway). Anything else (other words): at once.
+fn raise_name_event(old: &str, new: &str, since: Option<Duration>) -> bool {
+    if words(old) != words(new) {
+        return true;
+    }
+    since.is_none_or(|s| s >= NAME_EVENT_EVERY)
+}
+
+/// `s` with every run of digits as one `#` ("Focus timer 9:59" and
+/// "Focus timer 10:00" are both "Focus timer #:#").
+fn words(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_number = false;
+    for c in s.chars() {
+        let digit = c.is_ascii_digit();
+        if !digit {
+            out.push(c);
+        } else if !in_number {
+            out.push('#');
+        }
+        in_number = digit;
+    }
+    out
 }
 
 /// Speak `text` (an activity) without moving focus: a notification that
@@ -206,5 +250,33 @@ pub fn announce(text: &str) {
         if shown.is_err() {
             let _ = UiaRaiseAutomationEvent(&provider, UIA_LiveRegionChangedEventId);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_ticking_countdown_raises_at_most_every_ten_seconds() {
+        let (a, b) = ("Focus timer 24:59", "Focus timer 24:58");
+        assert!(raise_name_event(a, b, None), "the first change");
+        for s in 1..10 {
+            assert!(!raise_name_event(a, b, Some(s * S)), "{s} s after the last");
+        }
+        assert!(raise_name_event(a, b, Some(NAME_EVENT_EVERY)));
+        // More digits, same words: still only the numbers moved.
+        assert!(!raise_name_event("Focus timer 10:00", "Focus timer 9:59", Some(S)));
+        // Over media (the timer in the bubble).
+        assert!(!raise_name_event("Song, Artist. Focus timer 3:02", "Song, Artist. Focus timer 3:01", Some(S)));
+    }
+
+    #[test]
+    fn a_real_change_raises_at_once() {
+        assert!(raise_name_event("Focus timer 0:01", "Focus complete", Some(S)));
+        assert!(raise_name_event("Song, Artist", "Other, Band", Some(S)));
+        assert!(raise_name_event("Focus timer 3:02", "Volume 50%", Some(Duration::ZERO)));
     }
 }

@@ -787,6 +787,8 @@ pub fn refresh() {
         (s.now.clone(), s.lyric.clone(), s.accent, has, pos, next, s.started)
     });
     let named = settings::read(|c| c.accent.rgb());
+    // Due activities are dropped first (see `system_share`): re-arm if any went.
+    let mut expired = false;
     let r = with_island(|i| {
         let mut d: Display = i.display_snapshot();
         d.timer = i.pages().timer_compact_text();
@@ -794,6 +796,7 @@ pub fn refresh() {
             // Demo: the content is the demo's; only our own activity comes and goes.
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
+                expired = s.sys.expire(now_s());
                 let ours = s.sys.activity();
                 let shown = d.activity.as_ref().map(|a| a.id);
                 match ours {
@@ -808,13 +811,9 @@ pub fn refresh() {
             });
             return i.set_display(d);
         }
-        STATE.with(|s| {
-            let mut s = s.borrow_mut();
-            // Media and the focus timer compete with the pushed activities.
-            let media = crate::split::media_of(now.is_some(), now.as_ref().is_some_and(|n| n.is_playing));
-            s.sys.set_sources(media, d.timer.is_some());
-            s.sys.apply_to(&mut d);
-        });
+        let media = crate::split::media_of(now.is_some(), now.as_ref().is_some_and(|n| n.is_playing));
+        let timer = d.timer.is_some();
+        expired = STATE.with(|s| system_share(&mut s.borrow_mut().sys, now_s(), media, timer, &mut d));
         // A named accent wins; "Album art" uses the artwork tint.
         d.accent = named.or(accent);
         d.has_lyrics = has_lyrics;
@@ -845,8 +844,22 @@ pub fn refresh() {
         i.set_display(d)
     });
     log_err("refresh", r.unwrap_or(Ok(())));
+    if expired {
+        arm_expiry();
+    }
     sync_progress_tick();
     sync_load_sampling();
+}
+
+/// The pushed activities' share of `d` at `now` (activity clock): drop what
+/// is due first — a refresh may run between an entry's deadline and its
+/// one-shot (macOS `refresh` expires first too) — then rank them against
+/// media and the focus timer. Returns whether something expired: re-arm.
+fn system_share(sys: &mut SystemState, now: f64, media: dyn_core::activity::Media, timer: bool, d: &mut Display) -> bool {
+    let expired = sys.expire(now);
+    sys.set_sources(media, timer);
+    sys.apply_to(d);
+    expired
 }
 
 /// Seconds until the next progress-label update, or `None` (no tick): only
@@ -1003,6 +1016,22 @@ fn guarded_target(shown: Option<&NowPlaying>, raw: Option<&NowPlaying>, holding:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refresh between a HUD's deadline and its one-shot drops it (no
+    /// expired frame), and says so (re-arm) — macOS `refresh` expires first.
+    #[test]
+    fn a_refresh_expires_due_activities_first() {
+        use dyn_core::activity::{Media, HUD_SECS};
+        use dyn_core::{HudKind, HudState};
+        let mut sys = SystemState::new(system::Settings::default());
+        sys.at(10.0).handle(&Event::Hud(HudState { kind: HudKind::Volume, level: 0.5, muted: false }));
+        let mut d = Display::default();
+        assert!(!system_share(&mut sys, 10.5, Media::None, false, &mut d), "still live");
+        assert!(d.activity.is_some());
+        assert!(system_share(&mut sys, 10.0 + HUD_SECS, Media::None, false, &mut d), "expired: re-arm");
+        assert!(d.activity.is_none(), "not shown past its deadline");
+        assert_eq!(sys.next_deadline(), None);
+    }
 
     #[test]
     fn a_press_holds_only_over_its_control() {
