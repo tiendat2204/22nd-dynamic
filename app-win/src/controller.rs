@@ -306,6 +306,8 @@ fn handle(ev: Event) {
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
         }
+        // Banner UI comes later (dyn-win-notify backend only for now).
+        Event::Notification(_) => {}
     }
 }
 

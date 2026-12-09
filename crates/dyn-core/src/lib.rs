@@ -43,6 +43,43 @@ pub enum Event {
     Fullscreen(bool),
     /// A system HUD key was handled (volume, brightness, keyboard backlight).
     Hud(HudState),
+    /// Another app posted a notification (a Windows toast, or a browser tab's
+    /// unread count went up). Windows only for now.
+    Notification(Banner),
+}
+
+// ---------------------------------------------------------------- notifications
+
+/// One notification to show as a banner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Banner {
+    /// Increases with every banner from one monitor (never 0).
+    pub id: u64,
+    /// Source app or brand (`"Instagram"`, `"Zalo"`, `"Google Chrome"`).
+    pub app: String,
+    /// First line (sender / tab title), sanitised and length-capped.
+    pub title: String,
+    /// Remaining lines joined with `" · "`; may be empty.
+    pub body: String,
+    /// Source app logo (PNG), when the system exposes one. Shared to avoid copies.
+    pub icon: Option<Arc<Vec<u8>>>,
+    /// Brand accent colour, `0xRRGGBB`.
+    pub accent: u32,
+    /// Short glyph for the badge when there is no icon (`"IG"`, `"f"`, `"!"`).
+    pub badge: &'static str,
+    /// Unread count for a browser-tab banner (`"(3) Instagram"`); 0 for toasts.
+    pub unread: u32,
+    /// What clicking the banner should bring to the front.
+    pub target: BannerTarget,
+}
+
+/// Where a banner came from, for bringing it to the front on click.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BannerTarget {
+    /// Source top-level window (a Windows `HWND` as `isize`); 0 = unknown, find it by `hint`.
+    pub window: isize,
+    /// Text the source window or browser tab title contains (brand or app name).
+    pub hint: String,
 }
 
 // ---------------------------------------------------------------- hud

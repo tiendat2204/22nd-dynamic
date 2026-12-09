@@ -260,6 +260,8 @@ fn handle(ev: Event) {
             STATE.with(|s| s.borrow_mut().load = Some(l));
             refresh();
         }
+        // Notification banners are Windows-only for now.
+        Event::Notification(_) => {}
     }
 }
 
