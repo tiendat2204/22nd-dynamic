@@ -189,10 +189,13 @@ fn eq_rest_scale() -> f32 {
     (look::PAUSED.eq_rest_h as f32 / layout::eq_bar(0).h).min(1.0)
 }
 
-/// The selected-tab capsule springs (SNAPPY) between tabs, or jumps when not
-/// animating or under reduce motion.
-fn capsule_spring(animate: bool, reduce_motion: bool) -> Option<Spring> {
-    (animate && !reduce_motion).then_some(Spring::SNAPPY)
+/// The selected-tab capsule springs (SNAPPY) between tabs only while the tab
+/// row is already on screen (`row_shown`: the island was expanded before
+/// this apply). Coming in (first expand, page changed while collapsed) it is
+/// simply there, not sliding over from the old tab (macOS
+/// `tab_row_on_screen`). Jumps when not animating or under reduce motion.
+fn capsule_spring(animate: bool, reduce_motion: bool, row_shown: bool) -> Option<Spring> {
+    (animate && !reduce_motion && row_shown).then_some(Spring::SNAPPY)
 }
 
 /// Placeholder glyph size for a `tile`: the shared ratio, floored at
@@ -1859,7 +1862,7 @@ impl Island {
         // hidden until it moves in). The shared artwork and title morph
         // between Compact and Expanded (`crate::morph`).
         self.update_marquee()?;
-        self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate)?;
+        self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate, prev == Mode::Expanded)?;
         self.layout_morph(morph::change(prev, mode, how), mode, spring)?;
         // Outgoing content fades and shrinks, incoming grows in once the
         // shape has started to open, both about the island's centre. Within
@@ -2031,8 +2034,9 @@ impl Island {
 
     /// Lay out `mode`'s content for an island of `size`: content rects
     /// spring with `anim` (or are set at once); the tab highlight fades when
-    /// `animate`.
-    fn layout_content(&self, mode: Mode, size: (f32, f32), anim: Option<&Natural>, animate: bool) -> Result<()> {
+    /// `animate`, its capsule springs only if `was_expanded` (the tab row is
+    /// already on screen).
+    fn layout_content(&self, mode: Mode, size: (f32, f32), anim: Option<&Natural>, animate: bool, was_expanded: bool) -> Result<()> {
         let k = self.scale();
         let v = &self.views;
         match mode {
@@ -2062,7 +2066,7 @@ impl Island {
                 // Tab highlight: the capsule moves to the selected tab; the
                 // glyphs are drawn at TAB_ON and the unselected ones fade to TAB_OFF.
                 let cap = layout::tab_capsule_rect(page as usize);
-                let cap_anim = match capsule_spring(animate, self.reduce_motion.get()) {
+                let cap_anim = match capsule_spring(animate, self.reduce_motion.get(), was_expanded) {
                     Some(s) => Some(motion::natural_motion(self.compositor(), s)?),
                     None => None,
                 };
@@ -2473,10 +2477,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_capsule_springs_only_when_animating() {
-        assert_eq!(capsule_spring(true, false), Some(Spring::SNAPPY));
-        assert_eq!(capsule_spring(true, true), None);
-        assert_eq!(capsule_spring(false, false), None);
+    fn tab_capsule_springs_only_when_animating_on_screen() {
+        assert_eq!(capsule_spring(true, false, true), Some(Spring::SNAPPY));
+        assert_eq!(capsule_spring(true, true, true), None);
+        assert_eq!(capsule_spring(false, false, true), None);
+        // Expanding (page changed while collapsed): set at once, no slide.
+        assert_eq!(capsule_spring(true, false, false), None);
     }
 
     #[test]
