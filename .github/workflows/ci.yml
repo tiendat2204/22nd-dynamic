@@ -15,8 +15,12 @@ env:
 
 jobs:
   check:
-    name: Clippy + tests
-    runs-on: macos-latest
+    name: Clippy + tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
