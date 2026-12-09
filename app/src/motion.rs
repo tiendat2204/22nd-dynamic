@@ -24,15 +24,17 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{AllocAnyThread, Message};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
-use objc2_foundation::{NSNumber, NSString, NSValue};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{msg_send, AllocAnyThread, Message};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
-    CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction, CASpringAnimation,
-    CATransaction, kCAMediaTimingFunctionEaseInEaseOut,
+    kCAMediaTimingFunctionEaseIn, kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, CAAnimation,
+    CAAnimationGroup, CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CASpringAnimation, CATransaction, CATransform3D, NSValueCATransform3DAdditions,
 };
 
+pub use dyn_style::timing::ContentTransition;
 pub use dyn_style::Spring;
 use dyn_style::SpringTrack;
 
@@ -324,6 +326,214 @@ pub fn fade_shadow(layer: &CALayer, to: f32, duration: f64) {
     }
 }
 
+// ---------------------------------------------------------------- content
+
+/// `filters` name of the transition blur (key path `filters.contentBlur.inputRadius`).
+const BLUR: &str = "contentBlur";
+/// Animation key of a content transition (one `CAAnimationGroup`).
+const CONTENT_KEY: &str = "content";
+
+// CIFilter lives in CoreImage; make sure it is loaded (QuartzCore pulls it in
+// anyway, but don't rely on that).
+#[link(name = "CoreImage", kind = "framework")]
+extern "C" {}
+
+/// What content looks like on screen during a transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    opacity: f64,
+    scale: f64,
+    blur: f64,
+}
+
+impl Look {
+    /// Fully in: opaque, full size, sharp.
+    const SHOWN: Look = Look { opacity: 1.0, scale: 1.0, blur: 0.0 };
+
+    /// Fully out: transparent, shrunk and blurred (or just transparent when
+    /// motion is `reduced`).
+    fn hidden(t: &ContentTransition, reduced: bool) -> Look {
+        if reduced {
+            Look { opacity: 0.0, ..Look::SHOWN }
+        } else {
+            Look { opacity: 0.0, scale: t.scale, blur: t.blur }
+        }
+    }
+
+    /// The look at `opacity` on the way between [`Look::hidden`] and
+    /// [`Look::SHOWN`]. Every transition runs all three values on one curve
+    /// between two such looks, so a layer at rest or in flight is always on
+    /// this line — which lets a layer at rest (no transition running, model
+    /// tidied up) be read back from its opacity alone.
+    fn at(opacity: f64, t: &ContentTransition, reduced: bool) -> Look {
+        let h = Look::hidden(t, reduced);
+        let k = opacity.clamp(0.0, 1.0);
+        Look { opacity: k, scale: h.scale + (1.0 - h.scale) * k, blur: h.blur * (1.0 - k) }
+    }
+
+    fn close(&self, o: &Look) -> bool {
+        (self.opacity - o.opacity).abs() < 1e-3 && (self.scale - o.scale).abs() < 1e-4 && (self.blur - o.blur).abs() < 1e-2
+    }
+}
+
+/// `scale` about the centre of a layer of `size` whose anchor is `anchor`
+/// (a view's backing layer anchors at its bottom-left corner, and AppKit owns
+/// its anchor and position — so the centre is kept by the transform itself).
+fn centred_scale(scale: f64, size: CGSize, anchor: CGPoint) -> CATransform3D {
+    let cx = (0.5 - anchor.x) * size.width;
+    let cy = (0.5 - anchor.y) * size.height;
+    let mut m = CATransform3D::new_scale(scale, scale, 1.0);
+    m.m41 = cx * (1.0 - scale);
+    m.m42 = cy * (1.0 - scale);
+    m
+}
+
+/// A `CIGaussianBlur` named [`BLUR`] with `radius`.
+fn blur_filter(radius: f64) -> Option<Retained<AnyObject>> {
+    let class = AnyClass::get(c"CIFilter")?;
+    unsafe {
+        let f: Option<Retained<AnyObject>> = msg_send![class, filterWithName: &*NSString::from_str("CIGaussianBlur")];
+        let f = f?;
+        let _: () = msg_send![&f, setDefaults];
+        let _: () = msg_send![&f, setName: &*NSString::from_str(BLUR)];
+        let _: () = msg_send![&f, setValue: &*NSNumber::new_f64(radius), forKey: &*NSString::from_str("inputRadius")];
+        Some(f)
+    }
+}
+
+/// Blur radius of the presentation layer `p`'s transition blur, if it has one.
+fn presented_blur(p: &CALayer) -> Option<f64> {
+    let filters = p.filters()?;
+    let name = NSString::from_str(BLUR);
+    filters.iter().find_map(|f| unsafe {
+        let n: Option<Retained<NSString>> = msg_send![&f, name];
+        if n.is_some_and(|n| *n == *name) {
+            let v: Option<Retained<AnyObject>> = msg_send![&f, valueForKey: &*NSString::from_str("inputRadius")];
+            v?.downcast::<NSNumber>().ok().map(|n| n.as_f64())
+        } else {
+            None
+        }
+    })
+}
+
+thread_local! {
+    /// Transition each content layer is on: (generation, going in). Main thread only.
+    static CONTENT: RefCell<HashMap<usize, (u64, bool)>> = RefCell::new(HashMap::new());
+}
+
+/// Bring content in (iOS-style): fade up, grow from `t.scale` and sharpen from
+/// `t.blur`, after `t.in_delay` — one `CAAnimationGroup`. Retargets from
+/// what is on screen; the blur filter is dropped once in, so text rests crisp
+/// and no offscreen pass remains.
+pub fn content_in(layer: &CALayer, t: &ContentTransition) {
+    content(layer, t, true, false);
+}
+
+/// Send content out: fade, shrink to `t.scale` and blur to `t.blur` over
+/// `t.out_duration`.
+pub fn content_out(layer: &CALayer, t: &ContentTransition) {
+    content(layer, t, false, false);
+}
+
+/// One content transition; `reduced` (Reduce Motion) fades only.
+fn content(layer: &CALayer, t: &ContentTransition, on: bool, reduced: bool) {
+    let id = layer_id(layer);
+    let key = NSString::from_str(CONTENT_KEY);
+    let running = unsafe { layer.animationForKey(&key) }.is_some();
+    if running && CONTENT.with(|c| c.borrow().get(&id).is_some_and(|&(_, was)| was == on)) {
+        return; // Already heading there: don't restart (or re-delay) it.
+    }
+    // In flight: read every value off the presentation layer. At rest (or not
+    // yet on screen, when the model holds the end values but AppKit may have
+    // reset the transform): the look that goes with the opacity.
+    let shown = unsafe { layer.presentationLayer() };
+    let p = shown.clone().unwrap_or_else(|| layer.retain());
+    let opacity = f64::from(p.opacity());
+    let at = Look::at(opacity, t, reduced);
+    let from = match shown {
+        Some(p) if running => Look { opacity, scale: p.transform().m11, blur: presented_blur(&p).unwrap_or(at.blur) },
+        _ => at,
+    };
+    let to = if on { Look::SHOWN } else { Look::hidden(t, reduced) };
+    let size = layer.bounds().size;
+    let anchor = layer.anchorPoint();
+    let gen = CONTENT.with(|c| {
+        let mut c = c.borrow_mut();
+        let gen = c.get(&id).map_or(0, |&(g, _)| g) + 1;
+        c.insert(id, (gen, on));
+        gen
+    });
+
+    if from.close(&to) {
+        // Nothing to animate (e.g. re-applying the same mode): settle the model.
+        no_actions(|| {
+            layer.removeAnimationForKey(&key);
+            layer.setOpacity(to.opacity as f32);
+            layer.setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0));
+            unsafe { layer.setFilters(None) };
+        });
+        return;
+    }
+
+    let blur = from.blur > 0.0 || to.blur > 0.0;
+    no_actions(|| {
+        layer.setOpacity(to.opacity as f32);
+        layer.setTransform(centred_scale(to.scale, size, anchor));
+        let filter = if blur { blur_filter(to.blur) } else { None };
+        unsafe { layer.setFilters(filter.map(|f| NSArray::from_retained_slice(&[f])).as_deref()) };
+    });
+
+    let (duration, delay) = if on { (secs(t.in_duration), secs(t.in_delay)) } else { (secs(t.out_duration), 0.0) };
+    let basic = |key: &str, from: Retained<AnyObject>, to: Retained<AnyObject>| {
+        let a = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+        unsafe {
+            a.setFromValue(Some(&from));
+            a.setToValue(Some(&to));
+        }
+        a.setDuration(duration);
+        Retained::into_super(Retained::into_super(a))
+    };
+    let num = |v: f64| Val::Num(v).object();
+    let xform = |s: f64| unsafe {
+        Retained::into_super(Retained::into_super(NSValue::valueWithCATransform3D(centred_scale(s, size, anchor))))
+    };
+    let mut parts: Vec<Retained<CAAnimation>> = vec![
+        basic("opacity", num(from.opacity), num(to.opacity)),
+        basic("transform", xform(from.scale), xform(to.scale)),
+    ];
+    if blur {
+        parts.push(basic(&format!("filters.{BLUR}.inputRadius"), num(from.blur), num(to.blur)));
+    }
+    let group = CAAnimationGroup::animation();
+    group.setAnimations(Some(&NSArray::from_retained_slice(&parts)));
+    group.setDuration(duration);
+    unsafe {
+        group.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(if on {
+            kCAMediaTimingFunctionEaseOut
+        } else {
+            kCAMediaTimingFunctionEaseIn
+        })));
+        group.setFillMode(objc2_quartz_core::kCAFillModeBackwards);
+    }
+    if delay > 0.0 {
+        group.setBeginTime(CACurrentMediaTime() + delay);
+    }
+    layer.addAnimation_forKey(&group, Some(&key));
+
+    // At rest: drop the blur (crisp text, no offscreen pass) and, once out,
+    // the shrink too (the layer is invisible; `Look::at` restores it).
+    let layer = layer.retain();
+    let tidy = delay + duration + secs(1.0 / 60.0);
+    crate::island::dispatch_after(tidy, move || {
+        if CONTENT.with(|c| c.borrow().get(&id).is_some_and(|&(g, _)| g == gen)) {
+            no_actions(|| {
+                unsafe { layer.setFilters(None) };
+                layer.setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0));
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +598,52 @@ mod tests {
         // Width travels further than height: its ratio wins.
         let expect = wv / (400.0 - w);
         assert!((ratio - expect).abs() < 1e-9, "{ratio} vs {expect}");
+    }
+
+    #[test]
+    fn content_looks_follow_the_token() {
+        let t = dyn_style::timing::CONTENT;
+        assert_eq!(Look::hidden(&t, false), Look { opacity: 0.0, scale: 0.96, blur: 6.0 });
+        assert!(Look::at(1.0, &t, false).close(&Look::SHOWN));
+        assert!(Look::at(0.0, &t, false).close(&Look::hidden(&t, false)));
+        // Halfway on every value at once (one curve drives all three).
+        let mid = Look::at(0.5, &t, false);
+        assert!((mid.scale - 0.98).abs() < 1e-9 && (mid.blur - 3.0).abs() < 1e-9, "{mid:?}");
+        // Reduce Motion: opacity only.
+        assert_eq!(Look::at(0.3, &t, true), Look { opacity: 0.3, scale: 1.0, blur: 0.0 });
+    }
+
+    #[test]
+    fn content_scales_about_its_centre() {
+        let size = CGSize::new(200.0, 40.0);
+        for anchor in [CGPoint::new(0.0, 0.0), CGPoint::new(0.5, 0.5), CGPoint::new(1.0, 0.25)] {
+            let m = centred_scale(0.96, size, anchor);
+            // The centre, relative to the anchor, maps to itself.
+            let (cx, cy) = ((0.5 - anchor.x) * size.width, (0.5 - anchor.y) * size.height);
+            let (x, y) = (cx * m.m11 + m.m41, cy * m.m22 + m.m42);
+            assert!((x - cx).abs() < 1e-9 && (y - cy).abs() < 1e-9, "{anchor:?}: {x},{y}");
+            assert_eq!(m.m11, 0.96);
+        }
+        let id = centred_scale(1.0, size, CGPoint::new(0.0, 0.0));
+        assert_eq!((id.m11, id.m41, id.m42), (1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn content_retarget_keeps_the_running_transition() {
+        // A layer with no presentation (never committed) reads its model.
+        let layer = CALayer::new();
+        layer.setOpacity(0.0);
+        content_in(&layer, &dyn_style::timing::CONTENT);
+        assert_eq!(layer.opacity(), 1.0);
+        let key = NSString::from_str(CONTENT_KEY);
+        let first = unsafe { layer.animationForKey(&key) }.expect("group added");
+        // Same direction again: left alone (no restart, no new delay).
+        content_in(&layer, &dyn_style::timing::CONTENT);
+        let again = unsafe { layer.animationForKey(&key) }.unwrap();
+        assert!(std::ptr::eq(&*first, &*again));
+        // Reverse: a new group from what is shown.
+        content_out(&layer, &dyn_style::timing::CONTENT);
+        assert_eq!(layer.opacity(), 0.0);
+        assert!(layer.filters().is_some_and(|f| f.count() == 1), "blur filter while in flight");
     }
 }

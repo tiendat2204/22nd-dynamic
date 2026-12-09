@@ -35,7 +35,7 @@ use dyn_style::look::{GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, TIMER_ORANGE};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::{layout as tok_layout, timing};
 
-use crate::motion::{self, Spring};
+use crate::motion::{self, ContentTransition, Spring};
 use crate::screen::Geometry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -818,6 +818,10 @@ impl Island {
 
         let rim = Rim::new();
         bl.addSublayer(&rim.container);
+        // Content transitions blur these views' layers (CIFilter in `filters`).
+        for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer] {
+            v.setLayerUsesCoreImageFilters(true);
+        }
 
         Island {
             geo: Cell::new(geo),
@@ -1226,11 +1230,17 @@ impl Island {
             self.rim.sweep(bounds);
         }
 
-        // Content cross-fade. Incoming content waits for the shape to open.
+        // Content transition (fade + scale + blur). Incoming content waits for
+        // the shape to open.
+        let no_delay = ContentTransition { in_delay: 0.0, ..timing::CONTENT };
         for (v, m) in views {
             let on = m == mode;
             v.setHidden(false);
-            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { timing::CONTENT_IN } else { timing::CONTENT_OUT }, if on && animate { timing::CONTENT_IN_DELAY } else { 0.0 });
+            if on {
+                motion::content_in(&layer(v), &if animate { timing::CONTENT } else { no_delay });
+            } else {
+                motion::content_out(&layer(v), &timing::CONTENT);
+            }
         }
         // Hide inactive views after the fade so they never catch clicks.
         let token = mode;
@@ -1569,8 +1579,10 @@ impl Island {
             let on = p == page;
             if on {
                 v.setHidden(false);
+                motion::content_in(&layer(v), &if prev != page { timing::CONTENT } else { ContentTransition { in_delay: 0.0, ..timing::CONTENT } });
+            } else {
+                motion::content_out(&layer(v), &timing::CONTENT);
             }
-            motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { timing::PAGE_IN } else { timing::PAGE_OUT }, if on && prev != page { timing::PAGE_IN_DELAY } else { 0.0 });
         }
         let token = page;
         dispatch_after(motion::secs(timing::PAGE_HIDE_DELAY), move || {
