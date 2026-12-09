@@ -143,6 +143,7 @@ pub mod label {
     pub const PAUSE: &str = "Pause";
     pub const TABS: [&str; 3] = ["Media", "Shelf", "Timer"];
     pub const SETTINGS: &str = "Settings";
+    pub const KEEP_EXPANDED: &str = "Keep expanded";
     pub const POSITION: &str = "Playback position";
     pub const TIMER_START: &str = "Start timer";
     pub const TIMER_PAUSE: &str = "Pause timer";

@@ -339,6 +339,20 @@ pub fn gear_rect() -> Rect {
     Rect::new(EXPANDED.0 - CONTENT_INSET - TAB_TARGET, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
 }
 
+/// Keep-expanded (pin) button: left of the gear, one tab pitch away.
+pub fn pin_rect() -> Rect {
+    let g = gear_rect();
+    Rect::new(g.x - TAB_PITCH, g.y, TAB_TARGET, TAB_TARGET)
+}
+
+/// The neutral capsule behind the pin while pinned: the tab capsule's size,
+/// centred on the pin's target.
+pub fn pin_capsule_rect() -> Rect {
+    let t = pin_rect();
+    let (w, h) = TAB_CAPSULE;
+    Rect::new(t.x + (t.w - w) / 2.0, t.y + (t.h - h) / 2.0, w, h)
+}
+
 /// Placeholder (no artwork) symbol size as a share of its tile.
 pub const PLACEHOLDER_GLYPH_RATIO: f32 = 0.44;
 
@@ -422,6 +436,8 @@ pub enum Control {
     Tab(Page),
     /// The gear at the right of the tab row: opens the Studio.
     Gear,
+    /// The pin left of the gear: keep the island expanded / release it.
+    Pin,
     Prev,
     Toggle,
     Next,
@@ -448,6 +464,9 @@ pub fn control_at(p: (f32, f32), pages: Rect, page: Page) -> Option<Control> {
     }
     if inside(gear_rect(), local) {
         return Some(Control::Gear);
+    }
+    if inside(pin_rect(), local) {
+        return Some(Control::Pin);
     }
     if page != Page::Media {
         return None;
@@ -613,6 +632,8 @@ pub fn needs_rearm(
 pub const TAB_GLYPH_PT: [f32; 3] = [14.0, 13.0, 13.0];
 /// Gear glyph point size.
 pub const GEAR_GLYPH_PT: f32 = 13.0;
+/// Pin glyph point size.
+pub const PIN_GLYPH_PT: f32 = 13.0;
 
 #[cfg(test)]
 mod tests {
@@ -629,6 +650,8 @@ mod tests {
         assert_eq!(at(tab(1).0, tab(1).1, Page::Media), Some(Control::Tab(Page::Shelf)));
         assert_eq!(at(tab(2).0, tab(2).1, Page::Timer), Some(Control::Tab(Page::Timer)));
         assert_eq!(at(gear_rect().x + 3.0, gear_rect().y + 3.0, Page::Shelf), Some(Control::Gear));
+        assert_eq!(at(pin_rect().x + 3.0, pin_rect().y + 3.0, Page::Shelf), Some(Control::Pin));
+        assert_eq!(at(pin_rect().x + 3.0, pin_rect().y + 3.0, Page::Media), Some(Control::Pin));
         // Media buttons, below the tab row.
         let mid = |r: Rect| (r.x + r.w / 2.0, TAB_ROW + r.y + r.h / 2.0);
         let (x, y) = mid(media::TOGGLE);
@@ -841,6 +864,19 @@ mod tests {
         assert!(a.value.w >= 3.0 * 9.5);
         assert_eq!(a.value.x - a.track.right(), 8.0);
         assert_eq!(a.value.right(), a.text.right());
+    }
+
+    #[test]
+    fn pin_sits_left_of_the_gear_clear_of_the_tabs() {
+        let pin = pin_rect();
+        assert_eq!((pin.w, pin.h), (28.0, 28.0));
+        assert_eq!(pin.right() + (TAB_PITCH - TAB_TARGET), gear_rect().x);
+        assert!(pin.x >= tab_rect(2).right() + 4.0);
+        assert!(pin.bottom() <= TAB_ROW);
+        // The pinned capsule is the tab capsule's size, centred on the pin.
+        let c = pin_capsule_rect();
+        assert_eq!((c.w, c.h), TAB_CAPSULE);
+        assert_eq!((c.x + c.w / 2.0, c.y + c.h / 2.0), (pin.x + pin.w / 2.0, pin.y + pin.h / 2.0));
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "timer" => 0xE916,                        // Stopwatch
         "tray.full.fill" => 0xE7B8,               // Archive box (Shelf tab)
         "gearshape" | "gearshape.fill" => 0xE713, // Settings
+        // Keep expanded (the pin): outline when off, filled when on.
+        "pin" => 0xE718,      // Pin
+        "pin.fill" => 0xE842, // PinnedFill
         _ => return None,
     };
     char::from_u32(cp)
@@ -50,7 +53,7 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 21] = [
+    const USED: [&str; 23] = [
         "speaker.slash.fill",
         "speaker.wave.1.fill",
         "speaker.wave.2.fill",
@@ -71,6 +74,8 @@ mod tests {
         "gearshape",
         "gearshape.fill",
         "tray.full.fill",
+        "pin",
+        "pin.fill",
         "speaker.wave.2.fill",
     ];
 

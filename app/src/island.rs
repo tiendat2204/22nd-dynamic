@@ -165,6 +165,12 @@ pub struct Island {
     tabbar: Retained<NSView>,
     tabs: [Retained<NSButton>; 3],
     gear: Retained<NSButton>,
+    /// Keep expanded (pin), left of the gear; the neutral capsule behind it
+    /// shows while pinned.
+    pin: Retained<NSButton>,
+    pin_capsule: Retained<NSView>,
+    /// Pinned as last applied ([`Island::apply_settings`]).
+    pinned: Cell<bool>,
     /// Pointer in the secondary-control band (tab row, shelf header):
     /// gear, unselected tabs and shelf pills fade up (`timing::REVEAL`).
     reveal: Cell<bool>,
@@ -374,6 +380,11 @@ define_class!(
         fn action_tab_timer(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Timer)); }
         #[unsafe(method(actionSettings:))]
         fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
+        #[unsafe(method(actionPin:))]
+        fn action_pin(&self, _s: Option<&AnyObject>) {
+            // The setting is the state: persisted, and the island follows it (`pin_changed`).
+            crate::settings::update(|c| c.island.keep_expanded = !c.island.keep_expanded);
+        }
 
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool { true }
@@ -1001,6 +1012,10 @@ impl Island {
         self.apply_scale();
         self.render_content();
         self.apply(self.mode(), false);
+        // Keep expanded: the pin's look, and open / rest the island.
+        if self.pinned.replace(cfg.island.keep_expanded) != cfg.island.keep_expanded {
+            self.pin_changed(cfg.island.keep_expanded);
+        }
         // A new Glass Opacity eases in over the rim fade. Intentional override:
         // `apply` above just faded the black layer to the same target over
         // BLACK_FADE; this replaces that animation (same "fade" key, starting
@@ -1011,6 +1026,24 @@ impl Island {
         if dim_changed && !black && !solid {
             let dim = black_opacity(black, solid, self.glass_dim.get(), crate::accessibility::increase_contrast());
             motion::fade(&layer(&self.black), dim, timing::RIM_FADE, 0.0);
+        }
+    }
+
+    /// Keep expanded (the pin) was switched, or the app started pinned: restyle
+    /// the pin, then open the island (pinned) or let a pointer-less one rest
+    /// (unpinned). An activity on screen is left alone: it gives the island
+    /// back when it ends (`dyn_style::pin::reopens_after_activity`).
+    fn pin_changed(&self, pinned: bool) {
+        if let Some(img) = symbol(if pinned { "pin.fill" } else { "pin" }, CGFloat::from(tok_layout::PIN_GLYPH_PT)) {
+            self.pin.setImage(Some(&img));
+        }
+        motion::fade(&layer(&self.pin_capsule), if pinned { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0);
+        self.style_secondary(timing::RIM_FADE);
+        let mode = self.mode();
+        if dyn_style::pin::expands_on_pin(pinned, matches!(mode, Mode::Expanded | Mode::Activity)) {
+            self.apply(Mode::Expanded, true);
+        } else if !pinned && dyn_style::pin::collapses_on_unpin(mode == Mode::Expanded, self.mouse_inside()) {
+            self.apply(self.resting_mode(), true);
         }
     }
 
@@ -1281,10 +1314,25 @@ impl Island {
         gear.setContentTintColor(Some(&ramp(Label::Tertiary)));
         gear.setFrame(flip(tok_layout::gear_rect(), TAB_ROW));
         tabbar.addSubview(&gear);
+        // Pin: a neutral capsule (like the selected tab's) lights up behind it while pinned.
+        let pin_capsule = layer_view(mtm, flip(tok_layout::pin_capsule_rect(), TAB_ROW));
+        {
+            let l = layer(&pin_capsule);
+            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::TAB_CAPSULE_WHITE).CGColor()));
+            l.setCornerRadius(CGFloat::from(tok_layout::TAB_CAPSULE_RADIUS));
+            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            l.setOpacity(0.0);
+        }
+        tabbar.addSubview(&pin_capsule);
+        let pin = symbol_button(mtm, "pin", CGFloat::from(tok_layout::PIN_GLYPH_PT), &host, sel!(actionPin:));
+        pin.setContentTintColor(Some(&ramp(Label::Tertiary)));
+        pin.setFrame(flip(tok_layout::pin_rect(), TAB_ROW));
+        tabbar.addSubview(&pin);
         for (t, name) in tabs.iter().zip(crate::accessibility::label::TABS) {
             crate::accessibility::set_label(t, name);
         }
         crate::accessibility::set_label(&gear, crate::accessibility::label::SETTINGS);
+        crate::accessibility::set_label(&pin, crate::accessibility::label::KEEP_EXPANDED);
         pages.addSubview(&tabbar);
         clip.addSubview(&pages);
 
@@ -1435,6 +1483,9 @@ impl Island {
             tabbar,
             tabs,
             gear,
+            pin,
+            pin_capsule,
+            pinned: Cell::new(false),
             reveal: Cell::new(false),
             reveal_area: RefCell::new(None),
             high_contrast: Cell::new(false),
@@ -1734,7 +1785,12 @@ impl Island {
                     });
                 });
             }
-            (false, Mode::Expanded) => self.apply(self.resting_mode(), true),
+            (false, Mode::Expanded) => {
+                // Pinned: the island stays open (`dyn_style::pin`).
+                if dyn_style::pin::collapses_on_leave(self.pinned.get()) {
+                    self.apply(self.resting_mode(), true);
+                }
+            }
             _ => {}
         }
     }
@@ -1871,10 +1927,13 @@ impl Island {
             }
         } else if mode == Mode::Activity
             && self.resting_mode() != Mode::Activity
-            && self.mouse_inside()
-            && crate::settings::read(|c| c.island.hover_open)
+            && dyn_style::pin::reopens_after_activity(
+                self.mouse_inside(),
+                crate::settings::read(|c| c.island.hover_open),
+                self.pinned.get(),
+            )
         {
-            // Activity ended with the pointer still over the island: reopen.
+            // Activity ended with the pointer still over the island (or the island pinned): reopen.
             self.apply(Mode::Expanded, true);
         } else if self.resting_mode() != mode {
             self.apply(self.resting_mode(), true);
@@ -2638,8 +2697,11 @@ impl Island {
         let secondary = reveal_alpha(self.reveal.get(), high);
         let page = self.page.get() as usize;
         let gear: &NSButton = &self.gear;
+        // The pin is the pinned state's indicator: full strength while pinned.
+        let pin: &NSButton = &self.pin;
+        let pin_alpha = if self.pinned.get() { Label::Primary.alpha_for(high) } else { secondary };
         let tabs = self.tabs.iter().enumerate().map(|(n, t)| (&**t, if n == page { Label::Primary.alpha_for(high) } else { secondary }));
-        for (b, alpha) in tabs.chain([(gear, secondary)]) {
+        for (b, alpha) in tabs.chain([(gear, secondary), (pin, pin_alpha)]) {
             let was = b.contentTintColor().map(|c| c.alphaComponent());
             if was.is_some_and(|a| (a - alpha).abs() < 1e-3) {
                 continue;
@@ -3112,7 +3174,7 @@ impl Island {
     fn collapse_when_mouse_leaves(&self) {
         let inside = self.mouse_inside();
         if !inside {
-            if self.mode() == Mode::Expanded {
+            if self.mode() == Mode::Expanded && dyn_style::pin::collapses_on_leave(self.pinned.get()) {
                 self.apply(self.resting_mode(), true);
             }
         } else {

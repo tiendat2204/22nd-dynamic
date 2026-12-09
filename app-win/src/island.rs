@@ -366,7 +366,7 @@ fn pages_rect(size: (f32, f32)) -> Rect {
 /// transport or progress bar (they are hidden and the page is shorter).
 fn live_control(c: layout::Control, has_media: bool) -> bool {
     use layout::Control;
-    has_media || matches!(c, Control::Tab(_) | Control::Gear)
+    has_media || matches!(c, Control::Tab(_) | Control::Gear | Control::Pin)
 }
 
 /// How the lyric row fades when it comes (`on`) or goes with the expanded
@@ -1277,6 +1277,9 @@ struct ExpandedView {
     capsule: SpriteVisual,
     tabs: [Button; 3],
     gear: Button,
+    /// Keep expanded (pin) and the neutral capsule behind it while pinned.
+    pin: Button,
+    pin_capsule: SpriteVisual,
     /// Media page (its artwork and title live in [`MorphView`]).
     media: ContainerVisual,
     artist: TextSurface,
@@ -1527,6 +1530,16 @@ impl Views {
             let gear = button("gearshape.fill", layout::GEAR_GLYPH_PT, on, &tabbar)?;
             gear.set_frame(layout::gear_rect())?;
             gear.label.visual().SetOpacity(reveal::opacity(false, false))?;
+            // The pin: a neutral capsule (like the selected tab's) lights up behind it while pinned.
+            let (pin_capsule, _) = solid(c, &tabbar, (1.0, 1.0, 1.0, look::TAB_CAPSULE_WHITE as f32))?;
+            pin_capsule.SetSize(Vector2 { X: cw, Y: ch })?;
+            round_clip(c, &pin_capsule, (cw, ch), layout::TAB_CAPSULE_RADIUS)?;
+            let pc = layout::pin_capsule_rect();
+            pin_capsule.SetOffset(Vector3 { X: pc.x, Y: pc.y, Z: 0.0 })?;
+            pin_capsule.SetOpacity(0.0)?;
+            let pin = button("pin", layout::PIN_GLYPH_PT, on, &tabbar)?;
+            pin.set_frame(layout::pin_rect())?;
+            pin.label.visual().SetOpacity(reveal::pin_opacity(false, false, false))?;
 
             let media_root = container(c, &root)?;
             media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
@@ -1554,6 +1567,8 @@ impl Views {
                 capsule,
                 tabs,
                 gear,
+                pin,
+                pin_capsule,
                 media: media_root,
                 artist,
                 source,
@@ -1834,6 +1849,28 @@ impl Island {
         if self.size_for(mode)? != old_size || old.lyrics != cfg.lyrics || old.island != cfg.island {
             self.apply(mode, true)?;
         }
+        if launch || old.island.keep_expanded != cfg.island.keep_expanded {
+            self.pin_changed(!launch)?;
+        }
+        Ok(())
+    }
+
+    /// Keep expanded (the pin) was switched, or the app started: repaint the
+    /// pin, then open the island (pinned) or let a pointer-less one rest
+    /// (unpinned). An activity on screen is left alone: it gives the island
+    /// back when it ends ([`dyn_style::pin::reopens_after_activity`]).
+    fn pin_changed(&self, animate: bool) -> Result<()> {
+        let pinned = self.cfg.borrow().island.keep_expanded;
+        let e = &self.views.expanded;
+        e.pin.label.set_text(&glyph_str(if pinned { "pin.fill" } else { "pin" }))?;
+        fade(self.compositor(), &e.pin_capsule, if pinned { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0, animate)?;
+        self.paint_reveal(animate)?;
+        let mode = self.mode();
+        if dyn_style::pin::expands_on_pin(pinned, matches!(mode, Mode::Expanded | Mode::Activity)) {
+            self.apply(Mode::Expanded, animate)?;
+        } else if !pinned && dyn_style::pin::collapses_on_unpin(mode == Mode::Expanded, self.hover_inside.get()) {
+            self.apply(self.resting_mode(), animate)?;
+        }
         Ok(())
     }
 
@@ -1944,7 +1981,12 @@ impl Island {
     /// The mode and hover settings, for the input layer.
     pub fn input_state(&self) -> crate::input::InputState {
         let c = self.cfg.borrow();
-        crate::input::InputState { mode: self.mode(), hover_open: c.island.hover_open, hover_delay_ms: c.island.hover_delay_ms }
+        crate::input::InputState {
+            mode: self.mode(),
+            hover_open: c.island.hover_open,
+            hover_delay_ms: c.island.hover_delay_ms,
+            keep_expanded: c.island.keep_expanded,
+        }
     }
 
     /// The pointer entered / left the hit zone: auto-hide reveals or tucks.
@@ -2095,10 +2137,12 @@ impl Island {
             Ok(())
         } else if mode == Mode::Activity
             && resting != Mode::Activity
-            && self.hover_inside.get()
-            && self.cfg.borrow().island.hover_open
+            && {
+                let c = self.cfg.borrow();
+                dyn_style::pin::reopens_after_activity(self.hover_inside.get(), c.island.hover_open, c.island.keep_expanded)
+            }
         {
-            // Activity ended with the pointer still over the island: reopen.
+            // Activity ended with the pointer still over the island (or the island pinned): reopen.
             self.apply(Mode::Expanded, true)
         } else if resting != mode {
             self.apply(resting, true)
@@ -2250,6 +2294,7 @@ impl Island {
         let button = match control {
             Control::Tab(p) => &e.tabs[p as usize],
             Control::Gear => &e.gear,
+            Control::Pin => &e.pin,
             Control::Prev => &e.prev,
             Control::Toggle => &e.toggle,
             Control::Next => &e.next,
@@ -2357,6 +2402,8 @@ impl Island {
             fade(c, t.label.visual(), reveal::tab_opacity(n == page, b.tab_row, hc), d, 0.0, animate)?;
         }
         fade(c, e.gear.label.visual(), reveal::opacity(b.tab_row, hc), d, 0.0, animate)?;
+        let pinned = self.cfg.borrow().island.keep_expanded;
+        fade(c, e.pin.label.visual(), reveal::pin_opacity(pinned, b.tab_row, hc), d, 0.0, animate)?;
         self.views.pages.set_reveal(b.shelf_header, hc, animate)
     }
 
@@ -2976,7 +3023,7 @@ mod tests {
             assert!(live_control(c, true));
             assert!(!live_control(c, false), "{c:?}");
         }
-        for c in [Control::Tab(Page::Shelf), Control::Gear] {
+        for c in [Control::Tab(Page::Shelf), Control::Gear, Control::Pin] {
             assert!(live_control(c, false));
         }
         // "Not playing" is too short for the transport: it would be clipped.
@@ -3202,7 +3249,7 @@ mod tests {
     #[test]
     fn progress_bar_has_no_press_feedback() {
         use layout::Control;
-        for c in [Control::Prev, Control::Toggle, Control::Next, Control::Gear, Control::Tab(Page::Shelf)] {
+        for c in [Control::Prev, Control::Toggle, Control::Next, Control::Gear, Control::Pin, Control::Tab(Page::Shelf)] {
             assert!(pressable(c));
         }
         assert!(!pressable(Control::Seek(0.5)));

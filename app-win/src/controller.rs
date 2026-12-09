@@ -445,6 +445,8 @@ impl Pointer {
         match c {
             Control::Tab(page) => log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(()))),
             Control::Gear => settings::open_studio(None),
+            // The pin: the setting is the state (persisted; the island follows it, `pin_changed`).
+            Control::Pin => settings::update(|c| c.island.keep_expanded = !c.island.keep_expanded),
             Control::Prev => action("prev"),
             Control::Toggle => action("toggle"),
             Control::Next => action("next"),
@@ -461,7 +463,7 @@ impl Pointer {
 impl InputSink for Pointer {
     fn state(&self) -> InputState {
         with_island(|i| i.input_state())
-            .unwrap_or(InputState { mode: Mode::Idle, hover_open: false, hover_delay_ms: 0 })
+            .unwrap_or(InputState { mode: Mode::Idle, hover_open: false, hover_delay_ms: 0, keep_expanded: false })
     }
 
     fn hover(&self, inside: bool) {
