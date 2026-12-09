@@ -252,6 +252,6 @@ mod tests {
 
     #[test]
     fn slots_cover_the_tallest_page() {
-        assert!(SLOTS >= picker::max_rows(layout::EXPANDED.1 + layout::LYRIC_ROW));
+        assert!(SLOTS >= picker::max_rows(layout::page_heights::MEDIA_TRANSLATION));
     }
 }

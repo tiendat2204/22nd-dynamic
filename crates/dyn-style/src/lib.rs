@@ -7,6 +7,7 @@
 pub mod glass;
 pub mod layout;
 pub mod look;
+pub mod lyric_scroll;
 pub mod marquee;
 pub mod morph;
 pub mod pin;

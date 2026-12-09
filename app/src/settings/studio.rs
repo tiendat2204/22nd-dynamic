@@ -37,7 +37,9 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
-use super::config::{Accent, Align, Config, Dock, GlassPreset, Language, PillWidth, Position, Transition};
+use super::config::{
+    Accent, Align, Config, Dock, GlassPreset, Language, PillWidth, Position, Transition, VisualizerStyle,
+};
 use super::t;
 use super::login;
 
@@ -1146,7 +1148,8 @@ fn lyrics_page(p: &mut Page) {
     p.toggle(t("lyrics.show_icon"), None, |c| c.lyrics.show_icon, |c, v| c.lyrics.show_icon = v);
 
     p.card(Some(t("lyrics.group.motion")));
-    const TRANSITIONS: [Transition; 4] = [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant];
+    const TRANSITIONS: [Transition; 5] =
+        [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant, Transition::Karaoke];
     let transition = p.segmented(
         t("lyrics.transition"),
         None,
@@ -1155,9 +1158,10 @@ fn lyrics_page(p: &mut Page) {
             t("lyrics.transition.slide"),
             t("lyrics.transition.wipe"),
             t("lyrics.transition.instant"),
+            t("lyrics.transition.karaoke"),
         ],
         |c| TRANSITIONS.iter().position(|x| *x == c.lyrics.transition).unwrap_or(0),
-        |c, i| c.lyrics.transition = TRANSITIONS[i.min(3)],
+        |c, i| c.lyrics.transition = TRANSITIONS[i.min(TRANSITIONS.len() - 1)],
     );
     let _ = transition;
     let (lo, hi) = Config::SPEED_RANGE;
@@ -1225,6 +1229,17 @@ fn media_page(p: &mut Page) {
         |c| c.media.web_browsing_mode,
         |c, v| c.media.web_browsing_mode = v,
     );
+
+    // macOS has no spectrum source: Bars / Pulse / Classic all loop the bars; Off stills them.
+    p.card(Some(t("media.group.visualizer")));
+    let styles: Vec<&str> = VisualizerStyle::ALL.iter().map(|s| t(s.key())).collect();
+    p.popup(
+        t("media.visualizer"),
+        Some(t("media.visualizer.desc")),
+        &styles,
+        |c| VisualizerStyle::ALL.iter().position(|s| *s == c.media.visualizer_style).unwrap_or(0),
+        |c, i| c.media.visualizer_style = VisualizerStyle::ALL[i.min(VisualizerStyle::ALL.len() - 1)],
+    );
 }
 
 fn system_page(p: &mut Page) {
@@ -1239,6 +1254,9 @@ fn system_page(p: &mut Page) {
     });
     p.toggle(t("system.bluetooth"), Some(t("system.bluetooth.desc")), |c| c.system.bluetooth_activity, |c, v| {
         c.system.bluetooth_activity = v
+    });
+    p.toggle(t("system.system_huds"), Some(t("system.system_huds.desc")), |c| c.system.system_huds, |c, v| {
+        c.system.system_huds = v
     });
 
     p.card(Some(t("system.group.general")));

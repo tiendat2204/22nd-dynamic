@@ -24,7 +24,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,12 @@ fn now_s() -> f64 {
 #[derive(Default)]
 struct State {
     media: Option<MediaController>,
-    lyrics: Option<LyricsService>,
+    lyrics: Option<Arc<LyricsService>>,
+    /// Lyric requests in order: a video-id lookup still running for an older
+    /// track must not request after a newer one ([`request_lyrics`]).
+    lyric_gen: Arc<Mutex<u64>>,
+    /// The last YouTube video id found: (track key, id).
+    video_id: Arc<Mutex<Option<(String, String)>>>,
     /// System monitor + fullscreen hook (after [`start`]).
     hooks: Option<SystemHooks>,
     /// Notification banners' backend (toasts, social tabs), after [`start`].
@@ -65,6 +70,8 @@ struct State {
     banner_press: Option<crate::banner::Hit>,
     /// Activities, idle status, privacy dots, fullscreen auto-hide.
     sys: SystemState,
+    /// Spectrum frames → equalizer levels (while the visualizer listens).
+    viz: dyn_core::visualizer::Smoother,
     /// Without the backends (demo): the id of the activity we put on screen
     /// ourselves ("Focus complete"), so its clear only removes that one.
     demo_activity: Option<u64>,
@@ -100,6 +107,12 @@ struct State {
     lyric_next: Vec<String>,
     /// The active line's translation (`lyrics.show_translation`).
     translation: Option<String>,
+    /// The expanded lyric area's previous / next lines and the active line's index.
+    lyric_prev: Option<String>,
+    lyric_after: Option<String>,
+    lyric_idx: Option<usize>,
+    /// The active line's karaoke fill (`Transition::Karaoke`).
+    karaoke: Option<dyn_core::karaoke::LineFill>,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
     lyrics_enabled: bool,
@@ -177,7 +190,7 @@ pub fn start() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.media = Some(media);
-        s.lyrics = Some(lyrics);
+        s.lyrics = Some(Arc::new(lyrics));
         s.hooks = Some(hooks);
         s.notify = Some(notify);
         s.notify_on = cfg.notifications.enabled;
@@ -248,6 +261,13 @@ fn apply_settings(cfg: &Config) {
 fn on_settings(cfg: &Config) {
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
+    // Lock keys / brightness / USB sources; the visualizer style.
+    STATE.with(|s| {
+        if let Some(h) = s.borrow().hooks.as_ref() {
+            h.set_system_huds(cfg.system.system_huds);
+        }
+    });
+    sync_spectrum();
     let turned_on = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let on = cfg.notifications.enabled;
@@ -290,12 +310,9 @@ fn on_settings(cfg: &Config) {
         on_now_playing(raw);
     }
     if relyric && cfg.lyrics.enabled {
-        STATE.with(|s| {
-            let s = s.borrow();
-            if let (Some(l), Some(n)) = (s.lyrics.as_ref(), s.now.as_ref()) {
-                l.request(n);
-            }
-        });
+        if let Some(n) = STATE.with(|s| s.borrow().now.clone()) {
+            request_lyrics(&n);
+        }
     }
     schedule_lyrics();
 }
@@ -349,7 +366,7 @@ fn debug_event(ev: &Event) {
                 a.picker_rows().iter().map(|o| format!("{}={}{}", o.id, o.name, if o.selected { "*" } else { "" })).collect();
             eprintln!("[audio] bluetooth {} volume {:.3} outputs {outputs:?}", a.default_is_bluetooth(), a.volume)
         }
-        Event::Load(_) => {}
+        Event::Load(_) | Event::Spectrum(_) => {}
         other => eprintln!("[system] {other:?}"),
     }
 }
@@ -380,6 +397,7 @@ fn handle(ev: Event) {
         | Event::Privacy(_)
         | Event::Bluetooth(_)
         | Event::Hud(_)
+        | Event::Device(_)
         | Event::Fullscreen(_) => {
             let audio = matches!(ev, Event::Audio(_));
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
@@ -397,8 +415,7 @@ fn handle(ev: Event) {
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
         }
-        // Wired by the UI wave (device banner, visualizer bars).
-        Event::Device(_) | Event::Spectrum(_) => {}
+        Event::Spectrum(bands) => on_spectrum(bands),
     }
 }
 
@@ -503,7 +520,8 @@ fn banner_shown() -> bool {
     with_island(|i| i.banner_shown()).unwrap_or(false)
 }
 
-/// CPU/RAM is sampled only while the floating idle pill or the System page shows it.
+/// CPU/RAM is sampled only while the floating idle pill or the System page shows
+/// it (and the visualizer listens only while its equalizer moves on screen).
 fn sync_load_sampling() {
     let Some((idle, page)) = with_island(|i| (i.shows_idle_status(), i.system_page_visible())) else { return };
     STATE.with(|s| {
@@ -512,6 +530,30 @@ fn sync_load_sampling() {
             h.set_load_sampling(s.sys.wants_load_sampling(idle, page));
         }
     });
+    sync_spectrum();
+}
+
+/// Loopback capture for the visualizer: on only while a live style's
+/// equalizer moves on screen (compact, playing, not hidden); off costs nothing.
+fn sync_spectrum() {
+    let Some(running) = with_island(|i| i.eq_running()) else { return };
+    let on = system::wants_spectrum(settings::read(|c| c.media.visualizer_style), running);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if !on {
+            s.viz.reset();
+        }
+        if let Some(h) = s.hooks.as_ref() {
+            h.set_spectrum(on);
+        }
+    });
+}
+
+/// A spectrum frame (at most ~30 a second, only while listening): smoothed
+/// and handed straight to the equalizer, no refresh.
+fn on_spectrum(bands: [f32; 5]) {
+    let frame = STATE.with(|s| s.borrow_mut().viz.feed(bands));
+    log_err("visualizer", with_island(|i| i.set_spectrum(frame)).unwrap_or(Ok(())));
 }
 
 /// Scroll over the island: `steps` volume steps (+ = up), then the HUD. This
@@ -848,12 +890,9 @@ fn on_now_playing(np: Option<NowPlaying>) {
     if track_changed {
         schedule_trim();
         if let Some(n) = &np {
-            STATE.with(|s| {
-                let s = s.borrow();
-                if let (true, Some(l)) = (s.lyrics_enabled, s.lyrics.as_ref()) {
-                    l.request(n);
-                }
-            });
+            if STATE.with(|s| s.borrow().lyrics_enabled) {
+                request_lyrics(n);
+            }
         }
     }
     if let Some(at) = recheck {
@@ -936,6 +975,47 @@ fn push_artwork() {
 
 // ---------------------------------------------------------------- lyrics
 
+/// Ask for the lyrics of `n`. A browser source first has its YouTube video
+/// id looked up on a helper thread (UI Automation on the browser window; the
+/// id picks lyrics timed for that video), then asks; the id is remembered for
+/// the track. A lookup that finishes after a newer request stays silent.
+fn request_lyrics(n: &NowPlaying) {
+    let Some((lyrics, gen, cache)) = STATE.with(|s| {
+        let s = s.borrow();
+        s.lyrics.clone().map(|l| (l, s.lyric_gen.clone(), s.video_id.clone()))
+    }) else {
+        return;
+    };
+    let key = n.track_key();
+    let mine = {
+        let mut g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        *g
+    };
+    let known = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, id)| id.clone());
+    if known.is_some() || !dyn_win_media::is_browser_aumid(&n.bundle_id) {
+        lyrics.request_with_video_id(n, known.as_deref());
+        return;
+    }
+    let (np, fallback) = (n.clone(), lyrics.clone());
+    let spawned = std::thread::Builder::new().name("dyn-video-id".into()).spawn(move || {
+        let id = dyn_win_media::youtube_video_id(&np.bundle_id, &np.title);
+        if debug_on() {
+            eprintln!("[video-id] {}", id.as_deref().unwrap_or("none"));
+        }
+        if let Some(id) = &id {
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((np.track_key(), id.clone()));
+        }
+        let g = gen.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == mine {
+            lyrics.request_with_video_id(&np, id.as_deref());
+        }
+    });
+    if spawned.is_err() {
+        fallback.request(n);
+    }
+}
+
 /// What the lyric display shows at a position.
 #[derive(Clone, Debug, PartialEq)]
 struct LyricView {
@@ -943,6 +1023,10 @@ struct LyricView {
     idx: Option<usize>,
     lyric: Option<String>,
     next: Vec<String>,
+    /// The expanded lyric area: the last sung line before the active one and
+    /// the first one after it.
+    prev: Option<String>,
+    after: Option<String>,
     /// Seconds until the next line starts (None: last line, paused).
     next_in: Option<f64>,
 }
@@ -953,13 +1037,15 @@ fn lyric_view(lines: &[LyricLine], pos: f64, offset: f64, extra: usize, playing:
     let idx = active_line(lines, pos, offset);
     let lyric = idx.map(|i| lines[i].text.clone()).filter(|t| !t.trim().is_empty());
     let next = dyn_core::status::upcoming_lines(lines, idx, extra);
+    let prev = dyn_core::status::previous_line(lines, idx);
+    let after = dyn_core::status::upcoming_lines(lines, idx, 1).pop();
     let next_in = if playing && rate > 0.0 {
         let n = idx.map_or(0, |i| i + 1);
         lines.get(n).map(|l| ((l.start + offset - pos) / rate).max(0.02))
     } else {
         None
     };
-    LyricView { idx, lyric, next, next_in }
+    LyricView { idx, lyric, next, prev, after, next_in }
 }
 
 /// Show the active lyric line and schedule a wake-up exactly at the next one.
@@ -967,6 +1053,10 @@ fn schedule_lyrics() {
     let next_in = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.translation = None;
+        s.lyric_prev = None;
+        s.lyric_after = None;
+        s.lyric_idx = None;
+        s.karaoke = None;
         let Some(now) = s.now.clone() else {
             s.lyric = None;
             return None;
@@ -975,7 +1065,8 @@ fn schedule_lyrics() {
             s.lyric = None;
             return None;
         }
-        let pos = s.clock.position(Instant::now());
+        let at = Instant::now();
+        let pos = s.clock.position(at);
         let on_bt = s.sys.audio().is_some_and(|a| a.default_is_bluetooth());
         let (offset, extra) = settings::read(|c| {
             (c.lyrics.offset_for(&now.artist, &now.title, on_bt), usize::from(c.lyrics.pill_lines).saturating_sub(1))
@@ -986,6 +1077,14 @@ fn schedule_lyrics() {
         }
         s.lyric = view.lyric;
         s.lyric_next = view.next;
+        s.lyric_prev = view.prev;
+        s.lyric_after = view.after;
+        s.lyric_idx = view.idx;
+        let karaoke = settings::read(|c| c.lyrics.transition == dyn_settings::Transition::Karaoke);
+        s.karaoke = view
+            .idx
+            .filter(|_| karaoke)
+            .and_then(|i| dyn_core::karaoke::LineFill::new(&s.lines, i, pos, offset, now.is_playing, now.playback_rate, at));
         s.translation = settings::read(|c| c.lyrics.translation_of(view.idx.map(|i| &s.lines[i])));
         view.next_in
     });
@@ -1009,6 +1108,10 @@ pub fn refresh() {
         let bilingual = has && settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
         let tr = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
         (s.now.clone(), s.lyric.clone(), s.accent, has, pos, next, s.started, tr)
+    });
+    let (lyric_prev, lyric_after, lyric_idx, karaoke) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.lyric_prev.clone(), s.lyric_after.clone(), s.lyric_idx, s.karaoke.clone())
     });
     let named = settings::read(|c| c.accent.rgb());
     // Due activities are dropped first (see `system_share`): re-arm if any went.
@@ -1044,6 +1147,10 @@ pub fn refresh() {
         d.outputs = output_rows();
         d.lyric = lyric;
         d.lyric_next = lyric_next;
+        d.lyric_prev = if has_lyrics { lyric_prev } else { None };
+        d.lyric_after = if has_lyrics { lyric_after } else { None };
+        d.lyric_idx = if has_lyrics { lyric_idx } else { None };
+        d.karaoke = if has_lyrics { karaoke } else { None };
         d.translation = translation;
         d.has_translation = has_translation;
         d.track_offset = now.as_ref().map_or(0.0, |n| settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
@@ -1306,6 +1413,39 @@ fn dev_action(name: &str) -> bool {
         }
         return true;
     }
+    if let Some(ev) = name.strip_prefix("hud:").and_then(dev_hud_event) {
+        handle(ev);
+        return true;
+    }
+    // `spectrum:0.9,0.4,0.6,0.2,0.1`: a visualizer frame as if the loopback had heard it.
+    if let Some(v) = name.strip_prefix("spectrum:") {
+        let vals: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if let Ok(bands) = <[f32; 5]>::try_from(vals) {
+            handle(Event::Spectrum(bands));
+        }
+        return true;
+    }
+    // `now:fake` puts a playing track on screen without touching any player
+    // (`now:none` clears it); the next real now-playing event replaces it.
+    if let Some(v) = name.strip_prefix("now:") {
+        let fake = (v == "fake").then(|| NowPlaying {
+            title: "Visualizer check".into(),
+            artist: "22nd Dynamic".into(),
+            album: String::new(),
+            duration: 240.0,
+            elapsed: 30.0,
+            timestamp: std::time::SystemTime::now(),
+            playback_rate: 1.0,
+            is_playing: true,
+            bundle_id: "dev.fake".into(),
+            artwork: None,
+            artwork_id: None,
+            shuffle: None,
+            repeat: None,
+        });
+        handle(Event::NowPlaying(fake));
+        return true;
+    }
     if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
         log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
         return true;
@@ -1316,6 +1456,31 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Debug builds: a system HUD event as if the monitor had seen it
+/// (`hud:caps-on`, `hud:num-off`, `hud:bright:0.4`, `hud:usb-in:<name>`,
+/// `hud:usb-out:<name>`), to try the HUDs without the keys / a device.
+#[cfg(debug_assertions)]
+fn dev_hud_event(spec: &str) -> Option<Event> {
+    use dyn_core::{DeviceEvent, DeviceKind, HudKind, HudState};
+    let lock = |kind, on: bool| Event::Hud(HudState { kind, level: if on { 1.0 } else { 0.0 }, muted: false });
+    let usb = |name: &str, connected| Event::Device(DeviceEvent { name: name.into(), kind: DeviceKind::Usb, connected });
+    Some(match spec {
+        "caps-on" => lock(HudKind::CapsLock, true),
+        "caps-off" => lock(HudKind::CapsLock, false),
+        "num-on" => lock(HudKind::NumLock, true),
+        "num-off" => lock(HudKind::NumLock, false),
+        _ => {
+            if let Some(level) = spec.strip_prefix("bright:").and_then(|v| v.parse::<f32>().ok()) {
+                Event::Hud(HudState { kind: HudKind::Brightness, level: level.clamp(0.0, 1.0), muted: false })
+            } else if let Some(name) = spec.strip_prefix("usb-in:") {
+                usb(name, true)
+            } else {
+                usb(spec.strip_prefix("usb-out:")?, false)
+            }
+        }
+    })
 }
 
 /// App id of the shown track when it differs from the raw now-playing app
@@ -1409,7 +1574,11 @@ mod tests {
         let v = lyric_view(&lines, 6.0, 0.0, 2, true, 1.0);
         assert_eq!(v.lyric.as_deref(), Some("two"));
         assert_eq!(v.next, vec!["four".to_string()]);
+        // The expanded area's neighbours.
+        assert_eq!((v.prev.as_deref(), v.after.as_deref()), (Some("one"), Some("four")));
         assert!((v.next_in.unwrap() - 3.0).abs() < 1e-9);
+        let v = lyric_view(&lines, 0.5, 0.0, 0, true, 1.0);
+        assert_eq!((v.prev, v.after.as_deref()), (None, Some("one")));
         // An instrumental break shows nothing.
         assert_eq!(lyric_view(&lines, 10.0, 0.0, 0, true, 1.0).lyric, None);
         // Offset: lyrics 2 s later.
