@@ -182,6 +182,22 @@ pub fn trailing_fade(label: &NSTextField, text_w: CGFloat) {
     set_mask(&l, on.then_some(fade_share(MARQUEE.fade, w)), 0.0);
 }
 
+/// Give `to` the same edge fade `from` has now (none → none), at `to`'s
+/// size: a snapshot of a faded label fades like the label.
+pub fn copy_fade(from: &CALayer, to: &CALayer) {
+    let mask = from.mask().and_then(|m| m.downcast::<CAGradientLayer>().ok());
+    let locations = mask.and_then(|m| m.locations());
+    motion::no_actions(|| match locations {
+        None => unsafe { to.setMask(None) },
+        Some(loc) => {
+            let m = fade_mask();
+            m.setFrame(to.bounds());
+            m.setLocations(Some(&loc));
+            unsafe { to.setMask(Some(&m)) };
+        }
+    });
+}
+
 /// Mask `l` with a fade of `trailing` (share of its width; `None` = no mask)
 /// and `leading`.
 fn set_mask(l: &CALayer, trailing: Option<f64>, leading: f64) {

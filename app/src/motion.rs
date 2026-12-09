@@ -345,6 +345,37 @@ pub fn spring_scalar(layer: &CALayer, spring: Spring, key: &str, from: f64, to: 
     add(layer, slowed(spring), 0.0, key, Val::Num(from), Val::Num(to));
 }
 
+/// Initial velocity (fraction of the distance per second) for springing
+/// `layer`'s components `comps` — `(name, on-screen value, target)`, in any
+/// units — with `spring`, starting `delay` seconds (slowed) from now; carried
+/// from the spring they were on. A spring that was started with a delay
+/// reads as not yet begun during it (its start value, its initial velocity).
+pub fn carry(layer: &CALayer, spring: Spring, delay: f64, comps: &[(&'static str, f64, f64)]) -> f64 {
+    carry_velocity(layer, slowed(spring), CACurrentMediaTime() + secs(delay), comps)
+}
+
+/// Spring the scalar `key` path of `layer` from `from` to `to` with initial
+/// `velocity` (see [`carry`]), `delay` seconds (slowed) from now, holding
+/// `from` until then; stored as `anim_key`. The caller sets the model value.
+#[allow(clippy::too_many_arguments)]
+pub fn spring_key(layer: &CALayer, spring: Spring, velocity: f64, delay: f64, key: &str, anim_key: &str, from: f64, to: f64) {
+    let ns_key = NSString::from_str(anim_key);
+    if (from - to).abs() < 1e-9 {
+        layer.removeAnimationForKey(&ns_key);
+        return;
+    }
+    let anim = ca_spring(slowed(spring), key, velocity);
+    unsafe {
+        anim.setFromValue(Some(&Val::Num(from).object()));
+        anim.setToValue(Some(&Val::Num(to).object()));
+        anim.setFillMode(objc2_quartz_core::kCAFillModeBackwards);
+    }
+    if delay > 0.0 {
+        anim.setBeginTime(CACurrentMediaTime() + secs(delay));
+    }
+    layer.addAnimation_forKey(&anim, Some(&ns_key));
+}
+
 /// Set a layer's `shadowPath` and spring it from the on-screen path with
 /// `velocity` (the shape's — see [`Group::spring`]), so the shadow follows the
 /// shape (a path-less shadow would re-render the whole subtree offscreen on
@@ -511,6 +542,13 @@ fn tween(layer: &CALayer, key: &str, from: f64, to: f64, duration: f64, delay: f
 /// has started to open (Apple staggers content behind the morph).
 pub fn fade(layer: &CALayer, to: f32, duration: f64, delay: f64) {
     let from = presentation(layer).opacity();
+    no_actions(|| layer.setOpacity(to));
+    tween(layer, "opacity", f64::from(from), f64::from(to), duration, delay, "fade");
+}
+
+/// [`fade`] from a known `from` (a layer just set up in this transaction,
+/// whose presentation still shows an older value).
+pub fn fade_from(layer: &CALayer, from: f32, to: f32, duration: f64, delay: f64) {
     no_actions(|| layer.setOpacity(to));
     tween(layer, "opacity", f64::from(from), f64::from(to), duration, delay, "fade");
 }
@@ -836,6 +874,28 @@ mod tests {
         carry_velocity(&layer, s, 1.0, &[("bounds.h", 0.0, 50.0)]);
         let ratio = carry_velocity(&layer, s, 4.0, &[("bounds.h", 50.0, 80.0)]);
         assert!(ratio.abs() < 1e-3, "{ratio}");
+    }
+
+    #[test]
+    fn delayed_spring_reverses_from_its_start() {
+        let layer = CALayer::new();
+        let s = Spring::SNAPPY;
+        // Started at t = 3 with a 0.025 s lag: the track begins at 3.025.
+        carry_velocity(&layer, s, 3.025, &[("x", 0.0, 100.0)]);
+        // Reversed at 3.01, inside the lag: nothing has moved, no velocity carried.
+        assert_eq!(carry_velocity(&layer, s, 3.01, &[("x", 0.0, -50.0)]), 0.0);
+        assert_eq!(track(&layer, "x").from, 0.0);
+    }
+
+    #[test]
+    fn spring_key_holds_its_start_through_the_delay() {
+        let layer = CALayer::new();
+        spring_key(&layer, Spring::SNAPPY, 0.0, 0.025, "transform.scale", "k", 0.5, 1.0);
+        let a = unsafe { layer.animationForKey(&NSString::from_str("k")) }.expect("added");
+        assert!(a.beginTime() > 0.0);
+        // No travel: nothing added (and an old one removed).
+        spring_key(&layer, Spring::SNAPPY, 0.0, 0.0, "transform.scale", "k", 1.0, 1.0);
+        assert!(unsafe { layer.animationForKey(&NSString::from_str("k")) }.is_none());
     }
 
     #[test]

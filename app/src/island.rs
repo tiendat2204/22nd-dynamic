@@ -38,6 +38,7 @@ use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::layout::ProgressPlan;
 use dyn_style::{layout as tok_layout, timing};
 
+use crate::morph::{self, Action, Element, Slot};
 use crate::motion::{self, ContentTransition, Spring};
 use crate::screen::Geometry;
 
@@ -193,6 +194,12 @@ pub struct Island {
     suppress_gen: Cell<u64>,
     /// Bumped by every `apply`; a pending glass trim only runs if still current.
     apply_gen: Cell<u64>,
+    /// W4 shared-element morph (see `morph`): host-space layer in the
+    /// content clip holding a ghost per shared element (artwork, title).
+    morph: Retained<CALayer>,
+    ghosts: [Ghost; 2],
+    /// Bumped whenever a morph is (re)planned; a pending finish only runs if current.
+    morph_gen: Cell<u64>,
 }
 
 thread_local! {
@@ -1143,6 +1150,16 @@ impl Island {
         // of the content roots' layers), clipped to the shape with them.
         let rim = Rim::new();
         layer(&clip).addSublayer(&rim.container);
+        // Shared-element ghosts fly above the content roots, under the rim,
+        // clipped to the shape with them.
+        let morph = CALayer::new();
+        morph.setAnchorPoint(CGPoint::ZERO);
+        morph.setZPosition(50.0);
+        let ghosts = [Ghost::new(Element::Art), Ghost::new(Element::Title)];
+        for g in &ghosts {
+            morph.addSublayer(&g.wrap);
+        }
+        layer(&clip).addSublayer(&morph);
         // Content transitions blur these views' layers (CIFilter in `filters`).
         for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer] {
             v.setLayerUsesCoreImageFilters(true);
@@ -1194,6 +1211,9 @@ impl Island {
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
             apply_gen: Cell::new(0),
+            morph,
+            ghosts,
+            morph_gen: Cell::new(0),
         }
     }
 
@@ -1531,6 +1551,8 @@ impl Island {
         if std::env::var_os("DYN_DEBUG").is_some() {
             eprintln!("apply {mode:?} (from {:?})", self.mode());
         }
+        // Where the shared elements are on screen before anything moves.
+        let morph_before = self.morph_before();
         let prev = self.mode.replace(mode);
         let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
         let spring = if !animate {
@@ -1571,6 +1593,9 @@ impl Island {
         let mut members: Vec<&CALayer> = vec![&bl, &kl, &cl, &self.clip_mask];
         members.extend(self.rim.layers());
         members.extend(root_layers.iter().map(|l| &**l));
+        // The morph layer holds host coordinates: its frame tracks the clip's
+        // bounds origin on the same spring, so the two cancel on screen.
+        members.push(&self.morph);
         let mut group = motion::Group::take(&members);
         let shown = group.bounds_of(&bl).map_or(frame.size, |b| b.size);
         let old_size = self.body.frame().size;
@@ -1596,6 +1621,7 @@ impl Island {
             bl.setMaskedCorners(corners);
             self.body.setFrame(frame);
             self.clip.track(frame);
+            self.morph.setFrame(CGRect::new(clip_bounds_origin(frame), self.space()));
             self.clip_mask.setFrame(bounds);
             self.clip_mask.setCornerRadius(radius);
             self.clip_mask.setMaskedCorners(corners);
@@ -1677,6 +1703,8 @@ impl Island {
                 motion::content_out(&layer(v), &timing::CONTENT);
             }
         }
+        // Artwork and title fly from their old rects to their new ones.
+        self.layout_morph(prev, mode, animate, spring, &morph_before);
         // Hide inactive views after the fade so they never catch clicks.
         let token = mode;
         let hide = move || {
@@ -2380,6 +2408,354 @@ impl Island {
             set_art(v, image, tile);
         }
     }
+
+    // ------------------------------------------------------------ morph (W4)
+
+    /// The real views of a shared element: `[compact, expanded]`.
+    fn morph_views(&self, el: Element) -> [&NSView; 2] {
+        match el {
+            Element::Art => [&self.compact.art, &self.expanded.art],
+            Element::Title => [&self.compact.text, &self.expanded.marquee.boxv],
+        }
+    }
+
+    /// `v`'s model frame in host coordinates (y-up), as `morph` sees it.
+    fn host_rect(&self, v: &NSView) -> morph::Rect {
+        let r = v.convertRect_toView(v.bounds(), Some(&self.host));
+        morph::Rect { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height }
+    }
+
+    /// Where the shared views rest and whether each mode's content is on
+    /// screen — read before `apply` changes the model.
+    fn morph_before(&self) -> MorphBefore {
+        let rects = Element::ALL.map(|el| self.morph_views(el).map(|v| self.host_rect(v)));
+        let visible = [
+            on_screen(&self.compact.root),
+            on_screen(&self.pages) && on_screen(&self.expanded.root),
+        ];
+        MorphBefore { rects, visible }
+    }
+
+    /// What the island shows in the shared places.
+    fn morph_shows(&self) -> morph::Shows {
+        let lyric_pill = self.lyric_pill();
+        let icon = crate::settings::read(|c| c.lyrics.show_icon);
+        morph::Shows {
+            media: self.display.borrow().has_media,
+            page: self.page.get(),
+            art_tile: !(lyric_pill && !icon),
+            title_text: !self.geo.get().has_notch() && !lyric_pill,
+        }
+    }
+
+    /// Plan the shared elements for a move from `prev` to `mode` (after the
+    /// model and the content roots' transitions are set).
+    fn layout_morph(&self, prev: Mode, mode: Mode, animate: bool, spring: Spring, before: &MorphBefore) {
+        let change = morph::change(prev, mode, animate, crate::accessibility::reduce_motion());
+        let shows = self.morph_shows();
+        let from_visible = morph::slot_for(prev).is_some_and(|s| before.visible[s as usize]);
+        let mut finish = 0.0_f64;
+        for el in Element::ALL {
+            let g = &self.ghosts[el as usize];
+            let act = morph::action(change, g.state.get().is_some(), morph::shared(el, shows), from_visible);
+            let target = morph::slot_for(mode);
+            match (act, target) {
+                (Action::Start, Some(cfg)) => {
+                    let a = before.rects[el as usize][cfg.other() as usize];
+                    finish = finish.max(self.ghost_start(el, cfg, a, spring));
+                }
+                (Action::Retarget, Some(cfg)) => finish = finish.max(self.ghost_retarget(el, cfg, spring)),
+                (Action::Abort { fade }, _) => {
+                    g.state.set(None);
+                    if fade > 0.0 {
+                        motion::fade(&g.wrap, 0.0, fade, 0.0);
+                        let after = fade.max(HIDE_AFTER).max(timing::PAGE_HIDE_DELAY);
+                        finish = finish.max(motion::secs(after + 1.0 / 60.0));
+                    } else {
+                        self.ghost_end(el);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.ghosts.iter().any(|g| g.holding.get()) {
+            return;
+        }
+        let gen = self.morph_gen.get() + 1;
+        self.morph_gen.set(gen);
+        dispatch_after(finish, move || {
+            with(|i| {
+                if i.morph_gen.get() == gen {
+                    for el in Element::ALL {
+                        i.ghost_end(el);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Snapshot both views of `el`, hide them and fly from the outgoing
+    /// view's rect `a` to the incoming (`cfg`) view's rect. Returns seconds
+    /// until it is at rest.
+    fn ghost_start(&self, el: Element, cfg: Slot, a: morph::Rect, spring: Spring) -> f64 {
+        let g = &self.ghosts[el as usize];
+        let views = self.morph_views(el);
+        let from = cfg.other();
+        let b = self.host_rect(views[cfg as usize]);
+        let mut rects = [a, a];
+        rects[cfg as usize] = b;
+        let refs = match el {
+            Element::Art => [rects[0].w, rects[1].w],
+            Element::Title => title_refs(&self.compact.text, &self.expanded.marquee.label),
+        };
+        if el == Element::Title {
+            // Collapsing: the marquee stops at once (the still title is
+            // what flies; an expand restarts it after its dwell).
+            self.expanded.marquee.update(false);
+        }
+        // The expanded title draws through its label (the box may hold the strip).
+        let drawn: [&NSView; 2] = match el {
+            Element::Art => views,
+            Element::Title => [views[0], &self.expanded.marquee.label],
+        };
+        motion::no_actions(|| {
+            for l in g.layers() {
+                l.removeAllAnimations();
+            }
+            g.wrap.setOpacity(1.0);
+            g.wrap.setHidden(false);
+            for i in 0..2 {
+                let real = layer(views[i]);
+                let size = CGSize::new(rects[i].w, rects[i].h);
+                let slot = &g.slots[i];
+                slot.setBounds(CGRect::new(CGPoint::ZERO, size));
+                slot.setPosition(CGPoint::ZERO);
+                let tile = &g.tiles[i];
+                tile.setFrame(CGRect::new(CGPoint::ZERO, size));
+                match snapshot(drawn[i]) {
+                    Some((img, s)) => {
+                        tile.setContentsScale(s);
+                        unsafe { tile.setContents(Some(&img)) };
+                    }
+                    None => unsafe { tile.setContents(None) },
+                }
+                tile.setBackgroundColor(real.backgroundColor().as_deref());
+                // The paused artwork rests a little smaller, about its centre.
+                let inner = unsafe { real.presentationLayer() }.map_or(real.transform().m11, |p| p.transform().m11);
+                tile.setTransform(objc2_quartz_core::CATransform3D::new_scale(inner, inner, 1.0));
+                if el == Element::Title {
+                    crate::marquee::copy_fade(&real, tile);
+                }
+                // The real view hides while its picture flies.
+                real.setOpacity(0.0);
+            }
+        });
+        g.state.set(Some((cfg, refs)));
+        g.holding.set(true);
+        let radius = |s: Slot| layer(views[s as usize]).cornerRadius();
+        let corner = match el {
+            Element::Art => Some((radius(from), radius(cfg))),
+            Element::Title => None,
+        };
+        let fly = Fly { from: morph::anchor(el, a), size: refs[from as usize], corner: corner.map(|(f, _)| f), to: b, radius: corner.map(|(_, t)| t) };
+        // From rest: the outgoing picture shows, the incoming title doesn't
+        // yet (the incoming artwork shows under the outgoing one).
+        let mut start = [0.0_f32; 2];
+        start[from as usize] = 1.0;
+        start[cfg as usize] = if el == Element::Art { 1.0 } else { 0.0 };
+        self.ghost_fly(el, cfg, fly, morph::lag(false), spring, Some(start))
+    }
+
+    /// A flying ghost changes course (a reversal, or its target moved): from
+    /// where it is now, with the velocity it has, to `cfg`'s view.
+    fn ghost_retarget(&self, el: Element, cfg: Slot, spring: Spring) -> f64 {
+        let g = &self.ghosts[el as usize];
+        let Some((old, refs)) = g.state.get() else { return 0.0 };
+        let p = unsafe { g.wrap.presentationLayer() }.unwrap_or_else(|| g.wrap.clone());
+        let k = p.transform().m11;
+        let at = p.position();
+        let size = k * refs[old as usize];
+        let s_old = morph::slot_scales(refs, old);
+        let tile = &g.tiles[old as usize];
+        let corner_now = unsafe { tile.presentationLayer() }.map_or(tile.cornerRadius(), |t| t.cornerRadius());
+        let views = self.morph_views(el);
+        let to = self.host_rect(views[cfg as usize]);
+        g.state.set(Some((cfg, refs)));
+        let corner = (el == Element::Art).then(|| k * s_old[old as usize] * corner_now);
+        let radius = (el == Element::Art).then(|| layer(views[cfg as usize]).cornerRadius());
+        let fly = Fly { from: (at.x, at.y), size, corner, to, radius };
+        self.ghost_fly(el, cfg, fly, morph::lag(true), spring, None)
+    }
+
+    /// Spring `el`'s ghost towards `cfg` (see [`Fly`]) after `lag` seconds;
+    /// the slots' opacities start at `start` (a new ghost) or where they are
+    /// on screen (`None`). Returns seconds until it is at rest (fades included).
+    fn ghost_fly(&self, el: Element, cfg: Slot, f: Fly, lag: f64, spring: Spring, start: Option<[f32; 2]>) -> f64 {
+        let g = &self.ghosts[el as usize];
+        let Some((_, refs)) = g.state.get() else { return 0.0 };
+        let s = morph::slot_scales(refs, cfg);
+        let to = morph::anchor(el, f.to);
+        let k0 = morph::rebase(f.size, refs[cfg as usize]);
+        let corners_to = f.radius.map(|r| morph::slot_corners(r, s));
+        motion::no_actions(|| {
+            g.wrap.setPosition(CGPoint::new(to.0, to.1));
+            g.wrap.setTransform(objc2_quartz_core::CATransform3D::new_scale(1.0, 1.0, 1.0));
+            for i in 0..2 {
+                let slot = if i == 0 { Slot::Compact } else { Slot::Expanded };
+                g.slots[i].setTransform(objc2_quartz_core::CATransform3D::new_scale(s[i], s[i], 1.0));
+                g.slots[i].setZPosition(morph::z(slot, cfg));
+                if let Some(c) = corners_to {
+                    g.tiles[i].setCornerRadius(c[i]);
+                }
+            }
+        });
+        let velocity = motion::carry(&g.wrap, spring, lag, &[("x", f.from.0, to.0), ("y", f.from.1, to.1), ("size", f.size, refs[cfg as usize])]);
+        motion::spring_key(&g.wrap, spring, velocity, lag, "position.x", "morphX", f.from.0, to.0);
+        motion::spring_key(&g.wrap, spring, velocity, lag, "position.y", "morphY", f.from.1, to.1);
+        motion::spring_key(&g.wrap, spring, velocity, lag, "transform.scale", "morphScale", k0, 1.0);
+        if let (Some(c), Some(corners_to)) = (f.corner, corners_to) {
+            // The on-screen corner (wrap × slot × own) eases from where it is.
+            let from = morph::slot_corners(c / k0, s);
+            for i in 0..2 {
+                motion::spring_key(&g.tiles[i], spring, velocity, lag, "cornerRadius", "morphCorner", from[i], corners_to[i]);
+            }
+        }
+        let mut fades = 0.0_f64;
+        for i in 0..2 {
+            let slot = if i == 0 { Slot::Compact } else { Slot::Expanded };
+            let step = morph::slot_fade(el, slot, cfg, lag);
+            let l = &g.slots[i];
+            if step.duration <= 0.0 {
+                motion::no_actions(|| {
+                    l.removeAnimationForKey(&NSString::from_str("fade"));
+                    l.setOpacity(step.to);
+                });
+                continue;
+            }
+            match start {
+                Some(from) => motion::fade_from(l, from[i], step.to, step.duration, step.delay),
+                None => motion::fade(l, step.to, step.duration, step.delay),
+            }
+            fades = fades.max(step.delay + step.duration);
+        }
+        let settle = motion::secs(lag) + motion::settle_secs(spring, velocity);
+        settle.max(motion::secs(fades)).max(motion::secs(content_settle(&timing::CONTENT)))
+    }
+
+    /// Put `el`'s real views back and park its ghost (at rest, the
+    /// snapshot of the incoming view lies exactly where the view is).
+    fn ghost_end(&self, el: Element) {
+        let g = &self.ghosts[el as usize];
+        if !g.holding.replace(false) {
+            return;
+        }
+        g.state.set(None);
+        motion::no_actions(|| {
+            for l in g.layers() {
+                l.removeAllAnimations();
+            }
+            g.wrap.setHidden(true);
+            g.wrap.setOpacity(1.0);
+            for t in &g.tiles {
+                unsafe {
+                    t.setContents(None);
+                    t.setMask(None);
+                }
+            }
+            for v in self.morph_views(el) {
+                layer(v).setOpacity(1.0);
+            }
+        });
+    }
+}
+
+/// Shared views before an `apply`: host rect per element and slot, and
+/// whether each mode's content (`[compact, expanded]`) is on screen.
+struct MorphBefore {
+    rects: [[morph::Rect; 2]; 2],
+    visible: [bool; 2],
+}
+
+/// One ghost flight: from anchor `from` at on-screen size `size` (and
+/// on-screen artwork corner `corner`) to the view at `to` (corner `radius`).
+struct Fly {
+    from: (f64, f64),
+    size: f64,
+    corner: Option<f64>,
+    to: morph::Rect,
+    radius: Option<f64>,
+}
+
+/// A shared element's ghost: a wrap (the FLIP: anchor position + scale)
+/// holding a slot per view (slot scale about the anchor) holding its
+/// snapshot (inner scale about its centre for the paused artwork, corner).
+struct Ghost {
+    wrap: Retained<CALayer>,
+    slots: [Retained<CALayer>; 2],
+    tiles: [Retained<CALayer>; 2],
+    /// Flying towards a slot, with the native size of each view (artwork
+    /// side / font size).
+    state: Cell<Option<(Slot, [f64; 2])>>,
+    /// The real views are hidden for it until `ghost_end`.
+    holding: Cell<bool>,
+}
+
+impl Ghost {
+    fn new(el: Element) -> Ghost {
+        let wrap = CALayer::new();
+        wrap.setAnchorPoint(CGPoint::ZERO);
+        wrap.setHidden(true);
+        let (ux, uy) = morph::unit_anchor(el);
+        let mk = || {
+            let slot = CALayer::new();
+            slot.setAnchorPoint(CGPoint::new(ux, uy));
+            let tile = CALayer::new();
+            tile.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            tile.setMasksToBounds(el == Element::Art);
+            slot.addSublayer(&tile);
+            wrap.addSublayer(&slot);
+            (slot, tile)
+        };
+        let (s0, t0) = mk();
+        let (s1, t1) = mk();
+        Ghost { wrap, slots: [s0, s1], tiles: [t0, t1], state: Cell::new(None), holding: Cell::new(false) }
+    }
+
+    fn layers(&self) -> [&CALayer; 5] {
+        [&self.wrap, &self.slots[0], &self.slots[1], &self.tiles[0], &self.tiles[1]]
+    }
+}
+
+/// A content root is on screen: shown and (nearly) faded in.
+fn on_screen(v: &NSView) -> bool {
+    let l = layer(v);
+    let opacity = unsafe { l.presentationLayer() }.map_or(l.opacity(), |p| p.opacity());
+    !v.isHidden() && opacity > 0.9
+}
+
+/// Reference sizes of the compact and the expanded title: the width of the
+/// same text in each (12 pt Medium vs 15 pt Semibold don't scale exactly by
+/// the point sizes, so this lines up both ends of the run mid cross-fade),
+/// or the point sizes when a label is empty.
+fn title_refs(compact: &NSTextField, expanded: &NSTextField) -> [f64; 2] {
+    let pt = |t: &NSTextField| t.font().map_or(0.0, |f| f.pointSize());
+    morph::title_refs([label_width(compact), label_width(expanded)], [pt(compact), pt(expanded)])
+}
+
+/// `v` drawn now, at its window's backing scale, as layer contents (and
+/// their contents scale) — a picture of the view for a morph ghost.
+fn snapshot(v: &NSView) -> Option<(Retained<AnyObject>, CGFloat)> {
+    let bounds = v.bounds();
+    if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+        return None;
+    }
+    let rep = v.bitmapImageRepForCachingDisplayInRect(bounds)?;
+    v.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    let image = rep.CGImage()?;
+    let s = (rep.pixelsWide() as CGFloat / bounds.size.width).max(1.0);
+    // SAFETY: CGImage is a CF type, toll-free bridged to an Objective-C object.
+    let obj: Retained<AnyObject> = unsafe { Retained::cast_unchecked(image) };
+    Some((obj, s))
 }
 
 /// Compact artwork tile side (the floating pill's; the notch wings use the same).
