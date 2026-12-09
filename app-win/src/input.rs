@@ -287,7 +287,7 @@ pub use win::*;
 #[cfg(windows)]
 mod win {
     use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -301,8 +301,10 @@ mod win {
     };
 
     use super::*;
+    use crate::motion::Spring;
     use crate::placement::Zone;
-    use crate::window::Panel;
+    use crate::ui::OneShot;
+    use crate::window::{HitWindow, Panel};
 
     /// Pointer position in the island's own design DIPs (origin at its top-left).
     pub type Point = (f32, f32);
@@ -443,6 +445,8 @@ mod win {
     thread_local! {
         static SINK: RefCell<Option<Rc<dyn InputSink>>> = const { RefCell::new(None) };
         static INPUT: RefCell<Input> = RefCell::new(Input::default());
+        /// Settles the hit window once the shape has sprung ([`apply_zone`]).
+        static SETTLE: OneShot = const { OneShot::new() };
     }
 
     /// Route the hit window's input to `sink` (one per thread).
@@ -455,6 +459,7 @@ mod win {
     pub fn clear() {
         let old = SINK.with(|s| s.borrow_mut().take());
         drop(old);
+        SETTLE.with(OneShot::cancel);
         let raw = INPUT.with(|i| std::mem::take(&mut *i.borrow_mut()).raw);
         if raw.is_some() {
             set_raw_input(None);
@@ -475,10 +480,31 @@ mod win {
     }
 
     /// Place the hit window and remember the zone for click gating / pointer
-    /// coordinates. Call from the island's `apply` after every placement. With
-    /// auto-hide on, the reveal zone is watched through Raw Input.
-    pub fn apply_zone(panel: &Panel, zone: Zone) {
-        panel.set_hit_rect(
+    /// coordinates. Call from the island's `apply` after every placement, with
+    /// the spring the shape moves with (`None`: it jumps). While it springs the
+    /// hit window covers both the old and the new island, then one one-shot
+    /// settles it on the new one ([`crate::placement::plan_hit`]); a newer
+    /// placement replaces that one-shot. With auto-hide on, the reveal zone is
+    /// watched through Raw Input.
+    pub fn apply_zone(panel: &Panel, zone: Zone, spring: Option<Spring>) {
+        SETTLE.with(OneShot::cancel);
+        let current = INPUT.with(|i| i.borrow().zone);
+        let plan = crate::placement::plan_hit(current, zone, spring);
+        place_hit(&panel.hit_window(), plan.now);
+        INPUT.with(|i| i.borrow_mut().panel = Some(panel.hwnd()));
+        // The springing zone watches the target's reveal zone: one sync covers both.
+        sync_raw_input(panel);
+        if let Some((secs, settled)) = plan.settle {
+            let hit = panel.hit_window();
+            SETTLE.with(|t| t.schedule(secs, move || place_hit(&hit, settled)));
+        }
+    }
+
+    /// Move the hit window to `zone` and read clicks against it (nothing once the
+    /// panel is gone).
+    fn place_hit(hit: &Weak<HitWindow>, zone: Zone) {
+        let Some(hit) = hit.upgrade() else { return };
+        hit.set_rect(
             windows::Win32::Foundation::RECT {
                 left: zone.hit.left,
                 top: zone.hit.top,
@@ -487,12 +513,7 @@ mod win {
             },
             zone.corner,
         );
-        INPUT.with(|i| {
-            let mut i = i.borrow_mut();
-            i.zone = Some(zone);
-            i.panel = Some(panel.hwnd());
-        });
-        sync_raw_input(panel);
+        INPUT.with(|i| i.borrow_mut().zone = Some(zone));
     }
 
     /// The island is hidden for a fullscreen app (or shown again): stop watching the
@@ -1167,6 +1188,66 @@ mod win_tests {
         for h in [panel.hwnd(), panel.hit_hwnd()] {
             assert_eq!(affinity_of(h), WDA_NONE.0);
         }
+    }
+
+    /// The real thing: a collapse keeps the card's hit window, and one one-shot
+    /// later (the message loop running) it settles on the pill.
+    #[test]
+    fn the_hit_window_springs_then_settles() {
+        use std::time::{Duration, Instant};
+
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetWindowRect, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        use crate::motion::Spring;
+        use crate::placement::{place, settling_duration};
+        use crate::window::Panel;
+
+        if crate::ui::init().is_err() {
+            eprintln!("no message window: skipped");
+            return;
+        }
+        let Ok(panel) = Panel::create() else {
+            eprintln!("no desktop to create windows on: skipped");
+            return;
+        };
+        let size = || {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(panel.hit_hwnd(), &mut r) }.expect("GetWindowRect");
+            (r.right - r.left, r.bottom - r.top)
+        };
+        let card = place((420.0, 206.0), Mode::Expanded, true, false, 1.0).zone(1.0);
+        let pill = place((250.0, 34.0), Mode::Compact, true, false, 1.0).zone(1.0);
+        let dims = |z: crate::placement::Zone| (z.hit.right - z.hit.left, z.hit.bottom - z.hit.top);
+        apply_zone(&panel, card, None);
+        assert_eq!(size(), dims(card));
+
+        let start = Instant::now();
+        apply_zone(&panel, pill, Some(Spring::SMOOTH));
+        assert_eq!(size(), dims(card), "still the card while it springs");
+        let mut msg = MSG::default();
+        while size() != dims(pill) && start.elapsed() < Duration::from_secs(3) {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let took = start.elapsed().as_secs_f64();
+        assert_eq!(size(), dims(pill), "settled on the pill");
+        assert!(took >= settling_duration(Spring::SMOOTH) - 0.02, "settled after {took} s");
+        // Clicks are read against the settled hit window.
+        assert_eq!(island_point(0, 0), Some(pill.island_point(pill.hit.left, pill.hit.top)));
+
+        // A jump cancels a pending settle.
+        apply_zone(&panel, card, Some(Spring::SNAPPY));
+        apply_zone(&panel, pill, None);
+        assert_eq!(size(), dims(pill));
+        crate::ui::shutdown();
     }
 
     #[test]

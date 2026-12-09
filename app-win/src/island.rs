@@ -1214,7 +1214,8 @@ impl Island {
         };
         self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
         self.layout_dots(mode, place, spring)?;
-        crate::input::apply_zone(&self.panel, place.zone(k));
+        // The hit window covers the old and the new island while the shape springs.
+        crate::input::apply_zone(&self.panel, place.zone(k), spring);
         if prev != mode {
             self.mode_changed();
         }

@@ -30,8 +30,18 @@
 //! Input while auto-hide is on. Revealed, that zone spans the band *and* the
 //! island, so a pointer held at the very top edge never falls into a dead strip
 //! between the two and flickers tuck / reveal.
+//!
+//! ## While the shape springs
+//!
+//! The shape takes ~0.5 s to spring to a new mode; the hit window cannot
+//! follow it frame by frame (no per-frame work). So a placement is applied in
+//! two steps ([`plan_hit`]): at once, the hit window covers **both** what is on
+//! screen and where it is going ([`springing_zone`]); one one-shot timer at
+//! the spring's [`settling_duration`] later, it shrinks to the target. A
+//! collapsing card keeps taking its clicks, an opening one takes them at once.
 
 use crate::layout::{radius_for, Mode, Rect, FLOAT_GAP, PANEL};
+use crate::motion::Spring;
 
 /// How much of a tucked pill stays on screen (macOS `rect_for`).
 pub const TUCK_SLIVER: f32 = 4.0;
@@ -54,10 +64,29 @@ pub struct PxRect {
     pub bottom: i32,
 }
 
-#[cfg(test)]
 impl PxRect {
+    #[cfg(test)]
     pub fn width(&self) -> i32 {
         self.right - self.left
+    }
+
+    /// No area (the tucked hit rect).
+    pub fn is_empty(&self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+
+    /// The bounding box of both; an empty rect adds nothing.
+    pub fn union(self, other: PxRect) -> PxRect {
+        match (self.is_empty(), other.is_empty()) {
+            (_, true) => self,
+            (true, false) => other,
+            (false, false) => PxRect {
+                left: self.left.min(other.left),
+                top: self.top.min(other.top),
+                right: self.right.max(other.right),
+                bottom: self.bottom.max(other.bottom),
+            },
+        }
     }
 }
 
@@ -185,13 +214,14 @@ pub fn to_px(r: Rect, k: f32) -> PxRect {
 /// A [`Placement`] in device pixels (panel-client coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Zone {
-    /// The hit window's rect (feed `Panel::set_hit_rect`).
+    /// The hit window's rect (feed `HitWindow::set_rect`); while the shape
+    /// springs, the island's old and new rects together ([`springing_zone`]).
     pub hit: PxRect,
     /// Auto-hide's hover zone, if auto-hide is on.
     pub reveal: Option<PxRect>,
     /// The island's rect; may reach above the panel while tucked.
     pub island: PxRect,
-    /// Corner radius of the island (and so of the hit window's shape), pixels.
+    /// Corner radius of the hit window's shape (the island's, at rest), pixels.
     pub corner: i32,
     /// Device pixels per design DIP.
     pub k: f32,
@@ -215,13 +245,21 @@ impl Zone {
         self.reveal.is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
 
-    /// A point in panel-client pixels lies on the island (with [`SLACK`]).
+    /// A point in panel-client pixels lies on the island (with [`SLACK`]), or
+    /// anywhere in the hit rect (at rest that is the island itself; while the
+    /// shape springs, the shape on screen).
     pub fn on_island(&self, x: i32, y: i32) -> bool {
         let slack = (SLACK * self.k).round() as i32;
-        x >= self.island.left - slack
-            && x <= self.island.right + slack
-            && y >= self.island.top - slack
-            && y <= self.island.bottom + slack
+        let in_hit = !self.hit.is_empty()
+            && x >= self.hit.left
+            && x < self.hit.right
+            && y >= self.hit.top
+            && y < self.hit.bottom;
+        in_hit
+            || (x >= self.island.left - slack
+                && x <= self.island.right + slack
+                && y >= self.island.top - slack
+                && y <= self.island.bottom + slack)
     }
 
     /// A point in panel-client pixels in the island's own design DIPs (origin at
@@ -229,6 +267,98 @@ impl Zone {
     pub fn island_point(&self, x: i32, y: i32) -> (f32, f32) {
         ((x - self.island.left) as f32 / self.k, (y - self.island.top) as f32 / self.k)
     }
+}
+
+// ============================================================ while springing
+
+/// The shape counts as settled once it is within this fraction of its travel
+/// of the target, for good: 0.5 %, under 1 DIP for the largest move (172 DIP).
+pub const SETTLE_EPSILON: f64 = 0.005;
+/// [`settling_duration`] gives up here (a strongly overdamped spring).
+const SETTLE_MAX_S: f64 = 5.0;
+
+/// How far a spring still is from its target at `t` seconds, as a fraction of
+/// the travel (1 at the start; negative = overshoot). The released-from-rest
+/// response of the mass-spring the compositor runs ([`crate::motion`]):
+/// `ω = 2π / duration`, damping ratio `ζ` from the bounce.
+pub fn spring_residual(spring: Spring, t: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI / spring.duration.max(0.001);
+    let z = f64::from(spring.damping_ratio());
+    if (z - 1.0).abs() < 1e-6 {
+        (1.0 + w * t) * (-w * t).exp()
+    } else if z < 1.0 {
+        let wd = w * (1.0 - z * z).sqrt();
+        (-z * w * t).exp() * ((wd * t).cos() + z * w / wd * (wd * t).sin())
+    } else {
+        let s = (z * z - 1.0).sqrt();
+        let (r1, r2) = (-w * (z - s), -w * (z + s));
+        (r2 * (r1 * t).exp() - r1 * (r2 * t).exp()) / (r2 - r1)
+    }
+}
+
+/// When the shape has settled (`CASpringAnimation.settlingDuration`-like): the
+/// last moment the spring is more than [`SETTLE_EPSILON`] away from its
+/// target, to the millisecond. For the 0.5 s presets: SMOOTH 0.592 s, SNAPPY
+/// 0.539 s, BOUNCY 0.557 s (they arrive sooner but overshoot). A cheap scan (a
+/// few thousand evaluations), once per placement.
+pub fn settling_duration(spring: Spring) -> f64 {
+    let steps = (SETTLE_MAX_S * 1000.0) as u32;
+    let last_out = (0..=steps).rev().find(|&ms| spring_residual(spring, f64::from(ms) / 1000.0).abs() > SETTLE_EPSILON);
+    last_out.map_or(0.0, |ms| f64::from(ms + 1) / 1000.0)
+}
+
+/// The hit zone while the shape springs from where `current` put it to
+/// `target`: the hit rect is the **bounding box** of both hit rects, cut with
+/// the **smaller** corner of the two.
+///
+/// Size, offset and corner radius spring with the same parameters, so the shape
+/// on screen is a blend of the two rest shapes: a rect inside their bounding
+/// box with a radius between theirs, which the box with the smaller radius
+/// always contains. (The exact union of two rounded rects would not: a wide
+/// lyric pill turning into the taller, narrower card passes through shapes
+/// wider than the card and taller than the pill. The larger radius would shave
+/// the corners of the shape.) The price is a little transparent corner taking
+/// clicks for half a second. Overshoot (SNAPPY 0.6 %, BOUNCY 4.6 % of the
+/// travel, about 1 DIP) is not covered.
+///
+/// An empty (tucked) hit rect adds nothing, so a tucking pill keeps its hit
+/// window while it slides away and a revealed one only gets its own. The reveal
+/// zone, the island rect (click coordinates) and the scale are the target's.
+/// A scale change (Size, DPI) goes straight to the target: the old rect was in
+/// other pixels, and the shape was re-scaled at once.
+pub fn springing_zone(current: &Zone, target: Zone) -> Zone {
+    if current.k != target.k {
+        return target;
+    }
+    let hit = current.hit.union(target.hit);
+    let corner = match (current.hit.is_empty(), target.hit.is_empty()) {
+        (false, false) => current.corner.min(target.corner),
+        (false, true) => current.corner,
+        _ => target.corner,
+    };
+    Zone { hit, corner, ..target }
+}
+
+/// What to do with the hit window for a new placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitPlan {
+    /// Apply now.
+    pub now: Zone,
+    /// Then, after this many seconds (one one-shot; a newer placement replaces
+    /// it), this: the target itself.
+    pub settle: Option<(f64, Zone)>,
+}
+
+/// The hit window for a move to `target`, from the zone applied so far
+/// (`current`, possibly itself a springing one: a change mid-flight keeps
+/// covering what is on screen). `spring` = the shape springs with it; `None` =
+/// it jumps, and so does the hit window.
+pub fn plan_hit(current: Option<Zone>, target: Zone, spring: Option<Spring>) -> HitPlan {
+    let (Some(current), Some(spring)) = (current, spring) else {
+        return HitPlan { now: target, settle: None };
+    };
+    let now = springing_zone(&current, target);
+    HitPlan { now, settle: (now != target).then(|| (settling_duration(spring), target)) }
 }
 
 #[cfg(test)]
@@ -431,6 +561,234 @@ mod tests {
         assert!(!z.in_reveal(in_band.0, 40));
         // The lip itself is on the island.
         assert!(z.on_island((z.island.left + z.island.right) / 2, 2));
+    }
+
+    // ------------------------------------------------- hit area while springing
+
+    const WIDE_PILL: (f32, f32) = (500.0, 34.0);
+
+    fn zone(size: (f32, f32), mode: Mode, k: f32) -> Zone {
+        place(size, mode, true, false, 1.0).zone(k)
+    }
+
+    fn px(left: i32, top: i32, right: i32, bottom: i32) -> PxRect {
+        PxRect { left, top, right, bottom }
+    }
+
+    /// A point (pixel centre) inside a rect with round corners, as GDI's round-rect
+    /// region (and the island's shape) has them.
+    fn in_round_rect(r: PxRect, corner: i32, x: f32, y: f32) -> bool {
+        let (l, t, rt, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        if x < l || x > rt || y < t || y > b {
+            return false;
+        }
+        let c = corner as f32;
+        let cx = x.clamp(l + c, rt - c);
+        let cy = y.clamp(t + c, b - c);
+        (x - cx).powi(2) + (y - cy).powi(2) <= c * c + 1e-3
+    }
+
+    #[test]
+    fn union_is_the_bounding_box_and_ignores_empty_rects() {
+        let a = px(10, 5, 50, 20);
+        let b = px(30, 0, 80, 40);
+        assert_eq!(a.union(b), px(10, 0, 80, 40));
+        assert_eq!(b.union(a), px(10, 0, 80, 40));
+        let empty = px(300, 0, 300, 0);
+        assert!(empty.is_empty() && !a.is_empty());
+        assert_eq!(a.union(empty), a, "a tucked (empty) hit adds nothing");
+        assert_eq!(empty.union(a), a);
+        assert!(empty.union(px(7, 0, 7, 0)).is_empty());
+    }
+
+    #[test]
+    fn a_jump_or_the_first_placement_goes_straight_to_the_target() {
+        let c = zone(COMPACT, Mode::Compact, 1.0);
+        let e = zone(EXPANDED, Mode::Expanded, 1.0);
+        let jump = plan_hit(Some(e), c, None);
+        assert_eq!((jump.now, jump.settle), (c, None));
+        let first = plan_hit(None, e, Some(Spring::SNAPPY));
+        assert_eq!((first.now, first.settle), (e, None));
+        // Same place again (a re-asserted mode): nothing to settle.
+        let same = plan_hit(Some(c), c, Some(Spring::SMOOTH));
+        assert_eq!((same.now, same.settle), (c, None));
+    }
+
+    #[test]
+    fn collapsing_keeps_the_card_hit_until_the_spring_settles() {
+        let e = zone(EXPANDED, Mode::Expanded, 1.0);
+        let c = zone(COMPACT, Mode::Compact, 1.0);
+        let plan = plan_hit(Some(e), c, Some(Spring::SMOOTH));
+        // While springing: the still visible card takes the clicks ...
+        assert_eq!(plan.now.hit, e.hit);
+        // ... cut with the smaller of the two corners (see `springing_zone`).
+        assert_eq!(plan.now.corner, c.corner.min(e.corner));
+        // ... but clicks are read against the island it is becoming.
+        assert_eq!((plan.now.island, plan.now.reveal, plan.now.k), (c.island, c.reveal, c.k));
+        // Settled: only the pill.
+        let (secs, settled) = plan.settle.expect("settles");
+        assert_eq!(settled, c);
+        assert!((secs - settling_duration(Spring::SMOOTH)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn expanding_hits_the_card_at_once_and_settles_to_it() {
+        let c = zone(COMPACT, Mode::Compact, 1.5);
+        let e = zone(EXPANDED, Mode::Expanded, 1.5);
+        let plan = plan_hit(Some(c), e, Some(Spring::SNAPPY));
+        // The card contains the pill: the union is the card itself, same corner
+        // as the pill's capsule (the smaller one) until it settles.
+        assert_eq!(plan.now.hit, e.hit);
+        assert_eq!(plan.now.corner, c.corner);
+        assert_eq!(plan.settle.map(|s| s.1), Some(e));
+    }
+
+    #[test]
+    fn rects_that_do_not_nest_take_their_bounding_box() {
+        let pill = zone(WIDE_PILL, Mode::Compact, 1.0);
+        let e = zone(EXPANDED, Mode::Expanded, 1.0);
+        let now = plan_hit(Some(pill), e, Some(Spring::SNAPPY)).now;
+        assert_eq!(now.hit, px(pill.hit.left, pill.hit.top, pill.hit.right, e.hit.bottom));
+        assert_eq!(now.corner, pill.corner);
+    }
+
+    #[test]
+    fn the_springing_shape_stays_inside_the_hit_area() {
+        // Size, offset and corner radius spring with one set of parameters, so the
+        // shape on screen is a blend of the two rest shapes (overshoot aside).
+        for (from, to) in [
+            ((EXPANDED, Mode::Expanded), (COMPACT, Mode::Compact)),
+            ((IDLE, Mode::Idle), (EXPANDED, Mode::Expanded)),
+            ((WIDE_PILL, Mode::Compact), (EXPANDED, Mode::Expanded)),
+            ((EXPANDED, Mode::Expanded), (WIDE_PILL, Mode::Compact)),
+            ((COMPACT, Mode::Compact), ((290.0, 36.0), Mode::Activity)),
+        ] {
+            for k in [1.0_f32, 1.25, 1.5, 2.0] {
+                let a = place(from.0, from.1, true, false, 1.0);
+                let b = place(to.0, to.1, true, false, 1.0);
+                let now = plan_hit(Some(a.zone(k)), b.zone(k), Some(to.1.spring())).now;
+                for step in 0..=10 {
+                    let p = step as f32 / 10.0;
+                    let lerp = |x: f32, y: f32| x + (y - x) * p;
+                    let r = Rect::new(
+                        lerp(a.island.x, b.island.x),
+                        lerp(a.island.y, b.island.y),
+                        lerp(a.island.w, b.island.w),
+                        lerp(a.island.h, b.island.h),
+                    );
+                    let radius = lerp(a.radius, b.radius).min(r.w / 2.0).min(r.h / 2.0);
+                    // Walk the shape's outline (corner arcs and edges), in pixels.
+                    for i in 0..64 {
+                        let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                        let (dx, dy) = (t.cos(), t.sin());
+                        let cx = if dx < 0.0 { r.x + radius } else { r.right() - radius };
+                        let cy = if dy < 0.0 { r.y + radius } else { r.bottom() - radius };
+                        let (x, y) = ((cx + dx * radius) * k, (cy + dy * radius) * k);
+                        // 0.5 px for the region's pixel grid.
+                        let inset = |v: f32, c: f32| v + (c - v).signum() * 0.5;
+                        let mid = ((now.hit.left + now.hit.right) as f32 / 2.0, (now.hit.top + now.hit.bottom) as f32 / 2.0);
+                        assert!(
+                            in_round_rect(now.hit, now.corner, inset(x, mid.0), inset(y, mid.1)),
+                            "{from:?} -> {to:?} at k {k}, p {p}: ({x}, {y}) outside {:?} r {}",
+                            now.hit,
+                            now.corner
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_newer_change_unions_with_what_is_on_screen() {
+        // Compact -> expanded, then back before it settled: the hit must still cover
+        // the (partly open) card, and the settle moves to the newer target.
+        let c = zone(COMPACT, Mode::Compact, 1.0);
+        let e = zone(EXPANDED, Mode::Expanded, 1.0);
+        let a = zone((290.0, 36.0), Mode::Activity, 1.0);
+        let opening = plan_hit(Some(c), e, Some(Spring::SNAPPY));
+        let back = plan_hit(Some(opening.now), c, Some(Spring::SMOOTH));
+        assert_eq!(back.now.hit, e.hit);
+        assert_eq!(back.settle.map(|s| s.1), Some(c));
+        // ... and once settled, a further change starts from the settled pill.
+        let next = plan_hit(back.settle.map(|s| s.1), a, Some(Spring::BOUNCY));
+        assert_eq!(next.now.hit, c.hit.union(a.hit));
+        assert_eq!(next.settle.map(|s| s.1), Some(a));
+    }
+
+    #[test]
+    fn tucking_ends_with_no_hit_window() {
+        // Auto-hide: the expanded card collapses into a tucked pill.
+        let e = place(EXPANDED, Mode::Expanded, false, true, 1.0).zone(1.0);
+        let tucked = place(COMPACT, Mode::Compact, false, true, 1.0).zone(1.0);
+        assert!(tucked.hit.is_empty());
+        let plan = plan_hit(Some(e), tucked, Some(Spring::SMOOTH));
+        // The card is still on screen while it slides away ...
+        assert_eq!(plan.now.hit, e.hit);
+        assert_eq!(plan.now.corner, e.corner, "an empty hit brings no corner");
+        // ... auto-hide's band is watched as for the target ...
+        assert_eq!(plan.now.reveal, tucked.reveal);
+        // ... and settled, nothing covers the top edge.
+        assert!(plan.settle.expect("settles").1.hit.is_empty());
+    }
+
+    #[test]
+    fn revealing_hits_only_the_island() {
+        // Tucked -> revealed: there was no hit window, so nothing to keep.
+        let tucked = place(IDLE, Mode::Idle, false, true, 1.0).zone(1.0);
+        let shown = place(IDLE, Mode::Idle, true, true, 1.0).zone(1.0);
+        let plan = plan_hit(Some(tucked), shown, Some(Spring::SMOOTH));
+        assert_eq!((plan.now, plan.settle), (shown, None));
+        // Two empty rects stay empty.
+        let still = plan_hit(Some(tucked), tucked, Some(Spring::SMOOTH));
+        assert!(still.now.hit.is_empty() && still.settle.is_none());
+    }
+
+    #[test]
+    fn a_size_or_dpi_change_does_not_mix_scales() {
+        // The old rect was in pixels at another scale (and the shape was re-scaled
+        // at once): go straight to the new rect.
+        let old = zone(EXPANDED, Mode::Expanded, 1.0);
+        let new = zone(EXPANDED, Mode::Expanded, 1.25);
+        let plan = plan_hit(Some(old), new, Some(Spring::SNAPPY));
+        assert_eq!((plan.now, plan.settle), (new, None));
+    }
+
+    #[test]
+    fn the_whole_springing_hit_counts_as_the_island() {
+        let e = zone(EXPANDED, Mode::Expanded, 1.0);
+        let c = zone(COMPACT, Mode::Compact, 1.0);
+        let now = plan_hit(Some(e), c, Some(Spring::SMOOTH)).now;
+        // Low on the collapsing card, far outside the pill: still a click on the island.
+        let (x, y) = ((e.hit.left + e.hit.right) / 2, e.hit.bottom - 10);
+        assert!(!c.on_island(x, y));
+        assert!(now.on_island(x, y));
+        // Settled: only the pill (with its slack) again.
+        assert!(!plan_hit(Some(e), c, Some(Spring::SMOOTH)).settle.unwrap().1.on_island(x, y));
+    }
+
+    #[test]
+    fn springs_settle_in_about_six_tenths_of_a_second() {
+        let smooth = settling_duration(Spring::SMOOTH);
+        let snappy = settling_duration(Spring::SNAPPY);
+        let bouncy = settling_duration(Spring::BOUNCY);
+        // Critically damped, 0.5 s period: (1 + wt) e^-wt = 0.5 % at wt = 7.43.
+        assert!((smooth - 7.43 / (2.0 * std::f64::consts::PI / 0.5)).abs() < 0.01, "{smooth}");
+        for s in [smooth, snappy, bouncy] {
+            assert!((0.45..=0.7).contains(&s), "{s}");
+        }
+        // Past it, the shape is within SETTLE_EPSILON of the target, for good.
+        for spring in [Spring::SMOOTH, Spring::SNAPPY, Spring::BOUNCY] {
+            let t0 = settling_duration(spring);
+            for i in 0..2000 {
+                let t = t0 + i as f64 * 0.001;
+                assert!(spring_residual(spring, t).abs() <= SETTLE_EPSILON, "{spring:?} at {t}");
+            }
+            assert!((spring_residual(spring, 0.0) - 1.0).abs() < 1e-9);
+        }
+        // An overdamped spring is slower; a degenerate one is still finite.
+        assert!(settling_duration(Spring { duration: 0.5, bounce: -0.5 }) > smooth);
+        assert!(settling_duration(Spring { duration: 0.0, bounce: 0.0 }).is_finite());
     }
 
     #[test]
