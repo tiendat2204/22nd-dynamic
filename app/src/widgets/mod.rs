@@ -4,6 +4,7 @@
 //! - [`shelf`]: file drop shelf + AirDrop, and the [`shelf::DropCatcherView`]
 //!   the island lays over itself to accept file drags.
 //! - [`timer`]: focus timer (model, engine and view).
+//! - [`system`]: the System Monitor page (CPU, RAM, battery).
 //!
 //! Each widget is a self-contained `NSView` subclass sized for the expanded
 //! layout (origin bottom-left, white content on dark glass). The island only
@@ -12,6 +13,7 @@
 // Public API for the island integrator; not every item is wired yet.
 
 pub mod shelf;
+pub mod system;
 pub mod timer;
 
 use objc2::rc::Retained;

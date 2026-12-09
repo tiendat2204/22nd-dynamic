@@ -61,6 +61,13 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.group.developer", "Developer", "Nhà phát triển", "开发者"),
     ("island.hover_open", "Open on hover", "Mở khi di chuột", "悬停时展开"),
     ("island.hover_delay", "Hover delay", "Độ trễ khi di chuột", "悬停延迟"),
+    ("island.keep_expanded", "Keep expanded", "Giữ mở rộng", "保持展开"),
+    (
+        "island.keep_expanded.desc",
+        "Pin the island open: it stays expanded when the pointer leaves, until you unpin it.",
+        "Ghim đảo ở dạng mở rộng: không tự thu gọn khi rời chuột cho đến khi bỏ ghim.",
+        "固定展开：指针移开时不会收起，直到取消固定。",
+    ),
     ("island.scale", "Size", "Kích thước", "大小"),
     ("island.show_clock", "Clock", "Đồng hồ", "时钟"),
     ("island.clock_24h", "24-hour clock", "Đồng hồ 24 giờ", "24 小时制"),
@@ -214,6 +221,10 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.lyrics.none", "No lyrics", "Không có lời", "暂无歌词"),
     ("island.camera", "Camera in use", "Camera đang bật", "摄像头使用中"),
     ("island.microphone", "Microphone in use", "Micro đang bật", "麦克风使用中"),
+    // ---- System Monitor page
+    ("monitor.cpu", "CPU", "CPU", "CPU"),
+    ("monitor.ram", "RAM", "RAM", "内存"),
+    ("monitor.battery", "Battery", "Pin", "电池"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

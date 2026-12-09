@@ -140,6 +140,9 @@ pub struct Display {
     pub privacy: (bool, bool),
     /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
     pub lyric_next: Vec<String>,
+    /// What the System Monitor page shows: the latest CPU / RAM sample (only
+    /// while sampling runs) and the battery, if any.
+    pub monitor: dyn_style::sysmon::Reading,
     /// Shuffle / repeat of the player (`None`: unsupported, button hidden).
     pub shuffle: Option<bool>,
     pub repeat: Option<dyn_core::RepeatMode>,
@@ -181,8 +184,14 @@ pub struct Island {
     tabbar: Retained<NSView>,
     /// Shuffle / repeat, the output button and picker ([`extras`]).
     extras: extras::MediaExtras,
-    tabs: [Retained<NSButton>; 3],
+    tabs: [Retained<NSButton>; 4],
     gear: Retained<NSButton>,
+    /// Keep expanded (pin), left of the gear; the neutral capsule behind it
+    /// shows while pinned.
+    pin: Retained<NSButton>,
+    pin_capsule: Retained<NSView>,
+    /// Pinned as last applied ([`Island::apply_settings`]).
+    pinned: Cell<bool>,
     /// Pointer in the secondary-control band (tab row, shelf header):
     /// gear, unselected tabs and shelf pills fade up (`timing::REVEAL`).
     reveal: Cell<bool>,
@@ -193,6 +202,7 @@ pub struct Island {
     tab_capsule: Retained<NSView>,
     shelf: Retained<crate::widgets::shelf::ShelfView>,
     timer: Retained<crate::widgets::timer::TimerView>,
+    system: crate::widgets::system::SystemView,
     page: Cell<Page>,
     /// Progress-bar drag in flight: (track identity, position) to seek to on mouse-up.
     pending_seek: RefCell<Option<(String, f64)>>,
@@ -249,6 +259,8 @@ pub struct Island {
     hover_inside: Cell<bool>,
     /// Cancels a pending fullscreen hide.
     suppress_gen: Cell<u64>,
+    /// Hidden for any reason (a fullscreen app, the status menu's "Hide island"): [`Island::sync_hidden`].
+    suppressed: Cell<bool>,
     /// Why it is hidden: a fullscreen app, the status menu's "Hide island"
     /// (this session only). Hidden while either holds.
     hidden_for: Cell<(bool, bool)>,
@@ -413,8 +425,15 @@ define_class!(
         fn action_tab_shelf(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Shelf)); }
         #[unsafe(method(actionTabTimer:))]
         fn action_tab_timer(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Timer)); }
+        #[unsafe(method(actionTabSystem:))]
+        fn action_tab_system(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::System)); }
         #[unsafe(method(actionSettings:))]
         fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
+        #[unsafe(method(actionPin:))]
+        fn action_pin(&self, _s: Option<&AnyObject>) {
+            // The setting is the state: persisted, and the island follows it (`pin_changed`).
+            crate::settings::update(|c| c.island.keep_expanded = !c.island.keep_expanded);
+        }
         #[unsafe(method(actionShuffle:))]
         fn action_shuffle(&self, _s: Option<&AnyObject>) { self.fire("shuffle"); }
         #[unsafe(method(actionRepeat:))]
@@ -1078,6 +1097,10 @@ impl Island {
         self.apply_scale();
         self.render_content();
         self.apply(self.mode(), false);
+        // Keep expanded: the pin's look, and open / rest the island.
+        if self.pinned.replace(cfg.island.keep_expanded) != cfg.island.keep_expanded {
+            self.pin_changed(cfg.island.keep_expanded);
+        }
         // A new Glass Opacity eases in over the rim fade. Intentional override:
         // `apply` above just faded the black layer to the same target over
         // BLACK_FADE; this replaces that animation (same "fade" key, starting
@@ -1088,6 +1111,24 @@ impl Island {
         if dim_changed && !black && !solid {
             let dim = black_opacity(black, solid, self.glass_dim.get(), crate::accessibility::increase_contrast());
             motion::fade(&layer(&self.black), dim, timing::RIM_FADE, 0.0);
+        }
+    }
+
+    /// Keep expanded (the pin) was switched, or the app started pinned: restyle
+    /// the pin, then open the island (pinned) or let a pointer-less one rest
+    /// (unpinned). An activity on screen is left alone: it gives the island
+    /// back when it ends (`dyn_style::pin::reopens_after_activity`).
+    fn pin_changed(&self, pinned: bool) {
+        if let Some(img) = symbol(if pinned { "pin.fill" } else { "pin" }, CGFloat::from(tok_layout::PIN_GLYPH_PT)) {
+            self.pin.setImage(Some(&img));
+        }
+        motion::fade(&layer(&self.pin_capsule), if pinned { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0);
+        self.style_secondary(timing::RIM_FADE);
+        let mode = self.mode();
+        if dyn_style::pin::expands_on_pin(pinned, matches!(mode, Mode::Expanded | Mode::Activity)) {
+            self.apply(Mode::Expanded, true);
+        } else if !pinned && dyn_style::pin::collapses_on_unpin(mode == Mode::Expanded, self.mouse_inside()) {
+            self.apply(self.resting_mode(), true);
         }
     }
 
@@ -1353,6 +1394,9 @@ impl Island {
         timer.setWantsLayer(true);
         timer.setHidden(true);
         pages.addSubview(&timer);
+        let system = crate::widgets::system::SystemView::new(mtm, page_frame);
+        system.root.setHidden(true);
+        pages.addSubview(&system.root);
         let tabbar = layer_view(mtm, NSRect::ZERO);
         // Selection: a neutral capsule behind the selected tab (accent is for state only).
         let tab_capsule = layer_view(mtm, flip(tok_layout::tab_capsule_rect(0), TAB_ROW));
@@ -1369,6 +1413,7 @@ impl Island {
             symbol_button(mtm, "music.note", pt(0), &host, sel!(actionTabMedia:)),
             symbol_button(mtm, "tray.full.fill", pt(1), &host, sel!(actionTabShelf:)),
             symbol_button(mtm, "timer", pt(2), &host, sel!(actionTabTimer:)),
+            symbol_button(mtm, "cpu", pt(3), &host, sel!(actionTabSystem:)),
         ];
         for (n, t) in tabs.iter().enumerate() {
             t.setFrame(flip(tok_layout::tab_rect(n), TAB_ROW));
@@ -1378,10 +1423,25 @@ impl Island {
         gear.setContentTintColor(Some(&ramp(Label::Tertiary)));
         gear.setFrame(flip(tok_layout::gear_rect(), TAB_ROW));
         tabbar.addSubview(&gear);
+        // Pin: a neutral capsule (like the selected tab's) lights up behind it while pinned.
+        let pin_capsule = layer_view(mtm, flip(tok_layout::pin_capsule_rect(), TAB_ROW));
+        {
+            let l = layer(&pin_capsule);
+            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::TAB_CAPSULE_WHITE).CGColor()));
+            l.setCornerRadius(CGFloat::from(tok_layout::TAB_CAPSULE_RADIUS));
+            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            l.setOpacity(0.0);
+        }
+        tabbar.addSubview(&pin_capsule);
+        let pin = symbol_button(mtm, "pin", CGFloat::from(tok_layout::PIN_GLYPH_PT), &host, sel!(actionPin:));
+        pin.setContentTintColor(Some(&ramp(Label::Tertiary)));
+        pin.setFrame(flip(tok_layout::pin_rect(), TAB_ROW));
+        tabbar.addSubview(&pin);
         for (t, name) in tabs.iter().zip(crate::accessibility::label::TABS) {
             crate::accessibility::set_label(t, name);
         }
         crate::accessibility::set_label(&gear, crate::accessibility::label::SETTINGS);
+        crate::accessibility::set_label(&pin, crate::accessibility::label::KEEP_EXPANDED);
         let extras = extras::MediaExtras::build(mtm, &host, &expanded.root, &tabbar);
         pages.addSubview(&tabbar);
         clip.addSubview(&pages);
@@ -1509,7 +1569,7 @@ impl Island {
         }
         layer(&clip).addSublayer(&morph);
         // Content transitions blur these views' layers (CIFilter in `filters`).
-        for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer] {
+        for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer, &*system.root] {
             v.setLayerUsesCoreImageFilters(true);
         }
 
@@ -1535,12 +1595,16 @@ impl Island {
             extras,
             tabs,
             gear,
+            pin,
+            pin_capsule,
+            pinned: Cell::new(false),
             reveal: Cell::new(false),
             reveal_area: RefCell::new(None),
             high_contrast: Cell::new(false),
             tab_capsule,
             shelf,
             timer,
+            system,
             page: Cell::new(Page::Media),
             pending_seek: RefCell::new(None),
             track_area: RefCell::new(None),
@@ -1573,6 +1637,7 @@ impl Island {
             hover_gen: Cell::new(0),
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
+            suppressed: Cell::new(false),
             hidden_for: Cell::new((false, false)),
             apply_gen: Cell::new(0),
             morph,
@@ -1786,6 +1851,7 @@ impl Island {
             lyrics: d.has_lyrics,
             shelf_count: self.shelf.count(),
             translation: d.has_translation,
+            battery: d.monitor.battery.is_some(),
         }
     }
 
@@ -1948,7 +2014,12 @@ impl Island {
                     });
                 });
             }
-            (false, Mode::Expanded) => self.apply(self.resting_mode(), true),
+            (false, Mode::Expanded) => {
+                // Pinned: the island stays open (`dyn_style::pin`).
+                if dyn_style::pin::collapses_on_leave(self.pinned.get()) {
+                    self.apply(self.resting_mode(), true);
+                }
+            }
             _ => {}
         }
     }
@@ -2085,10 +2156,13 @@ impl Island {
             }
         } else if mode == Mode::Activity
             && self.resting_mode() != Mode::Activity
-            && self.mouse_inside()
-            && crate::settings::read(|c| c.island.hover_open)
+            && dyn_style::pin::reopens_after_activity(
+                self.mouse_inside(),
+                crate::settings::read(|c| c.island.hover_open),
+                self.pinned.get(),
+            )
         {
-            // Activity ended with the pointer still over the island: reopen.
+            // Activity ended with the pointer still over the island (or the island pinned): reopen.
             self.apply(Mode::Expanded, true);
         } else if self.resting_mode() != mode {
             self.apply(self.resting_mode(), true);
@@ -2170,7 +2244,7 @@ impl Island {
         let page_layers: Vec<Retained<CALayer>> = if pages_children_spring(mode, incoming_visible) {
             let shelf_view: &NSView = &self.shelf;
             let timer_view: &NSView = &self.timer;
-            [&*self.tabbar, &*self.expanded.root, shelf_view, timer_view].map(layer).into()
+            [&*self.tabbar, &*self.expanded.root, shelf_view, timer_view, &*self.system.root].map(layer).into()
         } else {
             Vec::new()
         };
@@ -2349,6 +2423,10 @@ impl Island {
         self.layout_dots(mode, frame, spring);
         self.update_tracking(mode);
         self.sync_progress();
+        // The System page is sampled only while it is on screen.
+        if prev != mode {
+            self.host.fire("sampling");
+        }
     }
 
     /// A lyric line is showing in the floating compact pill.
@@ -2369,6 +2447,12 @@ impl Island {
         // Keep room for the shadow and privacy dots inside the *scaled* panel too.
         let max = (self.space().width - 80.0).max(PillWidth::MIN);
         NSSize::new(CGFloat::from(w).min(max), CGFloat::from(h))
+    }
+
+    /// The System Monitor page is on screen (expanded on it, not hidden for a
+    /// fullscreen app): the controller samples CPU / RAM only then (and for the idle pill).
+    pub fn system_page_visible(&self) -> bool {
+        !self.suppressed.get() && dyn_style::sysmon::system_page_visible(self.mode(), self.page.get())
     }
 
     /// The floating idle pill (which shows battery / CPU & RAM) is what rests on screen.
@@ -2643,7 +2727,7 @@ impl Island {
                 self.tabbar.setFrame(self.align(f.tabbar));
                 let shelf_view: &NSView = &self.shelf;
                 let timer_view: &NSView = &self.timer;
-                for v in [&*self.expanded.root, shelf_view, timer_view] {
+                for v in [&*self.expanded.root, shelf_view, timer_view, &*self.system.root] {
                     v.setFrame(self.align(f.page));
                     v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
                 }
@@ -2863,8 +2947,11 @@ impl Island {
         let secondary = reveal_alpha(self.reveal.get(), high);
         let page = self.page.get() as usize;
         let gear: &NSButton = &self.gear;
+        // The pin is the pinned state's indicator: full strength while pinned.
+        let pin: &NSButton = &self.pin;
+        let pin_alpha = if self.pinned.get() { Label::Primary.alpha_for(high) } else { secondary };
         let tabs = self.tabs.iter().enumerate().map(|(n, t)| (&**t, if n == page { Label::Primary.alpha_for(high) } else { secondary }));
-        for (b, alpha) in tabs.chain([(gear, secondary)]) {
+        for (b, alpha) in tabs.chain([(gear, secondary), (pin, pin_alpha)]) {
             let was = b.contentTintColor().map(|c| c.alphaComponent());
             if was.is_some_and(|a| (a - alpha).abs() < 1e-3) {
                 continue;
@@ -2899,6 +2986,7 @@ impl Island {
         // through `contrast_rgba`), the shelf pills and timer chips here.
         self.shelf.style_header(reveal_alpha(self.reveal.get(), high), 0.0, true);
         self.timer.restyle();
+        self.system.restyle();
         // The bubble's material is the island's (HC dim included); its
         // hairline (its own outline) follows in `apply` / `bubble_hairline`.
         self.shelf.reload();
@@ -3032,6 +3120,8 @@ impl Island {
         }
         self.compact_timer.set(timer_only);
 
+        // The System Monitor page (a no-op when nothing changed).
+        self.system.apply(&d.monitor, d.accent);
         let e = &self.expanded;
         e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
         self.update_title();
@@ -3220,7 +3310,12 @@ impl Island {
             self.extras.set_open(false);
         }
         let prev = self.page.replace(page);
-        let views: [(&NSView, Page); 3] = [(&self.expanded.root, Page::Media), (&self.shelf, Page::Shelf), (&self.timer, Page::Timer)];
+        let views: [(&NSView, Page); 4] = [
+            (&self.expanded.root, Page::Media),
+            (&self.shelf, Page::Shelf),
+            (&self.timer, Page::Timer),
+            (&self.system.root, Page::System),
+        ];
         for (v, p) in views {
             let on = p == page;
             if on {
@@ -3234,7 +3329,12 @@ impl Island {
         dispatch_after(motion::secs(timing::PAGE_HIDE_DELAY), move || {
             with(|i| {
                 if i.page.get() == token {
-                    let views: [(&NSView, Page); 3] = [(&i.expanded.root, Page::Media), (&i.shelf, Page::Shelf), (&i.timer, Page::Timer)];
+                    let views: [(&NSView, Page); 4] = [
+                        (&i.expanded.root, Page::Media),
+                        (&i.shelf, Page::Shelf),
+                        (&i.timer, Page::Timer),
+                        (&i.system.root, Page::System),
+                    ];
                     for (v, p) in views {
                         v.setHidden(p != token);
                     }
@@ -3244,6 +3344,9 @@ impl Island {
         });
         if self.mode() == Mode::Expanded {
             self.apply(Mode::Expanded, true);
+        }
+        if prev != page {
+            self.host.fire("sampling");
         }
     }
 
@@ -3356,7 +3459,7 @@ impl Island {
     fn collapse_when_mouse_leaves(&self) {
         let inside = self.mouse_inside();
         if !inside {
-            if self.mode() == Mode::Expanded {
+            if self.mode() == Mode::Expanded && dyn_style::pin::collapses_on_leave(self.pinned.get()) {
                 self.apply(self.resting_mode(), true);
             }
         } else {
@@ -3396,6 +3499,10 @@ impl Island {
         // off screen; bring it back with orderFront.
         let gen = self.suppress_gen.get() + 1;
         self.suppress_gen.set(gen);
+        // A hidden System page is not sampled.
+        if self.suppressed.replace(hide) != hide {
+            self.host.fire("sampling");
+        }
         motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, timing::SUSPEND, 0.0);
         if hide {
             dispatch_after(motion::secs(timing::SUSPEND_HIDE_DELAY), move || {
@@ -3967,6 +4074,7 @@ fn tok_page(page: Page) -> tok_layout::Page {
         Page::Media => tok_layout::Page::Media,
         Page::Shelf => tok_layout::Page::Shelf,
         Page::Timer => tok_layout::Page::Timer,
+        Page::System => tok_layout::Page::System,
     }
 }
 

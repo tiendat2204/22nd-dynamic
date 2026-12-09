@@ -58,6 +58,16 @@ pub fn tab_opacity(selected: bool, revealed: bool, high_contrast: bool) -> f32 {
     }
 }
 
+/// The pin: shown at full strength while pinned (it is the pinned state's
+/// indicator); otherwise it reveals like the gear.
+pub fn pin_opacity(pinned: bool, revealed: bool, high_contrast: bool) -> f32 {
+    if pinned {
+        1.0
+    } else {
+        opacity(revealed, high_contrast)
+    }
+}
+
 /// The Clear pill: reveals while there is something to clear; with nothing
 /// to clear it is already drawn dim (Tertiary) and stays as it is.
 pub fn clear_opacity(live: bool, revealed: bool, high_contrast: bool) -> f32 {
@@ -111,6 +121,14 @@ mod tests {
         assert_eq!(opacity(false, true), 1.0);
         assert_eq!(tab_opacity(false, false, true), 1.0);
         assert_eq!(clear_opacity(true, false, true), 1.0);
+    }
+
+    #[test]
+    fn the_pin_stays_visible_while_pinned() {
+        assert_eq!(pin_opacity(true, false, false), 1.0);
+        assert_eq!(pin_opacity(false, true, false), 1.0);
+        assert_eq!(pin_opacity(false, false, false), opacity(false, false));
+        assert!(pin_opacity(false, false, false) < 1.0);
     }
 
     #[test]
