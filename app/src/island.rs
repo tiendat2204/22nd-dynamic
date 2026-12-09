@@ -4,11 +4,13 @@
 //! ```text
 //! NSPanel (borderless, transparent, above menu bar)
 //! └─ HostView (full panel, tracks the mouse over the island's hot rect)
-//!    └─ body (the island shape: clips to continuous rounded rect, springs)
-//!       ├─ glass   NSGlassEffectView (macOS 26+) / NSVisualEffectView
-//!       ├─ black   solid black — compact notch mode merges with the hardware notch
-//!       ├─ idle / compact / expanded content views (cross-faded)
-//!       └─ rim     sublayers on body.layer: Rex-style gradient edge + glint sweep
+//!    └─ lift (full panel, casts the drop shadow)
+//!       ├─ body (the island shape: clips to continuous rounded rect, springs)
+//!       │  ├─ glass   NSGlassEffectView (macOS 26+) / NSVisualEffectView
+//!       │  └─ black   solid black — compact notch mode merges with the hardware notch
+//!       └─ clip (full panel, never resized; masked to the shape, springs with it)
+//!          ├─ idle / compact / expanded content views (cross-faded)
+//!          └─ rim     sublayers on clip.layer: Rex-style gradient edge + glint sweep
 //! ```
 
 use std::cell::{Cell, RefCell};
@@ -127,6 +129,13 @@ pub struct Island {
     /// Full-panel file-drop catcher (resized with the Size setting).
     catcher: Retained<NSView>,
     body: Retained<NSView>,
+    /// Holds the content roots, above `body`. Never resized (it spans the
+    /// panel; its bounds origin tracks the body), because AppKit drops the
+    /// drawn text of views outside their ancestors' model bounds — expanded
+    /// text would vanish the moment the body's model frame shrinks on a
+    /// collapse. Clipped to the shape by `clip_mask`, which springs with it.
+    clip: Retained<ClipView>,
+    clip_mask: Retained<CALayer>,
     /// Liquid Glass / vibrancy filling the body.
     glass: Retained<NSView>,
     black: Retained<NSView>,
@@ -295,6 +304,70 @@ impl HostView {
             cb(action);
         }
     }
+}
+
+// ---------------------------------------------------------------- content clip
+
+pub struct ClipIvars {
+    /// The body's model frame (superview space): the only area that takes clicks.
+    shape: Cell<NSRect>,
+}
+
+define_class!(
+    /// Holds the content roots (see [`Island::apply`]). It spans the panel and
+    /// is never resized, but takes clicks only inside the island's frame —
+    /// exactly where the body would have (outgoing content outside the new
+    /// shape stays unclickable, and the rest of the panel behaves as before).
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ClipIvars]
+    pub struct ClipView;
+
+    unsafe impl NSObjectProtocol for ClipView {}
+
+    impl ClipView {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            if shape_hit(point, self.ivars().shape.get()) {
+                unsafe { msg_send![super(self), hitTest: point] }
+            } else {
+                None
+            }
+        }
+    }
+);
+
+impl ClipView {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ClipIvars { shape: Cell::new(NSRect::ZERO) });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        v.setWantsLayer(true);
+        v
+    }
+
+    /// Follow the body's model `frame`: child frames stay body-relative, and
+    /// clicks are taken inside it only.
+    fn track(&self, frame: NSRect) {
+        self.ivars().shape.set(frame);
+        self.setBoundsOrigin(clip_bounds_origin(frame));
+    }
+}
+
+/// Bounds origin of the content clip for a body at `frame` (both in the same
+/// superview space, the clip's frame at the origin): a child at body-relative
+/// `p` then lands where it would inside the body.
+fn clip_bounds_origin(frame: NSRect) -> NSPoint {
+    NSPoint::new(-frame.origin.x, -frame.origin.y)
+}
+
+/// `point` (superview space) hits a view whose frame is `shape` — AppKit's
+/// `NSMouseInRect` for an unflipped superview, so the clip takes exactly the
+/// clicks the body did.
+fn shape_hit(point: NSPoint, shape: NSRect) -> bool {
+    point.x >= shape.origin.x
+        && point.x < shape.origin.x + shape.size.width
+        && point.y > shape.origin.y
+        && point.y <= shape.origin.y + shape.size.height
 }
 
 // ---------------------------------------------------------------- helpers
@@ -763,12 +836,21 @@ impl Island {
         body.addSubview(&black);
 
         // Content ---------------------------------------------------------
+        // Content roots live in `clip` (see the field), a sibling above the
+        // body clipped to the same shape by a mask that springs with it.
+        let clip = ClipView::new(mtm, NSRect::new(NSPoint::ZERO, PANEL));
+        clip.setAutoresizingMask(full);
+        let clip_mask = CALayer::new();
+        clip_mask.setBackgroundColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+        clip_mask.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        unsafe { layer(&clip).setMask(Some(&clip_mask)) };
+        lift.addSubview(&clip);
         let idle = layer_view(mtm, NSRect::ZERO);
         let idle_clock = role_label(mtm, TextRole::Clock);
         idle_clock.setAlignment(objc2_app_kit::NSTextAlignment::Center);
         idle_clock.setTag(1);
         idle.addSubview(&idle_clock);
-        body.addSubview(&idle);
+        clip.addSubview(&idle);
 
         let compact = {
             let root = layer_view(mtm, NSRect::ZERO);
@@ -793,7 +875,7 @@ impl Island {
             let lyric = role_label(mtm, TextRole::Compact);
             lyric.setHidden(true);
             root.addSubview(&lyric);
-            body.addSubview(&root);
+            clip.addSubview(&root);
             CompactView { root, art, eq, text, wing, lyric }
         };
 
@@ -886,7 +968,7 @@ impl Island {
         gear.setFrame(NSRect::new(NSPoint::new(420.0 - 18.0 - 26.0, 2.0), NSSize::new(26.0, 22.0)));
         tabbar.addSubview(&gear);
         pages.addSubview(&tabbar);
-        body.addSubview(&pages);
+        clip.addSubview(&pages);
 
         let activity = {
             let root = layer_view(mtm, NSRect::ZERO);
@@ -903,7 +985,7 @@ impl Island {
             root.addSubview(&icon);
             root.addSubview(&text);
             root.addSubview(&track);
-            body.addSubview(&root);
+            clip.addSubview(&root);
             ActivityView { root, icon, text, track, fill }
         };
 
@@ -950,8 +1032,10 @@ impl Island {
         host.addSubview(&catcher);
         let catcher_view: Retained<NSView> = Retained::into_super(catcher);
 
+        // The rim lights the edge above the content (zPosition keeps it on top
+        // of the content roots' layers), clipped to the shape with them.
         let rim = Rim::new();
-        bl.addSublayer(&rim.container);
+        layer(&clip).addSublayer(&rim.container);
         // Content transitions blur these views' layers (CIFilter in `filters`).
         for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer] {
             v.setLayerUsesCoreImageFilters(true);
@@ -964,6 +1048,8 @@ impl Island {
             lift,
             catcher: catcher_view,
             body,
+            clip,
+            clip_mask,
             glass,
             black,
             rim,
@@ -1305,7 +1391,11 @@ impl Island {
         let bl = layer(&self.body);
         let kl = layer(&self.black);
         let root_layers: Vec<Retained<CALayer>> = views.iter().map(|(v, _)| layer(v)).collect();
-        let mut members: Vec<&CALayer> = vec![&bl, &kl];
+        // The content clip moves with the body through its bounds origin, and
+        // its mask is the shape — both in the group, so content stays clipped
+        // to exactly what is on screen.
+        let cl = layer(&self.clip);
+        let mut members: Vec<&CALayer> = vec![&bl, &kl, &cl, &self.clip_mask];
         members.extend(self.rim.layers());
         members.extend(root_layers.iter().map(|l| &**l));
         let mut group = motion::Group::take(&members);
@@ -1329,6 +1419,10 @@ impl Island {
         motion::no_actions(|| {
             bl.setMaskedCorners(corners);
             self.body.setFrame(frame);
+            self.clip.track(frame);
+            self.clip_mask.setFrame(bounds);
+            self.clip_mask.setCornerRadius(radius);
+            self.clip_mask.setMaskedCorners(corners);
             bl.setCornerRadius(radius);
             self.glass.setFrame(NSRect::new(NSPoint::ZERO, glass));
             self.set_glass_radius(glass_radius);
@@ -2214,6 +2308,37 @@ pub fn dispatch_after(secs: f64, f: impl FnOnce() + 'static) {
 mod tests {
     use super::*;
     use dyn_style::SpringTrack;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn clip_maps_body_relative_frames_to_the_body() {
+        let body = rect(240.0, 60.0, 420.0, 204.0);
+        let o = clip_bounds_origin(body);
+        // A child at body-relative (22, 92) sits at bounds point (22, 92); the
+        // clip's frame is at the origin, so in superview space it lands at
+        // (22 - o.x, 92 - o.y) — where it would inside the body.
+        assert_eq!((22.0 - o.x, 92.0 - o.y), (262.0, 152.0));
+        assert_eq!(clip_bounds_origin(rect(0.0, 0.0, 10.0, 10.0)), NSPoint::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn clip_takes_clicks_inside_the_shape_only() {
+        let shape = rect(100.0, 50.0, 200.0, 40.0);
+        assert!(shape_hit(NSPoint::new(150.0, 70.0), shape));
+        // Outside: the panel's empty rest and the shadow halo.
+        assert!(!shape_hit(NSPoint::new(99.0, 70.0), shape));
+        assert!(!shape_hit(NSPoint::new(150.0, 95.0), shape));
+        assert!(!shape_hit(NSPoint::new(150.0, 10.0), shape));
+        // NSMouseInRect (unflipped) edges: left and top in, right and bottom out.
+        assert!(shape_hit(NSPoint::new(100.0, 90.0), shape));
+        assert!(!shape_hit(NSPoint::new(300.0, 70.0), shape));
+        assert!(!shape_hit(NSPoint::new(150.0, 50.0), shape));
+        // Before the first `apply`: nothing.
+        assert!(!shape_hit(NSPoint::new(0.0, 0.0), NSRect::ZERO));
+    }
 
     #[test]
     fn glass_corners_only_at_rest() {
