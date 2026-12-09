@@ -187,7 +187,7 @@ impl SystemState {
                 self.load = Some(*l);
                 Reaction { refresh: true, ..Default::default() }
             }
-            Event::NowPlaying(_) | Event::Lyrics(_) | Event::Device(_) | Event::Spectrum(_) => {
+            Event::NowPlaying(_) | Event::Lyrics(_) | Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {
                 Reaction::default()
             }
         }
