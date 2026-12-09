@@ -952,7 +952,7 @@ fn sync_progress_tick() {
 /// Island buttons and the `--action=` hook: `prev`, `next`, `toggle`,
 /// `seek:<secs>`, `activate-source`, `volume-up`, `volume-down`, `quit`,
 /// `lyrics-earlier`, `lyrics-later`, `lyrics-offset-reset` (this track's
-/// lyric offset, see [`nudge_lyrics`]).
+/// lyric offset, see [`nudge_lyrics`]), `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
     match name {
@@ -962,6 +962,9 @@ pub fn action(name: &str) {
         }
         "volume-up" => return volume_steps(1),
         "volume-down" => return volume_steps(-1),
+        // The tray's Hide / Show island.
+        "island-hide" => return set_island_hidden(true),
+        "island-show" => return set_island_hidden(false),
         _ => {}
     }
     // `studio[:<section>]` opens the Studio (release too, like the tray / gear).
