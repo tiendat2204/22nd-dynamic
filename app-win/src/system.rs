@@ -192,7 +192,8 @@ impl SystemState {
             | Event::Device(_)
             | Event::Spectrum(_)
             | Event::Notification(_)
-            | Event::Download(_) => {
+            | Event::Download(_)
+            | Event::Notice(_) => {
                 Reaction::default()
             }
         }

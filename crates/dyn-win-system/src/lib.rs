@@ -38,6 +38,7 @@ mod fullscreen;
 mod huds;
 mod load;
 mod lockkeys;
+mod network;
 mod power;
 mod privacy;
 mod spectrum;
@@ -67,6 +68,13 @@ impl SystemMonitor {
     /// Starts all observers. Emits initial `Power`, `Audio` and `Privacy` events right away
     /// (from the worker thread); `Bluetooth` only on later connect / disconnect; `Load` only
     /// while enabled.
+    ///
+    /// Raw system alerts (`Event::Notice`, after a first reading that is the baseline):
+    /// `MicMuted` when the default microphone is muted / unmuted, `Network` when the
+    /// connectivity hint goes from / to internet (settled 2 s), `ChargingWatts` a few
+    /// seconds after the charger is plugged in (the battery's charge rate). Output-changed and
+    /// low / full battery alerts are derived from `Audio` / `Power` by
+    /// `dyn_core::notice::gated`.
     ///
     /// Volume / mute changes made by anyone else (volume keys, the Windows flyout, another
     /// app) emit `Audio` then `Hud`. Changes made through this crate's [`set_volume`] /

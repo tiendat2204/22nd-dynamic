@@ -53,6 +53,12 @@ pub struct SystemMonitor {
 impl SystemMonitor {
     /// Starts all observers. Emits initial `Power`, `Audio` and `Privacy` events right
     /// away; `Bluetooth` only on later connect/disconnect; `Load` only while enabled.
+    ///
+    /// Raw system alerts (`Event::Notice`, after a first reading that is the baseline):
+    /// `MicMuted` when the default input's mute toggles (devices with a mute control),
+    /// `Network` when reachability of the default route changes, `ChargingWatts` (the
+    /// adapter's rating) when the charger is plugged in. Output-changed and low / full
+    /// battery alerts are derived from `Audio` / `Power` by `dyn_core::notice::gated`.
     pub fn start(sink: EventSink) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = worker::ListenerCtx::leak(tx.clone());

@@ -157,12 +157,12 @@ pub fn attach(island: Rc<Island>) {
 /// Start the backends (after [`attach`]). Settings must be loaded.
 pub fn start() {
     ui::set_event_handler(handle);
-    let sink = ui::sink();
+    // System alerts are derived / gated on the way in (`backends`).
+    let sink = crate::backends::start(ui::sink());
     let media = MediaController::start(sink.clone());
     let lyrics = LyricsService::new(cache_dir(), sink.clone());
     // Fullscreen means a fullscreen app on the island's monitor.
     let panel = with_island(|i| i.panel().hwnd().0 as isize).unwrap_or(0);
-    crate::backends::start(sink.clone());
     let hooks = SystemHooks::start(sink, panel);
     let cfg = settings::current();
     STATE.with(|s| {
@@ -351,7 +351,7 @@ fn handle(ev: Event) {
         }
         // Wired by the UI wave (device banner, visualizer bars, notification banners,
         // download activity).
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_) => {}
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_) | Event::Notice(_) => {}
     }
 }
 

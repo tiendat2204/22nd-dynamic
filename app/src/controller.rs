@@ -97,11 +97,11 @@ fn main_sink() -> EventSink {
 }
 
 pub fn start() {
-    let sink = main_sink();
+    // System alerts are derived / gated on the way in (`backends`).
+    let sink = crate::backends::start(main_sink());
     let media = MediaController::start(sink.clone());
     let lyrics = LyricsService::new(cache_dir(), sink.clone());
     let system = SystemMonitor::start(sink.clone());
-    crate::backends::start(sink.clone());
     let replace_hud = crate::settings::read(|c| c.system.replace_system_hud);
     let (hud, _swallowing) = start_hud(sink.clone(), replace_hud);
     let observers = observe_fullscreen();
@@ -271,7 +271,7 @@ fn handle(ev: Event) {
         }
         // Wired by the UI wave (device banner, visualizer bars, notification banners,
         // download activity).
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_) => {}
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_) | Event::Notice(_) => {}
     }
 }
 

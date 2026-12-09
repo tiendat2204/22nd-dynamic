@@ -421,6 +421,14 @@ pub struct System {
     pub bluetooth_activity: bool,
     /// Show downloads running in the Downloads folder (watches the folder's file names).
     pub downloads: bool,
+    /// Alert when the default output device changes.
+    pub notify_output: bool,
+    /// Alert when the microphone is muted / unmuted.
+    pub notify_mic: bool,
+    /// Alert at 20 % / 10 % battery, when it is full, and the charger's wattage.
+    pub notify_battery: bool,
+    /// Alert when the internet goes away / comes back.
+    pub notify_network: bool,
     pub launch_at_login: bool,
     pub language: Language,
 }
@@ -432,8 +440,24 @@ impl Default for System {
             charging_activity: true,
             bluetooth_activity: true,
             downloads: true,
+            notify_output: true,
+            notify_mic: true,
+            notify_battery: true,
+            notify_network: true,
             launch_at_login: false,
             language: Language::En,
+        }
+    }
+}
+
+impl System {
+    /// The alert groups these settings turn on.
+    pub fn notice_kinds(&self) -> dyn_core::notice::NoticeKinds {
+        dyn_core::notice::NoticeKinds {
+            output: self.notify_output,
+            mic: self.notify_mic,
+            battery: self.notify_battery,
+            network: self.notify_network,
         }
     }
 }

@@ -1242,6 +1242,20 @@ fn system_page(p: &mut Page) {
     });
     p.toggle(t("system.downloads"), Some(t("system.downloads.desc")), |c| c.system.downloads, |c, v| c.system.downloads = v);
 
+    p.card(Some(t("system.group.alerts")));
+    p.toggle(t("system.notify_output"), Some(t("system.notify_output.desc")), |c| c.system.notify_output, |c, v| {
+        c.system.notify_output = v
+    });
+    p.toggle(t("system.notify_mic"), Some(t("system.notify_mic.desc")), |c| c.system.notify_mic, |c, v| {
+        c.system.notify_mic = v
+    });
+    p.toggle(t("system.notify_battery"), Some(t("system.notify_battery.desc")), |c| c.system.notify_battery, |c, v| {
+        c.system.notify_battery = v
+    });
+    p.toggle(t("system.notify_network"), Some(t("system.notify_network.desc")), |c| c.system.notify_network, |c, v| {
+        c.system.notify_network = v
+    });
+
     p.card(Some(t("system.group.general")));
     p.toggle_with(
         t("system.launch_at_login"),

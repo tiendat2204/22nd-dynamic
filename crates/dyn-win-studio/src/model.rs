@@ -493,6 +493,35 @@ fn system(lang: Language) -> Vec<Group> {
             ],
         ),
         group(
+            Some(t("system.group.alerts")),
+            vec![
+                toggle(
+                    t("system.notify_output"),
+                    text(t("system.notify_output.desc")),
+                    |c| c.system.notify_output,
+                    |c, v| c.system.notify_output = v,
+                ),
+                toggle(
+                    t("system.notify_mic"),
+                    text(t("system.notify_mic.desc")),
+                    |c| c.system.notify_mic,
+                    |c, v| c.system.notify_mic = v,
+                ),
+                toggle(
+                    t("system.notify_battery"),
+                    text(t("system.notify_battery.desc")),
+                    |c| c.system.notify_battery,
+                    |c, v| c.system.notify_battery = v,
+                ),
+                toggle(
+                    t("system.notify_network"),
+                    text(t("system.notify_network.desc")),
+                    |c| c.system.notify_network,
+                    |c, v| c.system.notify_network = v,
+                ),
+            ],
+        ),
+        group(
             Some(t("system.group.general")),
             vec![
                 toggle(
@@ -602,7 +631,7 @@ mod tests {
         assert_eq!(shape(Section::Island), [4, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
-        assert_eq!(shape(Section::System), [3, 3]);
+        assert_eq!(shape(Section::System), [3, 4, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -624,7 +653,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 24);
+        assert_eq!(n, 28);
     }
 
     #[test]

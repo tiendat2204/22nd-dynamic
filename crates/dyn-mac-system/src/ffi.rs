@@ -209,6 +209,7 @@ pub const SCOPE_OUTPUT: u32 = fourcc(b"outp");
 
 pub const kAudioHardwarePropertyDevices: u32 = fourcc(b"dev#");
 pub const kAudioHardwarePropertyDefaultOutputDevice: u32 = fourcc(b"dOut");
+pub const kAudioHardwarePropertyDefaultInputDevice: u32 = fourcc(b"dIn ");
 pub const kAudioObjectPropertyName: u32 = fourcc(b"lnam");
 pub const kAudioDevicePropertyStreams: u32 = fourcc(b"stm#");
 pub const kAudioDevicePropertyTransportType: u32 = fourcc(b"tran");

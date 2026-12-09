@@ -10,6 +10,7 @@ pub mod activity;
 pub mod clock;
 pub mod download;
 pub mod input;
+pub mod notice;
 pub mod paths;
 pub mod status;
 pub mod tint;
@@ -54,6 +55,9 @@ pub enum Event {
     Notification(Banner),
     /// A download in the Downloads folder started, grew, finished or was cancelled.
     Download(download::DownloadEvent),
+    /// A short system alert: output device, mic mute, battery low / full, charger watts,
+    /// online / offline ([`notice::SysNotice`]).
+    Notice(notice::SysNotice),
 }
 
 // ---------------------------------------------------------------- notifications

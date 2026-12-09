@@ -14,8 +14,10 @@ use crate::devices::device_name;
 use crate::huds::{self, HudWindow, Signals};
 use crate::lockkeys::LockKeys;
 use crate::load::LoadSampler;
+use crate::network::NetworkWatch;
 use crate::power::{self, PowerWatcher};
 use crate::privacy::{self, ConsentRegWatcher};
+use dyn_core::notice::SysNotice;
 use dyn_core::{
     AudioState, DeviceEvent, DeviceKind, Event, EventSink, HudKind, HudState, PowerState,
     PrivacyState,
@@ -42,10 +44,18 @@ const POWER_RECHECK: Duration = Duration::from_millis(1200);
 const DEVICE_QUIET_AFTER_RESUME: Duration = Duration::from_secs(5);
 /// How often to retry ConsentStore keys that could not be opened (only while some are missing).
 const PRIVACY_KEY_RETRY: Duration = Duration::from_secs(60);
+/// Network changes come in bursts (VPN, DHCP, a Wi-Fi roam): only a state stable this long counts.
+const NETWORK_SETTLE: Duration = Duration::from_secs(2);
+/// The battery's charge rate settles a moment after the charger is plugged in.
+const WATTS_AFTER_PLUG: Duration = Duration::from_secs(4);
 
 pub(crate) enum Msg {
     /// Volume / mute changed on the attached endpoint.
     Volume { epoch: u64, level: f32, muted: bool, own: bool },
+    /// The default microphone was muted / unmuted.
+    MicMute { epoch: u64, muted: bool },
+    /// The connectivity hint: online (internet) or not.
+    Network(bool),
     /// Device added / removed / state changed, or the default output changed.
     Devices,
     SetLoad(bool),
@@ -122,6 +132,14 @@ struct Worker {
     /// USB instance id → name seen at arrival (the node may be gone at removal).
     usb_names: HashMap<String, String>,
     devices_quiet_until: Option<Instant>,
+    /// The default microphone with its mute callback, and its mute state (the baseline).
+    mic: Option<Attached>,
+    mic_epoch: u64,
+    mic_muted: Option<bool>,
+    network: Option<NetworkWatch>,
+    /// Online state last reported (the first hint is the baseline), and a change waiting to settle.
+    online: Option<bool>,
+    online_pending: Option<bool>,
 }
 
 impl Worker {
@@ -149,6 +167,62 @@ impl Worker {
             last_brightness: None,
             usb_names: HashMap::new(),
             devices_quiet_until: None,
+            mic: None,
+            mic_epoch: 0,
+            mic_muted: None,
+            network: None,
+            online: None,
+            online_pending: None,
+        }
+    }
+
+    /// (Re)attaches the mute callback when the default microphone changed; its current
+    /// state becomes the new baseline (no alert for a device switch).
+    fn sync_mic(&mut self) {
+        let Some(en) = self.enumerator.clone() else { return };
+        let id = audio::default_capture_id(&en);
+        if self.mic.as_ref().map(|m| m.id.as_str()) == id.as_deref() {
+            return;
+        }
+        self.mic = None;
+        self.mic_epoch += 1;
+        self.mic_muted = None;
+        if id.is_some() {
+            if let Some((m, muted)) = Attached::capture(&en, &self.waker, self.mic_epoch) {
+                self.mic = Some(m);
+                self.mic_muted = Some(muted);
+            }
+        }
+    }
+
+    fn on_mic_mute(&mut self, epoch: u64, muted: bool) {
+        if epoch != self.mic_epoch || self.mic_muted == Some(muted) {
+            return;
+        }
+        let first = self.mic_muted.is_none();
+        self.mic_muted = Some(muted);
+        if !first {
+            self.emit(Event::Notice(SysNotice::MicMuted(muted)));
+        }
+    }
+
+    /// A connectivity hint: the first is the baseline; later ones wait [`NETWORK_SETTLE`].
+    /// Returns whether a settle timer is needed.
+    fn on_network(&mut self, online: bool) -> bool {
+        if self.online.is_none() {
+            self.online = Some(online);
+            return false;
+        }
+        self.online_pending = Some(online);
+        true
+    }
+
+    fn settle_network(&mut self) {
+        if let Some(on) = self.online_pending.take() {
+            if self.online != Some(on) {
+                self.online = Some(on);
+                self.emit(Event::Notice(SysNotice::Network { online: on }));
+            }
         }
     }
 
@@ -230,6 +304,7 @@ impl Worker {
             self.last_audio = Some(state.clone());
             self.emit(Event::Audio(state));
         }
+        self.sync_mic();
         let now = scan.bluetooth_names();
         let events = diff_connections(&self.bt_connected, &now);
         self.bt_connected = now;
@@ -259,11 +334,24 @@ impl Worker {
         }
     }
 
-    fn refresh_power(&mut self) {
+    /// Re-reads the power state; returns `true` when the charger was just plugged in.
+    fn refresh_power(&mut self) -> bool {
         let s = power::read_power_state();
+        let plugged = s.has_battery && s.on_ac && self.last_power.is_some_and(|p| !p.on_ac);
         if self.last_power != Some(s) {
             self.last_power = Some(s);
             self.emit(Event::Power(s));
+        }
+        plugged
+    }
+
+    /// The battery's charge rate once the charger has settled, when Windows reports one.
+    fn report_watts(&mut self) {
+        if !self.last_power.is_some_and(|p| p.on_ac) {
+            return;
+        }
+        if let Some(w) = power::charge_watts() {
+            self.emit(Event::Notice(SysNotice::ChargingWatts(w)));
         }
     }
 
@@ -309,9 +397,13 @@ impl Worker {
         self.refresh_power();
         self.reg_watcher = ConsentRegWatcher::new();
         self.refresh_privacy();
+        self.sync_mic();
+        self.network = NetworkWatch::new(&self.waker);
     }
 
     fn stop(&mut self) {
+        self.network = None;
+        self.mic = None;
         self.hud_window = None;
         self.attached = None;
         if let (Some(en), Some(c)) = (&self.enumerator, &self.dev_client) {
@@ -358,6 +450,8 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
     let mut power_recheck_at: Option<Instant> = None;
     let mut next_load: Option<Instant> = None;
     let mut privacy_retry_at: Option<Instant> = None;
+    let mut network_at: Option<Instant> = None;
+    let mut watts_at: Option<Instant> = None;
 
     'outer: loop {
         let now = Instant::now();
@@ -367,7 +461,7 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
         } else {
             privacy_retry_at = None;
         }
-        let deadline = [settle_at, power_recheck_at, next_load, privacy_retry_at]
+        let deadline = [settle_at, power_recheck_at, next_load, privacy_retry_at, network_at, watts_at]
             .into_iter()
             .flatten()
             .min();
@@ -406,6 +500,7 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
             // endpoint we are attached to may have been recreated: drop it so the next
             // device refresh attaches a fresh one.
             w.attached = None;
+            w.mic = None;
             dirty.devices = true;
             dirty.privacy = true;
             w.devices_quiet_until = Some(Instant::now() + DEVICE_QUIET_AFTER_RESUME);
@@ -415,6 +510,12 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
         while let Ok(m) = rx.try_recv() {
             match m {
                 Msg::Volume { epoch, level, muted, own } => w.on_volume(epoch, level, muted, own),
+                Msg::MicMute { epoch, muted } => w.on_mic_mute(epoch, muted),
+                Msg::Network(on) => {
+                    if w.on_network(on) {
+                        network_at = Some(Instant::now() + NETWORK_SETTLE);
+                    }
+                }
                 Msg::Devices => dirty.devices = true,
                 Msg::SetLoad(true) => {
                     if next_load.is_none() {
@@ -447,13 +548,25 @@ pub(crate) fn run(rx: Receiver<Msg>, waker: Arc<Waker>, sink: EventSink) {
                 w.refresh_brightness();
             }
             if d.power {
-                w.refresh_power();
+                if w.refresh_power() {
+                    watts_at = Some(Instant::now() + WATTS_AFTER_PLUG);
+                }
                 power_recheck_at = Some(Instant::now() + POWER_RECHECK);
             }
         }
         if power_recheck_at.is_some_and(|t| now >= t) {
             power_recheck_at = None;
-            w.refresh_power();
+            if w.refresh_power() {
+                watts_at = Some(Instant::now() + WATTS_AFTER_PLUG);
+            }
+        }
+        if watts_at.is_some_and(|t| now >= t) {
+            watts_at = None;
+            w.report_watts();
+        }
+        if network_at.is_some_and(|t| now >= t) {
+            network_at = None;
+            w.settle_network();
         }
         if let Some(t) = next_load {
             if now >= t {
@@ -496,6 +609,36 @@ mod tests {
             muted,
         });
         (w, events)
+    }
+
+    #[test]
+    fn mic_mute_alerts_only_changes_of_the_attached_mic() {
+        let (mut w, events) = worker(0.5, false);
+        w.mic_epoch = 2;
+        w.mic_muted = Some(false);
+        w.on_mic_mute(1, true); // a stale callback
+        w.on_mic_mute(2, false); // no change
+        w.on_mic_mute(2, true);
+        w.on_mic_mute(2, true);
+        w.on_mic_mute(2, false);
+        let ev = events.lock().unwrap();
+        let n: Vec<_> = ev.iter().filter_map(|e| if let Event::Notice(n) = e { Some(n.clone()) } else { None }).collect();
+        assert_eq!(n, [SysNotice::MicMuted(true), SysNotice::MicMuted(false)]);
+    }
+
+    #[test]
+    fn network_takes_a_baseline_then_reports_settled_changes() {
+        let (mut w, events) = worker(0.5, false);
+        assert!(!w.on_network(true), "baseline");
+        assert!(w.on_network(false));
+        assert!(w.on_network(true));
+        w.settle_network(); // flapped back: nothing
+        assert!(w.on_network(false));
+        w.settle_network();
+        w.settle_network();
+        let ev = events.lock().unwrap();
+        let n: Vec<_> = ev.iter().filter_map(|e| if let Event::Notice(n) = e { Some(n.clone()) } else { None }).collect();
+        assert_eq!(n, [SysNotice::Network { online: false }]);
     }
 
     #[test]
