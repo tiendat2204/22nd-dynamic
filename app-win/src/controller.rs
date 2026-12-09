@@ -118,6 +118,10 @@ struct State {
     lyrics_enabled: bool,
     /// The backends run (after [`start`]).
     started: bool,
+    /// "Up Next": the new track's text while the peek shows ([`PEEK_T`]).
+    peek: Option<String>,
+    /// When the user last pressed next / previous (no peek for their own skip).
+    user_skip: Option<Instant>,
 }
 
 thread_local! {
@@ -133,6 +137,8 @@ thread_local! {
     static ACTIVITY_T: OneShot = const { OneShot::new() };
     /// Re-reads the notification access a moment after banners are turned on.
     static ACCESS_T: OneShot = const { OneShot::new() };
+    /// Ends the "Up Next" peek.
+    static PEEK_T: OneShot = const { OneShot::new() };
 }
 
 /// Seconds after launch / a track change before the working set is trimmed
@@ -224,7 +230,7 @@ pub fn set_island_hidden(hide: bool) {
 
 /// Stop the backends and let go of the island (before it is torn down).
 pub fn shutdown() {
-    for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T, &ACCESS_T] {
+    for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T, &ACCESS_T, &PEEK_T] {
         t.with(|t| t.cancel());
     }
     crate::backends::shutdown();
@@ -901,7 +907,7 @@ fn show_press(c: Control, down: bool, at: Option<Point>) {
 
 fn on_now_playing(np: Option<NowPlaying>) {
     let now = Instant::now();
-    let (np, track_changed, recheck, guard_expiry) = STATE.with(|s| {
+    let peeked = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.raw_now = np.clone();
         let raw_key = np.as_ref().map(|n| n.track_key());
@@ -927,8 +933,12 @@ fn on_now_playing(np: Option<NowPlaying>) {
             s.lyric = None;
             s.lyrics_key.clear();
         }
-        (np, changed, s.art_gate.recheck_at(), guard_expiry)
+        (np, changed, s.art_gate.recheck_at(), guard_expiry, old_key, new_key)
     });
+    let (np, track_changed, recheck, guard_expiry, old_key, new_key) = peeked;
+    if track_changed {
+        up_next(old_key.as_deref(), new_key.as_deref(), np.as_ref());
+    }
     schedule_guard_recheck(guard_expiry);
     if track_changed {
         schedule_trim();
@@ -943,6 +953,37 @@ fn on_now_playing(np: Option<NowPlaying>) {
     }
     push_artwork();
     schedule_lyrics();
+}
+
+/// A new track: widen the resting pill to "title · artist" for a moment
+/// (`glance::peek_wanted` decides), or end a peek of the previous track.
+fn up_next(old: Option<&str>, new: Option<&str>, np: Option<&NowPlaying>) {
+    let Some(mode) = with_island(|i| i.mode()) else { return };
+    let (hidden, since) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.sys.suppressed(), s.user_skip.map(|t| t.elapsed().as_secs_f64()))
+    });
+    let gate = crate::glance::PeekGate {
+        mode,
+        hidden: hidden || island_hidden(),
+        playing: np.is_some_and(|n| n.is_playing),
+        since_user_skip: since,
+    };
+    let text = np
+        .filter(|_| crate::glance::peek_wanted(old, new, gate))
+        .and_then(|n| crate::glance::peek_text(&n.title, &n.artist));
+    let on = text.is_some();
+    STATE.with(|s| s.borrow_mut().peek = text);
+    PEEK_T.with(|t| {
+        if on {
+            t.schedule(crate::glance::PEEK_SECS, || {
+                STATE.with(|s| s.borrow_mut().peek = None);
+                refresh();
+            });
+        } else {
+            t.cancel();
+        }
+    });
 }
 
 /// The guard shows a held track instead of the raw sample (`raw_key`).
@@ -1197,6 +1238,7 @@ pub fn refresh() {
         d.translation = translation;
         d.has_translation = has_translation;
         d.track_offset = now.as_ref().map_or(0.0, |n| settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
+        d.peek = STATE.with(|s| s.borrow().peek.clone());
         match &now {
             Some(n) => {
                 d.has_media = true;
@@ -1392,6 +1434,10 @@ pub fn action(name: &str) {
         schedule_lyrics();
         return;
     }
+    if matches!(name, "prev" | "next") {
+        // The user's own skip: the island shows the new track anyway (no peek).
+        STATE.with(|s| s.borrow_mut().user_skip = Some(Instant::now()));
+    }
     let cmd = match name {
         "prev" => Some(MediaCommand::Previous),
         "next" => Some(MediaCommand::Next),
@@ -1474,9 +1520,14 @@ fn dev_action(name: &str) -> bool {
     // `now:fake` puts a playing track on screen without touching any player
     // (`now:none` clears it); the next real now-playing event replaces it.
     if let Some(v) = name.strip_prefix("now:") {
-        let fake = (v == "fake").then(|| NowPlaying {
-            title: "Visualizer check".into(),
-            artist: "22nd Dynamic".into(),
+        // `now:fake:<title>|<artist>`: another fake track (the "Up Next" peek).
+        let (title, artist) = match v.strip_prefix("fake:") {
+            Some(t) => t.split_once('|').unwrap_or((t, "22nd Dynamic")),
+            None => ("Visualizer check", "22nd Dynamic"),
+        };
+        let fake = (v == "fake" || v.starts_with("fake:")).then(|| NowPlaying {
+            title: title.into(),
+            artist: artist.into(),
             album: String::new(),
             duration: 240.0,
             elapsed: 30.0,

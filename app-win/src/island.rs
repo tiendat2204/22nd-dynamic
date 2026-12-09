@@ -165,6 +165,9 @@ pub struct Display {
     /// The notification banner, drawn while the attached activity is its
     /// ([`crate::banner::ICON`]); under a HUD it waits in the bubble.
     pub banner: Option<dyn_core::Banner>,
+    /// "Up Next": a new track's "title · artist", shown for a moment in the
+    /// compact pill, widened to fit it (`glance::peek_wanted`).
+    pub peek: Option<String>,
 }
 
 impl Display {
@@ -186,12 +189,20 @@ impl Display {
         }
     }
 
-    /// Lines of the compact text: the lyric (plus the next lines) or the
+    /// The "Up Next" peek, while the compact pill shows the media.
+    fn peek_on(&self) -> Option<&str> {
+        self.peek.as_deref().filter(|_| self.has_media && !self.timer_compact())
+    }
+
+    /// Lines of the compact text: the peek, the lyric (plus the next lines) or the
     /// title; none while the pill shows the timer (the countdown is on the
     /// wing, paused media waits in the bubble).
     fn compact_text(&self) -> String {
         if self.timer_compact() {
             return String::new();
+        }
+        if let Some(p) = self.peek_on() {
+            return p.to_string();
         }
         match self.lyric.as_deref().filter(|l| !l.is_empty()) {
             Some(l) if !self.lyric_next.is_empty() => {
@@ -2513,6 +2524,9 @@ impl Island {
 
     /// A lyric line is showing in the floating compact pill.
     fn lyric_pill(&self) -> bool {
+        if self.display.borrow().peek_on().is_some() {
+            return true;
+        }
         if !self.cfg.borrow().lyrics.enabled {
             return false;
         }
@@ -2528,6 +2542,10 @@ impl Island {
         // Measured with the exact style the label is drawn with (alignment and
         // line count don't change the width), plus slack for pixel snapping.
         let text_w = fit_width(self.renderer.measure(&self.compact_text(), &COMPACT_TEXT)?);
+        if self.display.borrow().peek_on().is_some() {
+            // The peek: one line, as wide as it needs, beside the artwork.
+            return Ok(Some(LyricPill { text_w, lines: 1, width: dyn_settings::PillWidth::Auto, icon: true }));
+        }
         Ok(Some(LyricPill { text_w, lines: l.pill_lines.clamp(1, 3), width: l.pill_width, icon: l.show_icon }))
     }
 
