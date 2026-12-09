@@ -19,6 +19,7 @@
 //!   draws nothing; a window is hit-tested by its rect, not its pixels.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
 use windows::core::{w, Result, PCWSTR};
@@ -44,7 +45,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, LoadCursorW,
-    MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, PM_REMOVE,
     QS_ALLINPUT, DEVICE_NOTIFY_WINDOW_HANDLE, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
     SW_HIDE, SW_SHOWNOACTIVATE, CS_DBLCLKS, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
@@ -77,10 +78,21 @@ pub enum PanelEvent {
     DeviceReplaced,
 }
 
+/// Posted to the panel when [`PanelEvent`]s are left in the queue for
+/// another turn (see `deliver`).
+const WM_DRAIN_EVENTS: u32 = WM_APP + 4;
+
+/// Events run per turn before the rest is re-posted (see `deliver`).
+const DRAIN_LIMIT: usize = 64;
+
 type Handler = Box<dyn FnMut(PanelEvent)>;
 
 thread_local! {
     static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+    /// Events waiting for the handler (they arrived while it ran).
+    static PENDING: RefCell<VecDeque<PanelEvent>> = const { RefCell::new(VecDeque::new()) };
+    /// The handler is running (on this thread's stack).
+    static RUNNING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Opt the process into per-monitor-v2 DPI awareness (before any window exists).
@@ -423,17 +435,58 @@ fn scale_override() -> Option<f32> {
     std::env::var("DYN_SCALE").ok()?.parse::<f32>().ok().filter(|s| (0.5..=4.0).contains(s))
 }
 
-/// Call the app's handler. It is taken out while it runs, so a message sent
-/// re-entrantly from inside it (e.g. by `SetWindowPos`) can't double-borrow.
-fn dispatch(event: PanelEvent) {
-    let Some(mut handler) = HANDLER.with(|h| h.borrow_mut().take()) else { return };
-    handler(event);
+/// Hand `event` to the app's handler; ask for another turn
+/// ([`WM_DRAIN_EVENTS`]) if some are left over.
+fn dispatch(hwnd: HWND, event: Option<PanelEvent>) {
+    if deliver(event) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_DRAIN_EVENTS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Queue `event` (if any) and run the queue through the app's handler,
+/// first in first out. The handler is taken out while it runs (a message
+/// sent re-entrantly from inside it, e.g. by `SetWindowPos` or UIA pumping,
+/// can't double-borrow); an event arriving then waits in the queue and runs
+/// once the handler returns — never dropped, never nested (a one-shot timer,
+/// already killed, runs exactly once). At most [`DRAIN_LIMIT`] events per
+/// call, so two events re-raising each other can't hang the thread: returns
+/// true when some are left for another turn. Without a handler (not set
+/// yet / cleared) events are dropped.
+fn deliver(event: Option<PanelEvent>) -> bool {
+    if let Some(e) = event {
+        PENDING.with(|q| q.borrow_mut().push_back(e));
+    }
+    if RUNNING.get() {
+        // The running call drains it.
+        return false;
+    }
+    let Some(mut handler) = HANDLER.with(|h| h.borrow_mut().take()) else {
+        PENDING.with(|q| q.borrow_mut().clear());
+        return false;
+    };
+    RUNNING.set(true);
+    let mut ran = 0;
+    let left = loop {
+        if PENDING.with(|q| q.borrow().is_empty()) {
+            break false;
+        }
+        if ran == DRAIN_LIMIT {
+            break true;
+        }
+        let Some(e) = PENDING.with(|q| q.borrow_mut().pop_front()) else { break false };
+        handler(e);
+        ran += 1;
+    };
+    RUNNING.set(false);
     HANDLER.with(|h| {
         let mut slot = h.borrow_mut();
         if slot.is_none() {
             *slot = Some(handler);
         }
     });
+    left
 }
 
 extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -444,39 +497,44 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             unsafe {
                 let _ = KillTimer(Some(hwnd), wparam.0);
             }
-            dispatch(PanelEvent::Timer(wparam.0));
+            dispatch(hwnd, Some(PanelEvent::Timer(wparam.0)));
             LRESULT(0)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
             // We always sit on the primary monitor: ignore the suggested rect
             // and re-anchor (size for the new DPI, top centre of the work area).
-            dispatch(PanelEvent::Relayout);
+            dispatch(hwnd, Some(PanelEvent::Relayout));
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
             // Work area (taskbar moved / resized), transparency or High Contrast toggled.
-            dispatch(PanelEvent::Relayout);
-            dispatch(PanelEvent::Material);
+            dispatch(hwnd, Some(PanelEvent::Relayout));
+            dispatch(hwnd, Some(PanelEvent::Material));
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             // A contrast theme was switched on, off or changed (its colours).
-            dispatch(PanelEvent::Material);
+            dispatch(hwnd, Some(PanelEvent::Material));
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_POWERBROADCAST => {
             // Energy Saver on/off (`PBT_POWERSETTINGCHANGE` for `GUID_POWER_SAVING_STATUS`,
             // registered in `Panel::create`) and the power source changing.
-            dispatch(PanelEvent::Material);
+            dispatch(hwnd, Some(PanelEvent::Material));
             LRESULT(1)
         }
         WM_DEVICE_REPLACED => {
-            dispatch(PanelEvent::DeviceReplaced);
+            dispatch(hwnd, Some(PanelEvent::DeviceReplaced));
             LRESULT(0)
         }
         crate::accessibility::WM_ACCESSIBILITY => {
             // Animation or transparency effects switched (`UISettings`).
-            dispatch(PanelEvent::Material);
+            dispatch(hwnd, Some(PanelEvent::Material));
+            LRESULT(0)
+        }
+        WM_DRAIN_EVENTS => {
+            // Events left over from a turn that hit `DRAIN_LIMIT`.
+            dispatch(hwnd, None);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -560,6 +618,101 @@ mod tests {
         };
         assert_eq!(sent, LRESULT(1));
         assert_eq!(seen.get(), 1);
+    }
+
+    /// Install `f` as the thread's handler (no panel needed).
+    fn handle(f: impl FnMut(PanelEvent) + 'static) {
+        HANDLER.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    #[test]
+    fn re_entrant_events_run_after_the_handler_in_order() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        handle(move |e| {
+            log.borrow_mut().push(e);
+            if e == PanelEvent::Timer(1) {
+                // UIA (or a SendMessage) pumps a timer and a settings change
+                // while we are still in the handler: neither runs yet ...
+                assert!(!deliver(Some(PanelEvent::Timer(2))));
+                assert!(!deliver(Some(PanelEvent::Material)));
+                assert_eq!(log.borrow().len(), 1, "no nested call");
+            }
+        });
+        assert!(!deliver(Some(PanelEvent::Timer(1))));
+        // ... both run once it returns, first in first out, exactly once.
+        assert_eq!(*seen.borrow(), [PanelEvent::Timer(1), PanelEvent::Timer(2), PanelEvent::Material]);
+        // The handler is back in its slot.
+        assert!(!deliver(Some(PanelEvent::Relayout)));
+        assert_eq!(seen.borrow().last(), Some(&PanelEvent::Relayout));
+        assert!(PENDING.with(|q| q.borrow().is_empty()));
+    }
+
+    #[test]
+    fn a_ping_pong_is_cut_into_turns() {
+        let count = Rc::new(Cell::new(0usize));
+        let c = count.clone();
+        handle(move |e| {
+            c.set(c.get() + 1);
+            if let PanelEvent::Timer(n) = e {
+                deliver(Some(PanelEvent::Timer(n + 1)));
+            }
+        });
+        assert!(deliver(Some(PanelEvent::Timer(0))), "the rest waits for the next turn");
+        assert_eq!(count.get(), DRAIN_LIMIT);
+        assert_eq!(PENDING.with(|q| q.borrow().clone()), [PanelEvent::Timer(DRAIN_LIMIT)]);
+        assert!(deliver(None));
+        assert_eq!(count.get(), 2 * DRAIN_LIMIT);
+    }
+
+    #[test]
+    fn without_a_handler_nothing_piles_up() {
+        assert!(!deliver(Some(PanelEvent::Material)));
+        assert!(PENDING.with(|q| q.borrow().is_empty()));
+    }
+
+    /// The real thing: messages sent to the panel from inside the handler
+    /// (a timer, a device loss) run after it, the overflow in a posted turn.
+    /// (The system may send its own — the first Energy Saver notification —
+    /// while the test pumps: those are queued like any other.)
+    #[test]
+    fn messages_sent_from_inside_the_handler_are_not_lost() {
+        let panel = Panel::create().expect("panel");
+        let hwnd = panel.hwnd();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let first = Rc::new(Cell::new(true));
+        let once = first.clone();
+        panel.on_event(move |e| {
+            log.borrow_mut().push(e);
+            let send = |msg: u32, w: usize| unsafe {
+                SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(0)));
+            };
+            match e {
+                PanelEvent::Material if once.replace(false) => {
+                    send(WM_TIMER, 7);
+                    send(WM_DEVICE_REPLACED, 0);
+                }
+                // A chain longer than one turn.
+                PanelEvent::Timer(n) if (100..199).contains(&n) => send(WM_TIMER, n + 1),
+                _ => {}
+            }
+        });
+        unsafe { SendMessageW(hwnd, WM_SYSCOLORCHANGE, None, None) };
+        assert_eq!(*seen.borrow(), [PanelEvent::Material, PanelEvent::Timer(7), PanelEvent::DeviceReplaced]);
+
+        seen.borrow_mut().clear();
+        unsafe { SendMessageW(hwnd, WM_TIMER, Some(WPARAM(100)), None) };
+        assert_eq!(seen.borrow().len(), DRAIN_LIMIT, "one turn");
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        let chain: Vec<_> = seen.borrow().iter().copied().filter(|e| matches!(e, PanelEvent::Timer(100..))).collect();
+        let want: Vec<_> = (100..200).map(PanelEvent::Timer).collect();
+        assert_eq!(chain, want, "the rest in a posted turn, each once");
     }
 
     #[test]

@@ -693,6 +693,17 @@ mod win {
         unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) != hwnd }
     }
 
+    /// A control's capture ended (released, or taken away). With the pointer
+    /// already `outside` the hit window (no `WM_MOUSELEAVE` comes for it):
+    /// what `WM_MOUSELEAVE` does — forget the pointer (the revealed tab row,
+    /// the progress hover; a later expand must not use its old spot), leave.
+    fn capture_ended(hwnd: HWND, sink: &dyn InputSink, outside: bool) {
+        if outside {
+            sink.pointer_move(None);
+            leave(hwnd, sink);
+        }
+    }
+
     /// The hit window's mouse handling. `None` = not ours, use the default.
     pub fn hit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
@@ -764,9 +775,7 @@ mod win {
                     }
                     sink.pointer_up(locate(x_of(lparam), y_of(lparam)).1);
                     // The pointer may have left while captured.
-                    if pointer_outside(hwnd) {
-                        leave(hwnd, sink);
-                    }
+                    capture_ended(hwnd, sink, pointer_outside(hwnd));
                 }
             }
             WM_CAPTURECHANGED => {
@@ -774,9 +783,7 @@ mod win {
                 // where it is, and catch up with a pointer that left meanwhile.
                 if INPUT.with(|i| std::mem::replace(&mut i.borrow_mut().captured, false)) {
                     sink.pointer_cancel();
-                    if pointer_outside(hwnd) {
-                        leave(hwnd, sink);
-                    }
+                    capture_ended(hwnd, sink, pointer_outside(hwnd));
                 }
             }
             WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
@@ -868,6 +875,64 @@ mod win {
             }
         }
         applied
+    }
+
+    #[cfg(test)]
+    mod capture_tests {
+        use super::*;
+
+        fn compact() -> InputState {
+            InputState { mode: Mode::Compact, hover_open: true, hover_delay_ms: 90 }
+        }
+
+        /// Records what the input layer told it.
+        #[derive(Default)]
+        struct Recorder(RefCell<Vec<String>>);
+
+        impl InputSink for Recorder {
+            fn state(&self) -> InputState {
+                compact()
+            }
+            fn hover(&self, inside: bool) {
+                self.0.borrow_mut().push(format!("hover {inside}"));
+            }
+            fn expand(&self) {
+                self.0.borrow_mut().push("expand".into());
+            }
+            fn collapse(&self) {
+                self.0.borrow_mut().push("collapse".into());
+            }
+            fn click(&self) {}
+            fn double_click(&self) {}
+            fn middle_click(&self) {}
+            fn scroll_steps(&self, _steps: i32) {}
+            fn pointer_move(&self, p: Option<Point>) {
+                self.0.borrow_mut().push(format!("move {p:?}"));
+            }
+        }
+
+        /// A press released (or its capture taken away) off the island: the
+        /// pointer's hover feedback goes (the revealed tab row, the progress
+        /// hover; a later expand doesn't use the old spot) and the hover leaves.
+        #[test]
+        fn a_capture_ending_outside_forgets_the_pointer() {
+            let sink = Recorder::default();
+            INPUT.with(|i| {
+                i.borrow_mut().hover.enter(compact());
+            });
+            capture_ended(HWND::default(), &sink, true);
+            assert_eq!(*sink.0.borrow(), ["move None", "hover false"]);
+            assert!(!INPUT.with(|i| i.borrow().hover.inside()));
+
+            // Released over the island: the moves that follow carry on.
+            let sink = Recorder::default();
+            INPUT.with(|i| {
+                i.borrow_mut().hover.enter(compact());
+            });
+            capture_ended(HWND::default(), &sink, false);
+            assert!(sink.0.borrow().is_empty());
+            assert!(INPUT.with(|i| i.borrow().hover.inside()));
+        }
     }
 }
 
