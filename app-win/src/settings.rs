@@ -104,6 +104,7 @@ pub fn open_studio(section: Option<&str>) {
             update: Box::new(|f| update(f)),
         });
     }
+    crate::controller::studio_opening();
     dyn_win_studio::open(HOST.with(Rc::clone), section);
 }
 

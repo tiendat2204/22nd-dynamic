@@ -30,6 +30,7 @@ dyn-lyrics = { path = "../crates/dyn-lyrics" }
 dyn-media = { path = "../crates/dyn-media" }
 dyn-widgets = { path = "../crates/dyn-widgets" }
 dyn-win-media = { path = "../crates/dyn-win-media" }
+dyn-win-notify = { path = "../crates/dyn-win-notify" }
 dyn-win-studio = { path = "../crates/dyn-win-studio" }
 dyn-win-system = { path = "../crates/dyn-win-system" }
 serde_json.workspace = true

@@ -301,7 +301,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetMessageTime, KillTimer, SetTimer, SetWindowDisplayAffinity, WindowFromPoint,
         WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_LBUTTONDBLCLK,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONUP,
         WM_INPUT, WM_MOUSEWHEEL, WM_TIMER,
     };
 
@@ -348,6 +348,8 @@ mod win {
         fn double_click(&self);
         /// Middle click: play / pause.
         fn middle_click(&self);
+        /// Right click on the island (a notification banner: dismiss it).
+        fn right_click(&self) {}
         /// Scroll over the island: signed volume steps (+ = up).
         fn scroll_steps(&self, steps: i32);
 
@@ -750,7 +752,7 @@ mod win {
     pub fn hit_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MBUTTONDOWN
-            | WM_MBUTTONDBLCLK | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED | WM_INPUT => {}
+            | WM_MBUTTONDBLCLK | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_TIMER | WM_CAPTURECHANGED | WM_INPUT => {}
             _ => return None,
         }
         if msg == WM_TIMER && wparam.0 != HOVER_TIMER {
@@ -877,6 +879,11 @@ mod win {
             WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
                 if locate(x_of(lparam), y_of(lparam)).0 {
                     sink.middle_click();
+                }
+            }
+            WM_RBUTTONUP => {
+                if locate(x_of(lparam), y_of(lparam)).0 {
+                    sink.right_click();
                 }
             }
             WM_MOUSEWHEEL => {
