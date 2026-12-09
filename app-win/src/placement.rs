@@ -769,14 +769,16 @@ mod tests {
     }
 
     #[test]
-    fn springs_settle_in_about_six_tenths_of_a_second() {
+    fn springs_settle_shortly_after_their_duration() {
         let smooth = settling_duration(Spring::SMOOTH);
-        let snappy = settling_duration(Spring::SNAPPY);
-        let bouncy = settling_duration(Spring::BOUNCY);
-        // Critically damped, 0.5 s period: (1 + wt) e^-wt = 0.5 % at wt = 7.43.
-        assert!((smooth - 7.43 / (2.0 * std::f64::consts::PI / 0.5)).abs() < 0.01, "{smooth}");
-        for s in [smooth, snappy, bouncy] {
-            assert!((0.45..=0.7).contains(&s), "{s}");
+        // Critically damped: (1 + wt) e^-wt = 0.5 % at wt = 7.43, w = 2π / duration.
+        let expected = 7.43 / (2.0 * std::f64::consts::PI / Spring::SMOOTH.duration);
+        assert!((smooth - expected).abs() < 0.01, "{smooth} vs {expected}");
+        // Every spring settles near its perceptual duration (springs with bounce a little
+        // sooner, the critically damped one a little later), well under a second.
+        for spring in [Spring::SMOOTH, Spring::SNAPPY, Spring::BOUNCY] {
+            let s = settling_duration(spring);
+            assert!(s >= spring.duration * 0.6 && s <= spring.duration * 1.6 && s < 1.0, "{spring:?}: {s}");
         }
         // Past it, the shape is within SETTLE_EPSILON of the target, for good.
         for spring in [Spring::SMOOTH, Spring::SNAPPY, Spring::BOUNCY] {
