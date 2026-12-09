@@ -119,6 +119,9 @@ pub enum PagesEvent {
     /// A run reached zero. The sound has already played; show the
     /// "Focus complete" activity ([`focus_done_activity`]) for 3 s.
     TimerFinished,
+    /// The shelf went from empty to holding items or back: its page height
+    /// changed ([`Pages::shelf_count`]), re-size the expanded island.
+    ShelfEmptied,
 }
 
 /// The "Focus complete" activity (macOS: check circle, orange, 3 s). `id` is
@@ -273,6 +276,11 @@ impl Pages {
             return Ok(());
         }
         self.inner.refresh_visible()
+    }
+
+    /// Items on the shelf (the Shelf page's height follows it).
+    pub fn shelf_count(&self) -> usize {
+        self.inner.store.borrow().len()
     }
 
     /// Countdown for the compact island (`Display.timer`): "24:59" while the
@@ -490,7 +498,9 @@ impl Inner {
     fn page_point(&self, px: (i32, i32)) -> Option<(f32, f32)> {
         let island = crate::input::island_point(px.0, px.1).unwrap_or_else(|| layout::px_to_dips(px, self.scale()));
         let p = layout::to_page(island);
-        layout::inside_page(p).then_some(p)
+        // Off screen the pages take nothing anyway; keep the full height.
+        let page_h = self.visible.get().map_or(crate::layout::EXPANDED.1, |page| layout::page_h(page, self.store.borrow().len()));
+        layout::inside_page(p, page_h).then_some(p)
     }
 
     fn target_at(&self, p: (f32, f32)) -> Option<Target> {
@@ -652,7 +662,11 @@ impl Inner {
         if self.visible.get() != Some(Page::Shelf) {
             return;
         }
+        let before = self.shelf.count();
         log("shelf", self.sync_shelf());
+        if layout::emptiness_flipped(before, self.shelf.count()) {
+            self.emit(PagesEvent::ShelfEmptied);
+        }
         // The pointer may now be over a different tile.
         self.set_hover(None);
         if let Some(i) = reveal {

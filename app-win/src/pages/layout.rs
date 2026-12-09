@@ -2,11 +2,13 @@
 //!
 //! The frames are the macOS ones (`app/src/widgets/{shelf,timer}.rs`, laid out
 //! in a 420 × 178 root with a bottom-left origin) flipped to a top-left
-//! origin. All coordinates are DIPs relative to the page's top-left corner,
-//! which sits just below the tab row. No Windows types: everything here is
-//! unit-tested.
+//! origin, then laid out top-down for the content heights
+//! (`dyn_style::layout::page_height`): the empty shelf's drop zone and the
+//! timer page are shorter than 178. All coordinates are DIPs relative to the
+//! page's top-left corner, which sits just below the tab row. No Windows
+//! types: everything here is unit-tested.
 
-use crate::layout::{Rect, EXPANDED, TAB_ROW};
+use crate::layout::{page_height, page_heights, Page, PageState, Rect, EXPANDED, TAB_ROW};
 
 /// Top-left of the page area inside the island (the island is exactly as wide
 /// as the page, so only the 4 DIP top pad and the tab row count).
@@ -27,15 +29,27 @@ pub fn contains(r: Rect, p: (f32, f32)) -> bool {
     p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom()
 }
 
-/// The page area is 420 × 178.
-pub fn inside_page(p: (f32, f32)) -> bool {
-    contains(Rect::new(0.0, 0.0, EXPANDED.0, EXPANDED.1), p)
+/// Height of the Shelf / Timer page (without the tab row) holding
+/// `shelf_count` items: the island's expanded height follows it.
+pub fn page_h(page: Page, shelf_count: usize) -> f32 {
+    page_height(page, PageState { has_media: true, lyrics: false, shelf_count })
+}
+
+/// The page area is 420 wide and `page_h` high.
+pub fn inside_page(p: (f32, f32), page_h: f32) -> bool {
+    contains(Rect::new(0.0, 0.0, EXPANDED.0, page_h), p)
+}
+
+/// Did the shelf go from empty to holding items or back (its page height
+/// changes, so the expanded island must be re-sized)?
+pub fn emptiness_flipped(before: usize, after: usize) -> bool {
+    (before == 0) != (after == 0)
 }
 
 // ------------------------------------------------------------------ shelf
 
 pub mod shelf {
-    use super::{contains, Rect};
+    use super::{contains, page_heights, Rect};
 
     pub const HEADER_GLYPH: Rect = Rect::new(22.0, 20.0, 20.0, 18.0);
     /// Title ("Shelf") starts here; its width is measured.
@@ -46,8 +60,14 @@ pub mod shelf {
     pub const COUNT_H: f32 = 16.0;
     /// "Clear" pill, right end of the header.
     pub const CLEAR: Rect = Rect::new(328.0, 16.0, 74.0, 26.0);
-    /// Dashed drop zone (shown when empty or while a drag hovers).
+    /// Dashed drop zone over the tile row (shown while a drag hovers a full
+    /// shelf).
     pub const ZONE: Rect = Rect::new(18.0, 52.0, 384.0, 112.0);
+    /// Space under the zone / tile row to the page's bottom edge.
+    pub const BOTTOM: f32 = 14.0;
+    /// The drop zone of the empty shelf, on its shorter page
+    /// (`page_heights::SHELF_EMPTY`).
+    pub const ZONE_EMPTY: Rect = Rect::new(ZONE.x, ZONE.y, ZONE.w, page_heights::SHELF_EMPTY - ZONE.y - BOTTOM);
     pub const ZONE_RADIUS: f32 = 20.0;
     /// The tile row (clipped; scrolls sideways).
     pub const ROW: Rect = Rect::new(12.0, 52.0, 396.0, 112.0);
@@ -60,9 +80,20 @@ pub mod shelf {
     pub const ICON: Rect = Rect::new(16.0, 16.0, 48.0, 48.0);
     pub const NAME: Rect = Rect::new(4.0, 74.0, 72.0, 16.0);
     pub const REMOVE: Rect = Rect::new(58.0, 2.0, 20.0, 20.0);
-    /// Empty state, in the drop zone.
-    pub const EMPTY_GLYPH: Rect = Rect::new(18.0, 78.0, 384.0, 34.0);
-    pub const EMPTY_HINT: Rect = Rect::new(18.0, 120.0, 384.0, 18.0);
+    /// Empty state: glyph, 8 gap, hint, centred in `ZONE_EMPTY`.
+    const EMPTY_BLOCK: f32 = 34.0 + 8.0 + 18.0;
+    pub const EMPTY_GLYPH: Rect = Rect::new(18.0, ZONE_EMPTY.y + (ZONE_EMPTY.h - EMPTY_BLOCK) / 2.0, 384.0, 34.0);
+    pub const EMPTY_HINT: Rect = Rect::new(18.0, EMPTY_GLYPH.y + 34.0 + 8.0, 384.0, 18.0);
+
+    /// The drop zone for `n` items: the short one of the empty page, else
+    /// over the tile row.
+    pub fn zone(n: usize) -> Rect {
+        if n == 0 {
+            ZONE_EMPTY
+        } else {
+            ZONE
+        }
+    }
 
     pub fn title(width: f32) -> Rect {
         Rect::new(TITLE_X, TITLE_Y, width, TITLE_H)
@@ -155,21 +186,25 @@ pub mod shelf {
 // ------------------------------------------------------------------ timer
 
 pub mod timer {
-    use super::{contains, Rect};
+    use super::{contains, page_heights, Rect};
 
+    /// Ring top: the 128 DIP ring centred in the page (`page_heights::TIMER`,
+    /// 14 above and below). Everything else keeps its macOS distance to the
+    /// ring (whose macOS top was 25 in the 178 root).
+    pub const RING_Y: f32 = (page_heights::TIMER - 128.0) / 2.0;
     /// Progress ring (128 DIP square, 8 DIP stroke).
-    pub const RING: Rect = Rect::new(26.0, 25.0, 128.0, 128.0);
+    pub const RING: Rect = Rect::new(26.0, RING_Y, 128.0, 128.0);
     pub const RING_WIDTH: f32 = 8.0;
     /// Start / pause button, a 64 DIP disc in the middle of the ring.
-    pub const TOGGLE: Rect = Rect::new(58.0, 57.0, 64.0, 64.0);
-    pub const STATUS: Rect = Rect::new(178.0, 23.0, 200.0, 15.0);
-    pub const DIGITS: Rect = Rect::new(174.0, 42.0, 186.0, 62.0);
-    pub const RESET: Rect = Rect::new(366.0, 56.0, 32.0, 32.0);
+    pub const TOGGLE: Rect = Rect::new(58.0, RING_Y + 32.0, 64.0, 64.0);
+    pub const STATUS: Rect = Rect::new(178.0, RING_Y - 2.0, 200.0, 15.0);
+    pub const DIGITS: Rect = Rect::new(174.0, RING_Y + 17.0, 186.0, 62.0);
+    pub const RESET: Rect = Rect::new(366.0, RING_Y + 31.0, 32.0, 32.0);
     pub const CHIP_W: f32 = 40.0;
     pub const CHIP_H: f32 = 28.0;
     pub const CHIP_GAP: f32 = 6.0;
     pub const CHIPS_X: f32 = 176.0;
-    pub const CHIPS_Y: f32 = 120.0;
+    pub const CHIPS_Y: f32 = RING_Y + 95.0;
     /// Right margin shared with the reset button.
     pub const RIGHT_MARGIN: f32 = 22.0;
 
@@ -219,10 +254,54 @@ mod tests {
         assert_eq!(to_page((10.0, 40.0)), (10.0, 8.0));
         assert_eq!(px_to_dips((150, 75), 1.5), (100.0, 50.0));
         assert_eq!(px_to_dips((150, 75), 0.0), (150.0, 75.0));
-        assert!(inside_page((0.0, 0.0)));
-        assert!(inside_page((419.9, 177.9)));
-        assert!(!inside_page((420.0, 10.0)));
-        assert!(!inside_page((10.0, -0.1)));
+        assert!(inside_page((0.0, 0.0), 178.0));
+        assert!(inside_page((419.9, 177.9), 178.0));
+        assert!(!inside_page((420.0, 10.0), 178.0));
+        assert!(!inside_page((10.0, -0.1), 178.0));
+        // A shorter page ends at its own height.
+        assert!(inside_page((10.0, 149.9), 150.0));
+        assert!(!inside_page((10.0, 150.0), 150.0));
+    }
+
+    #[test]
+    fn page_heights_follow_the_shelf_and_the_timer() {
+        assert_eq!(page_h(Page::Shelf, 0), page_heights::SHELF_EMPTY);
+        assert_eq!(page_h(Page::Shelf, 1), page_heights::SHELF);
+        assert_eq!(page_h(Page::Shelf, 30), page_heights::SHELF);
+        assert_eq!(page_h(Page::Timer, 0), page_heights::TIMER);
+        assert_eq!(page_h(Page::Timer, 5), page_heights::TIMER);
+        assert!(emptiness_flipped(0, 1));
+        assert!(emptiness_flipped(3, 0));
+        assert!(!emptiness_flipped(2, 5));
+        assert!(!emptiness_flipped(0, 0));
+    }
+
+    /// Nothing a page draws or hit-tests may hang below its (shorter) height.
+    #[test]
+    fn pages_fit_their_content_heights() {
+        let empty = page_heights::SHELF_EMPTY;
+        let full = page_heights::SHELF;
+        for r in [shelf::ZONE_EMPTY, shelf::EMPTY_GLYPH, shelf::EMPTY_HINT, shelf::CLEAR, shelf::HEADER_GLYPH] {
+            assert!(r.bottom() <= empty - shelf::BOTTOM, "{r:?} below the empty shelf");
+        }
+        assert_eq!(shelf::ZONE_EMPTY.bottom(), empty - shelf::BOTTOM);
+        assert_eq!(shelf::ZONE.bottom(), full - shelf::BOTTOM);
+        assert_eq!(shelf::ROW.bottom(), full - shelf::BOTTOM);
+        assert_eq!(shelf::zone(0), shelf::ZONE_EMPTY);
+        assert_eq!(shelf::zone(2), shelf::ZONE);
+        // The empty glyph + hint sit centred in the short zone.
+        let z = shelf::ZONE_EMPTY;
+        let above = shelf::EMPTY_GLYPH.y - z.y;
+        let below = z.bottom() - shelf::EMPTY_HINT.bottom();
+        assert!((above - below).abs() < 0.01, "{above} vs {below}");
+        assert!(shelf::EMPTY_HINT.y >= shelf::EMPTY_GLYPH.bottom());
+
+        let h = page_heights::TIMER;
+        // Ring centred with equal space above and below.
+        assert_eq!(timer::RING.y, h - timer::RING.bottom());
+        for r in [timer::RING, timer::TOGGLE, timer::STATUS, timer::DIGITS, timer::RESET, timer::chip(0), timer::custom_chip(4)] {
+            assert!(r.y >= 0.0 && r.bottom() <= h, "{r:?} outside the timer page");
+        }
     }
 
     // ---- shelf
@@ -233,12 +312,14 @@ mod tests {
         assert_eq!(shelf::ZONE, Rect::new(18.0, 178.0 - 14.0 - 112.0, 384.0, 112.0));
         assert_eq!(shelf::CLEAR.y, 178.0 - 136.0 - 26.0);
         assert_eq!(shelf::ROW.y, shelf::ZONE.y);
-        // Timer: ring (26, 25) is symmetric; chips y 30 → top 120; reset y 90 → top 56.
-        assert_eq!(timer::RING.y, 178.0 - 25.0 - 128.0);
-        assert_eq!(timer::CHIPS_Y, 178.0 - 30.0 - 28.0);
-        assert_eq!(timer::RESET.y, 178.0 - 90.0 - 32.0);
-        assert_eq!(timer::DIGITS.y, 178.0 - 74.0 - 62.0);
-        assert_eq!(timer::STATUS.y, 178.0 - 140.0 - 15.0);
+        // Timer: the macOS frames (ring top 25 in the 178 root; chips y 30 →
+        // top 120; reset y 90 → top 56; …) keep their distance to the ring,
+        // which moved up to the shorter page's centre.
+        let lift = 25.0 - timer::RING.y;
+        assert_eq!(timer::CHIPS_Y, 178.0 - 30.0 - 28.0 - lift);
+        assert_eq!(timer::RESET.y, 178.0 - 90.0 - 32.0 - lift);
+        assert_eq!(timer::DIGITS.y, 178.0 - 74.0 - 62.0 - lift);
+        assert_eq!(timer::STATUS.y, 178.0 - 140.0 - 15.0 - lift);
         // The toggle is centred on the ring.
         assert_eq!(timer::TOGGLE.x + 32.0, timer::RING.x + 64.0);
         assert_eq!(timer::TOGGLE.y + 32.0, timer::RING.y + 64.0);
@@ -319,7 +400,7 @@ mod tests {
 
     #[test]
     fn chip_geometry() {
-        assert_eq!(timer::chip(0), Rect::new(176.0, 120.0, 40.0, 28.0));
+        assert_eq!(timer::chip(0), Rect::new(176.0, timer::CHIPS_Y, 40.0, 28.0));
         assert_eq!(timer::chip(3).x, 176.0 + 3.0 * 46.0);
         // The custom chip runs from after the last preset to the 22 DIP margin.
         let c = timer::custom_chip(4);
@@ -342,7 +423,7 @@ mod tests {
             assert_eq!(timer::hit((c.x + 20.0, c.y + 14.0), 4), Some(Hit::Preset(i)));
         }
         // The gap between chips.
-        assert_eq!(timer::hit((timer::chip(0).right() + 3.0, 134.0), 4), None);
+        assert_eq!(timer::hit((timer::chip(0).right() + 3.0, timer::CHIPS_Y + 14.0), 4), None);
         let c = timer::custom_chip(4);
         assert_eq!(timer::hit((c.x + 5.0, c.y + 5.0), 4), Some(Hit::Custom));
         // The ring itself and empty space hit nothing.

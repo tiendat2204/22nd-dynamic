@@ -48,7 +48,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Glass};
 use crate::icons::glyph_str;
-use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
+use crate::layout::{self, media, snap, LyricPill, PageState, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
 use crate::morph::{self, Change, CompactShows, Element, Places, Slot, Step};
 use crate::motion::{self, secs, Natural, Spring};
@@ -274,6 +274,31 @@ fn fade(c: &Compositor, v: &impl Interface, to: f32, duration: f64, delay: f64, 
         return v.SetOpacity(to);
     }
     motion::ease(c, &v, "Opacity", to, duration, delay, None)
+}
+
+/// The expanded island's tab row + page container: as tall as the island
+/// (whose height follows the page's content, `layout::page_height`).
+fn pages_rect(size: (f32, f32)) -> Rect {
+    let r = layout::pages_rect(size, false);
+    Rect::new(r.x, r.y, r.w, size.1)
+}
+
+/// A control of the expanded island that works now: "Not playing" has no
+/// transport or progress bar (they are hidden and the page is shorter).
+fn live_control(c: layout::Control, has_media: bool) -> bool {
+    use layout::Control;
+    has_media || matches!(c, Control::Tab(_) | Control::Gear)
+}
+
+/// How the lyric row fades when it comes (`on`) or goes with the expanded
+/// height: (opacity, duration, delay). Out fast, before the shape shrinks
+/// over it; in after the shape has started to grow under it.
+fn lyric_row_fade(on: bool) -> (f32, f64, f64) {
+    if on {
+        (1.0, timing::PAGE_IN, timing::PAGE_IN_DELAY)
+    } else {
+        (0.0, timing::PAGE_OUT, 0.0)
+    }
 }
 
 // ---------------------------------------------------------------- content transitions
@@ -1657,8 +1682,8 @@ impl Island {
             return None;
         }
         let size = self.size_for(Mode::Expanded).ok()?;
-        let lyric_row = self.display.borrow().has_lyrics && self.page.get() == Page::Media;
-        layout::control_at(p, layout::pages_rect(size, lyric_row), self.page.get())
+        let control = layout::control_at(p, pages_rect(size), self.page.get());
+        control.filter(|&c| live_control(c, self.display.borrow().has_media))
     }
 
     // ------------------------------------------------------------ sizes
@@ -1706,9 +1731,24 @@ impl Island {
             lyric_pill: if mode == Mode::Compact { self.pill()? } else { None },
             has_lyrics: self.display.borrow().has_lyrics,
             page: self.page.get(),
-            page_state: None,
+            page_state: Some(self.page_state()),
         };
         Ok(layout::size_for(mode, &input))
+    }
+
+    /// What the expanded page's height follows (`layout::page_height`).
+    fn page_state(&self) -> PageState {
+        let d = self.display.borrow();
+        PageState { has_media: d.has_media, lyrics: d.has_lyrics, shelf_count: self.views.pages.shelf_count() }
+    }
+
+    /// The shelf went empty or got items ([`crate::pages::PagesEvent::ShelfEmptied`]):
+    /// the expanded Shelf page changes height, so the island follows.
+    pub fn refit_page(&self) -> Result<()> {
+        if self.mode() == Mode::Expanded && self.page.get() == Page::Shelf {
+            self.apply(Mode::Expanded, true)?;
+        }
+        Ok(())
     }
 
     /// The mode the island rests in when not hovered (macOS `resting_mode`).
@@ -1728,15 +1768,15 @@ impl Island {
     /// New content (macOS `set_display`): redraw what changed and move to
     /// the mode it calls for.
     pub fn set_display(&self, d: Display) -> Result<()> {
-        let (old_activity, old_lyrics, old_privacy, old_idle) = {
+        let (old_activity, old_privacy, old_idle) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.has_lyrics, o.privacy, self.idle_text())
+            (o.activity.clone(), o.privacy, self.idle_text())
         };
+        let old_expanded = self.size_for(Mode::Expanded)?;
         let old_compact = self.size_for(Mode::Compact)?;
         let old_idle_w = self.size_for(Mode::Idle)?.0;
         let privacy_changed = old_privacy != d.privacy;
         let activity_changed = old_activity != d.activity;
-        let lyrics_changed = old_lyrics != d.has_lyrics;
         *self.display.borrow_mut() = d;
         let idle_changed = old_idle != self.idle_text();
         self.render_content()?;
@@ -1766,7 +1806,9 @@ impl Island {
             // An activity must be visible even while expanded; it settles back after.
             self.apply(Mode::Activity, true)
         } else if mode == Mode::Expanded {
-            if lyrics_changed {
+            // Lyrics came or went, media stopped or started: the page's
+            // content height changed.
+            if self.size_for(Mode::Expanded)? != old_expanded {
                 self.apply(Mode::Expanded, true)?;
             }
             Ok(())
@@ -1864,7 +1906,7 @@ impl Island {
         // delay the incoming content again); a jump always settles it.
         let transition = prev != mode || how.is_none();
         let pages_origin = {
-            let r = layout::pages_rect(size, self.display.borrow().has_lyrics && self.page.get() == Page::Media);
+            let r = pages_rect(size);
             (r.x, r.y)
         };
         for (v, m) in self.views.roots() {
@@ -1971,8 +2013,7 @@ impl Island {
             return None;
         }
         let size = self.size_for(Mode::Expanded).ok()?;
-        let pages = layout::pages_rect(size, self.display.borrow().has_lyrics);
-        Some(layout::seek_fraction(p.0 - pages.x))
+        Some(layout::seek_fraction(p.0 - pages_rect(size).x))
     }
 
     /// The pointer is over the progress bar (or not): the track springs to
@@ -2046,9 +2087,12 @@ impl Island {
             }
             Mode::Expanded => {
                 let page = self.page.get();
-                let lyric_row = self.display.borrow().has_lyrics && page == Page::Media;
+                let lyric_row = {
+                    let d = self.display.borrow();
+                    d.has_lyrics && d.has_media && page == Page::Media
+                };
                 let e = &v.expanded;
-                frame(&e.root, layout::pages_rect(size, lyric_row), k, anim)?;
+                frame(&e.root, pages_rect(size), k, anim)?;
                 e.artist.set_frame(media::ARTIST)?;
                 e.source.set_frame(media::SOURCE)?;
                 self.layout_times()?;
@@ -2057,7 +2101,11 @@ impl Island {
                 e.toggle.set_frame(media::TOGGLE)?;
                 e.next.set_frame(media::NEXT)?;
                 e.lyric.set_frame(media::LYRIC, k, anim)?;
-                e.lyric.root.SetIsVisible(lyric_row)?;
+                // The row fades with the height change instead of popping:
+                // out before the shape has shrunk over it, in once it has
+                // grown under it (`lyric_row_fade`).
+                let (to, duration, delay) = lyric_row_fade(lyric_row);
+                fade(self.compositor(), &e.lyric.root, to, duration, delay, animate && !self.reduce_motion.get())?;
                 // Page visibility is faded by `set_page`.
                 // Tab highlight: the capsule moves to the selected tab; the
                 // glyphs are drawn at TAB_ON and the unselected ones fade to TAB_OFF.
@@ -2110,8 +2158,7 @@ impl Island {
         let pill = self.pill()?;
         let compact = layout::compact_rects(self.size_for(Mode::Compact)?, pill);
         let page = self.page.get();
-        let lyric_row = self.display.borrow().has_lyrics && page == Page::Media;
-        let pages = layout::pages_rect(self.size_for(Mode::Expanded)?, lyric_row);
+        let pages = pages_rect(self.size_for(Mode::Expanded)?);
 
         // Compact views (the text box springs with a resizing pill).
         let resize = match (change, spring, cfg) {
@@ -2260,6 +2307,13 @@ impl Island {
         e.elapsed.set_text(&layout::fmt_time(d.position))?;
         e.remaining.set_text(&format!("-{}", layout::fmt_time((d.duration - d.position).max(0.0))))?;
         self.layout_times()?;
+        // "Not playing": no times, bar or transport (the page is shorter).
+        for v in [e.elapsed.visual().cast::<Visual>()?, e.remaining.visual().cast()?, e.progress.track.cast()?] {
+            v.SetIsVisible(d.has_media)?;
+        }
+        for b in [&e.prev, &e.toggle, &e.next] {
+            b.root.SetIsVisible(d.has_media)?;
+        }
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             e.toggle.label.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
         }
@@ -2319,6 +2373,57 @@ impl Island {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_follow_the_content_height() {
+        use layout::{page_heights, size_for, PageState};
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count };
+        let size = |page, s| size_for(Mode::Expanded, &SizeInput { page, page_state: Some(s), ..SizeInput::default() });
+        for (page, s, h) in [
+            (Page::Media, st(true, false, 0), page_heights::MEDIA),
+            (Page::Media, st(true, true, 0), page_heights::MEDIA_LYRICS),
+            (Page::Media, st(false, true, 0), page_heights::NOT_PLAYING),
+            (Page::Shelf, st(true, true, 0), page_heights::SHELF_EMPTY),
+            (Page::Shelf, st(false, false, 2), page_heights::SHELF),
+            (Page::Timer, st(true, false, 0), page_heights::TIMER),
+        ] {
+            let sz = size(page, s);
+            let r = pages_rect(sz);
+            assert_eq!(sz.1, h + TAB_ROW, "{page:?} {s:?}");
+            // The container is as tall as the island, starting under its top pad.
+            assert_eq!((r.y, r.h), (4.0, sz.1));
+            assert_eq!(r.w, layout::EXPANDED.0);
+        }
+        // The legacy rect for the fixed heights is unchanged.
+        let legacy = (layout::EXPANDED.0, layout::EXPANDED.1 + layout::LYRIC_ROW + TAB_ROW);
+        assert_eq!(pages_rect(legacy), layout::pages_rect(legacy, true));
+    }
+
+    #[test]
+    fn not_playing_keeps_only_the_tab_row_live() {
+        use layout::Control;
+        for c in [Control::Prev, Control::Toggle, Control::Next, Control::Seek(0.5)] {
+            assert!(live_control(c, true));
+            assert!(!live_control(c, false), "{c:?}");
+        }
+        for c in [Control::Tab(Page::Shelf), Control::Gear] {
+            assert!(live_control(c, false));
+        }
+        // "Not playing" is too short for the transport: it would be clipped.
+        let not_playing = layout::page_heights::NOT_PLAYING;
+        assert!(media::PREV.bottom() > not_playing && media::TRACK.y < not_playing);
+        assert!(media::ART.bottom() < not_playing && media::TITLE.bottom() < not_playing);
+    }
+
+    #[test]
+    fn lyric_row_fades_out_fast_and_in_late() {
+        let (on, in_d, in_delay) = lyric_row_fade(true);
+        let (off, out_d, out_delay) = lyric_row_fade(false);
+        assert_eq!((on, off), (1.0, 0.0));
+        assert!(out_d < in_d && out_delay == 0.0 && in_delay > 0.0);
+        // The row sits wholly in the extra height the lyrics add.
+        assert!(media::LYRIC.y >= layout::page_heights::MEDIA && media::LYRIC.bottom() <= layout::page_heights::MEDIA_LYRICS);
+    }
 
     #[test]
     fn track_grows_about_its_centre_on_hover() {

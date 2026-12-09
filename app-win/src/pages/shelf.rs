@@ -16,7 +16,9 @@ use std::rc::Rc;
 use dyn_settings::Language;
 use dyn_widgets::shelf::{default_path, display_name, Shelf};
 use windows::core::Result;
-use windows::UI::Composition::{CompositionColorBrush, CompositionSpriteShape, ContainerVisual, ShapeVisual};
+use windows::UI::Composition::{
+    CompositionColorBrush, CompositionRoundedRectangleGeometry, CompositionSpriteShape, ContainerVisual, ShapeVisual,
+};
 use windows_numerics::{Vector2, Vector3};
 
 use super::layout::shelf as lay;
@@ -158,6 +160,7 @@ pub struct ShelfPage {
     clear_glyph: TextSurface,
     clear_label: TextSurface,
     zone: ShapeVisual,
+    zone_geo: CompositionRoundedRectangleGeometry,
     zone_fill: CompositionColorBrush,
     zone_stroke: CompositionColorBrush,
     _zone_shape: CompositionSpriteShape,
@@ -188,10 +191,8 @@ impl ShelfPage {
 
         // Drop zone: dashed rounded outline, behind everything else.
         let zone = c.CreateShapeVisual()?;
-        frame(&zone, lay::ZONE, k)?;
         let geo = c.CreateRoundedRectangleGeometry()?;
-        geo.SetOffset(Vector2 { X: 1.0, Y: 1.0 })?;
-        geo.SetSize(Vector2 { X: lay::ZONE.w - 2.0, Y: lay::ZONE.h - 2.0 })?;
+        place_zone(&zone, &geo, lay::zone(0), k)?;
         geo.SetCornerRadius(Vector2 { X: lay::ZONE_RADIUS, Y: lay::ZONE_RADIUS })?;
         let zone_fill = c.CreateColorBrushWithColor(color(white(0.03)))?;
         let zone_stroke = c.CreateColorBrushWithColor(color(white(0.22)))?;
@@ -244,6 +245,7 @@ impl ShelfPage {
             clear_glyph,
             clear_label,
             zone,
+            zone_geo: geo,
             zone_fill,
             zone_stroke,
             _zone_shape: shape,
@@ -257,6 +259,11 @@ impl ShelfPage {
             icons: RefCell::new(HashMap::new()),
             icons_scale: Cell::new(k),
         })
+    }
+
+    /// Items shown (as of the last [`sync`](Self::sync)).
+    pub fn count(&self) -> usize {
+        self.state.borrow().n
     }
 
     pub fn scroll(&self) -> f32 {
@@ -369,6 +376,8 @@ impl ShelfPage {
     fn sync_zone(&self) -> Result<()> {
         let st = self.state.borrow();
         let empty = st.n == 0;
+        // Short on the empty page, over the tile row on a full one.
+        place_zone(&self.zone, &self.zone_geo, lay::zone(st.n), self.r.scale())?;
         self.zone.SetIsVisible(empty || st.hot)?;
         self.empty.SetIsVisible(empty)?;
         self.zone_stroke.SetColor(color(white(if st.hot { 0.75 } else { 0.22 })))?;
@@ -451,6 +460,13 @@ impl ShelfPage {
         self.set_hover(None)?;
         self.set_hot(false)
     }
+}
+
+/// The drop zone's visual and its dashed outline (inset 1 for the stroke) at `r`.
+fn place_zone(zone: &ShapeVisual, geo: &CompositionRoundedRectangleGeometry, r: Rect, k: f32) -> Result<()> {
+    frame(zone, r, k)?;
+    geo.SetOffset(Vector2 { X: 1.0, Y: 1.0 })?;
+    geo.SetSize(Vector2 { X: r.w - 2.0, Y: r.h - 2.0 })
 }
 
 fn hit_index(h: lay::Hit) -> Option<usize> {

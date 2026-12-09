@@ -383,6 +383,7 @@ fn on_pages_event(e: PagesEvent) {
         }
         PagesEvent::Dropped => STATE.with(|s| s.borrow_mut().opened_by_drag = false),
         PagesEvent::TimerChanged => push_timer(),
+        PagesEvent::ShelfEmptied => log_err("shelf", with_island(|i| i.refit_page()).unwrap_or(Ok(()))),
         PagesEvent::TimerFinished => {
             let done = crate::pages::focus_done_activity(settings::language(), 0);
             let r = STATE.with(|s| s.borrow_mut().sys.show_activity(done, FOCUS_DONE_SECS));
