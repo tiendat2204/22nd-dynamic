@@ -306,6 +306,8 @@ fn handle(ev: Event) {
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
         }
+        // Wired by the UI wave (device banner, visualizer bars, notification banners).
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
     }
 }
 
@@ -1070,7 +1072,7 @@ mod tests {
     }
 
     fn line(start: f64, text: &str) -> LyricLine {
-        LyricLine { start, text: text.into(), translation: None }
+        LyricLine { start, text: text.into(), ..Default::default() }
     }
 
     #[test]

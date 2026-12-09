@@ -1,17 +1,19 @@
-//! LRC parsing.
+//! LRC / NetEase YRC parsing.
 //!
 //! Supported:
 //! - one or more timestamps per line: `[01:02.30][02:10.00]text`
 //!   (`mm:ss`, `mm:ss.x`, `mm:ss.xx`, `mm:ss.xxx`, and `mm:ss:xx`)
 //! - `[offset:+/-ms]` (positive = lyrics shown earlier, per the LRC convention)
 //! - metadata tags (`[ar:]`, `[ti:]`, `[by:]`, ...) are ignored
-//! - enhanced word-timing tags `<mm:ss.xx>` are stripped from the text
+//! - enhanced word-timing tags `<mm:ss.xx>` become [`LyricWord`]s (single-stamp
+//!   lines only) and are stripped from the text
 //! - empty lines are kept as instrumental breaks only when the next line
 //!   starts more than [`BREAK_MIN_GAP`] seconds later
+//! - NetEase word-timed `yrc` (`[start,dur](start,dur,0)word...`), see [`parse_yrc`]
 //!
 //! Output is sorted by start time.
 
-use dyn_core::LyricLine;
+use dyn_core::{LyricLine, LyricWord};
 
 use crate::clean::is_credit_or_notice_line;
 
@@ -21,11 +23,29 @@ pub const BREAK_MIN_GAP: f64 = 5.0;
 /// Tail added after the last word timestamp to estimate when a sung line ends.
 pub const WORD_TAIL_SECS: f64 = 0.6;
 
+/// Upper bound on parsed lines (defends against garbage input).
+const MAX_LINES: usize = 2000;
+
+/// A timed line before break insertion / filtering.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Raw {
+    pub start: f64,
+    /// When the sung line ends (word timings / YRC / TTML), if known.
+    pub end: Option<f64>,
+    pub text: String,
+    pub words: Vec<LyricWord>,
+}
+
+impl Raw {
+    pub fn new(start: f64, end: Option<f64>, text: String, words: Vec<LyricWord>) -> Self {
+        Raw { start, end, text, words }
+    }
+}
+
 /// Parse LRC text into sorted lyric lines. Lines without a timestamp are ignored.
 pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     let mut offset_ms: f64 = 0.0;
-    // (start, sung-line end from word timings, text)
-    let mut raw: Vec<(f64, Option<f64>, String)> = Vec::new();
+    let mut raw: Vec<Raw> = Vec::new();
 
     for line in text.lines() {
         let mut rest = line.trim_start_matches('\u{feff}').trim();
@@ -52,39 +72,53 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
         if stamps.is_empty() {
             continue;
         }
-        let (text, last_word) = strip_word_tags(rest);
+        let (text, words, last_word) = split_word_tags(rest, stamps[0]);
         if !text.is_empty() && is_credit_or_notice_line(&text) {
             continue;
         }
         // "♪", "...", "---": placeholders, treated as instrumental breaks.
-        let text = if text.chars().any(char::is_alphanumeric) { text } else { String::new() };
-        let end = match (stamps.len(), last_word) {
-            (1, Some(w)) if !text.is_empty() => Some((w + WORD_TAIL_SECS).max(stamps[0])),
+        let sung = text.chars().any(char::is_alphanumeric);
+        let text = if sung { text } else { String::new() };
+        let single = stamps.len() == 1 && sung;
+        let end = match last_word {
+            Some(w) if single => Some((w + WORD_TAIL_SECS).max(stamps[0])),
             _ => None,
         };
+        // Word tags are absolute times, so they only fit a single-stamp line.
+        let words = if single { words } else { Vec::new() };
         for t in stamps {
-            raw.push((t, end, text.clone()));
+            raw.push(Raw::new(t, end, text.clone(), words.clone()));
         }
     }
 
     let shift = offset_ms / 1000.0;
-    for (t, end, _) in &mut raw {
-        *t = (*t - shift).max(0.0);
-        if let Some(e) = end {
+    for r in &mut raw {
+        r.start = (r.start - shift).max(0.0);
+        if let Some(e) = &mut r.end {
             *e = (*e - shift).max(0.0);
         }
+        for w in &mut r.words {
+            w.start = (w.start - shift).max(0.0);
+            w.end = (w.end - shift).max(0.0);
+        }
     }
+    finish(raw)
+}
+
+/// Sort, insert word-timing breaks, drop redundant empty lines.
+pub(crate) fn finish(mut raw: Vec<Raw>) -> Vec<LyricLine> {
+    raw.truncate(MAX_LINES);
     // Stable sort keeps file order for identical stamps.
-    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    raw.sort_by(|a, b| a.start.total_cmp(&b.start));
     let raw = insert_word_timing_breaks(raw);
 
     let mut out: Vec<LyricLine> = Vec::with_capacity(raw.len());
     for i in 0..raw.len() {
-        let (start, _, ref text) = raw[i];
-        if text.is_empty() {
-            let next = raw[i + 1..].iter().find(|(_, _, t)| !t.is_empty()).map(|(s, _, _)| *s);
+        let r = &raw[i];
+        if r.text.is_empty() {
+            let next = raw[i + 1..].iter().find(|n| !n.text.is_empty()).map(|n| n.start);
             let keep = match next {
-                Some(n) => n - start > BREAK_MIN_GAP,
+                Some(n) => n - r.start > BREAK_MIN_GAP,
                 None => true, // trailing break: end of the lyrics
             };
             let prev_empty = out.last().is_some_and(|l| l.text.is_empty());
@@ -93,7 +127,7 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
                 continue;
             }
         }
-        out.push(LyricLine { start, text: text.clone(), translation: None });
+        out.push(LyricLine { start: r.start, text: r.text.clone(), translation: None, words: r.words.clone() });
     }
     if out.iter().all(|l| l.text.is_empty()) {
         return Vec::new();
@@ -101,27 +135,125 @@ pub fn parse_lrc(text: &str) -> Vec<LyricLine> {
     out
 }
 
+/// Append a closing break when the last sung line ends well before the song does.
+pub(crate) fn push_trailing_break(raw: &mut Vec<Raw>, song_secs: Option<f64>) {
+    let Some(song) = song_secs.filter(|d| d.is_finite() && *d > 0.0) else { return };
+    let Some(last) = raw.iter().max_by(|a, b| a.start.total_cmp(&b.start)) else { return };
+    if let (Some(e), false) = (last.end, last.text.is_empty()) {
+        if e > last.start && song - e > BREAK_MIN_GAP {
+            raw.push(Raw::new(e, None, String::new(), Vec::new()));
+        }
+    }
+}
+
 /// After a sung line whose word timings end well before the next line, insert
 /// an empty break at the line's end so the island clears during the gap.
 ///
 /// Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/lyrics.rs
 /// `insert_instrumental_breaks`, modified 2026-12-08.
-fn insert_word_timing_breaks(raw: Vec<(f64, Option<f64>, String)>) -> Vec<(f64, Option<f64>, String)> {
+fn insert_word_timing_breaks(raw: Vec<Raw>) -> Vec<Raw> {
     let mut out = Vec::with_capacity(raw.len() + 4);
     for i in 0..raw.len() {
-        let (start, end, ref text) = raw[i];
-        out.push((start, end, text.clone()));
-        let (Some(e), false) = (end, text.is_empty()) else { continue };
+        let r = &raw[i];
+        out.push(r.clone());
+        let (Some(e), false) = (r.end, r.text.is_empty()) else { continue };
         // Gap to the next *sung* line; an explicit break in between doesn't matter.
-        let next_entry = raw.get(i + 1).map(|(s, _, _)| *s);
-        let next_sung = raw[i + 1..].iter().find(|(_, _, t)| !t.is_empty()).map(|(s, _, _)| *s);
+        let next_entry = raw.get(i + 1).map(|n| n.start);
+        let next_sung = raw[i + 1..].iter().find(|n| !n.text.is_empty()).map(|n| n.start);
         if let (Some(ne), Some(ns)) = (next_entry, next_sung) {
-            if e > start && ne > e && ns - e > BREAK_MIN_GAP {
-                out.push((e, None, String::new()));
+            if e > r.start && ne > e && ns - e > BREAK_MIN_GAP {
+                out.push(Raw::new(e, None, String::new(), Vec::new()));
             }
         }
     }
     out
+}
+
+/// Parse NetEase word-timed `yrc` (`[start,dur](start,dur,0)word...`, all in
+/// milliseconds) into lines with [`LyricWord`]s. JSON credit lines
+/// (`{"t":0,"c":[...]}`) and credit / notice text are skipped. With the song
+/// duration known, a closing break is added after the last line.
+pub fn parse_yrc(text: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
+    let mut raw: Vec<Raw> = Vec::new();
+    for line in text.lines() {
+        let Some((head, mut rest)) = line.trim().strip_prefix('[').and_then(|r| r.split_once(']')) else {
+            continue;
+        };
+        let Some((Some(start_ms), Some(dur_ms))) = head.split_once(',').map(|(s, d)| (yrc_ms(s), yrc_ms(d)))
+        else {
+            continue;
+        };
+        let mut full = String::new();
+        let mut words: Vec<LyricWord> = Vec::new();
+        while let Some(c) = rest.chars().next() {
+            if let Some((ws, wd, after)) = yrc_stamp(rest) {
+                let start = f64::from(ws) / 1000.0;
+                words.push(LyricWord { start, end: f64::from(ws + wd) / 1000.0, text: String::new() });
+                rest = after;
+            } else {
+                full.push(c);
+                if let Some(w) = words.last_mut() {
+                    w.text.push(c);
+                }
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        let text = collapse(&full);
+        if !text.chars().any(char::is_alphanumeric) || is_credit_or_notice_line(&text) {
+            continue;
+        }
+        words.retain(|w| !w.text.is_empty());
+        let start = f64::from(start_ms) / 1000.0;
+        let end = (dur_ms > 0).then(|| f64::from(start_ms + dur_ms) / 1000.0);
+        raw.push(Raw::new(start, end, text, words));
+        if raw.len() >= MAX_LINES {
+            break;
+        }
+    }
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    push_trailing_break(&mut raw, song_secs);
+    finish(raw)
+}
+
+fn yrc_ms(s: &str) -> Option<i32> {
+    s.trim().parse().ok().filter(|ms| (0..=86_400_000).contains(ms))
+}
+
+/// `(start,dur,flag)` at the beginning of `s` → `(start, dur, rest)`.
+fn yrc_stamp(s: &str) -> Option<(i32, i32, &str)> {
+    let (inner, after) = s.strip_prefix('(')?.split_once(')')?;
+    let mut n = inner.split(',');
+    let start = n.next().and_then(yrc_ms)?;
+    let dur = n.next().and_then(yrc_ms)?;
+    n.next()?.trim().parse::<i32>().ok()?;
+    if n.next().is_some() {
+        return None;
+    }
+    Some((start, dur, after))
+}
+
+/// Collapse runs of whitespace to one space and trim.
+pub(crate) fn collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Copy translations from `from` onto `lines` whose text matches (ignoring
+/// whitespace and case) and whose start is within `tolerance` seconds. Carries
+/// NetEase translations (keyed by LRC stamps) onto YRC lines.
+pub(crate) fn copy_translations(lines: &mut [LyricLine], from: &[LyricLine], tolerance: f64) {
+    let key = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect() };
+    for line in lines.iter_mut().filter(|l| !l.text.is_empty()) {
+        let k = key(&line.text);
+        let best = from
+            .iter()
+            .filter(|f| f.translation.is_some() && (f.start - line.start).abs() <= tolerance && key(&f.text) == k)
+            .min_by(|a, b| (a.start - line.start).abs().total_cmp(&(b.start - line.start).abs()));
+        if let Some(f) = best {
+            line.translation = f.translation.clone();
+        }
+    }
 }
 
 /// Attach translation lines (parsed from a second LRC) to `lines` by matching
@@ -145,10 +277,14 @@ pub fn merge_translation(lines: &mut [LyricLine], translation: &[LyricLine]) {
     }
 }
 
-/// Multiply every start time by `ratio` (used for slowed / sped-up edits).
+/// Multiply every start time (and word time) by `ratio` (slowed / sped-up edits).
 pub fn rescale(lines: &mut [LyricLine], ratio: f64) {
     for l in lines {
         l.start *= ratio;
+        for w in &mut l.words {
+            w.start *= ratio;
+            w.end *= ratio;
+        }
     }
 }
 
@@ -181,29 +317,51 @@ fn parse_timestamp(tag: &str) -> Option<f64> {
     Some(total)
 }
 
-/// Remove `<mm:ss.xx>` word-timing tags and collapse whitespace. Also returns
-/// the latest word timestamp, if any.
-fn strip_word_tags(s: &str) -> (String, Option<f64>) {
-    let mut out = String::with_capacity(s.len());
+/// Split `<mm:ss.xx>` word-timing tags out of a lyric: returns the clean text
+/// (whitespace collapsed), the timed words, and the latest tag time. Text before
+/// the first tag becomes a word starting at `line_start`. Tags are removed
+/// without inserting spaces, so syllable timings (`<t>Hel<t>lo`) keep words whole.
+fn split_word_tags(s: &str, line_start: f64) -> (String, Vec<LyricWord>, Option<f64>) {
+    // (time of the tag opening this piece, piece text)
+    let mut pieces: Vec<(Option<f64>, String)> = vec![(None, String::new())];
     let mut last: Option<f64> = None;
     let mut rest = s;
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
+        let piece = &mut pieces.last_mut().expect("non-empty").1;
         match after.find('>').and_then(|close| parse_timestamp(&after[..close]).map(|t| (close, t))) {
             Some((close, t)) => {
                 last = Some(last.map_or(t, |l: f64| l.max(t)));
-                out.push_str(&rest[..open]);
-                out.push(' ');
+                piece.push_str(&rest[..open]);
+                pieces.push((Some(t), String::new()));
                 rest = &after[close + 1..];
             }
             _ => {
-                out.push_str(&rest[..=open]);
+                piece.push_str(&rest[..=open]);
                 rest = after;
             }
         }
     }
-    out.push_str(rest);
-    (out.split_whitespace().collect::<Vec<_>>().join(" "), last)
+    pieces.last_mut().expect("non-empty").1.push_str(rest);
+
+    let full: String = pieces.iter().map(|(_, p)| p.as_str()).collect();
+    let mut words: Vec<LyricWord> = Vec::new();
+    if last.is_some() {
+        for (i, (t, text)) in pieces.iter().enumerate() {
+            if text.trim().is_empty() {
+                // Whitespace between tags belongs to the previous word.
+                if let Some(w) = words.last_mut() {
+                    w.text.push_str(text);
+                }
+                continue;
+            }
+            let start = t.unwrap_or(line_start);
+            let next = pieces[i + 1..].iter().find_map(|(t, _)| *t);
+            let end = next.unwrap_or(start + WORD_TAIL_SECS).max(start);
+            words.push(LyricWord { start, end, text: text.clone() });
+        }
+    }
+    (collapse(&full), words, last)
 }
 
 #[cfg(test)]
@@ -364,6 +522,68 @@ mod tests {
         let mut l = parse_lrc("[00:10.00]a\n[00:20.00]b");
         rescale(&mut l, 1.25);
         assert_eq!(starts(&l), [12.5, 25.0]);
+    }
+
+    fn word_tuples(l: &LyricLine) -> Vec<(f64, f64, &str)> {
+        l.words.iter().map(|w| (w.start, w.end, w.text.as_str())).collect()
+    }
+
+    #[test]
+    fn enhanced_lrc_word_timings() {
+        let l = parse_lrc("[00:01.00]<00:01.00>Hello <00:01.50>big <00:02.00>world\n[00:03.00]plain");
+        assert_eq!(word_tuples(&l[0]), [(1.0, 1.5, "Hello "), (1.5, 2.0, "big "), (2.0, 2.6, "world")]);
+        assert!(l[1].words.is_empty());
+        // Syllables: tags don't split a word; a trailing end tag closes the last one.
+        let l = parse_lrc("[00:01.00]<00:01.00>Hel<00:01.20>lo<00:01.80>");
+        assert_eq!(l[0].text, "Hello");
+        assert_eq!(word_tuples(&l[0]), [(1.0, 1.2, "Hel"), (1.2, 1.8, "lo")]);
+        // Text before the first tag starts with the line.
+        let l = parse_lrc("[00:01.00]Oh <00:02.00>yes");
+        assert_eq!(word_tuples(&l[0]), [(1.0, 2.0, "Oh "), (2.0, 2.6, "yes")]);
+        // Multi-stamp lines can't carry absolute word times.
+        let l = parse_lrc("[00:01.00][00:30.00]<00:01.00>la <00:01.50>la");
+        assert!(l.iter().all(|x| x.words.is_empty()));
+    }
+
+    #[test]
+    fn offset_and_rescale_move_words() {
+        let mut l = parse_lrc("[offset:+500]\n[00:10.00]<00:10.00>a <00:11.00>b");
+        assert_eq!(word_tuples(&l[0]), [(9.5, 10.5, "a "), (10.5, 11.1, "b")]);
+        rescale(&mut l, 2.0);
+        assert_eq!(word_tuples(&l[0]), [(19.0, 21.0, "a "), (21.0, 22.2, "b")]);
+    }
+
+    #[test]
+    fn yrc_lines_words_and_breaks() {
+        let yrc = "{\"t\":0,\"c\":[{\"tx\":\"作词: \"},{\"tx\":\"Writer\"}]}\n\
+                   [1000,2000](1000,800,0)Hello (1800,1200,0)world\n\
+                   [12000,1500](12000,1500,0)Again\n";
+        let l = parse_yrc(yrc, Some(20.0));
+        assert_eq!(texts(&l), ["Hello world", "", "Again", ""]);
+        assert_eq!(starts(&l), [1.0, 3.0, 12.0, 13.5]);
+        assert_eq!(word_tuples(&l[0]), [(1.0, 1.8, "Hello "), (1.8, 3.0, "world")]);
+        // Unknown song length: no closing break.
+        assert_eq!(texts(&parse_yrc(yrc, None)), ["Hello world", "", "Again"]);
+    }
+
+    #[test]
+    fn yrc_skips_credits_and_garbage() {
+        let yrc = "[0,1000](0,500,0)作词 : (500,500,0)X\n[x,1](0,1,0)bad\n[2000,500](2000,500,0)ok";
+        let l = parse_yrc(yrc, None);
+        assert_eq!(texts(&l), ["ok"]);
+        assert!(parse_yrc("", Some(10.0)).is_empty());
+        assert!(parse_yrc("[0,100](0,100,0)♪", None).is_empty());
+    }
+
+    #[test]
+    fn copy_translations_by_text_and_time() {
+        let mut y = parse_yrc("[1000,500](1000,500,0)你好\n[5000,500](5000,500,0)世界", None);
+        let mut lrc = parse_lrc("[00:01.01]你好\n[00:05.00]不同");
+        lrc[0].translation = Some("hello".into());
+        lrc[1].translation = Some("x".into());
+        copy_translations(&mut y, &lrc, 0.6);
+        assert_eq!(y[0].translation.as_deref(), Some("hello"));
+        assert_eq!(y[1].translation, None, "text differs");
     }
 
     #[test]

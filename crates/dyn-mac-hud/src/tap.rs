@@ -25,6 +25,8 @@ pub(crate) struct Shared {
     pub stop: AtomicBool,
     pub brightness_ok: AtomicBool,
     pub keyboard_ok: AtomicBool,
+    /// Report Caps Lock toggles (`set_caps_lock_hud`).
+    pub caps_lock_hud: AtomicBool,
 }
 
 impl Shared {
@@ -35,6 +37,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             brightness_ok: AtomicBool::new(false),
             keyboard_ok: AtomicBool::new(false),
+            caps_lock_hud: AtomicBool::new(false),
         }
     }
 }
@@ -55,6 +58,15 @@ struct TapCtx {
     jobs: Sender<Job>,
     /// Whether the last key-down of each key was swallowed, so its key-up matches.
     swallowed_down: [bool; HudKey::ALL.len()],
+    sink: EventSink,
+    /// Caps Lock state as of the last `flagsChanged` (seeded at start).
+    caps: Option<bool>,
+}
+
+/// Current Caps Lock state of the HID system.
+pub(crate) fn caps_lock_now() -> bool {
+    // SAFETY: plain query.
+    caps_lock_on(unsafe { CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) })
 }
 
 pub(crate) struct TapStarted {
@@ -101,6 +113,7 @@ impl TapCtx {
             HudKind::Volume => volume::controllable(),
             HudKind::Brightness => self.shared.brightness_ok.load(Relaxed),
             HudKind::KeyboardBacklight => self.shared.keyboard_ok.load(Relaxed),
+            HudKind::CapsLock | HudKind::NumLock => false,
         };
         let swallow = available
             && self.shared.can_swallow.load(Relaxed)
@@ -112,6 +125,15 @@ impl TapCtx {
             let _ = self.jobs.send(Job { key, fine: is_fine(flags), perform: swallow });
         }
         swallow
+    }
+
+    /// `flagsChanged`: report a Caps Lock flip. Never swallows.
+    fn flags_changed(&mut self, flags: u64) {
+        if let Some(h) = caps_lock_transition(&mut self.caps, flags) {
+            if self.shared.caps_lock_hud.load(Relaxed) {
+                (self.sink)(Event::Hud(h));
+            }
+        }
     }
 }
 
@@ -128,6 +150,13 @@ unsafe extern "C" fn tap_callback(
         if !port.is_null() {
             unsafe { CGEventTapEnable(port, true) };
         }
+        return ev;
+    }
+    if ty == FLAGS_CHANGED && !ev.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: valid event; only the tap thread touches ctx.
+            unsafe { (*ctx).flags_changed(CGEventGetFlags(ev)) }
+        }));
         return ev;
     }
     if ty != NX_SYSDEFINED || ev.is_null() {
@@ -160,6 +189,7 @@ unsafe extern "C" fn tap_callback(
 pub(crate) fn run_tap(
     shared: Arc<Shared>,
     jobs: Sender<Job>,
+    sink: EventSink,
     swallow_requested: bool,
     started: SyncSender<Result<TapStarted, HudError>>,
 ) {
@@ -168,8 +198,10 @@ pub(crate) fn run_tap(
         shared: shared.clone(),
         jobs,
         swallowed_down: [false; HudKey::ALL.len()],
+        sink,
+        caps: Some(caps_lock_now()),
     }));
-    let mask = 1u64 << NX_SYSDEFINED;
+    let mask = (1u64 << NX_SYSDEFINED) | (1u64 << FLAGS_CHANGED);
     let create = |opt| unsafe {
         // SAFETY: callback/ctx stay valid until the tap is invalidated below.
         CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, opt, mask, tap_callback, ctx.cast())
@@ -245,6 +277,7 @@ impl Backends {
             HudKind::Volume => volume::read(),
             HudKind::Brightness => self.display.as_ref()?.read(),
             HudKind::KeyboardBacklight => self.keyboard.as_ref()?.read(),
+            HudKind::CapsLock | HudKind::NumLock => None,
         }
     }
 }
@@ -286,7 +319,7 @@ pub(crate) fn run_worker(
                     None => match kind {
                         HudKind::Brightness => shared.brightness_ok.store(false, Relaxed),
                         HudKind::KeyboardBacklight => shared.keyboard_ok.store(false, Relaxed),
-                        HudKind::Volume => {}
+                        HudKind::Volume | HudKind::CapsLock | HudKind::NumLock => {}
                     },
                 }
             } else if !reports.contains(&kind) {
