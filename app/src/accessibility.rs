@@ -9,8 +9,6 @@
 //! the system switches can't be scripted, so this is how the reduced and
 //! high-contrast paths are checked by hand.
 
-use std::cell::RefCell;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use dyn_style::look::Label;
@@ -35,6 +33,9 @@ const CONTRAST: u8 = 8;
 
 /// Cached options (`KNOWN` set once read).
 static CACHE: AtomicU8 = AtomicU8::new(0);
+/// Options switched on at runtime by [`dev_flip_contrast`] (hand checks of
+/// the live path, which the system switch can't be scripted to drive).
+static DEV: AtomicU8 = AtomicU8::new(0);
 
 impl Options {
     fn bits(self) -> u8 {
@@ -86,7 +87,7 @@ fn refresh() -> bool {
         reduce_transparency: ws.accessibilityDisplayShouldReduceTransparency(),
         increase_contrast: ws.accessibilityDisplayShouldIncreaseContrast(),
     };
-    let now = resolve(system, std::env::var("DYN_A11Y").ok().as_deref()).bits();
+    let now = resolve(system, std::env::var("DYN_A11Y").ok().as_deref()).bits() | DEV.load(Ordering::Relaxed);
     CACHE.swap(now, Ordering::Relaxed) != now
 }
 
@@ -98,6 +99,13 @@ fn resolve(system: Options, force: Option<&str>) -> Options {
         reduce_transparency: system.reduce_transparency || forced("transparency"),
         increase_contrast: system.increase_contrast || forced("contrast"),
     }
+}
+
+/// Dev: flip a runtime Increase Contrast override (on top of the system
+/// switch and `DYN_A11Y`) and refresh the cache; the caller re-styles.
+pub fn dev_flip_contrast() {
+    DEV.fetch_xor(CONTRAST, Ordering::Relaxed);
+    refresh();
 }
 
 /// Call `on_change` (main thread) whenever Reduce Motion, Reduce
@@ -145,8 +153,11 @@ pub mod label {
     pub const SHELF_CLEAR: &str = "Clear shelf";
 }
 
-/// Label `v` for VoiceOver.
+/// Label `v` for VoiceOver (a no-op when it already reads `text`).
 pub fn set_label(v: &NSView, text: &str) {
+    if v.accessibilityLabel().is_some_and(|l| l.to_string() == text) {
+        return;
+    }
     v.setAccessibilityLabel(Some(&NSString::from_str(text)));
 }
 
@@ -234,27 +245,6 @@ fn swap_ramp(alpha: f64, to_high: bool) -> Option<f64> {
         .map(|l| l.alpha_for(to_high))
 }
 
-/// Whether an off-switch may map `alpha` back down: the high-contrast
-/// Primary (1.0) is also plain opaque white, so only a colour this module
-/// raised itself goes back; the other high levels are unique to the ramp.
-fn lowers(alpha: f64, raised_here: bool) -> bool {
-    (alpha - Label::Primary.high_contrast()).abs() >= 1e-3 || raised_here
-}
-
-/// Which colour of a view a ramp swap touched.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Slot {
-    Text,
-    Tint,
-    Background,
-}
-
-thread_local! {
-    /// (view address, slot) raised to the high-contrast Primary by
-    /// [`restyle_tree`] — the ones an off-switch lowers back (see [`lowers`]).
-    static RAISED: RefCell<HashSet<(usize, Slot)>> = RefCell::new(HashSet::new());
-}
-
 /// White `alpha` of `c` if it is a white (any alpha), else `None`.
 fn white_alpha(c: &NSColor) -> Option<f64> {
     let c = c.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
@@ -263,47 +253,32 @@ fn white_alpha(c: &NSColor) -> Option<f64> {
 }
 
 /// Increase Contrast switched (or on at launch): move every white label-ramp
-/// colour under `root` — text, symbol tints, layer fills (progress / level
-/// tracks) — to the same level of the other ramp (`Label::alpha_for`).
-/// Colours set later go through the contrast-aware ramp helpers.
+/// colour under `root` — text, symbol tints, view layer fills (progress /
+/// level tracks) — to the same level of the other ramp (`Label::alpha_for`).
+/// Exact both ways: the two ramps share no value, and nothing in the island
+/// tree is plain opaque white (which reads as the high Primary). Sublayers
+/// and attributed titles are restyled by their owners; colours set later go
+/// through the contrast-aware ramp helpers.
 pub fn restyle_tree(root: &NSView, high: bool) {
-    let mut raised = RAISED.with(|r| std::mem::take(&mut *r.borrow_mut()));
-    walk(root, high, &mut raised);
-    if high {
-        RAISED.with(|r| *r.borrow_mut() = raised);
-    }
-}
-
-fn walk(v: &NSView, high: bool, raised: &mut HashSet<(usize, Slot)>) {
-    let addr = v as *const NSView as usize;
-    let mut swap = |slot: Slot, current: Option<Retained<NSColor>>, set: &dyn Fn(&NSColor)| {
-        let Some(a) = current.as_deref().and_then(white_alpha) else { return };
-        let key = (addr, slot);
-        if !high && !lowers(a, raised.contains(&key)) {
-            return;
-        }
-        if let Some(to) = swap_ramp(a, high) {
+    let swap = |current: Option<Retained<NSColor>>, set: &dyn Fn(&NSColor)| {
+        if let Some(to) = current.as_deref().and_then(white_alpha).and_then(|a| swap_ramp(a, high)) {
             set(&NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, to));
-            if high && (to - Label::Primary.high_contrast()).abs() < 1e-3 {
-                raised.insert(key);
-            }
         }
     };
-    if let Some(t) = v.downcast_ref::<NSTextField>() {
-        swap(Slot::Text, t.textColor(), &|c| t.setTextColor(Some(c)));
+    if let Some(t) = root.downcast_ref::<NSTextField>() {
+        swap(t.textColor(), &|c| t.setTextColor(Some(c)));
     }
-    if let Some(b) = v.downcast_ref::<NSButton>() {
-        swap(Slot::Tint, b.contentTintColor(), &|c| b.setContentTintColor(Some(c)));
+    if let Some(b) = root.downcast_ref::<NSButton>() {
+        swap(b.contentTintColor(), &|c| b.setContentTintColor(Some(c)));
     }
-    if let Some(i) = v.downcast_ref::<NSImageView>() {
-        swap(Slot::Tint, i.contentTintColor(), &|c| i.setContentTintColor(Some(c)));
+    if let Some(i) = root.downcast_ref::<NSImageView>() {
+        swap(i.contentTintColor(), &|c| i.setContentTintColor(Some(c)));
     }
-    if let Some(l) = v.layer() {
-        let bg = l.backgroundColor().and_then(|c| NSColor::colorWithCGColor(&c));
-        swap(Slot::Background, bg, &|c| l.setBackgroundColor(Some(&c.CGColor())));
+    if let Some(l) = root.layer() {
+        swap(l.backgroundColor().and_then(|c| NSColor::colorWithCGColor(&c)), &|c| l.setBackgroundColor(Some(&c.CGColor())));
     }
-    for sub in v.subviews().iter() {
-        walk(&sub, high, raised);
+    for sub in root.subviews().iter() {
+        restyle_tree(&sub, high);
     }
 }
 
@@ -328,6 +303,8 @@ mod tests {
     fn activities_read_by_purpose_and_value() {
         assert_eq!(activity_label("speaker.wave.2.fill", "", Some(0.62)), "Volume 62%");
         assert_eq!(activity_label("speaker.slash.fill", "", Some(0.0)), "Muted");
+        // Volume 0 is not muted: the controller slashes the icon only when muted.
+        assert_eq!(activity_label("speaker.wave.1.fill", "", Some(0.0)), "Volume 0%");
         assert_eq!(activity_label("sun.max.fill", "", Some(0.5)), "Brightness 50%");
         assert_eq!(activity_label("light.max", "", Some(1.0)), "Keyboard brightness 100%");
         assert_eq!(activity_label("battery.75.bolt", "85%", Some(0.85)), "Charging 85%");
@@ -336,10 +313,12 @@ mod tests {
     }
 
     #[test]
-    fn opaque_white_lowers_only_if_raised_here() {
-        assert!(!lowers(1.0, false));
-        assert!(lowers(1.0, true));
-        assert!(lowers(0.58, false));
+    fn ramps_share_no_value_so_a_swap_round_trips() {
+        for l in Label::ALL {
+            assert!(Label::ALL.iter().all(|m| (m.alpha() - l.high_contrast()).abs() > 1e-3));
+            let up = swap_ramp(l.alpha(), true).unwrap();
+            assert_eq!(swap_ramp(up, false), Some(l.alpha()));
+        }
     }
 
     const OFF: Options = Options { reduce_motion: false, reduce_transparency: false, increase_contrast: false };

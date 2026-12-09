@@ -540,12 +540,13 @@ impl ShelfView {
 
     /// Tint the header pills' glyph and title white at `alpha` (hover reveal /
     /// contrast); a change cross-fades over `fade`. The empty-shelf dimming
-    /// (`alphaValue`) stays on top.
-    pub fn style_header(&self, alpha: f64, fade: f64) {
+    /// (`alphaValue`) stays on top. `force` restyles an unchanged tint too
+    /// (the contrast walk moves the tint, not the attributed title).
+    pub fn style_header(&self, alpha: f64, fade: f64, force: bool) {
         let iv = self.ivars();
         for b in [iv.airdrop.get(), iv.clear.get()].into_iter().flatten() {
             let was = b.contentTintColor().map(|c| c.alphaComponent());
-            if was.is_some_and(|a| (a - alpha).abs() < 1e-3) {
+            if !force && was.is_some_and(|a| (a - alpha).abs() < 1e-3) {
                 continue;
             }
             if fade > 0.0 {
@@ -754,7 +755,7 @@ impl TileView {
 
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
         let shown = display_name(&name);
-        let text = label(mtm, 11.0, unsafe { NSFontWeightMedium }, Label::Primary.alpha());
+        let text = label(mtm, 11.0, unsafe { NSFontWeightMedium }, Label::Primary.alpha_for(crate::accessibility::increase_contrast()));
         text.setStringValue(&NSString::from_str(&shown));
         text.setAlignment(NSTextAlignment::Center);
         text.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);

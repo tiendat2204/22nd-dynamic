@@ -497,7 +497,9 @@ fn on_bluetooth(b: BluetoothEvent) {
 
 fn on_hud(h: HudState) {
     let icon = match h.kind {
-        HudKind::Volume if h.muted || h.level <= 0.0 => "speaker.slash.fill",
+        // Slashed only when actually muted (VoiceOver reads it as "Muted");
+        // volume 0 is the wave symbol filled to 0 ("Volume 0%").
+        HudKind::Volume if h.muted => "speaker.slash.fill",
         HudKind::Volume if h.level < 0.34 => "speaker.wave.1.fill",
         HudKind::Volume if h.level < 0.67 => "speaker.wave.2.fill",
         HudKind::Volume => "speaker.wave.3.fill",

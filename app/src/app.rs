@@ -126,6 +126,16 @@ define_class!(
                     }
                 }
             }
+            // Dev: `--a11y-flip=secs` flips Increase Contrast at runtime every
+            // `secs` (three times: on → off → on) through the live restyle path.
+            if let Some(secs) = args.iter().find_map(|a| a.strip_prefix("--a11y-flip=")).and_then(|s| s.parse::<f64>().ok()) {
+                for n in 1..=3 {
+                    island::dispatch_after(secs * f64::from(n), || {
+                        crate::accessibility::dev_flip_contrast();
+                        island::with(|i| i.accessibility_changed());
+                    });
+                }
+            }
             if let Some(p) = args.iter().find_map(|a| a.strip_prefix("--page=")) {
                 let page = match p {
                     "shelf" => island::Page::Shelf,

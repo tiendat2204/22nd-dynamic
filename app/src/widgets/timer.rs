@@ -625,7 +625,7 @@ impl TimerView {
         };
         if let Some(s) = iv.status.get() {
             let (r, g, b) = ACCENT;
-            let c = if matches!(phase, Phase::Running { .. } | Phase::Finished) { color(r, g, b, 1.0) } else { white(CAPS.alpha) };
+            let c = if matches!(phase, Phase::Running { .. } | Phase::Finished) { color(r, g, b, 1.0) } else { label_white(Label::Tertiary) };
             s.setTextColor(Some(&c));
             set_tracked(s, &status, CAPS.tracking, Some(&c));
         }
@@ -708,6 +708,20 @@ impl TimerView {
         if ((shown - left / duration) * duration).abs() > 1.0 {
             self.sync_ring(phase, left, duration);
         }
+    }
+}
+
+impl TimerView {
+    /// Increase Contrast switched: re-tint what the view walk can't reach
+    /// (the ring's track sublayer, chip and status titles) from the
+    /// contrast-aware ramp.
+    pub fn restyle(&self) {
+        if let Some(track) = self.ivars().progress.get().and_then(|p| p.superlayer()).and_then(|r| unsafe { r.sublayers() }).and_then(|s| s.firstObject()) {
+            if let Ok(track) = track.downcast::<CAShapeLayer>() {
+                track.setStrokeColor(Some(&label_white(Label::Quaternary).CGColor()));
+            }
+        }
+        self.sync(true);
     }
 }
 

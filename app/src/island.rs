@@ -207,6 +207,9 @@ pub struct Island {
     roll_at: Cell<f64>,
     /// Cancels a pending settled-value announcement (see [`announcement`]).
     announce_gen: Cell<u64>,
+    /// Progress slider as last exposed to VoiceOver: (position, duration)
+    /// in whole seconds, `None` while hidden (Not playing).
+    shown_slider: Cell<Option<Option<(i64, i64)>>>,
 }
 
 thread_local! {
@@ -577,16 +580,27 @@ fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
 }
 
 /// A semibold SF Symbol at `points` drawn with `variableValue` (0..=1): the
-/// variable layers (speaker waves, …) fill up to the value. Not cached — the
-/// value changes on every level tick.
+/// variable layers (speaker waves, …) fill up to the value. Cached with the
+/// symbols, keyed by the value in whole percent (at most 101 per symbol).
 fn variable_symbol(name: &str, points: CGFloat, value: f64) -> Option<Retained<NSImage>> {
-    let img = NSImage::imageWithSystemSymbolName_variableValue_accessibilityDescription(
-        &NSString::from_str(name),
-        value.clamp(0.0, 1.0),
-        None,
-    )?;
-    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, unsafe { NSFontWeightSemibold });
-    img.imageWithSymbolConfiguration(&cfg)
+    let pct = (value.clamp(0.0, 1.0) * 100.0).round();
+    let weight = unsafe { NSFontWeightSemibold };
+    let key = (format!("{name}@{pct}"), points.to_bits(), weight.to_bits());
+    SYMBOLS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                let img = NSImage::imageWithSystemSymbolName_variableValue_accessibilityDescription(
+                    &NSString::from_str(name),
+                    pct / 100.0,
+                    None,
+                )?;
+                let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
+                img.imageWithSymbolConfiguration(&cfg)
+            })
+            .clone()
+    })
 }
 
 define_class!(
@@ -1382,6 +1396,7 @@ impl Island {
             morph_end: Cell::new(None),
             roll_at: Cell::new(0.0),
             announce_gen: Cell::new(0),
+            shown_slider: Cell::new(None),
         }
     }
 
@@ -2324,7 +2339,7 @@ impl Island {
             }
             b.setContentTintColor(Some(&color(1.0, 1.0, 1.0, alpha)));
         }
-        self.shelf.style_header(secondary, fade);
+        self.shelf.style_header(secondary, fade, false);
     }
 
     /// Increase Contrast switched (and once at launch): restyle everything
@@ -2343,6 +2358,11 @@ impl Island {
         }
         crate::accessibility::restyle_tree(&self.host, high);
         self.rim.restyle();
+        // Sublayers and attributed titles the view walk can't reach: the
+        // progress fill and EQ bars follow in `render_content` (called next,
+        // through `contrast_rgba`), the shelf pills and timer chips here.
+        self.shelf.style_header(reveal_alpha(self.reveal.get(), high), 0.0, true);
+        self.timer.restyle();
         let hc = dyn_style::look::HC;
         let l = layer(&self.bubble);
         motion::no_actions(|| {
@@ -2454,7 +2474,8 @@ impl Island {
         // Playing: bars dance in the legible accent. Paused: they rest low in Tertiary.
         let accent = d.accent.map(dyn_style::look::accent_on_dark);
         set_eq_running(&self.compact.eq, d.playing);
-        set_eq_look(&self.compact.eq, &rgba(dyn_style::look::eq_tint(d.accent, d.playing)));
+        let high = crate::accessibility::increase_contrast();
+        set_eq_look(&self.compact.eq, &rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high)));
         // Timer-only compact: timer icon on the left, countdown on the right wing.
         let timer_only = !d.has_media && d.timer.is_some();
         self.compact.eq.setHidden(timer_only);
@@ -2477,15 +2498,29 @@ impl Island {
         self.update_title();
         e.artist.setStringValue(&ns(&d.artist));
         set_role_text(&e.source, TextRole::Source, &d.source);
+        // Blank labels (no artist / source) are nothing to read.
+        for (t, s) in [(&e.artist, &d.artist), (&e.source, &d.source)] {
+            if t.isAccessibilityElement() == s.trim().is_empty() {
+                t.setAccessibilityElement(!s.trim().is_empty());
+            }
+        }
+        // The bubble's label follows the track while it is out.
+        if self.bubble.isAccessibilityElement() {
+            crate::accessibility::set_label(&self.bubble, &now_playing_label(&d.title, &d.artist));
+        }
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
         e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
         layout_times(e);
         let description = format!("{} of {}", fmt_time(d.position), fmt_time(d.duration));
-        if d.has_media {
-            crate::accessibility::set_slider(&e.track, d.position, d.duration, &description);
-        } else {
-            // "Not playing" hides the track: no slider for VoiceOver either.
-            crate::accessibility::set_decorative(&e.track);
+        // Per tick: comparisons only, the slider is touched when its value moves.
+        let slider = d.has_media.then(|| (d.position.round() as i64, d.duration.round() as i64));
+        if self.shown_slider.replace(Some(slider)) != Some(slider) {
+            if d.has_media {
+                crate::accessibility::set_slider(&e.track, d.position, d.duration, &description);
+            } else {
+                // "Not playing" hides the track: no slider for VoiceOver either.
+                crate::accessibility::set_decorative(&e.track);
+            }
         }
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
@@ -2507,10 +2542,10 @@ impl Island {
             e.lyric.setStringValue(&ns(&lyric));
             *self.shown_lyric.borrow_mut() = lyric;
         }
-        motion::fade_background(&e.fill, &rgba(dyn_style::look::progress_fill(d.accent, d.playing)).CGColor(), timing::RIM_FADE);
+        motion::fade_background(&e.fill, &rgba(contrast_rgba(dyn_style::look::progress_fill(d.accent, d.playing), high)).CGColor(), timing::RIM_FADE);
         let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
-        e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), Label::Primary.alpha())));
+        e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), Label::Primary.alpha_for(high))));
         drop(d);
         self.sync_progress();
         self.render_activity();
@@ -2723,18 +2758,17 @@ impl Island {
     /// VoiceOver adjusted the progress slider: seek `delta` seconds (held
     /// like a released scrub). False when there is nothing to seek.
     fn seek_by(&self, delta: f64) -> bool {
-        let (target, id) = {
+        let target = {
             let d = self.display.borrow();
-            (seek_step(d.has_media, d.position, d.duration, delta), track_identity(&d))
+            seek_step(d.has_media, d.position, d.duration, delta)
         };
         let Some(to) = target else { return false };
+        // Synchronous: nothing can change the track between here and the fire.
         self.display.borrow_mut().position = to;
         self.progress.reset();
         self.render_content();
-        if track_identity(&self.display.borrow()) == id {
-            self.host.fire(&format!("seek:{to:.3}"));
-            self.seek_hold.set(Some((to, std::time::Instant::now())));
-        }
+        self.host.fire(&format!("seek:{to:.3}"));
+        self.seek_hold.set(Some((to, std::time::Instant::now())));
         true
     }
 
@@ -3378,6 +3412,17 @@ fn reveal_alpha(revealed: bool, high_contrast: bool) -> f64 {
     if revealed || high_contrast { r.shown } else { r.idle }.alpha_for(high_contrast)
 }
 
+/// A white label-ramp colour token (`look::progress_fill`, `look::eq_tint`)
+/// on the ramp for the contrast setting; accents pass through.
+fn contrast_rgba(c: (f64, f64, f64, f64), high: bool) -> (f64, f64, f64, f64) {
+    let (r, g, b, a) = c;
+    let white = r >= 0.999 && g >= 0.999 && b >= 0.999;
+    match Label::ALL.into_iter().find(|l| white && (l.alpha() - a).abs() < 1e-3) {
+        Some(l) => (r, g, b, l.alpha_for(high)),
+        None => c,
+    }
+}
+
 /// Smallest rect holding both.
 fn union(a: NSRect, b: NSRect) -> NSRect {
     let x0 = a.origin.x.min(b.origin.x);
@@ -3400,13 +3445,22 @@ fn activity_symbol(icon: &str, level: Option<f32>) -> (&str, Option<f64>) {
     }
 }
 
+/// An activity's kind: its symbol family, the first dotted segment
+/// (`speaker.slash.fill` and `speaker.wave.2.fill` → `speaker`,
+/// `battery.75.bolt` → `battery`), as Windows' `live::kind`.
+fn activity_family(icon: &str) -> &str {
+    icon.split('.').next().unwrap_or(icon)
+}
+
 /// The activity icon bounces (`timing::ATTENTION`) on arrival or when the
-/// kind changes (volume → mute, volume → brightness) — never on a level tick.
+/// kind changes (volume → brightness, charging → AirPods) — never on a level
+/// tick, mute or battery step within the family. (Round 3 M2 can drive this
+/// from `dyn_core::activity::Arbiter`'s arrival instead.)
 fn attention_fires(old: Option<&Activity>, new: Option<&Activity>) -> bool {
     match (old, new) {
         (_, None) => false,
         (None, Some(_)) => true,
-        (Some(o), Some(n)) => activity_symbol(&o.icon, None).0 != activity_symbol(&n.icon, None).0,
+        (Some(o), Some(n)) => activity_family(&o.icon) != activity_family(&n.icon),
     }
 }
 
@@ -4046,6 +4100,18 @@ mod tests {
     }
 
     #[test]
+    fn fill_and_eq_tokens_follow_the_contrast_ramp() {
+        let paused = dyn_style::look::progress_fill(None, false);
+        assert_eq!(contrast_rgba(paused, false), paused);
+        assert_eq!(contrast_rgba(paused, true).3, Label::Secondary.high_contrast());
+        let rest = dyn_style::look::eq_tint(None, false);
+        assert_eq!(contrast_rgba(rest, true).3, Label::Tertiary.high_contrast());
+        // An accent is not a ramp colour.
+        let accent = dyn_style::look::progress_fill(Some((0.9, 0.2, 0.4)), true);
+        assert_eq!(contrast_rgba(accent, true), accent);
+    }
+
+    #[test]
     fn union_holds_both_rects() {
         let u = union(rect(0.0, 10.0, 20.0, 5.0), rect(5.0, 0.0, 30.0, 4.0));
         assert_eq!((u.origin.x, u.origin.y, u.size.width, u.size.height), (0.0, 0.0, 35.0, 15.0));
@@ -4086,8 +4152,13 @@ mod tests {
         assert!(attention_fires(None, Some(&v(0.2))));
         // A level tick across the old wave steps is the same kind.
         assert!(!attention_fires(Some(&v(0.2)), Some(&act("speaker.wave.3.fill", Some(0.9)))));
-        assert!(attention_fires(Some(&v(0.2)), Some(&act("speaker.slash.fill", Some(0.0)))));
+        // Mute and battery steps stay in their family.
+        assert!(!attention_fires(Some(&v(0.2)), Some(&act("speaker.slash.fill", Some(0.0)))));
+        assert!(!attention_fires(Some(&act("battery.75.bolt", Some(0.9))), Some(&act("battery.100.bolt", Some(1.0)))));
         assert!(attention_fires(Some(&v(0.2)), Some(&act("sun.max.fill", Some(0.5)))));
+        assert!(attention_fires(Some(&act("battery.75.bolt", Some(0.9))), Some(&act("airpods", None))));
+        assert_eq!(activity_family("speaker.wave.2.fill"), "speaker");
+        assert_eq!(activity_family("airpods"), "airpods");
         assert!(!attention_fires(Some(&v(0.2)), None));
     }
 
@@ -4098,9 +4169,12 @@ mod tests {
         assert_eq!(announcement(Some(&tick(1, 0.5)), Some(&tick(2, 0.56))), Announcement::Settled);
         assert_eq!(announcement(Some(&tick(2, 0.56)), Some(&tick(2, 0.56))), Announcement::None);
         assert_eq!(announcement(Some(&tick(2, 0.5)), None), Announcement::None);
-        // Kind change (mute) and text-only events speak at once.
+        // Mute is a level change of the same family: settled.
         let mute = Activity { id: 3, ..act("speaker.slash.fill", Some(0.0)) };
-        assert_eq!(announcement(Some(&tick(2, 0.5)), Some(&mute)), Announcement::Now);
+        assert_eq!(announcement(Some(&tick(2, 0.5)), Some(&mute)), Announcement::Settled);
+        // A kind change and text-only events speak at once.
+        let sun = Activity { id: 4, ..act("sun.max.fill", Some(0.4)) };
+        assert_eq!(announcement(Some(&tick(2, 0.5)), Some(&sun)), Announcement::Now);
         let bt = |id| Activity { id, ..act("airpods", None) };
         assert_eq!(announcement(Some(&bt(4)), Some(&bt(5))), Announcement::Now);
     }
