@@ -109,7 +109,7 @@ pub fn start() {
                 icon: "checkmark.circle.fill".into(),
                 text: crate::settings::t("island.focus.done").into(),
                 level: None,
-                tint: (1.0, 0.7, 0.25),
+                tint: dyn_style::look::TIMER_ORANGE,
                 id: 0,
             },
             3.0,

@@ -267,7 +267,7 @@ impl Glass {
     /// 0.12 s, fading in and out).
     pub fn sweep(&self, width: f32) -> Result<()> {
         let c = &self._compositor;
-        let band = (width * 0.35).max(60.0);
+        let band = (width * GLINT.band_ratio as f32).max(GLINT.band_min as f32);
         let b = &self.glint_brush;
         b.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         b.SetEndPoint(Vector2 { X: band, Y: 0.0 })?;

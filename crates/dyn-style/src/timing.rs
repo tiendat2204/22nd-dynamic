@@ -28,6 +28,8 @@ pub const BUBBLE_IN_DELAY: f64 = 0.06;
 pub const DOTS: f64 = 0.2;
 /// Fade used when the island is suspended / resumed.
 pub const SUSPEND: f64 = 0.2;
+/// Delay before the suspended island is taken off screen (after the fade).
+pub const SUSPEND_HIDE_DELAY: f64 = 0.22;
 /// Lyric / title text transition at speed 1.
 pub const TEXT_TRANSITION: f64 = 0.32;
 /// Loop period of each equalizer bar.

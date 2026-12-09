@@ -30,6 +30,7 @@ use std::time::Instant;
 
 use dyn_settings::{Config, Transition};
 use dyn_style::text::{self as tokens, TextRole};
+use dyn_style::look::LYRIC_ACCENT_MIX;
 use dyn_style::{timing, GlassLook};
 use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
@@ -926,7 +927,7 @@ impl Island {
         if hide {
             fade(self.compositor(), root, 0.0, timing::SUSPEND, 0.0, true)?;
             let weak = Rc::downgrade(self);
-            crate::ui::dispatch_after(0.22, move || {
+            crate::ui::dispatch_after(timing::SUSPEND_HIDE_DELAY, move || {
                 if let Some(island) = weak.upgrade() {
                     if island.suppress_gen.get() == gen {
                         island.panel.hide();
@@ -1420,7 +1421,7 @@ impl Island {
         e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
         e.progress.fill_brush.SetColor(color(rgb_a((r, g, b), 0.95)))?;
-        let mix = |x: f64| (x * 0.35 + 0.65) as f32;
+        let mix = |x: f64| (x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX)) as f32;
         e.lyric.set_color((mix(r), mix(g), mix(b), 0.95))?;
         self.render_activity()
     }

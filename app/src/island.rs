@@ -31,7 +31,7 @@ use objc2_quartz_core::{
     CACornerMask, CAGradientLayer, CALayer, CAMediaTiming, CAMediaTimingFunction,
 };
 
-use dyn_style::look::{GLINT, RIM, SHADOW};
+use dyn_style::look::{GLINT, LYRIC_ACCENT_MIX, RIM, SHADOW, TIMER_ORANGE};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::{layout as tok_layout, timing};
 
@@ -650,7 +650,7 @@ impl Island {
             let text = role_label(mtm, TextRole::Compact);
             root.addSubview(&text);
             let wing = mono_label(mtm, 11.0, 0.95);
-            wing.setTextColor(Some(&color(1.0, 0.7, 0.25, 1.0)));
+            wing.setTextColor(Some(&color(TIMER_ORANGE.0, TIMER_ORANGE.1, TIMER_ORANGE.2, 1.0)));
             wing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
             wing.setHidden(true);
             root.addSubview(&wing);
@@ -1439,7 +1439,7 @@ impl Island {
             if let Some(img) = symbol("timer", 12.0) {
                 self.compact.art.setImage(Some(&img));
             }
-            self.compact.art.setContentTintColor(Some(&color(1.0, 0.7, 0.25, 1.0)));
+            self.compact.art.setContentTintColor(Some(&color(TIMER_ORANGE.0, TIMER_ORANGE.1, TIMER_ORANGE.2, 1.0)));
         } else {
             self.compact.art.setContentTintColor(Some(&color(1.0, 1.0, 1.0, 0.8)));
         }
@@ -1466,7 +1466,8 @@ impl Island {
         }
         let (r, g, b) = d.accent.unwrap_or((1.0, 1.0, 1.0));
         layer(&e.fill).setBackgroundColor(Some(&color(r, g, b, 0.95).CGColor()));
-        e.lyric.setTextColor(Some(&color(r * 0.35 + 0.65, g * 0.35 + 0.65, b * 0.35 + 0.65, 0.95)));
+        let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
+        e.lyric.setTextColor(Some(&color(mix(r), mix(g), mix(b), 0.95)));
         drop(d);
         self.render_activity();
     }
@@ -1618,7 +1619,7 @@ impl Island {
         self.suppress_gen.set(gen);
         motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, timing::SUSPEND, 0.0);
         if hide {
-            dispatch_after(0.22, move || {
+            dispatch_after(timing::SUSPEND_HIDE_DELAY, move || {
                 with(|i| {
                     if i.suppress_gen.get() == gen {
                         i.panel.orderOut(None);
