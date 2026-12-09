@@ -4364,7 +4364,8 @@ fn push_transition(v: &NSView) {
     let t = objc2_quartz_core::CATransition::new();
     unsafe {
         match kind {
-            Transition::Fade => t.setType(objc2_quartz_core::kCATransitionFade),
+            // Karaoke: the line fades in, then the accent fill runs (`KaraokeFill`).
+            Transition::Fade | Transition::Karaoke => t.setType(objc2_quartz_core::kCATransitionFade),
             Transition::Slide => {
                 t.setType(objc2_quartz_core::kCATransitionPush);
                 t.setSubtype(Some(objc2_quartz_core::kCATransitionFromTop));

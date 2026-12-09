@@ -322,7 +322,8 @@ fn position(lang: Language) -> Group {
 fn lyrics(lang: Language) -> Vec<Group> {
     let t = |key: &'static str| tr(lang, key);
     const ALIGNS: [Align; 3] = [Align::Left, Align::Center, Align::Right];
-    const TRANSITIONS: [Transition; 4] = [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant];
+    const TRANSITIONS: [Transition; 5] =
+        [Transition::Fade, Transition::Slide, Transition::Wipe, Transition::Instant, Transition::Karaoke];
     let (off_lo, off_hi) = Lyrics::OFFSET_RANGE;
     vec![
         group(
@@ -393,6 +394,7 @@ fn lyrics(lang: Language) -> Vec<Group> {
                         t("lyrics.transition.slide"),
                         t("lyrics.transition.wipe"),
                         t("lyrics.transition.instant"),
+                        t("lyrics.transition.karaoke"),
                     ],
                     |c| TRANSITIONS.iter().position(|x| *x == c.lyrics.transition).unwrap_or(0),
                     |c, i| c.lyrics.transition = TRANSITIONS[i.min(TRANSITIONS.len() - 1)],
@@ -716,9 +718,11 @@ mod tests {
         assert_eq!(c.lyrics.align, Align::Right);
 
         let Control::Choice { items, set, .. } = &find(&p, "Transition").control else { panic!() };
-        assert_eq!(items, &["Fade", "Slide", "Wipe", "Instant"]);
+        assert_eq!(items, &["Fade", "Slide", "Wipe", "Instant", "Karaoke"]);
         set(&mut c, 3);
         assert_eq!(c.lyrics.transition, Transition::Instant);
+        set(&mut c, 4);
+        assert_eq!(c.lyrics.transition, Transition::Karaoke);
     }
 
     #[test]
