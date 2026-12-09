@@ -282,9 +282,138 @@ pub fn weather_line(w: &WeatherNow, condition: &str) -> String {
     parts.join(" · ")
 }
 
+// ---------------------------------------------------------------- shortcut recorder
+
+use dyn_core::hotkey::{Hotkey, HotkeyError, Key, Mods};
+
+/// `NSEventModifierFlags` bits the recorder reads.
+pub const FLAG_SHIFT: usize = 1 << 17;
+pub const FLAG_CONTROL: usize = 1 << 18;
+pub const FLAG_OPTION: usize = 1 << 19;
+pub const FLAG_COMMAND: usize = 1 << 20;
+
+/// macOS key codes: Escape (cancel), Delete / Forward Delete (clear).
+pub const KC_ESCAPE: u16 = 0x35;
+pub const KC_DELETE: u16 = 0x33;
+pub const KC_FORWARD_DELETE: u16 = 0x75;
+
+/// Modifiers held in an `NSEvent`'s flags.
+pub fn mods_from_flags(flags: usize) -> Mods {
+    Mods {
+        ctrl: flags & FLAG_CONTROL != 0,
+        alt: flags & FLAG_OPTION != 0,
+        shift: flags & FLAG_SHIFT != 0,
+        meta: flags & FLAG_COMMAND != 0,
+    }
+}
+
+/// Every key a shortcut can use.
+fn all_keys() -> impl Iterator<Item = Key> {
+    use Key::*;
+    let named = [
+        Space, Enter, Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Comma, Period, Slash,
+        Semicolon, Quote, LeftBracket, RightBracket, Backslash, Minus, Equal, Grave,
+    ];
+    (b'A'..=b'Z').map(Letter).chain((0..=9).map(Digit)).chain((1..=20).map(F)).chain(named)
+}
+
+/// The key at macOS key code `code` (ANSI positions), if a shortcut can use it.
+pub fn key_from_mac(code: u16) -> Option<Key> {
+    all_keys().find(|k| Hotkey { mods: Mods::default(), key: *k }.mac_keycode() == code)
+}
+
+/// `island.hotkey` text for a recorded combination ("Option+Command+I"),
+/// checked by the shared parser.
+pub fn recorded_text(mods: Mods, code: u16) -> Result<String, HotkeyError> {
+    let key = key_from_mac(code).ok_or_else(|| HotkeyError::UnknownToken(format!("key code {code}")))?;
+    let mut parts: Vec<String> = [(mods.ctrl, "Control"), (mods.alt, "Option"), (mods.shift, "Shift"), (mods.meta, "Command")]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| n.to_string())
+        .collect();
+    // The key's own name: a modifier-free label is just the key.
+    parts.push(Hotkey { mods: Mods::default(), key }.label_windows());
+    let text = parts.join("+");
+    Hotkey::parse(&text).map(|_| text)
+}
+
+/// What a key press does while the recorder listens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Recorded {
+    /// Esc alone: stop, keep the old shortcut.
+    Cancel,
+    /// Delete alone: no shortcut.
+    Clear,
+    /// The new shortcut's text.
+    Set(String),
+    /// Not usable: the i18n key of why (keep listening).
+    Invalid(&'static str),
+}
+
+/// A key press (`flags`: `NSEvent.modifierFlags`, `code`: `keyCode`) while recording.
+pub fn record(flags: usize, code: u16) -> Recorded {
+    let mods = mods_from_flags(flags);
+    let bare = !(mods.ctrl || mods.alt || mods.shift || mods.meta);
+    if bare && code == KC_ESCAPE {
+        return Recorded::Cancel;
+    }
+    if bare && (code == KC_DELETE || code == KC_FORWARD_DELETE) {
+        return Recorded::Clear;
+    }
+    match recorded_text(mods, code) {
+        Ok(t) => Recorded::Set(t),
+        Err(e) => Recorded::Invalid(hotkey_error_key(&e)),
+    }
+}
+
+/// i18n key explaining why a shortcut cannot be used.
+pub fn hotkey_error_key(e: &HotkeyError) -> &'static str {
+    match e {
+        HotkeyError::NoModifier => "island.hotkey.err.modifier",
+        _ => "island.hotkey.err.key",
+    }
+}
+
+/// The shortcut as the Studio shows it ("⌥⌘I"); `None` when unset or invalid.
+pub fn hotkey_label(text: &str) -> Option<String> {
+    Hotkey::parse(text).ok().map(|h| h.label_mac())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_turns_presses_into_shortcut_text() {
+        // ⌥⌘I: I is key code 0x22.
+        assert_eq!(record(FLAG_OPTION | FLAG_COMMAND, 0x22), Recorded::Set("Option+Command+I".into()));
+        assert_eq!(record(FLAG_CONTROL | FLAG_SHIFT, 0x31), Recorded::Set("Control+Shift+Space".into()));
+        assert_eq!(record(0, 0x60), Recorded::Set("F5".into()), "function keys work alone");
+        assert_eq!(record(FLAG_COMMAND, 0x2B), Recorded::Set("Command+,".into()));
+        assert_eq!(record(0, KC_ESCAPE), Recorded::Cancel);
+        assert_eq!(record(0, KC_DELETE), Recorded::Clear);
+        assert_eq!(record(FLAG_COMMAND, KC_ESCAPE), Recorded::Set("Command+Esc".into()));
+        assert_eq!(record(FLAG_SHIFT, 0x22), Recorded::Invalid("island.hotkey.err.modifier"));
+        assert_eq!(record(0, 0x22), Recorded::Invalid("island.hotkey.err.modifier"));
+        assert_eq!(record(FLAG_COMMAND, 0x52), Recorded::Invalid("island.hotkey.err.key"), "keypad 0");
+        // Stray bits (caps lock, fn, device flags) are ignored.
+        assert_eq!(record(FLAG_COMMAND | (1 << 16) | (1 << 23) | 0x108, 0x22), Recorded::Set("Command+I".into()));
+    }
+
+    #[test]
+    fn every_recordable_key_round_trips_through_the_parser() {
+        for key in all_keys() {
+            let code = Hotkey { mods: Mods::default(), key }.mac_keycode();
+            assert_eq!(key_from_mac(code), Some(key), "{key:?}");
+            let text = recorded_text(Mods { ctrl: true, alt: true, shift: true, meta: true }, code).unwrap();
+            assert_eq!(Hotkey::parse(&text).unwrap().key, key, "{text}");
+        }
+        assert_eq!(hotkey_label("Option+Command+I").as_deref(), Some("⌥⌘I"));
+        assert_eq!(hotkey_label(""), None);
+        for k in ["island.hotkey.err.modifier", "island.hotkey.err.key"] {
+            assert!(dyn_settings::i18n::has_key(k), "{k}");
+        }
+    }
 
     fn hanoi(unit: TempUnit) -> WeatherNow {
         use dyn_core::weather::WeatherCondition;
