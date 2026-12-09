@@ -4,6 +4,7 @@
 //! shared-element morph decisions. Pure — no platform types — so it is unit-tested
 //! on every host and both apps stay visually in step.
 
+pub mod alert;
 pub mod glass;
 pub mod layout;
 pub mod look;
@@ -15,6 +16,8 @@ pub mod position;
 pub mod speech;
 pub mod split;
 pub mod spring;
+pub mod status;
+pub mod symbol;
 pub mod sysmon;
 pub mod text;
 pub mod timing;

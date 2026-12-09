@@ -31,6 +31,76 @@ pub struct Press {
 
 pub const PRESS: Press = Press { scale: 0.92, opacity: 0.7, down: 0.08 };
 
+/// Apple / Liquid Glass press on a glyph button (transport, tabs, gear): the
+/// glyph shrinks (no dim), a white round platter grows in behind it, and a
+/// radial glow spreads from the pointer. Down: `down` s; release:
+/// `Springs::expand`. Increase Contrast: platter only, no glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphPress {
+    pub scale: f64,
+    /// Seconds to press down (platter in, glyph shrink).
+    pub down: f64,
+    /// Platter diameter = this × the glyph's point size.
+    pub platter_ratio: f64,
+    /// Platter white alpha at full press.
+    pub platter_alpha: f64,
+    /// The platter grows from this scale on press.
+    pub platter_scale_from: f64,
+    /// Peak white alpha of the pointer glow.
+    pub glow_alpha: f64,
+    /// Glow radius = this × the control's larger side.
+    pub glow_ratio: f64,
+    /// Seconds for the glow to spread, then to fade out.
+    pub glow_grow: f64,
+    pub glow_fade: f64,
+}
+
+pub const GLYPH_PRESS: GlyphPress = GlyphPress {
+    scale: 0.90,
+    down: 0.08,
+    platter_ratio: 1.6,
+    platter_alpha: 0.14,
+    platter_scale_from: 0.8,
+    glow_alpha: 0.18,
+    glow_ratio: 1.5,
+    glow_grow: 0.25,
+    glow_fade: 0.3,
+};
+
+/// The press platter of a `control` whose glyph is `glyph_pt` points: a
+/// circle [`GlyphPress::platter_ratio`] × the glyph, centred, no larger
+/// than the control's smaller side (0 for a non-finite size).
+pub fn press_platter(control: crate::layout::Rect, glyph_pt: f32) -> crate::layout::Rect {
+    let d = glyph_pt * GLYPH_PRESS.platter_ratio as f32;
+    let d = if d.is_finite() { d.clamp(0.0, control.w.min(control.h)) } else { 0.0 };
+    crate::layout::Rect::new(control.x + (control.w - d) / 2.0, control.y + (control.h - d) / 2.0, d, d)
+}
+
+/// Radius the pointer glow spreads to for `control`.
+pub fn press_glow_radius(control: crate::layout::Rect) -> f32 {
+    control.w.max(control.h) * GLYPH_PRESS.glow_ratio as f32
+}
+
+/// Pressing the island itself (idle / compact / activity): it swells by
+/// growing its bounds (not a transform, so the rim stays crisp) on
+/// `Springs::interactive`, and springs back on `Springs::pop`. Held for
+/// `hold` seconds with hover-to-open off, it expands (Apple's long-press).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IslandPress {
+    pub swell: f64,
+    pub hold: f64,
+}
+
+pub const ISLAND_PRESS: IslandPress = IslandPress { swell: 1.03, hold: 0.35 };
+
+impl IslandPress {
+    /// The pressed size of an island of `size`.
+    pub fn swell_size(&self, size: (f32, f32)) -> (f32, f32) {
+        let k = self.swell as f32;
+        (size.0 * k, size.1 * k)
+    }
+}
+
 /// Cross-fade length used instead of a spring under Reduce Motion.
 pub const REDUCED_FADE: f64 = 0.2;
 
@@ -177,6 +247,36 @@ mod tests {
         const { assert!(ATTENTION.spring.duration < 2.0) };
         assert_eq!(ROLL, Roll { duration: 0.18, coalesce: 0.05 });
         const { assert!(ROLL.coalesce < ROLL.duration) };
+    }
+
+    #[test]
+    fn glyph_press_is_apple_platter_and_glow() {
+        let p = GLYPH_PRESS;
+        assert_eq!((p.scale, p.down), (0.90, 0.08));
+        assert_eq!((p.platter_ratio, p.platter_alpha, p.platter_scale_from), (1.6, 0.14, 0.8));
+        assert_eq!((p.glow_alpha, p.glow_ratio, p.glow_grow, p.glow_fade), (0.18, 1.5, 0.25, 0.3));
+        // Shrinks less than the old dim-and-shrink, and no dim.
+        const { assert!(GLYPH_PRESS.scale < 1.0 && GLYPH_PRESS.scale < PRESS.scale) };
+        // Platter: 1.6 × the glyph, centred, kept inside the control.
+        use crate::layout::{media, Rect};
+        let c = media::PREV;
+        let d = press_platter(c, 16.0);
+        assert!((d.w - 25.6).abs() < 1e-4 && d.w == d.h);
+        assert_eq!((d.x + d.w / 2.0, d.y + d.h / 2.0), (c.x + c.w / 2.0, c.y + c.h / 2.0));
+        let big = press_platter(c, 40.0);
+        assert_eq!(big.w, c.w.min(c.h));
+        assert_eq!(press_platter(Rect::new(0.0, 0.0, 28.0, 28.0), f32::NAN).w, 0.0);
+        // Glow radius from the control's larger side.
+        assert_eq!(press_glow_radius(media::TOGGLE), 60.0);
+    }
+
+    #[test]
+    fn island_press_swells_three_percent_and_holds_to_expand() {
+        assert_eq!(ISLAND_PRESS, IslandPress { swell: 1.03, hold: 0.35 });
+        let (w, h) = ISLAND_PRESS.swell_size((250.0, 34.0));
+        assert!((w - 257.5).abs() < 1e-3 && (h - 35.02).abs() < 1e-3, "{w} {h}");
+        // Hold is a deliberate press, well past a click.
+        const { assert!(ISLAND_PRESS.hold >= 0.3 && ISLAND_PRESS.hold < 0.5) };
     }
 
     #[test]

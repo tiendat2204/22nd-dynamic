@@ -60,6 +60,11 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("motion.natural", "Natural", "Tự nhiên", "自然"),
     ("motion.off", "Off", "Tắt", "关闭"),
     ("motion.specular", "Specular highlights", "Ánh phản chiếu", "镜面高光"),
+    // ---- status (activities, alert cards)
+    ("status.working", "Working", "Đang chạy", "进行中"),
+    ("status.blocked", "Needs you", "Cần bạn", "需要处理"),
+    ("status.done", "Done", "Xong", "已完成"),
+    ("status.error", "Error", "Lỗi", "出错"),
     (
         "motion.specular.desc",
         "The light on the rim follows the pointer over the island.",
