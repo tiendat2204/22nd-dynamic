@@ -835,4 +835,33 @@ mod tests {
         assert_eq!(layer.opacity(), 0.0);
         assert!(layer.filters().is_some_and(|f| f.count() == 1), "blur filter while in flight");
     }
+
+    #[test]
+    fn press_dips_and_springs_back() {
+        let p = dyn_style::timing::PRESS;
+        assert_eq!(press_target(true, false), PressTarget { scale: p.scale, opacity: p.opacity as f32, spring: false });
+        assert_eq!(press_target(false, false), PressTarget { scale: 1.0, opacity: 1.0, spring: true });
+    }
+
+    #[test]
+    fn reduced_press_only_dims_and_never_springs() {
+        let p = dyn_style::timing::PRESS;
+        assert_eq!(press_target(true, true), PressTarget { scale: 1.0, opacity: p.opacity as f32, spring: false });
+        assert_eq!(press_target(false, true), PressTarget { scale: 1.0, opacity: 1.0, spring: false });
+
+        let layer = CALayer::new();
+        layer.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(36.0, 32.0)));
+        let identity = |t: CATransform3D| {
+            (t.m11, t.m22, t.m33, t.m44, t.m41, t.m42) == (1.0, 1.0, 1.0, 1.0, 0.0, 0.0)
+        };
+        press_with(&layer, true, true);
+        assert_eq!(layer.opacity(), p.opacity as f32);
+        assert!(identity(layer.transform()), "no scale under Reduce Motion");
+        press_with(&layer, false, true);
+        assert_eq!(layer.opacity(), 1.0);
+        assert!(identity(layer.transform()));
+        // The release eases (a basic animation), it does not spring.
+        let anim = unsafe { layer.animationForKey(&NSString::from_str("pressFade")) }.expect("fade added");
+        assert!(!objc2::runtime::NSObjectProtocol::isKindOfClass(&*anim, <CASpringAnimation as objc2::ClassType>::class()));
+    }
 }

@@ -671,7 +671,11 @@ impl Island {
         self.apply_scale();
         self.render_content();
         self.apply(self.mode(), false);
-        // A new Glass Opacity eases in over the rim fade (notch-black / solid fills have no dim).
+        // A new Glass Opacity eases in over the rim fade. Intentional override:
+        // `apply` above just faded the black layer to the same target over
+        // BLACK_FADE; this replaces that animation (same "fade" key, starting
+        // from what is on screen) with a RIM_FADE one, so settings changes ease
+        // like the rim. Notch-black / solid fills have no dim to animate.
         let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
         let solid = crate::accessibility::reduce_transparency();
         if dim_changed && !black && !solid {
@@ -1863,6 +1867,9 @@ impl Island {
             d.position = secs;
             track_identity(&d)
         };
+        // Follow the pointer exactly: a drag step is often under the seek
+        // tolerance, which would otherwise leave the fill behind in steps.
+        self.progress.reset();
         self.render_content();
         // Only the final position is sent (on mouse-up): one Seek per gesture,
         // so out-of-order delivery can't land the player on a stale spot.
@@ -2079,6 +2086,11 @@ impl Progress {
                 Some(ProgressAnchor { pos: d.position, rate, playing: d.playing, duration: d.duration, track, at: now });
         }
         rearm
+    }
+
+    /// Forget the anchor: the next [`observe`](Self::observe) re-arms.
+    fn reset(&self) {
+        self.anchor.borrow_mut().take();
     }
 
     /// How the fill moves from `now` on.
@@ -2360,5 +2372,18 @@ mod tests {
         let c = symbol("music.note", 26.0).expect("symbol");
         assert!(!std::ptr::eq(&*a, &*c), "size is part of the key");
         assert!(symbol("no.such.symbol.anywhere", 12.0).is_none());
+    }
+
+    #[test]
+    fn progress_reset_forces_a_rearm_for_small_drag_steps() {
+        let p = Progress::default();
+        let t0 = std::time::Instant::now();
+        p.observe(&playing(50.0), t0);
+        // A 0.5 s drag step is inside the seek tolerance…
+        assert!(!p.observe(&playing(50.5), t0));
+        // …but a drag resets the anchor, so the fill lands exactly on it.
+        p.reset();
+        assert!(p.observe(&playing(51.0), t0));
+        assert_eq!(p.plan(t0), ProgressPlan::Run { from: 51.0 / 200.0, secs: 149.0 });
     }
 }
