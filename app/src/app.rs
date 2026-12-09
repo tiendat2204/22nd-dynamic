@@ -72,8 +72,14 @@ define_class!(
                     controller::on_settings(c);
                 }
             }));
+            // `--demo-no-media[=secs]`: the demo starts with nothing playing
+            // ("Not playing" page); with `=secs` the demo track arrives then.
+            let no_media = args.iter().find_map(|a| a.strip_prefix("--demo-no-media").map(|r| r.strip_prefix('=').and_then(|s| s.parse::<f64>().ok())));
+            if demo && no_media.is_some() {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+            }
             if demo {
-                island.set_display(Display {
+                let show = move || island::with(|i| i.set_display(Display {
                     title: "Midnight City".into(),
                     artist: "M83".into(),
                     source: "Spotify".into(),
@@ -86,7 +92,16 @@ define_class!(
                     clock: clock_string(),
                     accent: Some((0.98, 0.45, 0.62)),
                     ..Default::default()
-                });
+                }));
+                match no_media {
+                    None => {
+                        show();
+                    }
+                    Some(Some(secs)) => island::dispatch_after(secs, move || {
+                        show();
+                    }),
+                    Some(None) => {}
+                }
                 if args.iter().any(|a| a == "--demo-activity") {
                     island::dispatch_after(0.8, || {
                         island::with(|i| {
