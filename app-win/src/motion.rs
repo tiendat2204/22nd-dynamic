@@ -13,16 +13,23 @@
 //! damping ratio is `ζ = 1 − b` for `b ≥ 0` (`ζ = 1 / (1 + b)` for `b < 0`,
 //! an overdamped spring).
 //!
-//! Composition's `Period` is not the oscillation period but the spring's time
-//! constant `1 / ω` (its default, 50 ms with `DampingRatio` 0.8, settles in
-//! roughly a quarter second, which only fits `1 / ω`). Hence
+//! Composition's `Period` is not the oscillation period (as the docs word
+//! it) but the spring's time constant `1 / ω`. Measured on DWM
+//! (`tests::period_probe`, 40 samples over 0.8 s per run, Windows 11 26300):
+//! `Period` 50 ms / `DampingRatio` 0.3 peaks at 1.370 after ≈ 0.17 s (1/ω
+//! predicts 1.372 at 0.165 s; a 50 ms oscillation would peak at 0.026 s); the
+//! 1/ω model fits every run to an RMS of 0.004–0.007 (≈ 8 ms start latency),
+//! the "one oscillation" readings miss by 0.16–0.45. Hence
 //! `Period = d / (2π)` and `DampingRatio = ζ`:
 //!
 //! | spring | d | b | Period | DampingRatio |
 //! |---|---|---|---|---|
-//! | SMOOTH | 0.38 s | 0 | 60.5 ms | 1.0 (critically damped, no overshoot) |
-//! | SNAPPY | 0.42 s | 0.12 | 66.8 ms | 0.88 (~0.3 % overshoot) |
-//! | BOUNCY | 0.5 s | 0.25 | 79.6 ms | 0.75 (~2.8 % overshoot) |
+//! | SMOOTH (Snappy collapse) | 0.38 s | 0 | 60.5 ms | 1.0 (critically damped, no overshoot) |
+//! | SNAPPY (Snappy expand) | 0.42 s | 0.12 | 66.8 ms | 0.88 (~0.3 % overshoot) |
+//! | BOUNCY (Snappy pop) | 0.5 s | 0.25 | 79.6 ms | 0.75 (~2.8 % overshoot) |
+//! | Natural collapse | 0.45 s | 0 | 71.6 ms | 1.0 |
+//! | Natural expand | 0.5 s | 0.15 | 79.6 ms | 0.85 (~0.6 % overshoot) |
+//! | Natural pop | 0.5 s | 0.3 | 79.6 ms | 0.7 (~4.6 % overshoot) |
 //!
 //! With ω = 2π / 0.38 ≈ 16.5 rad/s a critically damped spring is within 1 % of
 //! its target after ≈ 6.6 / ω ≈ 0.4 s, the same settling time as
@@ -61,7 +68,8 @@ use windows_numerics::Vector2;
 pub use dyn_style::Spring;
 use dyn_style::SpringTrack;
 
-/// NaturalMotion `Period`: the time constant `d / 2π` (`1 / ω`), in 100 ns ticks.
+/// NaturalMotion `Period`: the time constant `d / 2π` (`1 / ω`), in 100 ns
+/// ticks — measured, see the module docs and `tests::period_probe`.
 pub fn period(spring: Spring) -> TimeSpan {
     TimeSpan { Duration: (1e7 / spring.omega()).round() as i64 }
 }
@@ -319,6 +327,11 @@ mod tests {
         assert_eq!(period(Spring::SMOOTH).Duration, 604_789);
         assert_eq!(period(Spring::SNAPPY).Duration, 668_451);
         assert_eq!(period(Spring::BOUNCY).Duration, 795_775);
+        let n = dyn_style::Springs::NATURAL;
+        assert_eq!(period(n.collapse).Duration, 716_197);
+        assert_eq!(period(n.expand).Duration, 795_775);
+        assert_eq!(period(n.pop).Duration, 795_775);
+        assert!((damping_ratio(n.expand) - 0.85).abs() < 1e-6 && (damping_ratio(n.pop) - 0.7).abs() < 1e-6);
     }
 
     #[test]
@@ -380,5 +393,149 @@ mod tests {
     #[test]
     fn content_ease_is_a_strong_ease_out() {
         assert_eq!(CONTENT_EASE, Curve((0.2, 0.0), (0.0, 1.0)));
+    }
+
+    /// What NaturalMotion's `Period` means, measured on the real compositor:
+    /// springs 0 → 1 on a property set, stopped after `t` and read back (a
+    /// stopped animation leaves its current value), fitted against
+    /// `Period` = 1/ω (our mapping), = 2π/ω (one undamped oscillation, the
+    /// docs' wording) and = one damped oscillation; plus the time each run
+    /// reports done (scoped batch). Prints the numbers.
+    /// `cargo test -p app-win motion::tests::period_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore = "drives the real compositor (no window); manual"]
+    fn period_probe() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use windows::Foundation::TypedEventHandler;
+        use windows::UI::Composition::CompositionBatchTypes;
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+
+        let _queue = crate::window::dispatcher_queue().expect("dispatcher queue");
+        let c = Compositor::new().expect("compositor");
+        let pump_until = |end: Instant| loop {
+            unsafe {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            if Instant::now() >= end {
+                break;
+            }
+            std::thread::yield_now();
+        };
+        let name = HSTRING::from("v");
+        let anim = |period_s: f64, zeta: f32| {
+            let a = c.CreateSpringScalarAnimation().unwrap();
+            a.SetPeriod(secs(period_s)).unwrap();
+            a.SetDampingRatio(zeta).unwrap();
+            a.SetInitialValue(&boxed(0.0).unwrap()).unwrap();
+            a.SetFinalValue(&boxed(1.0).unwrap()).unwrap();
+            a
+        };
+        // The spring's value at each of `ts` (s after its start), from one
+        // run: a key-frame "sampler" per time, started with the spring (same
+        // commit, same frame), copies `v` through an expression and ends at
+        // its time; a finished animation's value is synced back to the
+        // property set, so it can be read once all have ended. (A running
+        // animation can't be read: stop-and-read returns the static value.)
+        let samples = |period_s: f64, zeta: f32, ts: &[f64]| -> Vec<f64> {
+            let ps = c.CreatePropertySet().unwrap();
+            ps.InsertScalar(&name, 0.0).unwrap();
+            let names: Vec<HSTRING> = (0..ts.len()).map(|i| HSTRING::from(format!("s{i}"))).collect();
+            for n in &names {
+                ps.InsertScalar(n, -99.0).unwrap();
+            }
+            ps.StartAnimation(&name, &anim(period_s, zeta)).unwrap();
+            for (n, &t) in names.iter().zip(ts) {
+                let k = c.CreateScalarKeyFrameAnimation().unwrap();
+                k.SetReferenceParameter(&HSTRING::from("p"), &ps).unwrap();
+                k.InsertExpressionKeyFrame(0.0, &HSTRING::from("p.v")).unwrap();
+                k.InsertExpressionKeyFrame(1.0, &HSTRING::from("p.v")).unwrap();
+                k.SetDuration(secs(t)).unwrap();
+                ps.StartAnimation(n, &k).unwrap();
+            }
+            let end = ts.iter().copied().fold(0.0, f64::max);
+            pump_until(Instant::now() + Duration::from_secs_f64(end + 1.0));
+            names
+                .iter()
+                .map(|n| {
+                    let mut v = f32::NAN;
+                    ps.TryGetScalar(n, &mut v).unwrap();
+                    f64::from(v)
+                })
+                .collect()
+        };
+        // Seconds until the run's batch completes.
+        let done_after = |period_s: f64, zeta: f32| -> f64 {
+            let ps = c.CreatePropertySet().unwrap();
+            ps.InsertScalar(&name, 0.0).unwrap();
+            let batch = c.CreateScopedBatch(CompositionBatchTypes::Animation).unwrap();
+            let t0 = Instant::now();
+            ps.StartAnimation(&name, &anim(period_s, zeta)).unwrap();
+            batch.End().unwrap();
+            let done: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+            let d = done.clone();
+            batch
+                .Completed(&TypedEventHandler::new(move |_, _| {
+                    *d.lock().unwrap() = Some(Instant::now());
+                    Ok(())
+                }))
+                .unwrap();
+            let limit = t0 + Duration::from_secs(20);
+            while done.lock().unwrap().is_none() && Instant::now() < limit {
+                pump_until(Instant::now() + Duration::from_millis(1));
+            }
+            let at = *done.lock().unwrap();
+            at.map_or(f64::NAN, |t| (t - t0).as_secs_f64())
+        };
+
+        // The three readings of `Period` as the SwiftUI-style duration (2π/ω).
+        let models = |p: f64, z: f64| {
+            [
+                ("1/omega (ours)", 2.0 * std::f64::consts::PI * p),
+                ("2pi/omega (undamped oscillation)", p),
+                ("damped oscillation", p * (1.0 - z * z).max(0.0).sqrt()),
+            ]
+        };
+        // Hand-picked runs, then the shared Natural tokens through `period` /
+        // `damping_ratio` exactly as the island starts them.
+        let natural = dyn_style::Springs::NATURAL;
+        let token = |s: Spring| (period(s).Duration as f64 / 1e7, damping_ratio(s));
+        let runs = [(0.2, 0.3_f32), (0.05, 0.3), (0.1, 1.0), token(natural.expand), token(natural.pop), token(natural.collapse)];
+        for (p, z) in runs {
+            let ts: Vec<f64> = (1..=40).map(|i| f64::from(i) * 0.02).collect();
+            let vs = samples(p, z, &ts);
+            println!("\nPeriod {p:.4} s, DampingRatio {z}: t -> value");
+            for (t, v) in ts.iter().zip(&vs) {
+                print!("{t:.2}:{v:.3} ");
+            }
+            println!();
+            let zf = f64::from(z);
+            let fits: Vec<f64> = models(p, zf)
+                .into_iter()
+                .map(|(label, d)| {
+                    let s = Spring { duration: d, bounce: 1.0 - zf };
+                    // Best start latency 0..60 ms (the run starts on a compositor frame).
+                    let (rms, lag) = (0..=60)
+                        .map(|ms| {
+                            let lag = f64::from(ms) / 1000.0;
+                            let e: f64 =
+                                ts.iter().zip(&vs).map(|(&t, &v)| (v - s.state_at(t - lag, 0.0, 1.0, 0.0).0).powi(2)).sum();
+                            ((e / ts.len() as f64).sqrt(), lag)
+                        })
+                        .fold((f64::MAX, 0.0), |a, b| if b.0 < a.0 { b } else { a });
+                    println!("  model {label:34} duration {d:.4} s: rms {rms:.4} (lag {:.0} ms)", lag * 1000.0);
+                    rms
+                })
+                .collect();
+            println!("  batch completed after {:.3} s", done_after(p, z));
+            // `Period` = 1/ω tracks the compositor within a few hundredths;
+            // the oscillation readings are far off.
+            assert!(fits[0] < 0.02, "1/ω rms {}", fits[0]);
+            assert!(fits[1] > 5.0 * fits[0] && fits[2] > 5.0 * fits[0], "{fits:?}");
+        }
     }
 }
