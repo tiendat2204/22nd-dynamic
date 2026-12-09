@@ -1540,6 +1540,12 @@ fn dev_action(name: &str) -> bool {
         log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
         return true;
     }
+    // `peek:on|off`: the two-stage hover's bulge (a posted mouse move is
+    // followed at once by WM_MOUSELEAVE when the real pointer is elsewhere).
+    if let Some(v) = name.strip_prefix("peek:") {
+        log_err("peek", with_island(|i| i.peek(v == "on")).unwrap_or(Ok(())));
+        return true;
+    }
     // `drag-zone:on|off`: grow the drop target as if a drag were nearing.
     if let Some(v) = name.strip_prefix("drag-zone:") {
         crate::input::set_drag_near(v == "on");

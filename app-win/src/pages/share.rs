@@ -15,6 +15,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{IDataTransferManagerInterop, SHOpenFolderAndSelectItems, SHParseDisplayName};
+use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows_collections::IIterable;
 
 use super::strings;
@@ -77,14 +78,26 @@ pub fn share(hwnd: HWND, paths: &[PathBuf], title: &str) -> Result<()> {
     let token = manager.DataRequested(&TypedEventHandler::new(
         move |_: Ref<DataTransferManager>, args: Ref<DataRequestedEventArgs>| {
             let Some(args) = args.as_ref() else { return Ok(()) };
-            let data = args.Request()?.Data()?;
-            data.Properties()?.SetTitle(&title)?;
-            data.SetStorageItems(&items.resolve()?, true)
+            let fill = || -> Result<()> {
+                let data = args.Request()?.Data()?;
+                data.Properties()?.SetTitle(&title)?;
+                data.SetStorageItems(&items.resolve()?, true)
+            };
+            let r = fill();
+            if let Err(e) = &r {
+                eprintln!("22nd Dynamic: share: filling the sheet failed: {e}");
+            }
+            r
         },
     ))?;
     REGISTERED.with(|r| *r.borrow_mut() = Some((manager, token)));
+    // The sheet opens for the active window: the menu just handed the focus
+    // back, so take it again (the right click was ours, so Windows allows it).
     // SAFETY: as above.
-    unsafe { interop.ShowShareUIForWindow(hwnd) }
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        interop.ShowShareUIForWindow(hwnd)
+    }
 }
 
 /// Drop the `DataRequested` registration (shutdown, or before the next share).

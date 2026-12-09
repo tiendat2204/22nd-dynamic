@@ -97,17 +97,18 @@ pub struct Deform {
     pub stretch: f32,
 }
 
-/// The island's scale for a [`Deform`]: `sx` / `sy` about the point `anchor`
-/// of its width (0 left edge, 0.5 centre, 1 right edge; vertical centre).
+/// The island's scale for a [`Deform`]: `sx` / `sy` about its centre, then
+/// moved `tx` DIPs sideways. (A fixed centre: moving the centre point while
+/// scaled would make the shape jump.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shape {
     pub sx: f32,
     pub sy: f32,
-    pub anchor: f32,
+    pub tx: f32,
 }
 
 impl Shape {
-    pub const IDENTITY: Shape = Shape { sx: 1.0, sy: 1.0, anchor: 0.5 };
+    pub const IDENTITY: Shape = Shape { sx: 1.0, sy: 1.0, tx: 0.0 };
 }
 
 /// How much thinner the island gets per unit of horizontal stretch.
@@ -115,8 +116,9 @@ const STRETCH_SQUASH: f32 = 0.25;
 
 /// The island's shape for `d` in `mode` (`w` = its width, DIPs): the press
 /// swell × the peek ([`dyn_style::gesture::HOVER_BULGE`]) about the centre on
-/// a resting island, and a swipe's stretch from the far edge (so the island
-/// reaches the way the finger goes). Nothing on the fade path.
+/// a resting island, and a swipe's stretch: wider by the stretch and moved
+/// half of it, so the far edge stays and the island reaches the way the
+/// finger goes. Nothing on the fade path.
 pub fn deform(d: Deform, mode: Mode, fade: bool, w: f32) -> Shape {
     if fade || w.is_nan() || w <= 0.0 {
         return Shape::IDENTITY;
@@ -125,14 +127,7 @@ pub fn deform(d: Deform, mode: Mode, fade: bool, w: f32) -> Shape {
     let k = swell_scale(d.pressed, mode, false) * peek;
     let s = if d.stretch.is_finite() { d.stretch } else { 0.0 };
     let f = s.abs() / w;
-    let anchor = if s > 0.0 {
-        0.0
-    } else if s < 0.0 {
-        1.0
-    } else {
-        0.5
-    };
-    Shape { sx: k * (1.0 + f), sy: k * (1.0 - STRETCH_SQUASH * f), anchor }
+    Shape { sx: k * (1.0 + f), sy: k * (1.0 - STRETCH_SQUASH * f), tx: s / 2.0 }
 }
 
 /// Where the press glow starts for a pointer at `p` over `control` (both in
@@ -289,7 +284,7 @@ mod tests {
         assert_eq!(d(false, false, 0.0, Mode::Compact, false), Shape::IDENTITY);
         let peek = d(false, true, 0.0, Mode::Compact, false);
         let bulge = dyn_style::gesture::HOVER_BULGE as f32;
-        assert!((peek.sx - bulge).abs() < 1e-6 && peek.sx == peek.sy && peek.anchor == 0.5);
+        assert!((peek.sx - bulge).abs() < 1e-6 && peek.sx == peek.sy && peek.tx == 0.0);
         let both = d(true, true, 0.0, Mode::Idle, false);
         assert!((both.sx - bulge * 1.03).abs() < 1e-5);
         assert_eq!(d(false, true, 0.0, Mode::Expanded, false), Shape::IDENTITY, "the card never peeks");
@@ -303,9 +298,10 @@ mod tests {
         let right = d(20.0, Mode::Compact);
         assert!((right.sx - 1.1).abs() < 1e-6, "{right:?}");
         assert!(right.sy < 1.0 && right.sy > 0.95, "a little thinner");
-        assert_eq!(right.anchor, 0.0, "the left edge stays, it grows to the right");
+        // 20 wider and 10 to the right: the left edge stays, it reaches right.
+        assert_eq!(right.tx, 10.0);
         let left = d(-20.0, Mode::Compact);
-        assert_eq!((left.sx, left.sy, left.anchor), (right.sx, right.sy, 1.0));
+        assert_eq!((left.sx, left.sy, left.tx), (right.sx, right.sy, -10.0));
         // The open card stretches too (page swipes), without the peek.
         assert!(d(20.0, Mode::Expanded).sx > 1.0);
         // A zero-width island never divides by zero.

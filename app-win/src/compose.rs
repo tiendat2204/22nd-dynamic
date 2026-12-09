@@ -193,12 +193,13 @@ impl Shape {
         motion::spring_after(c, i, "Offset.Y", offset.Y, h, hd)
     }
 
-    /// Scale the island (and its shadow) by `sx` / `sy` about the point
-    /// `anchor` of its width (0 left, 0.5 centre, 1 right) at mid-height,
-    /// `size` being the island's target size: the press swell, the hover
-    /// peek and a swipe's stretch. Springs on `spring`; jumps without one.
-    pub fn deform(&self, sx: f32, sy: f32, anchor: f32, size: Vector2, spring: Option<Spring>) -> Result<()> {
-        let centre = Vector3 { X: size.X * anchor, Y: size.Y / 2.0, Z: 0.0 };
+    /// Scale the island (and its shadow) by `sx` / `sy` about its centre
+    /// and move it `tx` sideways (the transform matrix's x translation, apart
+    /// from the `Offset` the shape springs), `size` being the island's target size:
+    /// the press swell, the hover peek and a swipe's stretch. Springs on
+    /// `spring`; jumps without one.
+    pub fn deform(&self, sx: f32, sy: f32, tx: f32, size: Vector2, spring: Option<Spring>) -> Result<()> {
+        let centre = Vector3 { X: size.X / 2.0, Y: size.Y / 2.0, Z: 0.0 };
         let shadow: ContainerVisual = self.shadow.clone();
         for v in [&self.island, &shadow] {
             v.SetCenterPoint(centre)?;
@@ -207,11 +208,16 @@ impl Shape {
                     let anim = motion::natural_motion(&self.compositor, s)?;
                     motion::spring_to(v, "Scale.X", sx, &anim)?;
                     motion::spring_to(v, "Scale.Y", sy, &anim)?;
+                    motion::spring_to(v, "TransformMatrix._41", tx, &anim)?;
                 }
                 None => {
                     motion::rest(v, "Scale.X", sx)?;
                     motion::rest(v, "Scale.Y", sy)?;
+                    motion::rest(v, "TransformMatrix._41", tx)?;
                     v.SetScale(Vector3 { X: sx, Y: sy, Z: 1.0 })?;
+                    let mut m = v.TransformMatrix()?;
+                    m.M41 = tx;
+                    v.SetTransformMatrix(m)?;
                 }
             }
         }

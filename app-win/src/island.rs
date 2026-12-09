@@ -3030,7 +3030,7 @@ impl Island {
         let (w, h) = self.shown_size.get();
         let s = polish::deform(self.deform.get(), self.mode(), springs.fade, w);
         let spring = (!springs.fade).then_some(spring);
-        self.glass.shape.deform(s.sx, s.sy, s.anchor, Vector2 { X: w, Y: h }, spring)
+        self.glass.shape.deform(s.sx, s.sy, s.tx, Vector2 { X: w, Y: h }, spring)
     }
 
     /// The motion budget for the current style, Reduce Motion and Energy
