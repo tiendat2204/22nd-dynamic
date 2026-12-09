@@ -24,7 +24,8 @@ use super::vis::{add, color, container, fade, frame, white, Rounded};
 use super::{files, glyph, strings};
 use crate::layout::Rect;
 use crate::motion::{self, Spring};
-use crate::render::{HAlign, ImageSurface, Renderer, TextStyle, TextSurface, Weight};
+use crate::render::{label, HAlign, ImageSurface, Renderer, TextStyle, TextSurface, Weight};
+use dyn_style::look::Label;
 
 // ------------------------------------------------------------------ store
 
@@ -112,7 +113,18 @@ impl ShelfStore {
 
 // ------------------------------------------------------------------ visuals
 
-const NAME: TextStyle = TextStyle::text(11.0, Weight::Medium, 0.88).align(HAlign::Center);
+const fn alpha(l: Label) -> f32 {
+    l.alpha() as f32
+}
+
+const NAME: TextStyle = TextStyle::text(11.0, Weight::Medium, alpha(Label::Primary)).align(HAlign::Center);
+/// Header title; also what its width is measured with.
+const TITLE: TextStyle = TextStyle::text(14.0, Weight::Semibold, alpha(Label::Primary));
+
+/// The Clear pill's glyph / label: Primary, Tertiary with nothing to clear.
+fn clear_color(live: bool) -> crate::render::Rgba {
+    label(if live { Label::Primary } else { Label::Tertiary })
+}
 
 struct Tile {
     root: ContainerVisual,
@@ -194,28 +206,28 @@ impl ShelfPage {
         add(&root, &zone)?;
 
         // Header: tray glyph, title, count, Clear pill.
-        let header = text(&root, TextStyle::icon(13.0, white(0.85)), lay::HEADER_GLYPH)?;
+        let header = text(&root, TextStyle::icon(13.0, label(Label::Secondary)), lay::HEADER_GLYPH)?;
         header.set_text(&crate::icons::glyph_str("tray.full.fill"))?;
-        let title = text(&root, TextStyle::text(14.0, Weight::Semibold, 0.96), lay::title(80.0))?;
-        let count = text(&root, TextStyle::text(12.0, Weight::Medium, 0.45), lay::count(40.0))?;
+        let title = text(&root, TITLE, lay::title(80.0))?;
+        let count = text(&root, TextStyle::text(12.0, Weight::Medium, alpha(Label::Tertiary)), lay::count(40.0))?;
         let clear_bg = Rounded::new(c, &root, lay::CLEAR, lay::CLEAR.h / 2.0, white(0.12), k)?;
         let clear_glyph = text(
             &root,
-            TextStyle::icon(10.0, white(0.92)),
+            TextStyle::icon(10.0, clear_color(true)),
             Rect::new(lay::CLEAR.x + 8.0, lay::CLEAR.y, 14.0, lay::CLEAR.h),
         )?;
         clear_glyph.set_text(glyph::CLOSE)?;
         let clear_label = text(
             &root,
-            TextStyle::text(12.0, Weight::Medium, 0.92).align(HAlign::Left),
+            TextStyle::text(12.0, Weight::Medium, alpha(Label::Primary)).align(HAlign::Left),
             Rect::new(lay::CLEAR.x + 26.0, lay::CLEAR.y, lay::CLEAR.w - 30.0, lay::CLEAR.h),
         )?;
 
         // Empty state, centred in the zone.
         let empty = container(c, &root)?;
-        let empty_glyph = text(&empty, TextStyle::icon(26.0, white(0.55)), lay::EMPTY_GLYPH)?;
+        let empty_glyph = text(&empty, TextStyle::icon(26.0, label(Label::Tertiary)), lay::EMPTY_GLYPH)?;
         empty_glyph.set_text(glyph::DROP)?;
-        let empty_hint = text(&empty, TextStyle::text(13.0, Weight::Medium, 0.6).align(HAlign::Center), lay::EMPTY_HINT)?;
+        let empty_hint = text(&empty, TextStyle::text(13.0, Weight::Medium, alpha(Label::Secondary)).align(HAlign::Center), lay::EMPTY_HINT)?;
 
         // Tile row: clipped to its frame; the strip inside scrolls.
         let row = container(c, &root)?;
@@ -301,15 +313,14 @@ impl ShelfPage {
     fn sync_header(&self, n: usize, lang: Language) -> Result<()> {
         let title = strings::shelf_title(lang);
         self.title.set_text(title)?;
-        let title_w = self.r.measure(title, &TextStyle::text(14.0, Weight::Semibold, 0.96))?;
+        let title_w = self.r.measure(title, &TITLE)?;
         self.title.set_frame(lay::title(title_w + 2.0))?;
         self.count.set_frame(lay::count(title_w))?;
         self.count.set_text(&strings::count_label(lang, n))?;
         self.clear_label.set_text(strings::clear(lang))?;
         // "Clear" is dimmed with nothing to clear.
-        let live = if n > 0 { 1.0 } else { 0.4 };
-        self.clear_glyph.set_color(white(0.92 * live))?;
-        self.clear_label.set_color(white(0.92 * live))?;
+        self.clear_glyph.set_color(clear_color(n > 0))?;
+        self.clear_label.set_color(clear_color(n > 0))?;
         self.empty_hint.set_text(strings::drop_hint(lang))
     }
 
@@ -321,7 +332,7 @@ impl ShelfPage {
         let local = Rect::new(0.0, 0.0, lay::TILE_W, lay::TILE_H);
         let bg = Rounded::new(c, &root, local, lay::TILE_RADIUS, white(0.0), k)?;
 
-        let fallback = TextSurface::new(&self.r, TextStyle::icon(30.0, white(0.6)))?;
+        let fallback = TextSurface::new(&self.r, TextStyle::icon(30.0, label(Label::Secondary)))?;
         add(&root, fallback.visual())?;
         fallback.set_frame(lay::ICON)?;
         fallback.set_text(glyph::FILE)?;
@@ -336,7 +347,7 @@ impl ShelfPage {
         let remove = container(c, &root)?;
         remove.SetIsVisible(false)?;
         let remove_bg = Rounded::new(c, &remove, lay::REMOVE, lay::REMOVE.w / 2.0, white(0.22), k)?;
-        let x = TextSurface::new(&self.r, TextStyle::icon(9.0, white(0.95)))?;
+        let x = TextSurface::new(&self.r, TextStyle::icon(9.0, label(Label::Primary)))?;
         add(&remove, x.visual())?;
         x.set_frame(lay::REMOVE)?;
         x.set_text(glyph::CLOSE)?;
@@ -452,6 +463,12 @@ fn hit_index(h: lay::Hit) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_dims_to_tertiary_when_empty() {
+        assert_eq!(clear_color(true), label(Label::Primary));
+        assert_eq!(clear_color(false), label(Label::Tertiary));
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("22nd-pages-shelf-{tag}-{}", std::process::id()));
