@@ -9,6 +9,7 @@ pub mod layout;
 pub mod look;
 pub mod marquee;
 pub mod morph;
+pub mod split;
 pub mod spring;
 pub mod text;
 pub mod timing;
