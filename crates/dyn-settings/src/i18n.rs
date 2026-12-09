@@ -308,6 +308,16 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.device.connected", "{n} connected", "Đã kết nối {n}", "{n} 已连接"),
     ("island.device.removed", "{n} removed", "Đã tháo {n}", "{n} 已移除"),
     ("island.device.unnamed", "USB device", "Thiết bị USB", "USB 设备"),
+    // ---- system alert cards (Wave C)
+    ("island.mic_muted", "Microphone Muted", "Đã tắt micro", "麦克风已静音"),
+    ("island.mic_muted.desc", "Others can't hear you", "Người khác không nghe thấy bạn", "其他人听不到你的声音"),
+    ("island.mic_on", "Microphone On", "Đã bật micro", "麦克风已开启"),
+    ("island.mic_on.desc", "Others can hear you", "Người khác có thể nghe thấy bạn", "其他人可以听到你的声音"),
+    ("island.offline", "Offline", "Mất kết nối", "已离线"),
+    ("island.offline.desc", "No internet connection", "Không có kết nối Internet", "无网络连接"),
+    ("island.online", "Back Online", "Đã có kết nối", "已恢复联网"),
+    ("island.online.desc", "Internet connection restored", "Đã khôi phục kết nối Internet", "网络连接已恢复"),
+    ("island.adapter", "{n} W adapter", "Bộ sạc {n} W", "{n} W 电源适配器"),
     // ---- System Monitor page
     ("monitor.cpu", "CPU", "CPU", "CPU"),
     ("monitor.ram", "RAM", "RAM", "内存"),

@@ -529,40 +529,46 @@ fn clock() -> f64 {
 }
 
 /// A system alert (already gated by `system.notify_*`): the alert card in
-/// the Rex status vocabulary (`polish::notice_card`).
+/// the Rex status vocabulary (`polish::notice_card`). It ranks as a banner
+/// (`Kind::Notification`, unused otherwise on macOS): over media and the
+/// timer, under a HUD, for the card's dwell.
 fn on_notice(n: &dyn_core::notice::SysNotice) {
-    use crate::polish::Text;
     let card = crate::polish::notice_card(n);
-    let text = |t: Text| match t {
-        Text::Key(k) => crate::settings::t(k).to_owned(),
-        Text::Literal(s) => s,
-    };
+    let text = |t: &crate::polish::Text| crate::polish::text_of(t, |k| crate::settings::t(k).to_owned());
     let (r, g, b, _) = card.status.tint();
-    show_activity(
-        Kind::Device,
+    show_activity_for(
+        Kind::Notification,
         Activity {
             icon: card.icon.into(),
-            text: text(card.title),
+            text: text(&card.title),
             tint: (r, g, b),
             status: Some(card.status),
-            detail: card.subtitle.map(text),
+            detail: card.subtitle.as_ref().map(text),
             ..Default::default()
         },
+        dyn_style::alert::DWELL,
     );
 }
 
 /// Push an activity into the arbiter (it lasts its kind's time, see
 /// `dyn_core::activity`) and show what that changes.
 fn show_activity(kind: Kind, a: Activity) {
-    STATE.with(|s| {
+    show_activity_for(kind, a, kind.secs());
+}
+
+/// [`show_activity`] for `secs` seconds.
+fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
+    let id = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        let push = s.arbiter.push(kind, a, clock());
+        let push = s.arbiter.push_for(kind, a, clock(), secs);
         if push.arrival {
             s.fresh = Some(Fresh { id: push.id, slot: None });
         }
+        push.id
     });
     arm_expiry();
     refresh();
+    id
 }
 
 /// One one-shot timer at the arbiter's next deadline; after every expiry it
