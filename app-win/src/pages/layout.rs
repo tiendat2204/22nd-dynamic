@@ -10,9 +10,15 @@
 
 use crate::layout::{page_height, page_heights, Page, PageState, Rect, EXPANDED, TAB_ROW};
 
+/// Gap above the tab row: the pages container's offset in the island
+/// (`layout::pages_rect`). The island is only `page_h + TAB_ROW` high, so this
+/// pad pushes the page's last `TOP_PAD` DIP below the island's bottom edge:
+/// what shows of a page is `page_h - TOP_PAD`.
+pub const TOP_PAD: f32 = 4.0;
+
 /// Top-left of the page area inside the island (the island is exactly as wide
-/// as the page, so only the 4 DIP top pad and the tab row count).
-pub const ORIGIN: (f32, f32) = (0.0, 4.0 + TAB_ROW);
+/// as the page, so only the top pad and the tab row count).
+pub const ORIGIN: (f32, f32) = (0.0, TOP_PAD + TAB_ROW);
 
 /// Island-local DIPs to page-local DIPs.
 pub fn to_page(island: (f32, f32)) -> (f32, f32) {
@@ -188,10 +194,12 @@ pub mod shelf {
 pub mod timer {
     use super::{contains, page_heights, Rect};
 
-    /// Ring top: the 128 DIP ring centred in the page (`page_heights::TIMER`,
-    /// 14 above and below). Everything else keeps its macOS distance to the
-    /// ring (whose macOS top was 25 in the 178 root).
-    pub const RING_Y: f32 = (page_heights::TIMER - 128.0) / 2.0;
+    /// Ring top: the 128 DIP ring centred in the page that shows,
+    /// `page_heights::TIMER` minus the island's `TOP_PAD` (152): 12 above and
+    /// below, like macOS (`RING_TOP`). Centring it in the full 156 left it 14
+    /// under the tab row and 10 above the island's edge. Everything else keeps
+    /// its macOS distance to the ring (whose macOS top was 25 in the 178 root).
+    pub const RING_Y: f32 = (page_heights::TIMER - super::TOP_PAD - 128.0) / 2.0;
     /// Progress ring (128 DIP square, 8 DIP stroke).
     pub const RING: Rect = Rect::new(26.0, RING_Y, 128.0, 128.0);
     pub const RING_WIDTH: f32 = 8.0;
@@ -296,12 +304,43 @@ mod tests {
         assert!((above - below).abs() < 0.01, "{above} vs {below}");
         assert!(shelf::EMPTY_HINT.y >= shelf::EMPTY_GLYPH.bottom());
 
-        let h = page_heights::TIMER;
-        // Ring centred with equal space above and below.
-        assert_eq!(timer::RING.y, h - timer::RING.bottom());
+        let h = shown_h(Page::Timer);
         for r in [timer::RING, timer::TOGGLE, timer::STATUS, timer::DIGITS, timer::RESET, timer::chip(0), timer::custom_chip(4)] {
             assert!(r.y >= 0.0 && r.bottom() <= h, "{r:?} outside the timer page");
         }
+    }
+
+    /// What the expanded island shows of `page` (Timer, no shelf items): its
+    /// real height (`size_for`, page + tab row) minus the top pad and the tab
+    /// row above the page area. The 4 DIP top pad hangs the page's last 4 DIP
+    /// below the island's edge, so this is `page_h - 4`, not `page_h`.
+    fn shown_h(page: Page) -> f32 {
+        use crate::layout::{size_for, Mode, SizeInput};
+        let state = PageState { has_media: true, lyrics: false, shelf_count: 0 };
+        let island = size_for(Mode::Expanded, &SizeInput { page, page_state: Some(state), ..SizeInput::default() });
+        island.1 - ORIGIN.1
+    }
+
+    /// R3-4a: the 128 DIP ring has the same space under the tab row as above
+    /// the island's bottom edge (measured on screen: 14.4 above, 10.4 below
+    /// when it was centred in the 156 DIP page that the top pad cuts to 152).
+    #[test]
+    fn timer_ring_is_centred_in_the_page_that_shows() {
+        let shown = shown_h(Page::Timer);
+        assert_eq!(shown, page_heights::TIMER - TOP_PAD);
+        let above = timer::RING.y;
+        let below = shown - timer::RING.bottom();
+        assert_eq!(above, below, "ring margins {above} above, {below} below");
+        // macOS `RING_TOP`: both apps centre it in the same 152 DIP.
+        assert_eq!(above, 12.0);
+        // The top pad is the pages container's offset in the island.
+        assert_eq!(TOP_PAD, crate::layout::pages_rect((EXPANDED.0, shown), false).y);
+        assert_eq!(ORIGIN.1, TOP_PAD + TAB_ROW);
+        // The right column keeps the macOS offsets from the page top.
+        assert_eq!(
+            (timer::STATUS.y, timer::DIGITS.y, timer::RESET.y, timer::CHIPS_Y),
+            (10.0, 29.0, 43.0, 107.0)
+        );
     }
 
     // ---- shelf
