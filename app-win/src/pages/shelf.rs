@@ -156,6 +156,11 @@ pub struct ShelfPage {
     r: Renderer,
     title: TextSurface,
     count: TextSurface,
+    /// The Clear pill (background, glyph, label): its opacity is the hover
+    /// reveal (`crate::reveal`).
+    clear: ContainerVisual,
+    /// Reveal as last painted: (pointer in the header band, High Contrast).
+    reveal: Cell<(bool, bool)>,
     clear_bg: Rounded,
     clear_glyph: TextSurface,
     clear_label: TextSurface,
@@ -211,15 +216,17 @@ impl ShelfPage {
         header.set_text(&crate::icons::glyph_str("tray.full.fill"))?;
         let title = text(&root, TITLE, lay::title(80.0))?;
         let count = text(&root, TextStyle::text(12.0, Weight::Medium, alpha(Label::Tertiary)), lay::count(40.0))?;
-        let clear_bg = Rounded::new(c, &root, lay::CLEAR, lay::CLEAR.h / 2.0, white(0.12), k)?;
+        let clear = container(c, &root)?;
+        clear.SetOpacity(crate::reveal::clear_opacity(false, false, false))?;
+        let clear_bg = Rounded::new(c, &clear, lay::CLEAR, lay::CLEAR.h / 2.0, white(0.12), k)?;
         let clear_glyph = text(
-            &root,
+            &clear,
             TextStyle::icon(10.0, clear_color(true)),
             Rect::new(lay::CLEAR.x + 8.0, lay::CLEAR.y, 14.0, lay::CLEAR.h),
         )?;
         clear_glyph.set_text(glyph::CLOSE)?;
         let clear_label = text(
-            &root,
+            &clear,
             TextStyle::text(12.0, Weight::Medium, alpha(Label::Primary)).align(HAlign::Left),
             Rect::new(lay::CLEAR.x + 26.0, lay::CLEAR.y, lay::CLEAR.w - 30.0, lay::CLEAR.h),
         )?;
@@ -241,6 +248,8 @@ impl ShelfPage {
             r: r.clone(),
             title,
             count,
+            clear,
+            reveal: Cell::new((false, false)),
             clear_bg,
             clear_glyph,
             clear_label,
@@ -328,6 +337,7 @@ impl ShelfPage {
         // "Clear" is dimmed with nothing to clear.
         self.clear_glyph.set_color(clear_color(n > 0))?;
         self.clear_label.set_color(clear_color(n > 0))?;
+        self.paint_reveal(n, false)?;
         self.empty_hint.set_text(strings::drop_hint(lang))
     }
 
@@ -401,6 +411,24 @@ impl ShelfPage {
             return Ok(());
         }
         self.paint_hover()
+    }
+
+    /// Hover reveal of the Clear pill: `revealed` = the pointer is in the
+    /// header band; under High Contrast it never dims. Fades over
+    /// `REVEAL.fade` when `animate`.
+    pub fn set_reveal(&self, revealed: bool, high_contrast: bool, animate: bool) -> Result<()> {
+        if self.reveal.replace((revealed, high_contrast)) == (revealed, high_contrast) {
+            return Ok(());
+        }
+        let n = self.state.borrow().n;
+        self.paint_reveal(n, animate)
+    }
+
+    fn paint_reveal(&self, n: usize, animate: bool) -> Result<()> {
+        let (revealed, hc) = self.reveal.get();
+        let to = crate::reveal::clear_opacity(n > 0, revealed, hc);
+        let secs = if animate { dyn_style::timing::REVEAL.fade } else { 0.0 };
+        fade(self.r.compositor(), &self.clear, to, secs)
     }
 
     /// Tile highlight, the × and the Clear pill from the hover state.

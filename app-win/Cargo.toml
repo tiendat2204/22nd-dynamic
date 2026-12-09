@@ -70,6 +70,8 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    # VARIANT for the UIA provider (`uia`: IRawElementProviderSimple::GetPropertyValue).
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
     "Win32_UI_Accessibility",

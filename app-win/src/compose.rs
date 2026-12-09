@@ -14,9 +14,11 @@
 //!     ├── content  (ContainerVisual: the island's per-mode content, see island.rs)
 //!     ├── rim      (ShapeVisual: the same geometry stroked with a gradient,
 //!     │             `look::RIM` stops top → bottom, colour `look::rim_color`)
-//!     └── glint    (ShapeVisual clipped to the top edge: the same stroke with
-//!                   a narrow tilted highlight that sweeps across once on expand
-//!                   and when an activity pops in)
+//!     ├── glint    (ShapeVisual clipped to the top edge: the same stroke with
+//!     │             a narrow tilted highlight that sweeps across once on expand
+//!     │             and when an activity pops in)
+//!     └── outline  (ShapeVisual: the same geometry stroked in a solid system
+//!                   colour, only under High Contrast — see `contrast`)
 //! overlay (ContainerVisual above the island, unclipped: minimal bubble, privacy dots)
 //! ```
 //!
@@ -27,6 +29,11 @@
 //! channels with the same spring, so it never lags the shape. Settings
 //! changes (tint, dim, rim on/off and intensity, rim colour, shadow) fade over
 //! `timing::RIM_FADE` (`SHADOW.fade` for the shadow) instead of jumping.
+//!
+//! High Contrast ([`Glass::set_high_contrast`], see `crate::contrast`)
+//! overrides the settings without forgetting them: solid black fill, no
+//! tint / dim / rim / glint / shadow, the outline on. Switching it off
+//! brings the configured look back.
 
 use std::cell::Cell;
 
@@ -43,7 +50,7 @@ use windows::UI::Composition::{
 };
 use windows_numerics::{Vector2, Vector3};
 
-use dyn_style::look::{GLINT, RIM, SHADOW};
+use dyn_style::look::{GLINT, HC, RIM, SHADOW};
 use dyn_style::{timing, GlassLook};
 
 use crate::motion::{self, Spring};
@@ -137,6 +144,26 @@ fn material_is_glass(transparency: bool, energy_saver: bool) -> bool {
     transparency && !energy_saver
 }
 
+/// The island's fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Material {
+    /// Host backdrop (acrylic blur) + tint + dim.
+    Glass,
+    /// `look::SOLID_FALLBACK`, no blur.
+    Solid,
+    /// High Contrast: opaque black (`HC.glass_alpha`).
+    Contrast,
+}
+
+/// The fill for: blur wanted and available (`glass`), High Contrast on.
+fn material(glass: bool, high_contrast: bool) -> Material {
+    match (high_contrast, glass) {
+        (true, _) => Material::Contrast,
+        (false, true) => Material::Glass,
+        (false, false) => Material::Solid,
+    }
+}
+
 /// The composition side of the island window.
 ///
 /// Field order is drop order: visuals and brushes first, then the window
@@ -157,15 +184,27 @@ pub struct Glass {
     /// Edge light switched on (its opacity fades, the visual stays).
     rim_light: Cell<bool>,
     drop_shadow: DropShadow,
+    /// High Contrast outline (hidden otherwise) and its colour.
+    outline: ShapeVisual,
+    outline_brush: CompositionColorBrush,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     tint_brush: CompositionColorBrush,
     dim: SpriteVisual,
     host: Option<CompositionBrush>,
     solid: CompositionBrush,
+    /// Opaque black, under High Contrast.
+    contrast_fill: CompositionBrush,
     root: ContainerVisual,
     /// Material currently shown (`None` before the first `set_translucent`).
-    translucent: Cell<Option<bool>>,
+    material: Cell<Option<Material>>,
+    /// Blur allowed (`set_translucent`), kept while High Contrast overrides it.
+    translucent_wanted: Cell<bool>,
+    /// Settings values kept while High Contrast hides them: rim opacity
+    /// (`rim_opacity`), drop shadow on.
+    rim_wanted: Cell<f32>,
+    shadow_wanted: Cell<bool>,
+    high_contrast: Cell<bool>,
     _target: DesktopWindowTarget,
     _compositor: Compositor,
 }
@@ -312,6 +351,20 @@ impl Glass {
         glint.SetOpacity(0.0)?;
         island.Children()?.InsertAtTop(&glint)?;
 
+        // High Contrast outline: a solid stroke on the island's geometry,
+        // `HC.stroke_width` inside the edge (the clip keeps the inner half).
+        let outline: ShapeVisual = compositor.CreateShapeVisual()?;
+        outline.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let outline_brush = compositor.CreateColorBrushWithColor(color(1.0, 1.0, 1.0, 1.0))?;
+        let outline_stroke = compositor.CreateSpriteShapeWithGeometry(&geometry)?;
+        outline_stroke.SetStrokeBrush(&outline_brush)?;
+        outline_stroke.SetStrokeThickness((2.0 * HC.stroke_width) as f32)?;
+        outline.Shapes()?.Append(&outline_stroke)?;
+        outline.SetIsVisible(false)?;
+        island.Children()?.InsertAtTop(&outline)?;
+        let contrast_fill: CompositionBrush =
+            compositor.CreateColorBrushWithColor(color(0.0, 0.0, 0.0, HC.glass_alpha as f32))?.cast()?;
+
         let overlay = compositor.CreateContainerVisual()?;
         overlay.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         root.Children()?.InsertAtTop(&overlay)?;
@@ -327,14 +380,21 @@ impl Glass {
             rim_rgb: Cell::new((1.0, 1.0, 1.0)),
             rim_light: Cell::new(look.rim_light),
             drop_shadow,
+            outline,
+            outline_brush,
             backdrop,
             tint,
             tint_brush,
             dim,
             host,
             solid,
+            contrast_fill,
             root,
-            translucent: Cell::new(None),
+            material: Cell::new(None),
+            translucent_wanted: Cell::new(true),
+            rim_wanted: Cell::new(rim_opacity(look)),
+            shadow_wanted: Cell::new(shadow),
+            high_contrast: Cell::new(false),
             _target: target,
             _compositor: compositor,
         };
@@ -356,9 +416,10 @@ impl Glass {
         &self._compositor
     }
 
-    /// The rim's edge light is on (the glint rides on it).
+    /// The rim's edge light is on (the glint rides on it). Never under
+    /// High Contrast.
     pub fn rim_on(&self) -> bool {
-        self.rim_light.get()
+        self.rim_light.get() && !self.high_contrast.get()
     }
 
     /// Sweep the glint once along the top edge of an island `width` DIPs wide
@@ -367,6 +428,9 @@ impl Glass {
     /// out). The glint shows the top `radius` DIPs: the top edge and the
     /// upper halves of its corners.
     pub fn sweep(&self, width: f32, radius: f32) -> Result<()> {
+        if self.high_contrast.get() {
+            return Ok(());
+        }
         let c = &self._compositor;
         let band = (width * GLINT.band_ratio as f32).max(GLINT.band_min as f32);
         let tilt = GLINT.tilt as f32;
@@ -404,7 +468,8 @@ impl Glass {
         let (r, g, b, a) = look.tint;
         let tint = color(r, g, b, a);
         let dim = look.dim.clamp(0.0, 1.0);
-        let rim = rim_opacity(look);
+        self.rim_wanted.set(rim_opacity(look));
+        let rim = if self.high_contrast.get() { 0.0 } else { rim_opacity(look) };
         let switched_on = look.rim_light && !self.rim_light.replace(look.rim_light);
         if !animate {
             motion::stop(&self.tint_brush, "Color")?;
@@ -443,7 +508,8 @@ impl Glass {
     /// Drop shadow on or off (`glass.shadow`), faded over `SHADOW.fade` when
     /// `animate`.
     pub fn set_shadow(&self, on: bool, animate: bool) -> Result<()> {
-        let to = shadow_opacity(on);
+        self.shadow_wanted.set(on);
+        let to = shadow_opacity(on && !self.high_contrast.get());
         if animate {
             motion::ease(&self._compositor, &self.drop_shadow, "Opacity", to, SHADOW.fade, 0.0, None)
         } else {
@@ -452,17 +518,44 @@ impl Glass {
         }
     }
 
-    /// Blurred glass + tint + dim, or (no blur available) a solid pill.
+    /// Blurred glass + tint + dim, or (no blur available) a solid pill;
+    /// opaque black under High Contrast whatever `on` says.
     pub fn set_translucent(&self, on: bool) -> Result<()> {
-        let glass = on && self.host.is_some();
-        if self.translucent.replace(Some(glass)) == Some(glass) {
+        self.translucent_wanted.set(on);
+        let m = material(on && self.host.is_some(), self.high_contrast.get());
+        if self.material.replace(Some(m)) == Some(m) {
             return Ok(());
         }
-        let brush = if glass { self.host.as_ref().unwrap_or(&self.solid) } else { &self.solid };
+        let brush = match m {
+            Material::Glass => self.host.as_ref().unwrap_or(&self.solid),
+            Material::Solid => &self.solid,
+            Material::Contrast => &self.contrast_fill,
+        };
         self.backdrop.SetBrush(brush)?;
-        self.tint.SetIsVisible(glass)?;
-        self.dim.SetIsVisible(glass)?;
+        self.tint.SetIsVisible(m == Material::Glass)?;
+        self.dim.SetIsVisible(m == Material::Glass)?;
         Ok(())
+    }
+
+    /// High Contrast on or off (at once: it is a system switch): the
+    /// opaque fill, the `outline` colour (sRGB, `contrast::outline`) and no
+    /// rim, glint or shadow; off restores the configured look.
+    pub fn set_high_contrast(&self, on: bool, outline: (f32, f32, f32)) -> Result<()> {
+        let (r, g, b) = outline;
+        self.outline_brush.SetColor(color(r, g, b, 1.0))?;
+        if self.high_contrast.replace(on) == on {
+            return Ok(());
+        }
+        self.outline.SetIsVisible(on)?;
+        motion::stop(&self.rim, "Opacity")?;
+        self.rim.SetOpacity(if on { 0.0 } else { self.rim_wanted.get() })?;
+        if on {
+            motion::stop(&self.glint, "Opacity")?;
+            self.glint.SetOpacity(0.0)?;
+        }
+        motion::stop(&self.drop_shadow, "Opacity")?;
+        self.drop_shadow.SetOpacity(shadow_opacity(self.shadow_wanted.get() && !on))?;
+        self.set_translucent(self.translucent_wanted.get())
     }
 }
 
@@ -483,6 +576,14 @@ mod tests {
         assert!(material_is_glass(true, false));
         assert!(!material_is_glass(false, false));
         assert!(!material_is_glass(true, true));
+    }
+
+    #[test]
+    fn high_contrast_is_always_the_opaque_fill() {
+        assert_eq!(material(true, false), Material::Glass);
+        assert_eq!(material(false, false), Material::Solid);
+        assert_eq!(material(true, true), Material::Contrast);
+        assert_eq!(material(false, true), Material::Contrast);
     }
 
     #[test]

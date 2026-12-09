@@ -48,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, PM_REMOVE,
     QS_ALLINPUT, DEVICE_NOTIFY_WINDOW_HANDLE, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
     SW_HIDE, SW_SHOWNOACTIVATE, CS_DBLCLKS, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE,
-    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::System::DispatcherQueueController;
@@ -454,8 +454,13 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            // Work area (taskbar moved / resized) or transparency toggled.
+            // Work area (taskbar moved / resized), transparency or High Contrast toggled.
             dispatch(PanelEvent::Relayout);
+            dispatch(PanelEvent::Material);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            // A contrast theme was switched on, off or changed (its colours).
             dispatch(PanelEvent::Material);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -483,8 +488,13 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
 }
 
 /// The hit window: takes the island's clicks without activating. Mouse
-/// handling (hover, click, scroll) is in `input::hit_message`.
+/// handling (hover, click, scroll) is in `input::hit_message`, UI
+/// Automation in `uia::message`.
 extern "system" fn hit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Screen readers find the island here (`WM_GETOBJECT`, see `uia`).
+    if let Some(r) = crate::uia::message(hwnd, msg, wparam, lparam) {
+        return r;
+    }
     if let Some(r) = crate::input::hit_message(hwnd, msg, wparam, lparam) {
         return r;
     }

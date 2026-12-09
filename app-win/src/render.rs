@@ -247,6 +247,9 @@ struct Shared {
     fonts: Fonts,
     /// DIP → pixel factor surfaces are drawn for.
     scale: Cell<f32>,
+    /// Windows High Contrast: text alphas move up the high-contrast ramp
+    /// (`contrast::alpha`) when drawn.
+    high_contrast: Cell<bool>,
     live: RefCell<Vec<Weak<dyn Redraw>>>,
     replaced_token: i64,
 }
@@ -344,6 +347,7 @@ impl Renderer {
                 wic,
                 fonts,
                 scale: Cell::new(1.0),
+                high_contrast: Cell::new(false),
                 live: RefCell::new(Vec::new()),
                 replaced_token,
             })))
@@ -364,6 +368,19 @@ impl Renderer {
             self.each_live(|s| s.sync())?;
         }
         Ok(())
+    }
+
+    /// Windows High Contrast on / off: every text is drawn again with the
+    /// matching alpha ramp.
+    pub fn set_high_contrast(&self, on: bool) -> Result<()> {
+        if self.0.high_contrast.replace(on) != on {
+            self.redraw_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn high_contrast(&self) -> bool {
+        self.0.high_contrast.get()
     }
 
     /// The rendering device was replaced (device lost, GPU switch): redraw
@@ -642,7 +659,8 @@ impl Redraw for TextInner {
             };
             fit_surface(&self.surface, &self.sprite, surface_w, h, scale, &self.pixels)?;
             let runs = self.runs(&state, look)?;
-            let color = color_f(state.style.color);
+            let (r, g, b, a) = state.style.color;
+            let color = color_f((r, g, b, crate::contrast::alpha(a, self.renderer.high_contrast())));
             self.renderer.draw(&self.interop, |ctx| unsafe {
                 ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let brush = ctx.CreateSolidColorBrush(&color, None)?;

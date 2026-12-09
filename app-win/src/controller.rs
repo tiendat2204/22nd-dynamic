@@ -497,6 +497,8 @@ impl InputSink for Pointer {
     fn pointer_move(&self, p: Option<Point>) {
         let over = p.and_then(|p| with_island(|i| i.control_at(p)).flatten());
         track_hover(matches!(over, Some(Control::Seek(_))));
+        // Secondary controls near the pointer fade up (`reveal`).
+        log_err("reveal", with_island(|i| i.set_pointer(p)).unwrap_or(Ok(())));
     }
 
     fn pointer_up(&self, p: Point) {

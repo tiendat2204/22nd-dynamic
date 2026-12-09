@@ -270,6 +270,17 @@ impl Pages {
         self.inner.show(page, expanded)
     }
 
+    /// Hover reveal of the shelf's Clear pill (`crate::reveal`): the pointer
+    /// is in the shelf header band; never dimmed under High Contrast.
+    pub fn set_reveal(&self, revealed: bool, high_contrast: bool, animate: bool) -> Result<()> {
+        self.inner.shelf.set_reveal(revealed, high_contrast, animate)
+    }
+
+    /// The shelf's Clear pill, page-local DIPs (its reveal band).
+    pub fn clear_rect() -> crate::layout::Rect {
+        shelf_lay::CLEAR
+    }
+
     /// The Studio's language changed: re-label whatever is on screen.
     pub fn set_language(&self, lang: Language) -> Result<()> {
         if self.inner.lang.replace(lang) == lang {

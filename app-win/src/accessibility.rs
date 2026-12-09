@@ -7,7 +7,12 @@
 //!   fallback material instead of the blurred glass (the same path as Energy
 //!   Saver, see `compose::translucency_allowed`).
 //!
-//! Both are read live. `UISettings` raises its change events on a background
+//! - **High Contrast** (`SPI_GETHIGHCONTRAST`): the island's high-contrast
+//!   look ([`crate::contrast`]). Windows broadcasts `WM_SETTINGCHANGE` /
+//!   `WM_SYSCOLORCHANGE` when it is switched, which the panel turns into
+//!   `PanelEvent::Material` too.
+//!
+//! All are read live. `UISettings` raises its change events on a background
 //! thread, so [`watch`] only posts [`WM_ACCESSIBILITY`] to the panel; the
 //! panel turns it into `PanelEvent::Material` on the UI thread, which re-reads
 //! both switches.
@@ -17,8 +22,12 @@ use std::cell::OnceCell;
 use windows::core::{IInspectable, Result};
 use windows::Foundation::TypedEventHandler;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_WINDOW, COLOR_WINDOWTEXT};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::Accessibility::HIGHCONTRASTW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP,
+};
 use windows::UI::ViewManagement::{UISettings, UISettingsAnimationsEnabledChangedEventArgs};
 
 /// Posted to the panel when an accessibility switch changed.
@@ -42,6 +51,30 @@ pub fn animations_enabled() -> bool {
 /// registry value when `UISettings` can't tell; on when both are unknown.
 pub fn transparency_enabled() -> bool {
     with_settings(|u| u.AdvancedEffectsEnabled()).unwrap_or_else(registry_transparency)
+}
+
+/// Windows High Contrast is on (Settings ▸ Accessibility ▸ Contrast themes).
+/// Off when it can't be read.
+pub fn high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    // SAFETY: `hc` is a valid HIGHCONTRASTW with its size set, as SPI_GETHIGHCONTRAST requires.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some(&mut hc as *mut HIGHCONTRASTW as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    crate::contrast::is_on(read.is_ok().then_some(hc.dwFlags.0))
+}
+
+/// The High Contrast outline colour (sRGB) for the current contrast theme
+/// ([`crate::contrast::outline`]).
+pub fn contrast_outline() -> (f32, f32, f32) {
+    // SAFETY: plain reads of system colours.
+    let (text, window) = unsafe { (GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_WINDOW)) };
+    crate::contrast::outline(crate::contrast::from_colorref(text), crate::contrast::from_colorref(window))
 }
 
 fn registry_transparency() -> bool {
@@ -134,7 +167,7 @@ mod tests {
     fn switches_can_be_read() {
         // Whatever the machine's settings, reading them must not panic and the
         // watcher must register and unregister cleanly.
-        let _ = (animations_enabled(), transparency_enabled());
+        let _ = (animations_enabled(), transparency_enabled(), high_contrast(), contrast_outline());
         drop(watch(HWND::default()));
     }
 }

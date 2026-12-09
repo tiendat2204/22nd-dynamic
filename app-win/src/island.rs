@@ -29,6 +29,14 @@
 //! transitions (Fade / Slide / Wipe, see [`crate::transition`]), the progress fill (one linear
 //! `Scale.X` keyframe animation over the remaining time, only while expanded)
 //! and the glint sweep on expand and when an activity pops in.
+//!
+//! Liveliness ([`crate::live`]): an arriving activity's icon bounces once
+//! (`timing::ATTENTION`, not under reduce motion), its level value rolls up
+//! or down with the change (`timing::ROLL`), and its bar springs
+//! (`Spring::SMOOTH`, no overshoot). The gear, the unselected tabs and the
+//! shelf's Clear pill rest dim and fade up while the pointer is near
+//! ([`crate::reveal`]). Windows High Contrast ([`crate::contrast`]) and
+//! screen readers ([`crate::uia`]) are followed live.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -48,6 +56,8 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Glass};
 use crate::icons::glyph_str;
+use crate::live::{self, Roll};
+use crate::reveal::{self, Bands};
 use crate::layout::{self, media, snap, LyricPill, PageState, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
 use crate::morph::{self, Change, CompactShows, Element, Places, Slot, Step};
@@ -139,10 +149,13 @@ const ACTIVITY_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Right);
 /// Media buttons: SF Symbol sizes 18 / 24 / 18 pt, Primary.
 const BUTTON_SMALL: f32 = 18.0;
 const BUTTON_BIG: f32 = 24.0;
-/// Tab row glyphs: selected Primary, others Tertiary (the label is drawn
-/// at Primary and its opacity fades to the ratio); gear Tertiary.
-const TAB_ON: f32 = Label::Primary.alpha() as f32;
-const TAB_OFF: f32 = Label::Tertiary.alpha() as f32;
+// Tab row glyphs and the gear are drawn at Primary; their opacity is the
+// selection / hover reveal (`reveal::tab_opacity`, `reveal::opacity`).
+/// The minimal bubble's fill and 1 DIP border (macOS layer border); under
+/// High Contrast the fill is opaque (`HC.glass_alpha`) and the border
+/// `HC.stroke_alpha`.
+const BUBBLE_FILL: Rgba = (0.0, 0.0, 0.0, 0.92);
+const BUBBLE_BORDER: Rgba = (1.0, 1.0, 1.0, 0.16);
 /// Activity icon: SF Symbol 14 pt; Segoe glyphs draw smaller per em, so 16.
 const ACTIVITY_GLYPH: f32 = 16.0;
 /// Extra width given to a text box sized from a measurement, so rounding
@@ -682,6 +695,27 @@ impl CrossText {
             self.slots[1 - front].SetOpacity(0.0)?;
             return self.labels[front].set_content(text, self.style.get(), self.local());
         };
+        self.push(c, text, (out, inn), secs)
+    }
+
+    /// Roll to `text` (a number, [`transition::roll_legs`]): up when
+    /// `rising`, down otherwise, over `secs`.
+    fn roll(&self, c: &Compositor, text: &str, rising: bool, secs: f64) -> Result<()> {
+        if self.labels[self.front.get()].text() == text {
+            return Ok(());
+        }
+        self.push(c, text, transition::roll_legs(rising, self.size.get().1), secs)
+    }
+
+    /// Swap the current text in place, leaving any running transition to
+    /// finish (a coalesced roll).
+    fn retext(&self, text: &str) -> Result<()> {
+        self.labels[self.front.get()].set_content(text, self.style.get(), self.local())
+    }
+
+    /// The incoming label gets `text`; both run their legs.
+    fn push(&self, c: &Compositor, text: &str, (out, inn): (Leg, Leg), secs: f64) -> Result<()> {
+        let front = self.front.get();
         let back = 1 - front;
         self.labels[back].set_content(text, self.style.get(), self.local())?;
         self.front.set(back);
@@ -963,6 +997,8 @@ fn knob_rect(f: f32) -> Rect {
 
 struct Progress {
     track: ContainerVisual,
+    /// Track background (Quaternary; brighter under High Contrast).
+    track_brush: CompositionColorBrush,
     /// Rounded caps; follows the track height.
     clip: CompositionRoundedRectangleGeometry,
     fill: SpriteVisual,
@@ -983,7 +1019,7 @@ impl Progress {
         let track = container(c, parent)?;
         let (r, radius) = track_look(false);
         let clip = round_clip(c, &track, (r.w, r.h), radius)?;
-        let (bg, _) = solid(c, &track, label(Label::Quaternary))?;
+        let (bg, track_brush) = solid(c, &track, label(Label::Quaternary))?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let (fill, fill_brush) = solid(c, &track, fill_tint(None, true))?;
         fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
@@ -995,6 +1031,7 @@ impl Progress {
         knob.SetOpacity(0.0)?;
         Ok(Progress {
             track,
+            track_brush,
             clip,
             fill,
             fill_brush,
@@ -1190,21 +1227,36 @@ struct MorphView {
 
 struct ActivityView {
     root: ContainerVisual,
+    /// Holds the icon; carries the attention bounce (Scale about the icon's centre).
+    icon_root: ContainerVisual,
     icon: TextSurface,
     text: TextSurface,
-    /// Mono level value after the bar.
-    value: TextSurface,
+    /// Mono level value after the bar; rolls on a change ([`live::roll`]).
+    value: CrossText,
     track: ContainerVisual,
     track_clip: CompositionRoundedRectangleGeometry,
+    /// Track background (Quaternary; brighter under High Contrast).
+    track_brush: CompositionColorBrush,
     fill: SpriteVisual,
     fill_brush: CompositionColorBrush,
     /// Level the fill springs to (a repeat of the same level doesn't restart it).
+    /// `None` while no activity shows.
     level: Cell<Option<f32>>,
+    /// Kind of the activity on screen ([`live::kind`]); `None` while none shows.
+    kind: RefCell<Option<String>>,
+    /// When the value last rolled (coalescing, `ROLL.coalesce`).
+    rolled: Cell<Option<Instant>>,
+    /// Id and words of the activity last announced to screen readers.
+    announced: RefCell<(u64, String)>,
 }
 
 struct BubbleView {
     root: ContainerVisual,
     _rim: ShapeVisual,
+    /// Fill (black 0.92) and 1 DIP border (white 0.16): opaque and stronger
+    /// under High Contrast.
+    bg_brush: CompositionColorBrush,
+    rim_brush: CompositionColorBrush,
     art: Artwork,
 }
 
@@ -1278,10 +1330,11 @@ impl Views {
             ];
             for (n, t) in tabs.iter().enumerate() {
                 t.set_frame(layout::tab_rect(n))?;
-                t.label.visual().SetOpacity(if n == 0 { 1.0 } else { TAB_OFF / TAB_ON })?;
+                t.label.visual().SetOpacity(reveal::tab_opacity(n == 0, false, false))?;
             }
-            let gear = button("gearshape.fill", layout::GEAR_GLYPH_PT, label(Label::Tertiary), &tabbar)?;
+            let gear = button("gearshape.fill", layout::GEAR_GLYPH_PT, on, &tabbar)?;
             gear.set_frame(layout::gear_rect())?;
+            gear.label.visual().SetOpacity(reveal::opacity(false, false))?;
 
             let media_root = container(c, &root)?;
             media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
@@ -1342,27 +1395,36 @@ impl Views {
 
         let activity = {
             let root = container(c, content)?;
-            let icon_s = icon("speaker.wave.2.fill", ACTIVITY_GLYPH, label(Label::Primary), &root)?;
+            let icon_root = container(c, &root)?;
+            let icon_s = icon("speaker.wave.2.fill", ACTIVITY_GLYPH, label(Label::Primary), &icon_root)?;
+            for p in ["Scale.X", "Scale.Y"] {
+                motion::rest(&icon_root, p, 1.0)?;
+            }
             let text_s = text(ACTIVITY_TEXT, &root)?;
-            let value = text(ACTIVITY_VALUE, &root)?;
+            let value = CrossText::new(r, &root, ACTIVITY_VALUE)?;
             let track = container(c, &root)?;
             // Resized (with fully round caps) by `layout_content`.
             let track_clip = round_clip(c, &track, (1.0, 1.0), 0.5)?;
-            let (bg, _) = solid(c, &track, label(Label::Quaternary))?;
+            let (bg, track_brush) = solid(c, &track, label(Label::Quaternary))?;
             bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             let (fill, fill_brush) = solid(c, &track, label(Label::Primary))?;
             fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
             ActivityView {
                 root,
+                icon_root,
                 icon: icon_s,
                 text: text_s,
                 value,
                 track,
                 track_clip,
+                track_brush,
                 fill,
                 fill_brush,
                 level: Cell::new(None),
+                kind: RefCell::new(None),
+                rolled: Cell::new(None),
+                announced: RefCell::new((0, String::new())),
             }
         };
 
@@ -1371,7 +1433,7 @@ impl Views {
             root.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
             root.SetOpacity(0.0)?;
             round_clip(c, &root, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
-            let (bg, _) = solid(c, &root, (0.0, 0.0, 0.0, 0.92))?;
+            let (bg, bg_brush) = solid(c, &root, BUBBLE_FILL)?;
             bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             // Framed for the current scale by `Island::layout_bubble_art`.
             let art = Artwork::new(r, &root, label(Label::Quaternary))?;
@@ -1382,11 +1444,12 @@ impl Views {
             circle.SetCenter(Vector2 { X: BUBBLE / 2.0, Y: BUBBLE / 2.0 })?;
             circle.SetRadius(Vector2 { X: BUBBLE / 2.0 - 0.5, Y: BUBBLE / 2.0 - 0.5 })?;
             let stroke = c.CreateSpriteShapeWithGeometry(&circle)?;
-            stroke.SetStrokeBrush(&c.CreateColorBrushWithColor(color((1.0, 1.0, 1.0, 0.16)))?)?;
+            let rim_brush = c.CreateColorBrushWithColor(color(BUBBLE_BORDER))?;
+            stroke.SetStrokeBrush(&rim_brush)?;
             stroke.SetStrokeThickness(1.0)?;
             rim.Shapes()?.Append(&stroke)?;
             add(&root, &rim)?;
-            BubbleView { root, _rim: rim, art }
+            BubbleView { root, _rim: rim, bg_brush, rim_brush, art }
         };
 
         let dots = {
@@ -1450,6 +1513,11 @@ pub struct Island {
     /// become cross-fades, no glint, no press scale. Re-read by
     /// [`Island::refresh_material`].
     reduce_motion: Cell<bool>,
+    /// Windows High Contrast is on ([`crate::contrast`]); re-read by
+    /// [`Island::refresh_material`].
+    high_contrast: Cell<bool>,
+    /// Hover-reveal bands holding the pointer ([`Island::set_pointer`]).
+    reveal: Cell<Bands>,
 }
 
 impl Island {
@@ -1488,7 +1556,10 @@ impl Island {
             shown_art_scale: Cell::new(None),
             mode_listener: RefCell::new(None),
             reduce_motion: Cell::new(!crate::accessibility::animations_enabled()),
+            high_contrast: Cell::new(false),
+            reveal: Cell::new(Bands::default()),
         };
+        island.apply_contrast(crate::accessibility::high_contrast())?;
         island.layout_bubble_art()?;
         island.render_content()?;
         island.apply(Mode::Idle, false)?;
@@ -1931,6 +2002,10 @@ impl Island {
         }
         self.update_eq()?;
         self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
+        if mode != Mode::Expanded && self.reveal.replace(Bands::default()) != Bands::default() {
+            // Leaving: the controls go back to rest with the content.
+            self.paint_reveal(true)?;
+        }
         let progress = &self.views.expanded.progress;
         if mode == Mode::Expanded && self.page.get() == Page::Media {
             progress.arm(c)?;
@@ -1988,7 +2063,66 @@ impl Island {
     pub fn refresh_material(&self) -> Result<()> {
         self.reduce_motion.set(!crate::accessibility::animations_enabled());
         self.update_marquee()?;
-        self.glass.set_translucent(compose::translucency_allowed())
+        self.glass.set_translucent(compose::translucency_allowed())?;
+        self.apply_contrast(crate::accessibility::high_contrast())
+    }
+
+    /// Windows High Contrast on or off ([`crate::contrast`]): opaque fill and
+    /// system-colour outline, no rim / glint / shadow; text on the
+    /// high-contrast ramp; brighter tracks; no hover dimming. The outline
+    /// colour is re-read every time (the contrast theme may have changed).
+    fn apply_contrast(&self, on: bool) -> Result<()> {
+        self.glass.set_high_contrast(on, crate::accessibility::contrast_outline())?;
+        if self.high_contrast.replace(on) == on {
+            return Ok(());
+        }
+        self.renderer.set_high_contrast(on)?;
+        let track = color(rgb_a((1.0, 1.0, 1.0), Label::Quaternary.alpha_for(on) as f32));
+        self.views.activity.track_brush.SetColor(track)?;
+        self.views.expanded.progress.track_brush.SetColor(track)?;
+        // The bubble beside the island: opaque, its border in full.
+        let (bubble_bg, bubble_rim) = if on {
+            ((0.0, 0.0, 0.0, look::HC.glass_alpha as f32), (1.0, 1.0, 1.0, look::HC.stroke_alpha as f32))
+        } else {
+            (BUBBLE_FILL, BUBBLE_BORDER)
+        };
+        self.views.bubble.bg_brush.SetColor(color(bubble_bg))?;
+        self.views.bubble.rim_brush.SetColor(color(bubble_rim))?;
+        self.paint_reveal(false)
+    }
+
+    // ------------------------------------------------------------ hover reveal
+
+    /// The pointer moved over the island (`Some`, island DIPs) or left it
+    /// (`None`): the secondary controls in its band fade up, the others back
+    /// down (`timing::REVEAL`). Only while expanded.
+    pub fn set_pointer(&self, p: Option<(f32, f32)>) -> Result<()> {
+        let bands = if self.mode() == Mode::Expanded {
+            let size = self.size_for(Mode::Expanded)?;
+            reveal::bands(p, pages_rect(size), self.page.get(), crate::pages::Pages::clear_rect())
+        } else {
+            Bands::default()
+        };
+        if self.reveal.replace(bands) == bands {
+            return Ok(());
+        }
+        self.paint_reveal(true)
+    }
+
+    /// Opacity of the tabs, the gear and the Clear pill for the reveal
+    /// bands, the selected page and High Contrast; faded over
+    /// `REVEAL.fade` when `animate`.
+    fn paint_reveal(&self, animate: bool) -> Result<()> {
+        let (b, hc) = (self.reveal.get(), self.high_contrast.get());
+        let e = &self.views.expanded;
+        let c = self.compositor();
+        let page = self.page.get() as usize;
+        let d = timing::REVEAL.fade;
+        for (n, t) in e.tabs.iter().enumerate() {
+            fade(c, t.label.visual(), reveal::tab_opacity(n == page, b.tab_row, hc), d, 0.0, animate)?;
+        }
+        fade(c, e.gear.label.visual(), reveal::opacity(b.tab_row, hc), d, 0.0, animate)?;
+        self.views.pages.set_reveal(b.shelf_header, hc, animate)
     }
 
     /// The rendering device was replaced: redraw every surface.
@@ -2108,7 +2242,8 @@ impl Island {
                 fade(self.compositor(), &e.lyric.root, to, duration, delay, animate && !self.reduce_motion.get())?;
                 // Page visibility is faded by `set_page`.
                 // Tab highlight: the capsule moves to the selected tab; the
-                // glyphs are drawn at TAB_ON and the unselected ones fade to TAB_OFF.
+                // glyphs are drawn at Primary and the unselected ones fade to
+                // their reveal opacity (dim unless the pointer is near).
                 let cap = layout::tab_capsule_rect(page as usize);
                 let cap_anim = match capsule_spring(animate, self.reduce_motion.get(), was_expanded) {
                     Some(s) => Some(motion::natural_motion(self.compositor(), s)?),
@@ -2116,7 +2251,7 @@ impl Island {
                 };
                 move_to(&e.capsule, cap.x, cap.y, k, cap_anim.as_ref())?;
                 for (n, t) in e.tabs.iter().enumerate() {
-                    let to = if n == page as usize { 1.0 } else { TAB_OFF / TAB_ON };
+                    let to = reveal::tab_opacity(n == page as usize, self.reveal.get().tab_row, self.high_contrast.get());
                     fade(self.compositor(), t.label.visual(), to, timing::RIM_FADE, 0.0, animate)?;
                 }
             }
@@ -2124,8 +2259,9 @@ impl Island {
                 let r = layout::activity_rects(size);
                 let a = &v.activity;
                 a.icon.set_frame(r.icon)?;
+                a.icon_root.SetCenterPoint(Vector3 { X: r.icon.x + r.icon.w / 2.0, Y: r.icon.y + r.icon.h / 2.0, Z: 0.0 })?;
                 a.text.set_frame(r.text)?;
-                a.value.set_frame(r.value)?;
+                a.value.set_frame(r.value, k, anim)?;
                 frame(&a.track, r.track, k, anim)?;
                 // Fully round caps.
                 set_round(&a.track_clip, (r.track.w, r.track.h), r.track.h / 2.0)?;
@@ -2328,7 +2464,18 @@ impl Island {
             m.art_expanded.set_scale(comp, scale, self.reduce_motion.get())?;
         }
         self.update_rim()?;
-        self.render_activity()
+        self.render_activity()?;
+        self.update_accessible_name();
+        Ok(())
+    }
+
+    /// The island's accessible name ([`live::island_name`], [`crate::uia`]).
+    fn update_accessible_name(&self) {
+        let d = self.display.borrow();
+        let activity = d.activity.as_ref().map(|a| live::speech(&a.icon, &a.text, a.level));
+        let media = d.has_media.then_some((d.title.as_str(), d.artist.as_str(), d.playing));
+        let name = live::island_name(media, activity, d.timer.as_deref(), &self.idle_text());
+        crate::uia::set_name(&name);
     }
 
     /// Rim colour for what the island shows now: the accent (30 %) while it
@@ -2341,17 +2488,54 @@ impl Island {
         self.glass.set_rim_color(rgb, true)
     }
 
+    /// The activity's icon, text or level bar and value. An arriving
+    /// activity ([`live::arrives`]) bounces its icon and is announced; a
+    /// level change rolls the value ([`live::roll`]) and springs the bar.
     fn render_activity(&self) -> Result<()> {
         let d = self.display.borrow();
-        let Some(act) = d.activity.as_ref() else { return Ok(()) };
         let a = &self.views.activity;
+        let Some(act) = d.activity.as_ref() else {
+            // None on screen: the next one arrives afresh.
+            a.kind.borrow_mut().take();
+            a.level.set(None);
+            a.announced.borrow_mut().0 = 0;
+            return Ok(());
+        };
+        let c = self.compositor();
         let tint = rgb_a(act.tint, 1.0);
         a.icon.set_text(&glyph_str(&act.icon))?;
         a.icon.set_color(tint)?;
+        let arrived = live::arrives(a.kind.borrow().as_deref(), &act.icon);
+        if arrived {
+            *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
+            // On screen already (a kind change): bounce now; else once the
+            // content has started to move in.
+            self.attention(self.mode() == Mode::Activity)?;
+        }
         let has_level = act.level.is_some();
         // A level bar replaces the text (an empty label hides itself).
         a.text.set_text(if has_level { "" } else { &act.text })?;
-        a.value.set_text(&act.level.map(tokens::level_value).unwrap_or_default())?;
+        let shown = if arrived { None } else { a.level.get() };
+        match act.level.map(|l| l.clamp(0.0, 1.0)) {
+            Some(level) => {
+                let text = tokens::level_value(level);
+                let since = a.rolled.get().map(|t| t.elapsed().as_secs_f64());
+                let roll = timing::ROLL.duration;
+                match live::roll(shown, level, since, self.reduce_motion.get()) {
+                    Roll::Jump => a.value.set_text(c, &text, None)?,
+                    Roll::InPlace => a.value.retext(&text)?,
+                    Roll::Fade => {
+                        a.rolled.set(Some(Instant::now()));
+                        a.value.set_text(c, &text, Some((Transition::Fade, roll)))?;
+                    }
+                    r @ (Roll::Up | Roll::Down) => {
+                        a.rolled.set(Some(Instant::now()));
+                        a.value.roll(c, &text, r == Roll::Up, roll)?;
+                    }
+                }
+            }
+            None => a.value.set_text(c, "", None)?,
+        }
         a.track.SetIsVisible(has_level)?;
         if let Some(level) = act.level {
             a.fill_brush.SetColor(color(tint))?;
@@ -2361,10 +2545,47 @@ impl Island {
                     motion::rest(&a.fill, "Scale.X", level)?;
                     a.fill.SetScale(Vector3 { X: level, Y: 1.0, Z: 1.0 })?;
                 } else {
-                    let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
+                    // No overshoot: the bar never rebounds past the value.
+                    let anim = motion::natural_motion(c, Spring::SMOOTH)?;
                     motion::spring_to(&a.fill, "Scale.X", level, &anim)?;
                 }
             }
+        } else {
+            a.level.set(None);
+        }
+        // Screen readers hear each new activity event (rapid ones collapse
+        // to the latest, see `uia::announce`).
+        let words = live::speech(&act.icon, &act.text, act.level);
+        let fresh = {
+            let mut last = a.announced.borrow_mut();
+            let fresh = last.0 != act.id || last.1 != words;
+            *last = (act.id, words.clone());
+            fresh
+        };
+        // Not while holding the display: UIA may pump messages.
+        drop(d);
+        if fresh {
+            crate::uia::announce(&words);
+        }
+        Ok(())
+    }
+
+    /// The activity icon's attention bounce (`timing::ATTENTION`): it jumps
+    /// to `scale` and springs back to 1 on the attention spring — after the
+    /// content's `in_delay` unless the activity is `on_screen` already.
+    /// None under reduce motion.
+    fn attention(&self, on_screen: bool) -> Result<()> {
+        let root = &self.views.activity.icon_root;
+        if self.reduce_motion.get() {
+            for p in ["Scale.X", "Scale.Y"] {
+                motion::rest(root, p, 1.0)?;
+            }
+            return root.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 });
+        }
+        let t = timing::ATTENTION;
+        let delay = if on_screen { 0.0 } else { timing::CONTENT.in_delay };
+        for p in ["Scale.X", "Scale.Y"] {
+            motion::spring_from(self.compositor(), root, p, t.scale as f32, 0.0, 1.0, t.spring, delay)?;
         }
         Ok(())
     }

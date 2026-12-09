@@ -27,11 +27,15 @@ mod accessibility;
 #[cfg(windows)]
 mod compose;
 #[cfg(windows)]
+mod contrast;
+#[cfg(windows)]
 mod controller;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
 mod island;
+#[cfg(windows)]
+mod live;
 #[cfg(windows)]
 mod input;
 #[cfg(all(windows, test))]
@@ -53,6 +57,8 @@ mod pages;
 #[cfg(windows)]
 mod placement;
 #[cfg(windows)]
+mod reveal;
+#[cfg(windows)]
 mod render;
 #[cfg(windows)]
 mod settings;
@@ -66,6 +72,8 @@ mod transition;
 mod tray;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod uia;
 #[cfg(windows)]
 mod window;
 
