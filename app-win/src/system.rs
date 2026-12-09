@@ -79,9 +79,6 @@ pub struct Reaction {
     /// An activity was pushed: re-arm the one-shot expiry at
     /// [`SystemState::next_deadline`].
     pub rearm: bool,
-    /// The push was an arrival (new kind, not a level tick): the cue for the
-    /// icon's attention bounce.
-    pub arrival: bool,
     /// Hide (`true`) or show (`false`) the island for a fullscreen app (`Island::set_suppressed`).
     pub suppress: Option<bool>,
     /// The default output switched to / from a Bluetooth device (the lyric offset changes:
@@ -228,7 +225,7 @@ impl SystemState {
         if p.arrival {
             self.arrival = Some(p.id);
         }
-        Reaction { refresh: true, rearm: true, arrival: p.arrival, ..Default::default() }
+        Reaction { refresh: true, rearm: true, ..Default::default() }
     }
 
     /// The one-shot fired: drop what is due at `now`. Returns whether anything went (refresh
@@ -544,16 +541,39 @@ mod tests {
         let mut s = state();
         let r1 = s.at(10.0).handle(&hud(1.0));
         let id1 = s.activity().unwrap().id;
-        assert!(r1.refresh && r1.rearm && r1.arrival);
+        assert!(r1.refresh && r1.rearm);
+        assert_eq!(s.arrival(), Some(id1), "an arrival");
         assert_eq!(s.next_deadline(), Some(10.0 + HUD_SECS));
         // The same HUD again (volume already at 100%) is re-shown with a new id,
         // but it is a tick, not an arrival.
         let r2 = s.at(10.5).handle(&hud(1.0));
         let id2 = s.activity().unwrap().id;
         assert_ne!(id1, id2);
-        assert!(r2.rearm && !r2.arrival);
+        assert!(r2.rearm);
         assert_eq!(s.arrival(), Some(id1), "a tick keeps the arrival id");
         assert_eq!(s.next_deadline(), Some(10.5 + HUD_SECS), "a tick extends the life");
+    }
+
+    #[test]
+    fn an_activity_returning_from_under_a_hud_is_not_an_arrival() {
+        let mut s = state();
+        s.handle(&on_battery(85));
+        s.at(0.0).handle(&plugged(85));
+        let charging = s.activity().unwrap().id;
+        assert_eq!(s.arrival(), Some(charging));
+        s.at(0.3).handle(&hud(0.5));
+        let hud_id = s.activity().unwrap().id;
+        assert_eq!(s.arrival(), Some(hud_id));
+        assert!(s.expire(0.3 + HUD_SECS));
+        // Charging is attached again with its old id; the latest arrival is
+        // still the HUD's, so the island neither bounces nor speaks it again.
+        let mut d = Display::default();
+        s.apply_to(&mut d);
+        assert_eq!(d.activity.as_ref().map(|a| a.id), Some(charging));
+        assert_eq!(d.arrival, Some(hud_id));
+        let mut cues = crate::split::Cues::default();
+        assert!(cues.take(Some(hud_id), Some(hud_id), None).attached, "the HUD bounced");
+        assert_eq!(cues.take(d.arrival, Some(charging), None), crate::split::Cue::default());
     }
 
     #[test]

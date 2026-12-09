@@ -1268,12 +1268,10 @@ struct ActivityView {
     /// Kind of the activity on screen ([`live::kind`]); `None` while none
     /// shows. A kind change restarts the value (no roll across kinds).
     kind: RefCell<Option<String>>,
-    /// Id of the arrival last bounced (`Display::arrival`); 0 while none shows.
-    bounced: Cell<u64>,
     /// When the value last rolled (coalescing, `ROLL.coalesce`).
     rolled: Cell<Option<Instant>>,
-    /// Id and words of the activity last announced to screen readers.
-    announced: RefCell<(u64, String)>,
+    /// What was last announced to screen readers ([`split::Spoken`]).
+    spoken: RefCell<split::Spoken>,
 }
 
 struct BubbleView {
@@ -1286,8 +1284,8 @@ struct BubbleView {
     art: Artwork,
     /// Timer / activity glyph (the other bubbles).
     glyph: TextSurface,
-    /// Id of the bubble activity last announced to screen readers.
-    announced: Cell<u64>,
+    /// Split out (as of the last layout).
+    out: Cell<bool>,
 }
 
 /// Fill of the split bubble and the neck: one opaque black, so where the
@@ -1310,6 +1308,8 @@ struct Neck {
     /// copies it with the expression of the moment.
     expr: ExpressionAnimation,
     on: Cell<bool>,
+    /// Binding failed once: stay off (cross-fade).
+    failed: Cell<bool>,
 }
 
 impl Neck {
@@ -1329,38 +1329,61 @@ impl Neck {
         let expr = c.CreateExpressionAnimation()?;
         expr.SetReferenceParameter(&HSTRING::from(NeckExpr::ISLAND), &island.cast::<CompositionObject>()?)?;
         expr.SetReferenceParameter(&HSTRING::from(NeckExpr::BUBBLE), &bubble.cast::<CompositionObject>()?)?;
-        Ok(Neck { visual, geometry, expr, on: Cell::new(false) })
+        Ok(Neck { visual, geometry, expr, on: Cell::new(false), failed: Cell::new(false) })
     }
 
-    /// Bind (on) or release (off) the expressions; `bubble` is the bubble's
+    /// Bind (`want`) or release the expressions; `bubble` is the bubble's
     /// root (its `Scale` squash-stretches while on, rests at 1 when off).
-    fn set_on(&self, on: bool, bubble: &ContainerVisual) -> Result<()> {
-        if self.on.replace(on) == on {
-            return Ok(());
+    /// Returns whether the neck is on. If binding fails (an expression the
+    /// compositor rejects) it is logged once and the neck stays off for
+    /// good: the bubble cross-fades instead, the island keeps working.
+    fn set_on(&self, want: bool, bubble: &ContainerVisual) -> bool {
+        let want = want && !self.failed.get();
+        if self.on.get() == want {
+            return want;
         }
+        let r = if want { self.bind(bubble) } else { Ok(()) };
+        if let Err(e) = r {
+            eprintln!("22nd Dynamic: split neck off (expression failed): {e}");
+            self.failed.set(true);
+        }
+        let on = want && !self.failed.get();
+        if !on {
+            // Best effort: whatever did start is stopped, the bubble round.
+            let _ = self.release(bubble);
+        }
+        self.on.set(on);
+        on
+    }
+
+    fn targets(&self, bubble: &ContainerVisual) -> Result<[(CompositionObject, &'static str, String); 5]> {
         let g: CompositionObject = self.geometry.cast()?;
         let v: CompositionObject = self.visual.cast()?;
         let b: CompositionObject = bubble.cast()?;
-        let bound = [
-            (&g, "Offset", NeckExpr::offset()),
-            (&g, "Size", NeckExpr::size()),
-            (&g, "CornerRadius", NeckExpr::corner()),
-            (&v, "Opacity", NeckExpr::opacity()),
-            (&b, "Scale", NeckExpr::scale()),
-        ];
-        for (target, property, expression) in &bound {
-            if on {
-                self.expr.SetExpression(&HSTRING::from(expression.as_str()))?;
-                target.StartAnimation(&HSTRING::from(*property), &self.expr)?;
-            } else {
-                target.StopAnimation(&HSTRING::from(*property))?;
-            }
+        Ok([
+            (g.clone(), "Offset", NeckExpr::offset()),
+            (g.clone(), "Size", NeckExpr::size()),
+            (g, "CornerRadius", NeckExpr::corner()),
+            (v, "Opacity", NeckExpr::opacity()),
+            (b, "Scale", NeckExpr::scale()),
+        ])
+    }
+
+    fn bind(&self, bubble: &ContainerVisual) -> Result<()> {
+        for (target, property, expression) in self.targets(bubble)? {
+            self.expr.SetExpression(&HSTRING::from(expression.as_str()))?;
+            target.StartAnimation(&HSTRING::from(property), &self.expr)?;
         }
-        if !on {
-            bubble.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
-            self.geometry.SetSize(Vector2 { X: 0.0, Y: 0.0 })?;
+        self.visual.SetIsVisible(true)
+    }
+
+    fn release(&self, bubble: &ContainerVisual) -> Result<()> {
+        for (target, property, _) in self.targets(bubble)? {
+            target.StopAnimation(&HSTRING::from(property))?;
         }
-        self.visual.SetIsVisible(on)
+        bubble.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+        self.geometry.SetSize(Vector2 { X: 0.0, Y: 0.0 })?;
+        self.visual.SetIsVisible(false)
     }
 }
 
@@ -1528,9 +1551,8 @@ impl Views {
                 fill_brush,
                 level: Cell::new(None),
                 kind: RefCell::new(None),
-                bounced: Cell::new(0),
                 rolled: Cell::new(None),
-                announced: RefCell::new((0, String::new())),
+                spoken: RefCell::new(split::Spoken::default()),
             }
         };
 
@@ -1560,7 +1582,7 @@ impl Views {
             let glyph = text(TextStyle::icon(BUBBLE_GLYPH_PT, label(Label::Primary)), &root)?;
             glyph.set_frame(Rect::new(0.0, 0.0, BUBBLE, BUBBLE))?;
             add(&root, &rim)?;
-            BubbleView { root, _rim: rim, rim_brush, art, glyph, announced: Cell::new(0) }
+            BubbleView { root, _rim: rim, rim_brush, art, glyph, out: Cell::new(false) }
         };
         let neck = Neck::new(c, glass, &bubble.root)?;
 
@@ -1628,6 +1650,8 @@ pub struct Island {
     /// Windows High Contrast is on ([`crate::contrast`]); re-read by
     /// [`Island::refresh_material`].
     high_contrast: Cell<bool>,
+    /// Arbiter arrivals already cued ([`split::Cues`]).
+    cues: Cell<split::Cues>,
     /// Hover-reveal bands holding the pointer ([`Island::set_pointer`]).
     reveal: Cell<Bands>,
     /// Last pointer position over the island (island DIPs), `None` when
@@ -1672,6 +1696,7 @@ impl Island {
             mode_listener: RefCell::new(None),
             reduce_motion: Cell::new(!crate::accessibility::animations_enabled()),
             high_contrast: Cell::new(false),
+            cues: Cell::new(split::Cues::default()),
             reveal: Cell::new(Bands::default()),
             pointer: Cell::new(None),
         };
@@ -2395,7 +2420,7 @@ impl Island {
                 frame(&a.track, r.track, k, anim)?;
                 // Fully round caps.
                 set_round(&a.track_clip, (r.track.w, r.track.h), r.track.h / 2.0)?;
-                self.render_activity()?;
+                self.render_activity(false)?;
             }
         }
         Ok(())
@@ -2499,20 +2524,24 @@ impl Island {
     /// animations off) there is no neck: the bubble cross-fades in place.
     fn layout_bubble(&self, mode: Mode, place: placement::Placement, spring: Option<&Natural>, animate: bool) -> Result<()> {
         let show = self.bubble_shown(mode, place.tucked);
-        let goo = spring.is_some() && !self.reduce_motion.get();
         let b = &self.views.bubble;
-        self.views.neck.set_on(goo, &b.root)?;
-        let r = dyn_style::split::bubble_rect(place.island, if show { 1.0 } else { 0.0 });
-        // A cross-fading bubble that goes away stays where it is.
-        if show || spring.is_some() || !animate {
-            move_to(&b.root, r.x, r.y, self.scale(), spring)?;
+        let goo = self.views.neck.set_on(spring.is_some() && !self.reduce_motion.get(), &b.root);
+        let was_out = b.out.replace(show);
+        let plan = split::bubble_plan(show, was_out, mode == Mode::Expanded, spring.is_some(), goo, animate);
+        let k = self.scale();
+        if plan.from_docked {
+            let r = dyn_style::split::bubble_rect(place.island, 0.0);
+            move_to(&b.root, r.x, r.y, k, None)?;
         }
-        let (dur, delay) = if show {
-            (timing::BUBBLE_IN, timing::BUBBLE_IN_DELAY)
-        } else {
-            (timing::BUBBLE_OUT, split::hide_fade_delay(goo, mode == Mode::Expanded))
-        };
-        fade(self.compositor(), &b.root, if show { 1.0 } else { 0.0 }, dur, delay, animate)
+        if plan.moves {
+            let r = dyn_style::split::bubble_rect(place.island, if show { 1.0 } else { 0.0 });
+            move_to(&b.root, r.x, r.y, k, spring)?;
+        }
+        let to = if show { 1.0 } else { 0.0 };
+        match plan.fade {
+            Some((dur, delay)) => fade(self.compositor(), &b.root, to, dur, delay, true),
+            None => fade(self.compositor(), &b.root, to, 0.0, 0.0, false),
+        }
     }
 
     /// The bubble's content changed (or came / went) without a mode change:
@@ -2529,12 +2558,13 @@ impl Island {
             None => None,
         };
         self.layout_bubble(mode, place, anim.as_ref(), true)?;
-        self.layout_dots(mode, place, Some(spring.unwrap_or(Spring::SMOOTH)))
+        self.layout_dots(mode, place, spring)
     }
 
     /// The bubble's content: the artwork, or the timer / activity glyph. A
-    /// bubble that goes away keeps its last content while it merges.
-    fn render_bubble(&self) -> Result<()> {
+    /// bubble that goes away keeps its last content while it merges. `cue`:
+    /// its activity just arrived ([`split::Cues`]): announce it.
+    fn render_bubble(&self, cue: bool) -> Result<()> {
         let d = self.display.borrow();
         let Some(bubble) = d.bubble.as_ref() else { return Ok(()) };
         let (symbol, tint) = match bubble {
@@ -2548,9 +2578,7 @@ impl Island {
         b.glyph.set_content(&text, TextStyle::icon(BUBBLE_GLYPH_PT, tint), Rect::new(0.0, 0.0, BUBBLE, BUBBLE))?;
         // An activity arriving straight into the bubble is announced too.
         let words = match bubble {
-            Bubble::Activity(a) if d.arrival == Some(a.id) && b.announced.replace(a.id) != a.id => {
-                Some(live::speech(&a.icon, &a.text, a.level))
-            }
+            Bubble::Activity(a) if cue => Some(live::speech(&a.icon, &a.text, a.level)),
             _ => None,
         };
         // Not while holding the display: UIA may pump messages.
@@ -2650,8 +2678,19 @@ impl Island {
         self.update_rim()?;
         // The name first: an announcement may make a client read it.
         self.update_accessible_name();
-        self.render_bubble()?;
-        self.render_activity()
+        let cue = {
+            let d = self.display.borrow();
+            let bubble = match &d.bubble {
+                Some(Bubble::Activity(a)) => Some(a.id),
+                _ => None,
+            };
+            let mut cues = self.cues.get();
+            let cue = cues.take(d.arrival, d.activity.as_ref().map(|a| a.id), bubble);
+            self.cues.set(cues);
+            cue
+        };
+        self.render_bubble(cue.bubble)?;
+        self.render_activity(cue.attached)
     }
 
     /// The island's accessible name ([`live::island_name`], [`crate::uia`]).
@@ -2683,15 +2722,14 @@ impl Island {
     /// The activity's icon, text or level bar and value. An arriving
     /// activity ([`live::arrives`]) bounces its icon and is announced; a
     /// level change rolls the value ([`live::roll`]) and springs the bar.
-    fn render_activity(&self) -> Result<()> {
+    fn render_activity(&self, cue: bool) -> Result<()> {
         let d = self.display.borrow();
         let a = &self.views.activity;
         let Some(act) = d.activity.as_ref() else {
             // None on screen: the next one arrives afresh.
             a.kind.borrow_mut().take();
-            a.bounced.set(0);
             a.level.set(None);
-            a.announced.borrow_mut().0 = 0;
+            a.spoken.borrow_mut().clear();
             return Ok(());
         };
         let c = self.compositor();
@@ -2703,9 +2741,10 @@ impl Island {
             *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
         }
         // The attention bounce fires once per arbiter arrival (an empty slot
-        // or another kind, `dyn_core::activity::Push::arrival`), never on a
-        // level tick or on an activity that returns from under a HUD.
-        let arrived = d.arrival == Some(act.id) && a.bounced.replace(act.id) != act.id;
+        // or another kind, `dyn_core::activity::Push::arrival`) shown here
+        // first (`cue`), never on a level tick, a promotion from the bubble
+        // or an activity that returns from under a HUD.
+        let arrived = cue;
         if arrived {
             // On screen already (a kind change): bounce now; else once the
             // content has started to move in.
@@ -2752,15 +2791,10 @@ impl Island {
         } else {
             a.level.set(None);
         }
-        // Screen readers hear each new activity event (rapid ones collapse
-        // to the latest, see `uia::announce`).
+        // Screen readers hear each arrival and its level ticks (rapid ones
+        // collapse to the latest, see `uia::announce`), not a returning one.
         let words = live::speech(&act.icon, &act.text, act.level);
-        let fresh = {
-            let mut last = a.announced.borrow_mut();
-            let fresh = last.0 != act.id || last.1 != words;
-            *last = (act.id, words.clone());
-            fresh
-        };
+        let fresh = a.spoken.borrow_mut().should(cue, d.arrival, live::kind(&act.icon), &words);
         // Not while holding the display: UIA may pump messages.
         drop(d);
         if fresh {

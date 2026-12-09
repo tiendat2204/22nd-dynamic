@@ -154,15 +154,24 @@ fn volume_activity() -> island::Activity {
     }
 }
 
+/// A fresh activity id for the demos (each demo activity arrives anew:
+/// `Display::arrival`).
+#[cfg(windows)]
+fn demo_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// `--demo-split`'s bubble: a charging activity beside the playing media.
 #[cfg(windows)]
-fn charging_bubble() -> island::Bubble {
+fn charging_bubble(id: u64) -> island::Bubble {
     island::Bubble::Activity(island::Activity {
         icon: "battery.75.bolt".into(),
         text: "85%".into(),
         level: Some(0.85),
         tint: dyn_style::look::SYSTEM_GREEN,
-        id: 2,
+        id,
     })
 }
 
@@ -228,8 +237,9 @@ fn run() -> windows::core::Result<()> {
                     match next {
                         Mode::Idle => d = island::Display { clock: d.clock, ..Default::default() },
                         Mode::Activity => {
-                            d.activity = Some(volume_activity());
-                            d.arrival = Some(1);
+                            let id = demo_id();
+                            d.activity = Some(island::Activity { id, ..volume_activity() });
+                            d.arrival = Some(id);
                             d.bubble = Some(island::Bubble::Media);
                         }
                         _ => {}
@@ -251,23 +261,26 @@ fn run() -> windows::core::Result<()> {
                 }
                 PanelEvent::Timer(timers::ACTIVITY) => {
                     let mut d = island.display_snapshot();
-                    d.activity = Some(volume_activity());
-                    d.arrival = Some(1);
+                    let id = demo_id();
+                    d.activity = Some(island::Activity { id, ..volume_activity() });
+                    d.arrival = Some(id);
                     d.bubble = Some(island::Bubble::Media);
                     island.set_display(d)
                 }
                 PanelEvent::Timer(timers::SPLIT) => {
                     island.panel().start_timer(timers::SPLIT, timers::SPLIT_STEP_MS);
                     let mut d = island.display_snapshot();
-                    d.bubble = if d.bubble.is_some() { None } else { Some(charging_bubble()) };
-                    d.arrival = Some(2);
+                    let id = demo_id();
+                    d.bubble = if d.bubble.is_some() { None } else { Some(charging_bubble(id)) };
+                    d.arrival = Some(id);
                     island.set_display(d)
                 }
                 PanelEvent::Timer(timers::HOLD) => match hold {
                     Some(Mode::Activity) => {
                         let mut d = island.display_snapshot();
-                        d.activity = Some(volume_activity());
-                        d.arrival = Some(1);
+                        let id = demo_id();
+                        d.activity = Some(island::Activity { id, ..volume_activity() });
+                        d.arrival = Some(id);
                         d.bubble = Some(island::Bubble::Media);
                         island.set_display(d)
                     }

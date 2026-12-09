@@ -99,6 +99,71 @@ pub fn bubble_out(expanded: bool, has_bubble: bool, tucked: bool) -> bool {
     has_bubble && !expanded && !tucked
 }
 
+/// Arrival cues (attention bounce, announcement): each arbiter arrival
+/// (`Display::arrival`) is consumed the first time the island sees it, and
+/// cues only the slot that shows it right then. An activity that arrived
+/// hidden or into the bubble and is promoted later, or one that returns from
+/// under a HUD (an older id), never cues late.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cues {
+    seen: Option<u64>,
+}
+
+/// What [`Cues::take`] cues now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cue {
+    /// The attached activity just arrived: bounce + announce.
+    pub attached: bool,
+    /// The bubble's activity just arrived: announce.
+    pub bubble: bool,
+}
+
+impl Cues {
+    /// Consume `arrival` (the latest arrival id) given the ids shown attached
+    /// and in the bubble.
+    pub fn take(&mut self, arrival: Option<u64>, attached: Option<u64>, bubble: Option<u64>) -> Cue {
+        let Some(id) = arrival else { return Cue::default() };
+        if self.seen.replace(id) == Some(id) {
+            return Cue::default();
+        }
+        let attached = attached == Some(id);
+        Cue { attached, bubble: !attached && bubble == Some(id) }
+    }
+}
+
+/// The attached activity's last announcement: an arrival is spoken; after
+/// it, a level tick of the same kind (a new push id, same arrival) is spoken
+/// when its words change. Anything else - an activity returning from under a
+/// HUD, a re-render - is silent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Spoken {
+    arrival: Option<u64>,
+    kind: String,
+    words: String,
+}
+
+impl Spoken {
+    /// Whether to announce `words` for an attached activity of `kind`
+    /// (`cue` = [`Cue::attached`], `arrival` = the latest arrival id).
+    pub fn should(&mut self, cue: bool, arrival: Option<u64>, kind: &str, words: &str) -> bool {
+        let tick = !cue && arrival.is_some() && arrival == self.arrival && kind == self.kind && words != self.words;
+        if cue {
+            self.arrival = arrival;
+            self.kind = kind.to_string();
+        }
+        let speak = (cue || tick) && !words.is_empty();
+        if cue || tick {
+            self.words = words.to_string();
+        }
+        speak
+    }
+
+    /// No activity attached any more: a tick can no longer follow.
+    pub fn clear(&mut self) {
+        *self = Spoken::default();
+    }
+}
+
 /// The island's accessible name: what is attached, then what the bubble
 /// shows ("Midnight City, M83. Charging, 85%").
 pub fn accessible_name(attached: String, bubble: Option<String>) -> String {
@@ -109,15 +174,42 @@ pub fn accessible_name(attached: String, bubble: Option<String>) -> String {
     }
 }
 
-/// Seconds after a hide starts before the bubble fades: after the merge has
-/// mostly happened when the neck is on, at once otherwise (a cross-fade, or
-/// the expanding island would cover it anyway).
-pub fn hide_fade_delay(goo: bool, expanding: bool) -> f64 {
-    if goo && !expanding {
-        MERGE_FADE_DELAY
-    } else {
-        0.0
+/// How the bubble moves for one layout ([`bubble_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BubblePlan {
+    /// Jump to the docked rect (under the island's right end) first, so it
+    /// splits out of the island rather than from wherever it was left.
+    pub from_docked: bool,
+    /// Move (spring, or jump without a spring) to the target rect; `false`
+    /// leaves it where it is.
+    pub moves: bool,
+    /// Opacity ease `(duration, delay)`; `None` = set at once.
+    pub fade: Option<(f64, f64)>,
+}
+
+/// The bubble's motion: `show` it (or not), `was_out` before, the island
+/// `expanding`, a `spring` moving the island, the neck on (`goo`), `animate`.
+///
+/// - Split: out of the docked rect when it springs (a stale position, e.g.
+///   left behind by an expand, never slides across), fading in.
+/// - Merge: springs into the island, fading only after [`MERGE_FADE_DELAY`]
+///   with the neck (so the neck visibly widens first), at once without it.
+/// - Expanding: gone at once, in place: it never slides over the tall
+///   expanded island (with or without reduce motion).
+/// - Cross-fade (no spring): a hiding bubble stays where it is.
+pub fn bubble_plan(show: bool, was_out: bool, expanding: bool, spring: bool, goo: bool, animate: bool) -> BubblePlan {
+    if show {
+        return BubblePlan {
+            from_docked: !was_out && spring,
+            moves: true,
+            fade: animate.then_some((dyn_style::timing::BUBBLE_IN, dyn_style::timing::BUBBLE_IN_DELAY)),
+        };
     }
+    if expanding {
+        return BubblePlan { from_docked: false, moves: false, fade: None };
+    }
+    let delay = if goo { MERGE_FADE_DELAY } else { 0.0 };
+    BubblePlan { from_docked: false, moves: spring || !animate, fade: animate.then_some((dyn_style::timing::BUBBLE_OUT, delay)) }
 }
 
 /// Neck thickness for an island of height `island_h` at `sep` (the shared
@@ -331,10 +423,78 @@ mod tests {
         assert!(!bubble_out(true, true, false), "expanded: no bubble");
         assert!(!bubble_out(false, true, true), "tucked: no bubble");
         assert!(!bubble_out(false, false, false));
-        assert_eq!(hide_fade_delay(true, false), MERGE_FADE_DELAY);
-        assert_eq!(hide_fade_delay(true, true), 0.0);
-        assert_eq!(hide_fade_delay(false, false), 0.0);
         const { assert!(MERGE_FADE_DELAY < dyn_style::timing::BUBBLE_IN + 0.2) };
+    }
+
+    #[test]
+    fn bubble_plans() {
+        use dyn_style::timing::{BUBBLE_IN, BUBBLE_IN_DELAY, BUBBLE_OUT};
+        // Split with a spring: out of the island, fading in.
+        let p = bubble_plan(true, false, false, true, true, true);
+        assert_eq!(p, BubblePlan { from_docked: true, moves: true, fade: Some((BUBBLE_IN, BUBBLE_IN_DELAY)) });
+        // Already out (island resizes): just follows.
+        assert!(!bubble_plan(true, true, false, true, true, true).from_docked);
+        // Reduce motion: no docked jump, cross-fade in at the target.
+        assert!(!bubble_plan(true, false, false, false, false, true).from_docked);
+        // Merge with the neck: springs in, fades late.
+        assert_eq!(bubble_plan(false, true, false, true, true, true).fade, Some((BUBBLE_OUT, MERGE_FADE_DELAY)));
+        // Merge without the neck: at once.
+        assert_eq!(bubble_plan(false, true, false, true, false, true).fade, Some((BUBBLE_OUT, 0.0)));
+        // Cross-fade out: stays where it is.
+        assert!(!bubble_plan(false, true, false, false, false, true).moves);
+        // Expanding (any motion): gone at once, in place.
+        for (spring, goo) in [(true, true), (false, false)] {
+            assert_eq!(bubble_plan(false, true, true, spring, goo, true), BubblePlan { from_docked: false, moves: false, fade: None });
+        }
+        // No animation: placed and set at once.
+        assert_eq!(bubble_plan(false, true, false, false, false, false), BubblePlan { from_docked: false, moves: true, fade: None });
+    }
+
+    #[test]
+    fn each_arrival_cues_once_in_the_slot_that_shows_it() {
+        let mut c = Cues::default();
+        assert_eq!(c.take(None, Some(1), None), Cue::default());
+        // HUD arrives attached: bounce once, re-renders are silent.
+        assert_eq!(c.take(Some(5), Some(5), None), Cue { attached: true, bubble: false });
+        assert_eq!(c.take(Some(5), Some(5), None), Cue::default());
+        // Ticks (new ids, same arrival) never cue.
+        assert_eq!(c.take(Some(5), Some(6), None), Cue::default());
+        // Charging arrives into the bubble: cued there…
+        assert_eq!(c.take(Some(7), None, Some(7)), Cue { attached: false, bubble: true });
+        // …and not again when the media ends and it is promoted.
+        assert_eq!(c.take(Some(7), Some(7), None), Cue::default());
+    }
+
+    #[test]
+    fn hidden_arrival_never_cues_late() {
+        let mut c = Cues::default();
+        // Arrived below media + timer (hidden), shown later.
+        assert_eq!(c.take(Some(3), None, None), Cue::default());
+        assert_eq!(c.take(Some(3), None, Some(3)), Cue::default());
+        // A returning activity (older id) under a newer arrival: silent.
+        assert!(c.take(Some(9), Some(9), None).attached);
+        assert_eq!(c.take(Some(9), Some(3), None), Cue::default());
+    }
+
+    #[test]
+    fn returning_activity_is_not_spoken_twice_but_ticks_are() {
+        let mut s = Spoken::default();
+        // Charging arrives alone (attached), announced.
+        assert!(s.should(true, Some(1), "battery", "Charging, 85%"));
+        // A re-render: silent.
+        assert!(!s.should(false, Some(1), "battery", "Charging, 85%"));
+        // Volume key: the HUD arrives, announced; a tick with new words too.
+        assert!(s.should(true, Some(2), "speaker", "Volume 50%"));
+        assert!(s.should(false, Some(2), "speaker", "Volume 56%"));
+        assert!(!s.should(false, Some(2), "speaker", "Volume 56%"), "same words");
+        // The HUD expires, charging (old id, latest arrival still the HUD)
+        // comes back attached: silent.
+        assert!(!s.should(false, Some(2), "battery", "Charging, 85%"));
+        // Nothing attached, then the same kind with no arrival: silent.
+        s.clear();
+        assert!(!s.should(false, Some(2), "speaker", "Volume 60%"));
+        // Empty words are never spoken.
+        assert!(!s.should(true, Some(4), "x", ""));
     }
 
     #[test]
