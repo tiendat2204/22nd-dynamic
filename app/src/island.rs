@@ -1590,6 +1590,16 @@ impl Island {
         let mut members: Vec<&CALayer> = vec![&bl, &kl, &cl, &self.clip_mask];
         members.extend(self.rim.layers());
         members.extend(root_layers.iter().map(|l| &**l));
+        let incoming = views.iter().position(|&(_, m)| m == mode).unwrap_or(0);
+        let incoming_visible = unsafe { root_layers[incoming].presentationLayer() }.is_some_and(|p| p.opacity() > 0.01);
+        let page_layers: Vec<Retained<CALayer>> = if pages_children_spring(mode, incoming_visible) {
+            let shelf_view: &NSView = &self.shelf;
+            let timer_view: &NSView = &self.timer;
+            [&*self.tabbar, &*self.expanded.root, shelf_view, timer_view].map(layer).into()
+        } else {
+            Vec::new()
+        };
+        members.extend(page_layers.iter().map(|l| &**l));
         // The morph layer holds host coordinates: its frame tracks the clip's
         // bounds origin on the same spring, so the two cancel on screen.
         members.push(&self.morph);
@@ -1597,8 +1607,6 @@ impl Island {
         let shown = group.bounds_of(&bl).map_or(frame.size, |b| b.size);
         let old_size = self.body.frame().size;
         let old_roots: Vec<NSRect> = views.iter().map(|(v, _)| v.frame()).collect();
-        let incoming = views.iter().position(|&(_, m)| m == mode).unwrap_or(0);
-        let incoming_visible = unsafe { root_layers[incoming].presentationLayer() }.is_some_and(|p| p.opacity() > 0.01);
         // The glass can't spring: NSGlassEffectView renders through internal
         // (SwiftUI) layers laid out at its model size, so springing its backing
         // layer would leave the material at the target size at once — a gap
@@ -1850,19 +1858,17 @@ impl Island {
                 // extends it downward (negative bounds origin keeps the rest fixed).
                 let page = self.page.get();
                 let extra = if self.display.borrow().has_lyrics && page == Page::Media { LYRIC_ROW } else { 0.0 };
-                let page_size = crate::widgets::EXPANDED;
-                let w = page_size.width;
-                let h = page_size.height + extra;
                 let top_pad = if self.geo.get().has_notch() { 8.0 } else { 4.0 };
-                self.pages.setFrame(self.align(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW))));
-                self.tabbar.setFrame(self.align(NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW))));
-                self.expanded.root.setFrame(self.align(NSRect::new(NSPoint::ZERO, NSSize::new(w, h))));
-                self.expanded.root.setBoundsOrigin(NSPoint::new(0.0, -extra));
+                let f = expanded_frames(size, extra, top_pad);
+                self.pages.setFrame(self.align(f.pages));
+                self.tabbar.setFrame(self.align(f.tabbar));
+                self.expanded.root.setFrame(self.align(f.media));
+                self.expanded.root.setBoundsOrigin(NSPoint::new(0.0, f.media_origin_y));
                 self.expanded.lyric.setHidden(extra == 0.0);
                 let shelf_view: &NSView = &self.shelf;
                 let timer_view: &NSView = &self.timer;
                 for v in [shelf_view, timer_view] {
-                    v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, extra), page_size)));
+                    v.setFrame(self.align(f.page));
                 }
                 // The capsule springs to the selected tab (Reduce Motion:
                 // cross-fade) — only while the tab row is on screen. Coming
@@ -3235,6 +3241,45 @@ fn layout_times(e: &ExpandedView) {
     }
 }
 
+/// Where the expanded content sits, bottom-up as AppKit lays it out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ExpandedFrames {
+    /// The pages container, in the island.
+    pages: NSRect,
+    /// The tab row, in `pages`.
+    tabbar: NSRect,
+    /// The media page, in `pages`, and its bounds origin (a lyric row
+    /// extends it downward while the rest stays put).
+    media: NSRect,
+    media_origin_y: CGFloat,
+    /// The shelf and timer pages, in `pages`.
+    page: NSRect,
+}
+
+/// Lay the fixed `EXPANDED` pages out, top-centred in an island of `size`,
+/// with `extra` points of lyric row below them.
+fn expanded_frames(size: NSSize, extra: CGFloat, top_pad: CGFloat) -> ExpandedFrames {
+    let page_size = crate::widgets::EXPANDED;
+    let w = page_size.width;
+    let h = page_size.height + extra;
+    ExpandedFrames {
+        pages: NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW)),
+        tabbar: NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW)),
+        media: NSRect::new(NSPoint::ZERO, NSSize::new(w, h)),
+        media_origin_y: -extra,
+        page: NSRect::new(NSPoint::new(0.0, extra), page_size),
+    }
+}
+
+/// The page roots and the tab row are laid out from the bottom of `pages`,
+/// and that bottom springs when the height changes: they spring with the
+/// shape so they hold still under its top edge. Only while `pages` is on
+/// screen — coming in from invisible it starts at its target size, so they
+/// are simply in place.
+fn pages_children_spring(mode: Mode, pages_on_screen: bool) -> bool {
+    mode == Mode::Expanded && pages_on_screen
+}
+
 /// The tab row is showing (the pages container is neither hidden nor faded
 /// out), so a tab change may animate the selection capsule.
 fn tab_row_on_screen(hidden: bool, opacity: f32) -> bool {
@@ -3317,6 +3362,42 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn expanded_content_holds_under_the_top_while_the_height_springs() {
+        // The island grows by a lyric row; the shape, `pages` and its children
+        // all spring together (one shared fraction `t`). Measured from the
+        // island's top edge — which stays put on screen — the tab row and the
+        // page content must not move at any point of the spring.
+        let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        let w = 420.0;
+        let base = crate::widgets::EXPANDED.height + TAB_ROW + 4.0;
+        for (e0, e1) in [(0.0, LYRIC_ROW), (LYRIC_ROW, 0.0)] {
+            let (s0, s1) = (NSSize::new(w, base + e0), NSSize::new(w, base + e1));
+            let (a, b) = (expanded_frames(s0, e0, 4.0), expanded_frames(s1, e1, 4.0));
+            for i in 0..=10 {
+                let t = f64::from(i) / 10.0;
+                let top = lerp(s0.height, s1.height, t);
+                let pages_y = lerp(a.pages.origin.y, b.pages.origin.y, t);
+                let tab_top = pages_y + lerp(a.tabbar.origin.y, b.tabbar.origin.y, t) + TAB_ROW;
+                assert!((top - tab_top - 4.0).abs() < 1e-9, "tab row moved at t={t}");
+                // Page content: the media page through its bounds origin, the others by frame.
+                let media = pages_y + lerp(a.media.origin.y, b.media.origin.y, t) - lerp(a.media_origin_y, b.media_origin_y, t);
+                let page = pages_y + lerp(a.page.origin.y, b.page.origin.y, t);
+                let (media0, page0) = (s0.height - (a.pages.origin.y - a.media_origin_y), s0.height - (a.pages.origin.y + a.page.origin.y));
+                assert!((top - media - media0).abs() < 1e-9, "media page moved at t={t}");
+                assert!((top - page - page0).abs() < 1e-9, "shelf/timer moved at t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn pages_children_spring_only_while_the_pages_are_on_screen() {
+        assert!(pages_children_spring(Mode::Expanded, true));
+        // Coming in from invisible: pages starts at its target size.
+        assert!(!pages_children_spring(Mode::Expanded, false));
+        assert!(!pages_children_spring(Mode::Compact, true));
     }
 
     #[test]
