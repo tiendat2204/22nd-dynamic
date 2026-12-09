@@ -557,6 +557,18 @@ scratch crate.
 - **Inherited (round 1):** the tab row jumps up ~20 pt during an expanded page switch that
   changes height (macOS hand-check 9).
 
+## Verified on a real Mac (2026-12-09)
+
+Real app, real Chrome/YouTube media, pointer driven with CGEvents (no clicks by hand yet):
+hover-open morph, long times ("-3975:06") in full, progress track 4 → 7 px on hover (pixel
+measured), pause/play (grey fill, 0.92 art, glyph swap), Shelf/Timer tabs with the neutral
+capsule, collapse without the text vanishing, idle CPU 0.0 %.
+
+Fixed after that pass (pre-existing since before round 1): a quick flick in and out (~70–100 ms)
+left the island stuck Expanded. Swapping tracking areas mid-expand swallowed the exit; the island
+now re-checks the real pointer 120 ms after each swap (`recheck_hover_after_swap`,
+`missed_leave`). Windows has its own input path and was not affected by this code.
+
 ## Next
 
 1. **Owner hand checks:** the round-2 and round-1 macOS and Windows lists above, then the older
