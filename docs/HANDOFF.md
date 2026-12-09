@@ -3,7 +3,7 @@
 ## Status
 
 Working on macOS (dev box: Mac mini M4, no notch, external displays).
-`cargo clippy --workspace --all-targets -- -D warnings` clean, 406 tests pass (1 ignored);
+`cargo clippy --workspace --all-targets -- -D warnings` clean, 466 tests pass (1 ignored);
 `bash scripts/check-windows.sh` clean.
 
 Done and seen running:
@@ -281,11 +281,244 @@ Type-checked only (`check-windows.sh`); never run on Windows.
   - The controller's `None` branch doesn't reset `Display.rate`.
 - **Windows corners:** squircle needs an animatable path (see above).
 
+## Round 2 — type, layout, colour, morph — 2026-12-09
+
+Spec `docs/superpowers/specs/2026-12-09-round2-type-layout-morph-design.md`, plan
+`docs/superpowers/plans/2026-12-09-round2.md`. Apple HIG first, Rex second. Windows has parity for
+everything except the glass spike (macOS only).
+
+### What changed
+- **macOS reads layout from `dyn-style`** (W0). Media, tab and compact rects come from
+  `dyn_style::layout` through one `flip(rect, h)` helper, so a token edit moves both apps.
+- **Type** (W1). Every island text and glyph alpha is on the `look::Label` ramp. Caps text is
+  tracked +0.5 pt; text ≥ 20 pt gets −0.3 % tracking. The weight is Medium or heavier and nothing is
+  below 10 pt. The media source is a "SPOTIFY" eyebrow (Tertiary caps), left-aligned above the title.
+- **Layout** (W2):
+  - Compact: the art is concentric with the cap (radius 7, continuous), with 8 pt gaps on both sides.
+  - Expanded: the title/artist block is centred on the art.
+  - Progress row: 8 pt gaps, elapsed right-aligned and remaining left-aligned. The track grows
+    4 → 7 pt on hover (spring). The 12 pt knob shows only while dragging, and releasing seeks to
+    the clamped position.
+  - Tabs: 28×28 targets on a 32 pt pitch from the 22 pt inset. A neutral 28×24 white-0.12 capsule
+    springs behind the selected tab.
+  - The placeholder glyph is 44 % of its tile, Tertiary on Quaternary, and never below 10 pt.
+  - The activity bar runs from the icon to a mono level value ("62", fits "100"). The notch lyric
+    row sits 7 pt off the bottom.
+- **Long titles** (W3):
+  - Compact title, lyric pill and notch lyric: a 20 pt trailing fade instead of "…", only while
+    the text overflows.
+  - Expanded title: a marquee only while it overflows. It rests 1.5 s, scrolls at 30 pt/s and
+    repeats with a 24 pt gap. The leading fade shows only while it moves.
+  - Reduce Motion: a static trailing fade, no scrolling.
+  - It runs as one Core Animation / Composition keyframe animation, with no timer (idle CPU
+    0.0 % while it scrolls).
+- **Shared-element morph** (W4). On Compact ↔ Expanded the artwork and title travel from their
+  compact rects to their expanded rects on the shape's spring, carrying velocity. The container
+  leads by `MORPH_CONTENT_LAG`. A reversal mid-flight turns smoothly and never shows two copies.
+  Everything else keeps the round-1 fade + scale. Reduce Motion cross-fades in place.
+- **Colour by state** (W5):
+  - Paused: Secondary fill, EQ bars resting at 3 pt in Tertiary, art springing to 0.92.
+  - The fill, EQ and lyric use `accent_on_dark(accent)`, so black or brown artwork stays visible
+    and white doesn't go neon.
+  - Timer, wing, dots and charging use the dark-mode system orange and green.
+- **Glass spike** (W6, macOS 26): not adopted, see below.
+
+### Token values (`crates/dyn-style`)
+| Token | Value |
+|---|---|
+| `look::Label` | Primary .92, Secondary .60, Tertiary .38, Quaternary .18 (white alpha) |
+| `look::SYSTEM_ORANGE` / `SYSTEM_GREEN` | (1, .624, .039) / (.188, .82, .345); `TIMER_ORANGE` removed |
+| `look::accent_on_dark(rgb)` | HSL: L ≥ `ACCENT_MIN_L` .62, S ≤ `ACCENT_MAX_S` .85, hue kept; non-finite input → white, components clamped to 0..1 |
+| `look::TAB_CAPSULE_WHITE` | 0.12 |
+| `look::PAUSED` | `eq_rest_h` 3.0, `art_scale` 0.92 |
+| `text::CAPS` / `tracking(size, caps)` | 11 pt Semibold, Tertiary, caps, +0.5 pt; caps +0.5, ≥ 20 pt −0.003 × size, else 0 |
+| Role alphas | Clock, Compact, Title, Lyric, Activity → Primary; Artist, Times → Secondary; Source → `CAPS` |
+| `layout::COMPACT_GAP` / `COMPACT_ART_RADIUS` | 8 / 7; art inset (h − 22)/2; Auto pill width = lead + text + 38 |
+| `layout::NOTCH_LYRIC_BOTTOM` | 7 |
+| `layout::CONTENT_INSET`, `TAB_TARGET`, `TAB_PITCH` | 22, 28, 32; `tab_rect(n)` = (22 + 32n, 0, 28, 28), `gear_rect()` = (370, 0, 28, 28) |
+| `layout::TAB_CAPSULE` / `TAB_CAPSULE_RADIUS` | 28×24 / 12; `tab_capsule_rect(n)` = (22 + 32n, 2, 28, 24) |
+| `layout::TAB_GLYPH_PT` / `GEAR_GLYPH_PT` | [14 (music), 13 (shelf), 13 (timer)] / 13 |
+| `layout::PLACEHOLDER_GLYPH_RATIO` / `MIN_GLYPH_PT` | 0.44 / 10 (64 → 28, 22 → 10, bubble 20 → 10) |
+| `layout::media` | `SOURCE` (100, 18, 290, 14), `TITLE` (100, 34, 290, 20), `ARTIST` (100, 56, 290, 18), `TIME_GAP` 8, `ELAPSED` (22, 102, 40, 14), `REMAINING` (358, 102, 40, 14) |
+| `layout::TRACK_REST` / `TRACK_HOVER` | 4 / 7 (grows about its centre, radius h/2) |
+| `layout::KNOB` | 12 (scrub knob diameter) |
+| `layout::ACTIVITY_VALUE_W` | 30; value ends at w − 12, bar ends 8 pt before it |
+| `timing::MARQUEE` | dwell 1.5 s, speed 30 pt/s, gap 24 pt, fade 20 pt |
+| `timing::MORPH_CONTENT_LAG` | 1.5 frames at 60 Hz = 0.025 s |
+
+### Platform differences
+- **Morph hand-over.**
+  - macOS flies layer snapshots ("ghosts", `app/src/morph.rs` + `island.rs`) of each mode's real
+    view at its final size. The real views stay in their roots (AppKit draws a view only inside
+    its ancestors) and come back at rest, pixel-exact.
+  - Mid-flight changes (pause, a new title, new artwork) re-snapshot the ghost.
+  - Windows (`app-win/src/morph.rs`) uses dedicated wrapper visuals per element. The wrapper
+    `Offset` is the anchor and a FLIP `Scale` springs to 1, with no re-parenting. Unshared content
+    fades in place.
+  - Both: the title FLIP reference is the text width, and no duplicate can show by construction.
+- **Multi-line lyric pills.** Windows fades each overflowing line on its own and keeps the
+  Centre/Right alignment of the lines that fit. macOS has one `NSTextField` with no per-line
+  layers, so multi-line Centre/Right pills **clip** the overflowing line instead of fading it.
+  Single-line text and Left-aligned pills fade on both.
+- **Marquee.** macOS scrolls a snapshot strip, because a wide label is clipped by its box. Windows
+  animates the surface brush offset under a `CompositionMaskBrush` gradient.
+- **Glass (macOS 26 spike, not adopted).** The Liquid Glass can follow the shape's spring only if
+  it is updated every frame. While a spring runs, a `dispatch_after` 1/120 s loop copies the
+  body's presentation `bounds.size` and `cornerRadius` onto the `NSGlassEffectView`. It leads 2
+  frames on growth and sets the exact model values at the end.
+  - That worked visually, but cost about 5–20 % of a core while morphing, ran off-vsync and froze
+    on main-thread hitches. It was rejected under "no per-frame CPU for island motion".
+  - `NSGlassEffectContainerView`, implicit/`NSAnimationContext` animation and CA hooks don't follow
+    the spring (wrong timing, gaps).
+  - So the round-1 oversize-and-trim stays, and the glass has its own corners only at rest. To
+    revisit, use `NSView.displayLink` (macOS 14+) instead of a timer and measure with Instruments
+    first.
+
+### Hand-check — macOS (owner)
+Seen by hand (release build, 1× display, `--demo`, `--expanded`, `--page=`, `--demo-activity`,
+`--fake-notch`, `DYN_SLOW` 1 and 5, `DYN_A11Y=motion,transparency`, a temporary script hook for
+modes, titles, accents and pause):
+- the notch compact is pure black after the wing re-layout;
+- 1-char, short, 200-char, CJK and Vietnamese titles in compact, the lyric pill and expanded: a
+  fade and a marquee only when the text overflows;
+- dark, brown and white accents;
+- a morph reversed at about 80 ms, and pause/play toggled during a morph;
+- the tab capsule;
+- activity "100";
+- Reduce Motion: a static fade;
+- idle CPU 0.0 % at rest and while the marquee runs.
+
+Still to check:
+1. Real pointer on the progress bar: hover grows the track and leaving shrinks it; drag shows the
+   knob, which follows; release (also off the bar) seeks there with no rubber-band; Escape / app
+   switch mid-drag.
+2. Real artwork, including very dark, brown and white covers: the fill, EQ and lyric stay
+   visible, and the morph ghost matches the real art (snapshot fidelity was only checked with the
+   placeholder).
+3. Rapid real hover in/out over the island about 5 times: the art and title settle exactly on
+   their rest rects, crisp, corners 7 / 14. Paused art (0.92) shows no ring on collapse.
+4. Multi-line lyric pill (2–3 lines, Left / Centre / Right, icon on and off): the art is
+   concentric; Left fades an overflowing line, Centre/Right clip it.
+5. Long title with a real player: a track change mid-scroll restarts the dwell, and a
+   pause/play recolour doesn't. Collapse stops the scroll at once.
+6. `--fake-notch` lyric row with a long lyric: the fade sits at the right edge, 7 pt off the bottom.
+7. Retina display: snapshot ghosts and marquee tiles are crisp (they follow `backingScaleFactor`).
+8. Timer page: the disabled reset glyph is legible, and the caption and digits are tracked.
+9. Expanded page switch where the height changes (Timer ↔ Media with the lyric row): the tab row
+   briefly jumps up about 20 pt and slides back. This is inherited from round 1 (seen on
+   `ee52fd6` too); decide if it's worth fixing.
+10. The round-1 list above still applies (items 1–9).
+
+### Hand-check — Windows (owner)
+Type-checked only (`check-windows.sh`). The morph's 17 pure tests also ran on macOS through a
+scratch crate.
+1. **Lyric pill, Auto width, 1/2/3 lines (`--demo`):**
+   - no wrap and no "…" on the longest line;
+   - the art is concentric (x = 13.5 at 2 lines, 21 at 3), with an 8 DIP text-to-EQ gap;
+   - all three alignments: only an overflowing line fades, and short centred / right lines keep
+     their alignment.
+2. **Compact title:** the art has radius 7 with 8 DIP gaps. A 1-char, ~40-char, 200-char and CJK
+   title: short ones have no fade; long ones have a soft 20 DIP fade, no "…" and no hard clip.
+3. **Expanded media:**
+   - The "SPOTIFY" eyebrow is caps, tracked and Tertiary.
+   - The times hug the track with equal gaps; try "-62:03".
+   - A long title rests 1.5 s, scrolls ~30 DIP/s, repeats 24 DIP behind with no seam jump, and
+     has a leading fade only while moving.
+   - A track change restarts the dwell; a pause/play recolour doesn't.
+4. **Marquee stops** on collapse, Shelf/Timer and fullscreen suppress. Re-expanding restarts it
+   after the dwell. Animation effects off: static fade. DPI / Size change and
+   `--simulate-device-lost`: the fade and marquee survive, crisp.
+5. **Progress:**
+   - Hover springs the track 4 → 7 DIP about its centre, with round caps.
+   - Press-drag shows the knob under the pointer. Release seeks there with no jump back; past the
+     ends it clamps.
+   - Alt+Tab mid-drag hides the knob.
+   - Hover while the lyric row toggles keeps the track aligned.
+6. **Tabs:**
+   - The capsule is centred behind the selected glyph and springs between tabs; it jumps under
+     Animation effects off.
+   - The glyphs are centred in 28×28 targets, and the 14 pt note matches the 13 pt glyphs.
+   - Press feedback is intact.
+7. **Paused / playing, toggled quickly:**
+   - The art shrinks to 0.92 and back without jitter.
+   - The fill goes from the accent to Secondary, and the EQ rests at 3 pt Tertiary.
+   - Dark, brown or black artwork stays visible; white doesn't go neon.
+8. **Placeholder, HUD, timer, shelf:**
+   - The placeholder is a Tertiary note on a Quaternary tile (bubble 10 pt).
+   - The HUD bar runs to a Secondary mono "62" / "100" and has round caps.
+   - The timer caption is tracked caps, and the ring and wing are system orange.
+   - A disabled reset is faint but legible.
+   - Shelf: Clear dims to Tertiary when empty, and the × is 10 pt.
+9. **Morph:**
+   - Compact → Expanded with artwork: the art grows 22 → 64 and the title slides and grows. The
+     shape leads by 1–2 frames. No fade-out/in and no doubled title.
+   - Expanded → Compact: the reverse, and the marquee stops at once.
+   - Hover out at ~80 ms reverses with velocity, with no jump.
+   - Rapid in/out ×5 settles crisp on the rest rects.
+   - Paused art stays centred mid-morph.
+10. **Unshared content:**
+    - Lyric pill on expand: the lyric fades out in place and the art travels (with the icon off,
+      the art just fades in).
+    - Timer-only compact: the glyph fades out and nothing morphs.
+    - Expand with Shelf selected: the compact art and title fade where they are.
+    - Animation effects off: a cross-fade in place with no corner pop.
+    - Activity / Idle transitions leave no stray art or title.
+    - The bubble art is still circular.
+11. **Unverified Composition behaviour** to watch for:
+    - `SetInitialValueBeforeDelay` on the wrapper `Scale` (frame 0 must be continuous);
+    - the expression `CenterPoint` `this.Target.Size`;
+    - root-clip-only image rounding;
+    - the mask brush following the animated surface `Offset`;
+    - `Absolute` gradient points in DIPs;
+    - sub-channel springs on `Size.Y` / `CornerRadius.X`.
+12. The round-1 list above still applies.
+
+### Deferred minors (round 2)
+- **Both / tokens:**
+  - `COMPACT_ART_TILE` (macOS) duplicates a private `dyn-style` cap.
+  - The macOS 4 pt `LABEL_INSET` / 1 pt slack was measured on macOS 26 system fonts.
+  - The Auto pill could clip a point if AppKit's padding changes.
+- **macOS long titles / progress:**
+  - The draw block captures a shared copy of the label.
+  - The restart decision and `label_width` / `set_role_text` are untested.
+  - The hover area is built while the track is grown.
+  - The `KNOB` test is tautological.
+  - Gating on "panel hidden" relies on mode/page.
+- **macOS morph:**
+  - The clip mask can drop ~25 ms before the ghost settles.
+  - The dwell-vs-settle test uses a copied formula.
+  - `spring_key` takes 8 arguments.
+  - The title ghost's refs/frame are not recomputed on a text change mid-flight (transient only).
+  - `morph_end` is not cleared on a jump.
+- **macOS look:** a redundant timer `setTextColor`; a test hard-codes the 14 pt bar.
+- **Windows apply:**
+  - A stale capsule offset after a page change while collapsed.
+  - The charging value lost its "%" (the spec says "62").
+  - The art `CenterPoint` uses the target size while `Size` springs.
+  - `set_style` runs on every `set_frame`.
+  - DirectWrite trailing tracking measures 0.5 DIP wide.
+- **Windows long titles / progress:**
+  - The animated `place_track` path doesn't re-snap `Size.X`.
+  - A collapse mid-scroll snaps the offset.
+  - The knob isn't pixel-snapped.
+  - A late pre-seek position report can step the fill back once.
+  - The island/marquee tests are type-check only.
+- **Windows morph:**
+  - The compact text alignment can break the left anchor (edge case).
+  - `Step`/`content_move` type placement.
+  - `corner_later` records the new radius before its keyframe fires, so there is a small jump if
+    it is retargeted within ~0.2 s.
+  - A hidden slot's `set_slot` may snap while it is still fading.
+  - The outgoing lyric moves with the wrapper while it fades.
+  - 12 vs 15 pt hinting gives a ~1 px mismatch mid cross-fade.
+- **Inherited (round 1):** the tab row jumps up ~20 pt during an expanded page switch that
+  changes height (macOS hand-check 9).
+
 ## Next
 
-1. **Owner hand checks:** the macOS and Windows lists above, then the older gap-fill and Windows
-   checklists.
-2. Pick from the deferred minors above.
+1. **Owner hand checks:** the round-2 and round-1 macOS and Windows lists above, then the older
+   gap-fill and Windows checklists.
+2. Pick from the deferred minors (round 2, then round 1).
 3. Owner: add the DynamicRust entry to `THIRD_PARTY_NOTICES.md`.
 
 ## Notes
