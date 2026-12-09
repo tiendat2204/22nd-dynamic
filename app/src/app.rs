@@ -56,6 +56,8 @@ define_class!(
                 "settings" => settings::open_studio(mtm),
                 other => controller::action(other),
             }));
+            // A file drag nearing the island opens the Shelf.
+            crate::input::start_drag_watch();
             self.install_status_item(mtm);
             observe_screen_changes(args.iter().any(|a| a == "--fake-notch"));
             // Reduce Motion / Reduce Transparency / Increase Contrast switched:

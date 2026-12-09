@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor, NSEvent, NSFont,
+    NSAccessibility, NSAutoresizingMaskOptions, NSButton, NSColor, NSEvent, NSFont,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageScaling,
     NSEventPhase, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSPanel,
     NSStatusWindowLevel, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
@@ -332,6 +332,9 @@ pub struct Island {
     pressed: Cell<bool>,
     /// Cancels a pending press-and-hold expand.
     press_gen: Cell<u64>,
+    /// The pointer is over the resting island: it bulges before it opens
+    /// (`dyn_style::gesture::HOVER_BULGE`).
+    bulged: Cell<bool>,
     /// Spring for the next `apply` (a press swell / release), taken once.
     press_spring: Cell<Option<Spring>>,
     /// A press on the island waiting for its release to click (open).
@@ -441,8 +444,10 @@ define_class!(
             if e.phase().contains(NSEventPhase::Began) {
                 with(|i| i.scroll.borrow_mut().reset());
             }
+            // A two-finger sideways swipe is taken by `input` (stretch, commit).
+            let dyn_style::gesture::SwipeStep::Vertical(dy) = crate::input::scroll(e) else { return };
             let momentum = e.momentumPhase() != NSEventPhase::None;
-            let steps = with(|i| i.scroll.borrow_mut().feed(e.scrollingDeltaY(), e.hasPreciseScrollingDeltas(), momentum))
+            let steps = with(|i| i.scroll.borrow_mut().feed(dy, e.hasPreciseScrollingDeltas(), momentum))
                 .unwrap_or(0);
             // Over the open output picker the wheel scrolls its rows.
             if steps != 0 && with(|i| i.scroll_picker(-steps)).unwrap_or(false) {
@@ -564,7 +569,7 @@ impl HostView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn fire(&self, action: &str) {
+    pub(crate) fn fire(&self, action: &str) {
         if let Some(cb) = self.ivars().on_action.borrow().as_ref() {
             cb(action);
         }
@@ -1505,12 +1510,11 @@ impl Island {
     }
 
     fn build(mtm: MainThreadMarker, geo: Geometry) -> Island {
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            NSPanel::alloc(mtm),
+        // Key only while the hotkey gave it the keyboard (`crate::input`).
+        let panel = crate::input::new_panel(
+            mtm,
             panel_frame(&geo),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            false,
         );
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setOpaque(false);
@@ -2018,6 +2022,7 @@ impl Island {
             wing_roll,
             clock_roll,
             pressed: Cell::new(false),
+            bulged: Cell::new(false),
             press_gen: Cell::new(0),
             press_spring: Cell::new(None),
             click_pending: Cell::new(false),
@@ -2056,11 +2061,11 @@ impl Island {
     /// `r` swollen by a press on the island (`timing::ISLAND_PRESS`): about
     /// its centre, or (hanging from the notch) its top edge.
     fn swollen(&self, r: NSRect, mode: Mode, hangs: bool) -> NSRect {
-        if !self.pressed.get() || mode == Mode::Expanded {
+        let k = crate::gestures::swell_scale(self.pressed.get(), self.bulged.get());
+        if k == 1.0 || mode == Mode::Expanded {
             return r;
         }
-        let (w, h) = timing::ISLAND_PRESS.swell_size((r.size.width as f32, r.size.height as f32));
-        let (w, h) = (CGFloat::from(w), CGFloat::from(h));
+        let (w, h) = (r.size.width * k, r.size.height * k);
         let dy = if hangs { h - r.size.height } else { (h - r.size.height) / 2.0 };
         NSRect::new(NSPoint::new(r.origin.x - (w - r.size.width) / 2.0, r.origin.y - dy), NSSize::new(w, h))
     }
@@ -2424,9 +2429,12 @@ impl Island {
             self.rim.spot_leave();
             self.release_press();
         }
+        let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
+        // Two-stage hover: the resting island bulges (and taps the trackpad), then opens
+        // after the delay or on a click; leaving first springs it back.
+        self.set_bulge(inside && !(open && delay_ms == 0));
         match (inside, self.mode()) {
             (true, Mode::Idle | Mode::Compact | Mode::Activity) => {
-                let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
                 if !open {
                     return;
                 }
@@ -2450,6 +2458,77 @@ impl Island {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Bulge the resting island under the pointer, or spring it back.
+    fn set_bulge(&self, on: bool) {
+        let mode = self.mode();
+        let on = on && mode != Mode::Expanded;
+        if self.bulged.replace(on) == on {
+            return;
+        }
+        if on {
+            crate::input::hover_haptic();
+        }
+        if crate::gestures::bulges(mode, motion::springs().elastic) {
+            let springs = motion::springs();
+            self.press_spring.set(Some(if on { springs.interactive } else { springs.pop }));
+            self.apply(mode, true);
+        }
+    }
+
+    // ------------------------------------------------------------ input hooks (`crate::input`)
+
+    pub fn panel(&self) -> &NSPanel {
+        &self.panel
+    }
+
+    /// Keep expanded (the pin) is on.
+    pub fn pinned(&self) -> bool {
+        self.pinned.get()
+    }
+
+    /// Hidden (a fullscreen app, "Hide island").
+    pub fn hidden(&self) -> bool {
+        self.suppressed.get()
+    }
+
+    pub fn page(&self) -> Page {
+        self.page.get()
+    }
+
+    pub fn has_media(&self) -> bool {
+        self.display.borrow().has_media
+    }
+
+    /// The island's frame on screen (screen points).
+    pub fn screen_rect(&self) -> NSRect {
+        self.panel.convertRectToScreen(self.host.convertRect_toView(self.rect_for(self.mode()), None))
+    }
+
+    /// The hotkey opened the island.
+    pub fn open_from_key(&self) {
+        self.open_on_click();
+    }
+
+    /// Esc / the hotkey closed it: it rests (a pinned island stays open).
+    pub fn close_from_key(&self) {
+        if self.mode() == Mode::Expanded && dyn_style::pin::collapses_on_leave(self.pinned.get()) {
+            self.hover_gen.set(self.hover_gen.get() + 1);
+            self.apply(self.resting_mode(), true);
+        }
+    }
+
+    /// The alert card or activity was swiped away: it goes now, not at its deadline.
+    pub fn dismiss_activity(&self) {
+        let id = self.alert.borrow().as_ref().map(|c| c.act.id).or_else(|| self.display.borrow().activity.as_ref().map(|a| a.id));
+        self.drop_alert();
+        if let Some(id) = id {
+            self.host.fire(&format!("dismiss:{id}"));
+        }
+        if self.mode() == Mode::Activity {
+            self.apply(self.resting_mode(), true);
         }
     }
 
@@ -4258,7 +4337,7 @@ impl Island {
 
     /// VoiceOver adjusted the progress slider: seek `delta` seconds (held
     /// like a released scrub). False when there is nothing to seek.
-    fn seek_by(&self, delta: f64) -> bool {
+    pub(crate) fn seek_by(&self, delta: f64) -> bool {
         let target = {
             let d = self.display.borrow();
             seek_step(d.has_media, d.position, d.duration, delta)
@@ -4287,7 +4366,7 @@ impl Island {
         self.seek_hold.set(Some((secs, std::time::Instant::now())));
     }
 
-    fn collapse_when_mouse_leaves(&self) {
+    pub(crate) fn collapse_when_mouse_leaves(&self) {
         let inside = self.mouse_inside();
         if !inside {
             if self.mode() == Mode::Expanded && dyn_style::pin::collapses_on_leave(self.pinned.get()) {
@@ -4322,12 +4401,6 @@ impl Island {
     /// Hidden from the status menu ([`Island::set_user_hidden`]).
     pub fn user_hidden(&self) -> bool {
         self.hidden_for.get().1
-    }
-
-    /// Off screen for any reason (a fullscreen app, the status menu).
-    pub fn hidden(&self) -> bool {
-        let (fullscreen, user) = self.hidden_for.get();
-        fullscreen || user
     }
 
     fn sync_hidden(&self, hide: bool) {
