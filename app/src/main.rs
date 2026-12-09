@@ -19,6 +19,8 @@ mod dock;
 mod fx;
 #[cfg(any(target_os = "macos", test))]
 mod gestures;
+#[cfg(any(target_os = "macos", test))]
+mod glance;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
@@ -33,6 +35,8 @@ mod motion;
 mod polish;
 #[cfg(target_os = "macos")]
 mod power;
+#[cfg(target_os = "macos")]
+mod ring;
 #[cfg(target_os = "macos")]
 mod screen;
 #[cfg(target_os = "macos")]

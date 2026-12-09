@@ -168,6 +168,12 @@ pub fn open_studio(mtm: MainThreadMarker) {
     studio::open(mtm);
 }
 
+/// Re-read live state into the open Studio's controls (Keep Awake, the
+/// weather row): a no-op while it is closed.
+pub fn refresh_studio() {
+    studio::refresh_live();
+}
+
 /// [`open_studio`] on a named section ("glass", "island", "lyrics", "media", "system", "about").
 pub fn open_studio_section(mtm: MainThreadMarker, section: &str) {
     studio::open_section(mtm, section);
