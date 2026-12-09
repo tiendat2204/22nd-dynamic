@@ -4,6 +4,8 @@
 //! (which also holds the Windows app, `app-win`) checks everywhere.
 
 #[cfg(target_os = "macos")]
+mod accessibility;
+#[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
 mod controller;

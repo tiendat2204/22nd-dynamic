@@ -365,6 +365,8 @@ struct Rim {
     edge: Retained<CAGradientLayer>,
     mask: Retained<CALayer>,
     glint: Retained<CAGradientLayer>,
+    /// Edge light colour now (sRGB), see [`dyn_style::look::rim_color`].
+    color: Cell<(f64, f64, f64)>,
 }
 
 impl Rim {
@@ -376,9 +378,8 @@ impl Rim {
         let edge = CAGradientLayer::new();
         edge.setAutoresizingMask(objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable);
         // `RIM.stops` run top → bottom; AppKit layers are not flipped, so reverse them.
-        let (rr, rg, rb) = dyn_style::look::rim_color(None, false);
-        let stops: Vec<_> = RIM.stops.iter().rev().map(|&(_, alpha)| color(rr, rg, rb, alpha)).collect();
-        set_gradient_colors(&edge, &stops);
+        let white = dyn_style::look::rim_color(None, false);
+        set_gradient_colors(&edge, &rim_stops(white));
         let locations: Vec<_> = RIM.stops.iter().rev().map(|&(pos, _)| NSNumber::new_f64(1.0 - pos)).collect();
         edge.setLocations(Some(&NSArray::from_retained_slice(&locations)));
         // AppKit layers are not flipped: y=0 is bottom, so start at bottom, end at top.
@@ -386,15 +387,15 @@ impl Rim {
         edge.setEndPoint(CGPoint::new(0.5, 1.0));
         container.addSublayer(&edge);
 
-        // Glint: a narrow diagonal highlight that travels across.
+        // Glint: a soft diagonal band of light that travels along the top edge.
         let glint = CAGradientLayer::new();
         set_gradient_colors(&glint, &[
             color(1.0, 1.0, 1.0, 0.0),
+            color(1.0, 1.0, 1.0, GLINT.peak * 0.45),
             color(1.0, 1.0, 1.0, GLINT.peak),
+            color(1.0, 1.0, 1.0, GLINT.peak * 0.45),
             color(1.0, 1.0, 1.0, 0.0),
         ]);
-        glint.setStartPoint(CGPoint::new(0.0, 0.5));
-        glint.setEndPoint(CGPoint::new(1.0, 0.5));
         glint.setOpacity(0.0);
         container.addSublayer(&glint);
 
@@ -405,7 +406,7 @@ impl Rim {
         mask.setCornerCurve(unsafe { kCACornerCurveContinuous });
         unsafe { container.setMask(Some(&mask)) };
 
-        Rim { container, edge, mask, glint }
+        Rim { container, edge, mask, glint, color: Cell::new(white) }
     }
 
     /// Layers that spring with the body (see [`Island::apply`]).
@@ -423,47 +424,98 @@ impl Rim {
         self.mask.setMaskedCorners(corners);
     }
 
-    /// Brightness of the edge light (0..1).
+    /// Brightness of the edge light (0..1), faded over `RIM_FADE`.
     fn set_intensity(&self, v: f32) {
-        self.edge.setOpacity(v.clamp(0.0, 1.0));
+        let v = v.clamp(0.0, 1.0);
+        if (self.edge.opacity() - v).abs() > 1e-3 {
+            motion::fade(&self.edge, v, timing::RIM_FADE, 0.0);
+        }
+    }
+
+    /// Tint the edge light `rgb`, cross-fading the colours over `RIM_FADE`.
+    fn set_color(&self, rgb: (f64, f64, f64)) {
+        if self.color.replace(rgb) == rgb {
+            return;
+        }
+        let from = unsafe { self.edge.presentationLayer() }
+            .and_then(|p| p.downcast::<CAGradientLayer>().ok())
+            .and_then(|p| p.colors())
+            .or_else(|| self.edge.colors());
+        motion::no_actions(|| set_gradient_colors(&self.edge, &rim_stops(rgb)));
+        let Some(from) = from else { return };
+        let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("colors")));
+        unsafe {
+            anim.setFromValue(Some(&from));
+            anim.setToValue(self.edge.colors().as_deref().map(|c| &***c));
+            anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+        }
+        anim.setDuration(motion::secs(timing::RIM_FADE));
+        self.edge.addAnimation_forKey(&anim, Some(&NSString::from_str("tint")));
     }
 
     fn set_visible(&self, on: bool) {
         motion::fade(&self.container, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, if on { timing::RIM_FADE_DELAY } else { 0.0 });
     }
 
-    /// Sweep the glint across the island once.
+    /// Sweep the glint once along the top edge of an island of `bounds`: a
+    /// band tilted by `GLINT.tilt` over the top half (the rim mask leaves only
+    /// the top edge and the upper sides lit).
     fn sweep(&self, bounds: CGRect) {
-        let w = (bounds.size.width * GLINT.band_ratio).max(GLINT.band_min);
-        motion::no_actions(|| self.glint.setFrame(CGRect::new(CGPoint::new(-w, 0.0), CGSize::new(w, bounds.size.height))));
+        let half = bounds.size.height / 2.0;
+        let band = (bounds.size.width * GLINT.band_ratio).max(GLINT.band_min);
+        let w = band + half * GLINT.tilt.tan();
+        let (start, end) = glint_points(w, half, band, GLINT.tilt);
+        motion::no_actions(|| {
+            self.glint.setFrame(CGRect::new(CGPoint::new(-w, half), CGSize::new(w, half)));
+            self.glint.setStartPoint(start);
+            self.glint.setEndPoint(end);
+        });
+        let begin = objc2_quartz_core::CACurrentMediaTime() + motion::secs(GLINT.delay);
         let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position.x")));
         unsafe {
             anim.setFromValue(Some(&NSNumber::new_f64(-w / 2.0)));
             anim.setToValue(Some(&NSNumber::new_f64(bounds.size.width + w / 2.0)));
             anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+            anim.setFillMode(objc2_quartz_core::kCAFillModeBoth);
         }
         anim.setDuration(motion::secs(GLINT.duration));
-        anim.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + motion::secs(GLINT.delay));
-        unsafe { anim.setFillMode(objc2_quartz_core::kCAFillModeBoth) };
+        anim.setBeginTime(begin);
         self.glint.addAnimation_forKey(&anim, Some(&NSString::from_str("sweep")));
 
-        let fade = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
-        unsafe {
-            fade.setFromValue(Some(&NSNumber::new_f64(0.0)));
-            fade.setToValue(Some(&NSNumber::new_f64(0.0)));
-        }
         let kf = objc2_quartz_core::CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+        let num = |v: f64| Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(v))));
         unsafe {
-            kf.setValues(Some(&NSArray::from_retained_slice(&[
-                Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(0.0)))),
-                Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(1.0)))),
-                Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(0.0)))),
-            ])));
+            kf.setValues(Some(&NSArray::from_retained_slice(&[num(0.0), num(1.0), num(0.0)])));
         }
         kf.setDuration(motion::secs(GLINT.duration));
-        kf.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + motion::secs(GLINT.delay));
+        kf.setBeginTime(begin);
         self.glint.addAnimation_forKey(&kf, Some(&NSString::from_str("sweepFade")));
     }
+
+    /// Reduce Motion: stop a sweep in flight.
+    fn stop_sweep(&self) {
+        for k in ["sweep", "sweepFade"] {
+            self.glint.removeAnimationForKey(&NSString::from_str(k));
+        }
+    }
+}
+
+/// Edge light gradient colours (bottom → top, see `Rim::new`) in `rgb`.
+fn rim_stops((r, g, b): (f64, f64, f64)) -> Vec<Retained<NSColor>> {
+    RIM.stops.iter().rev().map(|&(_, alpha)| color(r, g, b, alpha)).collect()
+}
+
+/// `startPoint` / `endPoint` (unit coordinates) for a glint layer `w` × `h`
+/// points whose bands lean `tilt` radians off vertical (top towards +x, y up)
+/// and whose gradient runs 0 → 1 over `band` points measured horizontally.
+fn glint_points(w: CGFloat, h: CGFloat, band: CGFloat, tilt: f64) -> (CGPoint, CGPoint) {
+    let (sin, cos) = tilt.sin_cos();
+    // Isolines of a gradient (du, dv) in unit space have the point-space
+    // normal (du / w, dv / h); make it (cos, −sin)·k, scaled so the value
+    // changes by 1 over `band` points along x.
+    let k = band * cos / (w * w * cos * cos + h * h * sin * sin);
+    let (du, dv) = (k * w * cos, -k * h * sin);
+    (CGPoint::new(0.5 - du / 2.0, 0.5 - dv / 2.0), CGPoint::new(0.5 + du / 2.0, 0.5 + dv / 2.0))
 }
 
 fn set_gradient_colors(layer: &CAGradientLayer, colors: &[Retained<NSColor>]) {
@@ -611,6 +663,7 @@ impl Island {
         let glass: Retained<NSView> = if objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some() {
             let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::new(NSPoint::ZERO, PANEL));
             g.setTintColor(Some(&color(0.0, 0.0, 0.0, 0.82)));
+            // Its own corner radius is set at rest only (see `apply`).
             g.setCornerRadius(0.0);
             glass_effect = Some(g.clone());
             Retained::into_super(g)
@@ -622,6 +675,7 @@ impl Island {
             Retained::into_super(v)
         };
         glass.setWantsLayer(true);
+        layer(&glass).setCornerCurve(unsafe { kCACornerCurveContinuous });
         glass.setAutoresizingMask(full);
         body.addSubview(&glass);
 
@@ -1084,6 +1138,7 @@ impl Island {
         let old_idle_w = self.idle_width();
         *self.display.borrow_mut() = d;
         self.render_content();
+        self.update_rim_color();
         // Text changed but the pill keeps its width: the label update is enough.
         let idle_changed = idle_changed && self.idle_width() != old_idle_w;
         if privacy_changed {
@@ -1184,7 +1239,10 @@ impl Island {
         // while the shape is still bigger. Instead it covers both the on-screen
         // and the target shape (plus room for overshoot) while the spring runs;
         // the body clips it to the shape. It is trimmed to the shape once settled.
-        let glass = glass_size(shown, frame.size, self.glass.frame().size, animate);
+        // (Reduce Motion: no spring, so the glass goes straight to the shape.)
+        let in_flight = animate && !crate::accessibility::reduce_motion();
+        let glass = glass_size(shown, frame.size, self.glass.frame().size, in_flight);
+        let glass_radius = glass_corner_radius(glass == frame.size, radius, corners == ALL_CORNERS);
         let gen = self.apply_gen.get() + 1;
         self.apply_gen.set(gen);
         motion::no_actions(|| {
@@ -1192,6 +1250,7 @@ impl Island {
             self.body.setFrame(frame);
             bl.setCornerRadius(radius);
             self.glass.setFrame(NSRect::new(NSPoint::ZERO, glass));
+            self.set_glass_radius(glass_radius);
             self.black.setFrame(bounds);
             self.rim.set_geometry(bounds, radius, corners);
             self.layout_content(mode, frame.size);
@@ -1212,7 +1271,13 @@ impl Island {
             dispatch_after(motion::settle_secs(spring, velocity), move || {
                 with(|i| {
                     if i.apply_gen.get() == gen {
-                        motion::no_actions(|| i.glass.setFrame(bounds));
+                        // At rest: the glass takes the exact shape, and its
+                        // own (continuous) corners so Liquid Glass lenses the edge.
+                        let r = glass_corner_radius(true, radius, corners == ALL_CORNERS);
+                        motion::no_actions(|| {
+                            i.glass.setFrame(bounds);
+                            i.set_glass_radius(r);
+                        });
                     }
                 });
             });
@@ -1220,14 +1285,22 @@ impl Island {
 
         // Material: notch compact/idle = pure black (merges with the hardware notch);
         // everything else = glass.
+        // Reduce Transparency: a solid fill instead of glass.
         let black = self.geo.get().has_notch() && mode != Mode::Expanded;
-        motion::fade(&kl, if black { 1.0 } else { self.glass_dim.get() }, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
+        let solid = crate::accessibility::reduce_transparency();
+        self.set_solid(solid);
+        motion::fade(&kl, black_opacity(black, solid, self.glass_dim.get()), timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
         let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
         // Shadow only under glass (the notch-black island merges with the bezel).
         self.layout_shadow(frame, radius, spring, velocity, shadow_on && !black && !self.tucked(mode));
         self.rim.set_visible(!black && rim_on);
-        if expanding && rim_on && glint_on {
+        self.update_rim_color();
+        let new_activity = mode == Mode::Activity && prev != Mode::Activity;
+        let reduce_motion = crate::accessibility::reduce_motion();
+        if glint_fires(animate && (expanding || new_activity), rim_on && glint_on && !black, reduce_motion) {
             self.rim.sweep(bounds);
+        } else if reduce_motion {
+            self.rim.stop_sweep();
         }
 
         // Content transition (fade + scale + blur). Incoming content waits for
@@ -1713,12 +1786,80 @@ impl Island {
         }
     }
 
+    /// Rim tint: the accent while media shows, white otherwise.
+    fn update_rim_color(&self) {
+        let d = self.display.borrow();
+        let media = rim_shows_media(self.mode(), self.page.get(), d.has_media);
+        self.rim.set_color(dyn_style::look::rim_color(d.accent, media));
+    }
+
+    /// Liquid Glass corner radius (no-op on the vibrancy fallback, which the
+    /// body clips).
+    fn set_glass_radius(&self, r: CGFloat) {
+        if let Some(g) = &self.glass_effect {
+            if (g.cornerRadius() - r).abs() > 0.01 {
+                g.setCornerRadius(r);
+            }
+        }
+    }
+
+    /// Reduce Transparency: hide the glass and fill the body with the solid
+    /// fallback colour; restore the glass when it is switched off.
+    fn set_solid(&self, solid: bool) {
+        if self.glass.isHidden() == solid {
+            return;
+        }
+        motion::no_actions(|| {
+            self.glass.setHidden(solid);
+            let (r, g, b) = dyn_style::look::SOLID_FALLBACK;
+            let fill = solid.then(|| color(f64::from(r), f64::from(g), f64::from(b), 1.0).CGColor());
+            layer(&self.body).setBackgroundColor(fill.as_deref());
+        });
+    }
+
     pub fn set_artwork(&self, image: Option<&NSImage>) {
         let fallback_small = symbol("music.note", 12.0);
         let fallback_big = symbol("music.note", 26.0);
         self.compact.art.setImage(image.or(fallback_small.as_deref()));
         self.bubble_art.setImage(image.or(fallback_small.as_deref()));
         self.expanded.art.setImage(image.or(fallback_big.as_deref()));
+    }
+}
+
+/// All four corners round (the floating island; the notch island squares its top).
+const ALL_CORNERS: CACornerMask = CACornerMask(0b1111);
+
+/// `NSGlassEffectView.cornerRadius`: the shape's radius once the glass is
+/// trimmed to the shape at rest; square while it is oversized in flight (the
+/// body clips it) and when only some corners are round (its radius applies
+/// to all four; the body clips those too).
+fn glass_corner_radius(at_rest: bool, radius: CGFloat, all_corners: bool) -> CGFloat {
+    if at_rest && all_corners { radius } else { 0.0 }
+}
+
+/// Opacity of the black layer: 1 in the notch-black state; otherwise the
+/// glass dim, or nothing over the solid (Reduce Transparency) fill.
+fn black_opacity(black: bool, solid: bool, dim: f32) -> f32 {
+    match (black, solid) {
+        (true, _) => 1.0,
+        (false, true) => 0.0,
+        (false, false) => dim,
+    }
+}
+
+/// The glint sweeps when the island `opens` (expands, or a new activity
+/// arrives) with the rim and glint `enabled` and visible — never with Reduce Motion.
+fn glint_fires(opens: bool, enabled: bool, reduce_motion: bool) -> bool {
+    opens && enabled && !reduce_motion
+}
+
+/// The island shows media (so the rim takes the accent): the compact
+/// now-playing pill or the expanded media page. Clock, timer and HUD → white.
+fn rim_shows_media(mode: Mode, page: Page, has_media: bool) -> bool {
+    has_media && match mode {
+        Mode::Compact => true,
+        Mode::Expanded => page == Page::Media,
+        Mode::Idle | Mode::Activity => false,
     }
 }
 
@@ -1866,6 +2007,84 @@ pub fn dispatch_after(secs: f64, f: impl FnOnce() + 'static) {
 mod tests {
     use super::*;
     use dyn_style::SpringTrack;
+
+    #[test]
+    fn glass_corners_only_at_rest() {
+        assert_eq!(glass_corner_radius(true, 36.0, true), 36.0);
+        // Oversized in flight: square (the body clips it).
+        assert_eq!(glass_corner_radius(false, 36.0, true), 0.0);
+        // Notch island: top corners square, so the glass can't round all four.
+        assert_eq!(glass_corner_radius(true, 32.0, false), 0.0);
+    }
+
+    #[test]
+    fn notch_black_stays_black() {
+        assert_eq!(black_opacity(true, false, 0.4), 1.0);
+        assert_eq!(black_opacity(true, true, 0.4), 1.0);
+    }
+
+    #[test]
+    fn solid_fill_drops_the_dim() {
+        assert_eq!(black_opacity(false, true, 0.4), 0.0);
+        assert_eq!(black_opacity(false, false, 0.4), 0.4);
+    }
+
+    #[test]
+    fn glint_never_with_reduce_motion() {
+        assert!(glint_fires(true, true, false));
+        assert!(!glint_fires(true, true, true));
+        assert!(!glint_fires(false, true, false));
+        assert!(!glint_fires(true, false, false));
+    }
+
+    #[test]
+    fn rim_tinted_only_while_media_shows() {
+        assert!(rim_shows_media(Mode::Compact, Page::Shelf, true));
+        assert!(rim_shows_media(Mode::Expanded, Page::Media, true));
+        assert!(!rim_shows_media(Mode::Expanded, Page::Timer, true));
+        assert!(!rim_shows_media(Mode::Idle, Page::Media, true));
+        assert!(!rim_shows_media(Mode::Activity, Page::Media, true));
+        assert!(!rim_shows_media(Mode::Compact, Page::Media, false));
+    }
+
+    #[test]
+    fn rim_all_corners_is_the_floating_mask() {
+        let all = CACornerMask::LayerMinXMinYCorner
+            | CACornerMask::LayerMaxXMinYCorner
+            | CACornerMask::LayerMinXMaxYCorner
+            | CACornerMask::LayerMaxXMaxYCorner;
+        assert_eq!(all, ALL_CORNERS);
+    }
+
+    /// Gradient value (0..1 along start → end) at point (x, y) of a `w` × `h` layer.
+    fn glint_t(p: (CGPoint, CGPoint), w: f64, h: f64, x: f64, y: f64) -> f64 {
+        let (s, e) = p;
+        let (du, dv) = (e.x - s.x, e.y - s.y);
+        ((x / w - s.x) * du + (y / h - s.y) * dv) / (du * du + dv * dv)
+    }
+
+    #[test]
+    fn glint_upright_without_tilt() {
+        let (s, e) = glint_points(100.0, 20.0, 100.0, 0.0);
+        assert!((s.x - 0.0).abs() < 1e-9 && (e.x - 1.0).abs() < 1e-9);
+        assert!((s.y - 0.5).abs() < 1e-9 && (e.y - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn glint_band_leans_by_tilt() {
+        let (w, h, band, tilt) = (180.0, 40.0, 120.0, GLINT.tilt);
+        let p = glint_points(w, h, band, tilt);
+        // Centred: the peak line passes through the middle.
+        assert!((glint_t(p, w, h, w / 2.0, h / 2.0) - 0.5).abs() < 1e-9);
+        // Going up by dy, the same value sits dy·tan(tilt) to the right.
+        let dy = 10.0;
+        let t0 = glint_t(p, w, h, 50.0, 10.0);
+        let t1 = glint_t(p, w, h, 50.0 + dy * tilt.tan(), 10.0 + dy);
+        assert!((t0 - t1).abs() < 1e-9, "{t0} vs {t1}");
+        // The gradient spans `band` points horizontally.
+        let span = glint_t(p, w, h, 50.0 + band, 10.0) - t0;
+        assert!((span - 1.0).abs() < 1e-9, "{span}");
+    }
 
     /// Highest value a track reaches from `start` on (sampled every ms for 3 s).
     fn peak(track: &SpringTrack) -> f64 {

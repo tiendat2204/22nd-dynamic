@@ -29,13 +29,13 @@ use objc2::{msg_send, AllocAnyThread, Message};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSNumber, NSString, NSValue};
 use objc2_quartz_core::{
-    kCAMediaTimingFunctionEaseIn, kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, CAAnimation,
-    CAAnimationGroup, CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CASpringAnimation, CATransaction, CATransform3D, NSValueCATransform3DAdditions,
+    kCAMediaTimingFunctionEaseIn, kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, kCATransitionFade,
+    CAAnimation, CAAnimationGroup, CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CASpringAnimation, CATransaction, CATransform3D, CATransition, NSValueCATransform3DAdditions,
 };
 
 pub use dyn_style::timing::ContentTransition;
-pub use dyn_style::Spring;
+pub use dyn_style::{Motion, Spring};
 use dyn_style::SpringTrack;
 
 // ---------------------------------------------------------------- slow motion
@@ -235,7 +235,20 @@ impl Group {
     /// Spring every layer from its captured value to its model value. Returns
     /// the shared initial velocity (for other animations tied to the lead,
     /// such as the shadow path).
+    ///
+    /// With Reduce Motion on, nothing springs: the layers jump to their model
+    /// values and the change cross-fades instead (returns 0).
     pub fn spring(self, spring: Spring) -> f64 {
+        match motion_for(spring, crate::accessibility::reduce_motion()) {
+            Motion::Spring(spring) => self.run(spring),
+            Motion::Fade { duration } => {
+                self.cross_fade(duration);
+                0.0
+            }
+        }
+    }
+
+    fn run(self, spring: Spring) -> f64 {
         let spring = slowed(spring);
         let Some((lead, from)) = self.items.first() else { return 0.0 };
         let velocity = carry_velocity(lead, spring, CACurrentMediaTime(), &Geo::components(from, &Geo::of(lead)));
@@ -253,7 +266,43 @@ impl Group {
         }
         velocity
     }
+
+    /// Reduce Motion: stop any spring in flight (the model already holds the
+    /// target), forget the tracks and cross-fade the lead's parent from the
+    /// old picture to the new one.
+    fn cross_fade(self, duration: f64) {
+        let keys = ["bounds", "position", "cornerRadius"].map(NSString::from_str);
+        for (layer, _) in &self.items {
+            for k in &keys {
+                layer.removeAnimationForKey(k);
+            }
+            let id = layer_id(layer);
+            TRACKS.with(|t| t.borrow_mut().retain(|(l, _), _| *l != id));
+        }
+        let Some(parent) = self.items.first().and_then(|(lead, _)| lead.superlayer()) else { return };
+        let fade = CATransition::new();
+        unsafe {
+            fade.setType(kCATransitionFade);
+            fade.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
+        }
+        fade.setDuration(secs(duration));
+        parent.addAnimation_forKey(&fade, Some(&NSString::from_str("reducedFade")));
+    }
 }
+
+/// How a change with `spring` moves: the spring itself, or — with Reduce
+/// Motion — a short cross-fade. An instant change (the `animate == false`
+/// path) stays instant either way.
+pub fn motion_for(spring: Spring, reduce_motion: bool) -> Motion {
+    if spring.duration <= INSTANT {
+        Motion::Spring(spring)
+    } else {
+        dyn_style::motion(spring, reduce_motion)
+    }
+}
+
+/// Springs this short are a "jump" (`Island::apply` with `animate == false`).
+const INSTANT: f64 = 0.01;
 
 /// Seconds until a `spring` (slowed) started with `velocity` (as returned by
 /// [`Group::spring`]) has settled — the duration of that very animation, plus
@@ -280,6 +329,10 @@ pub fn spring_shadow_path(layer: &CALayer, spring: Spring, velocity: f64, path: 
     let from = presentation(layer).shadowPath();
     no_actions(|| layer.setShadowPath(Some(path)));
     let Some(from) = from else { return };
+    if matches!(motion_for(spring, crate::accessibility::reduce_motion()), Motion::Fade { .. }) {
+        layer.removeAnimationForKey(&NSString::from_str("shadowPath"));
+        return;
+    }
     let anim = ca_spring(slowed(spring), "shadowPath", velocity);
     // SAFETY: CGPath is a CF type, toll-free bridged to an Objective-C object.
     unsafe {
@@ -540,6 +593,21 @@ mod tests {
 
     fn track(layer: &CALayer, name: &'static str) -> SpringTrack {
         TRACKS.with(|t| t.borrow()[&(layer_id(layer), name)])
+    }
+
+    #[test]
+    fn reduce_motion_turns_springs_into_fades() {
+        let fade = Motion::Fade { duration: dyn_style::timing::REDUCED_FADE };
+        for s in [Spring::SMOOTH, Spring::SNAPPY, Spring::BOUNCY] {
+            assert_eq!(motion_for(s, true), fade);
+            assert_eq!(motion_for(s, false), Motion::Spring(s));
+        }
+    }
+
+    #[test]
+    fn instant_change_stays_instant() {
+        let jump = Spring { duration: 0.001, bounce: 0.0 };
+        assert_eq!(motion_for(jump, true), Motion::Spring(jump));
     }
 
     #[test]

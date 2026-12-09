@@ -52,6 +52,10 @@ define_class!(
             }));
             self.install_status_item(mtm);
             observe_screen_changes(args.iter().any(|a| a == "--fake-notch"));
+            // Reduce Motion / Reduce Transparency switched: re-apply the current state.
+            crate::accessibility::observe(|| {
+                island::with(|i| i.apply(i.mode(), false));
+            });
 
             tick_clock();
             if !demo {
