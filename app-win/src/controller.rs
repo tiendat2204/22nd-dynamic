@@ -173,6 +173,7 @@ pub fn start() {
     let panel = with_island(|i| i.panel().hwnd().0 as isize).unwrap_or(0);
     let cfg = settings::current();
     let notify = NotificationMonitor::start(sink.clone(), cfg.notifications.enabled);
+    notify.set_hide_system_banners(cfg.notifications.hide_system_banner);
     let hooks = SystemHooks::start(sink, panel);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -251,6 +252,10 @@ fn on_settings(cfg: &Config) {
     let turned_on = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let on = cfg.notifications.enabled;
+        if let Some(m) = s.notify.as_ref() {
+            // The monitor ignores a repeat of the same value.
+            m.set_hide_system_banners(cfg.notifications.hide_system_banner);
+        }
         let changed = std::mem::replace(&mut s.notify_on, on) != on;
         if changed {
             if let Some(m) = s.notify.as_ref() {

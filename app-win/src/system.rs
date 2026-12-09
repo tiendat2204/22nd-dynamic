@@ -63,7 +63,7 @@ pub struct Settings {
 impl Settings {
     /// A banner's life in seconds (clamped to the setting's range).
     pub fn banner_secs(&self) -> f64 {
-        Notifications { enabled: self.notifications, duration_ms: self.notification_ms }.duration_secs()
+        Notifications { enabled: self.notifications, duration_ms: self.notification_ms, ..Default::default() }.duration_secs()
     }
 }
 
@@ -773,6 +773,7 @@ mod tests {
             badge: "M",
             unread: 0,
             target: dyn_core::BannerTarget { window: 0, hint: app.into() },
+            otp: None,
         })
     }
 

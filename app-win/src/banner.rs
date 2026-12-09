@@ -347,6 +347,7 @@ mod tests {
             badge: "IG",
             unread: 0,
             target: BannerTarget { window: 0, hint: app.into() },
+            otp: None,
         }
     }
 
@@ -455,7 +456,7 @@ mod tests {
     #[test]
     fn duration_follows_the_clamped_setting() {
         use dyn_settings::config::Notifications;
-        let secs = |ms| Notifications { enabled: true, duration_ms: ms }.duration_secs();
+        let secs = |ms| Notifications { duration_ms: ms, ..Default::default() }.duration_secs();
         let mut q = Queue::default();
         q.offer(banner("Zalo", "A", ""), 0.0, secs(500));
         assert_eq!(shown(&q), Some(("A", 2.0)));

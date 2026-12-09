@@ -523,8 +523,14 @@ fn system(lang: Language) -> Vec<Group> {
         group(
             Some(t("system.group.activities")),
             vec![
-                // No "Replace system HUD" row: Windows cannot hide its own volume flyout, so the
-                // island always mirrors volume changes (the setting is kept for macOS).
+                // The island always mirrors volume changes; this hides Windows' own flyout too
+                // (`replace_system_hud` is kept for macOS).
+                toggle(
+                    t("system.replace_windows_osd"),
+                    text(t("system.replace_windows_osd.desc")),
+                    |c| c.system.replace_windows_osd,
+                    |c, v| c.system.replace_windows_osd = v,
+                ),
                 toggle(
                     t("system.charging"),
                     text(t("system.charging.desc")),
@@ -554,6 +560,13 @@ fn system(lang: Language) -> Vec<Group> {
                     NOTIFICATION_SECS,
                     |c| f64::from(c.notifications.duration_ms) / 1000.0,
                     |c, v| c.notifications.duration_ms = (v * 1000.0).round() as u32,
+                )
+                .when(|c| c.notifications.enabled),
+                toggle(
+                    t("system.notifications.hide_system"),
+                    text(t("system.notifications.hide_system.desc")),
+                    |c| c.notifications.hide_system_banner,
+                    |c, v| c.notifications.hide_system_banner = v,
                 )
                 .when(|c| c.notifications.enabled),
                 Row::new(
@@ -669,13 +682,13 @@ mod tests {
     #[test]
     fn sections_have_the_same_rows_as_the_macos_studio() {
         // Minus the two macOS-only rows: Island › Developer › Fake notch, System › Replace system HUD;
-        // plus the Windows-only System › Notifications group.
+        // plus the Windows-only System › Replace Windows volume flyout and Notifications group.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
         assert_eq!(shape(Section::Island), [4, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
-        assert_eq!(shape(Section::System), [2, 3, 3]);
+        assert_eq!(shape(Section::System), [3, 4, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -697,7 +710,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 24);
+        assert_eq!(n, 26);
     }
 
     #[test]

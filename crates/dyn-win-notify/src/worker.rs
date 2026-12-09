@@ -124,7 +124,7 @@ impl Worker {
     fn apply(&mut self, m: Msg) -> bool {
         match m {
             Msg::Enable(on) => self.enabled = on,
-            Msg::HideBanners(on) => {
+            Msg::HideBanners(on) if self.hide_banners != Some(on) => {
                 self.hide_banners = Some(on);
                 if on {
                     // One pass to see which apps are in the Action Center now.
@@ -133,6 +133,7 @@ impl Worker {
                     self.hider.restore_all();
                 }
             }
+            Msg::HideBanners(_) => {}
             Msg::ToastChanged => self.toast_dirty = true,
             Msg::Stop => return true,
         }
