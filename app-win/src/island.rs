@@ -2549,8 +2549,10 @@ impl Island {
         // line count don't change the width), plus slack for pixel snapping.
         let text_w = fit_width(self.renderer.measure(&self.compact_text(), &COMPACT_TEXT)?);
         if self.display.borrow().peek_on().is_some() {
-            // The peek: one line, as wide as it needs, beside the artwork.
-            return Ok(Some(LyricPill { text_w, lines: 1, width: dyn_settings::PillWidth::Auto, icon: true }));
+            // The peek: one line beside the artwork, the pill widened for it.
+            let auto = LyricPill { text_w, lines: 1, width: dyn_settings::PillWidth::Auto, icon: true };
+            let w = crate::glance::peek_width(layout::compact_size(Some(auto)).0);
+            return Ok(Some(LyricPill { width: dyn_settings::PillWidth::Fixed(f64::from(w)), ..auto }));
         }
         Ok(Some(LyricPill { text_w, lines: l.pill_lines.clamp(1, 3), width: l.pill_width, icon: l.show_icon }))
     }

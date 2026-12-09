@@ -47,6 +47,16 @@ pub fn peek_wanted(old: Option<&str>, new: Option<&str>, g: PeekGate) -> bool {
     changed && resting && !g.hidden && g.playing && !own_skip
 }
 
+/// The peek pill is wider than the plain compact pill (250), so it reads as
+/// the pill widening to announce the track, even for a short name.
+pub const PEEK_MIN_W: f32 = 300.0;
+
+/// The peek pill's width: as wide as the text needs (`fit_w`), never
+/// narrower than [`PEEK_MIN_W`] (the compact limits cap it later).
+pub fn peek_width(fit_w: f32) -> f32 {
+    fit_w.max(PEEK_MIN_W)
+}
+
 /// "Title · Artist" (either alone when the other is empty; `None` when both are).
 pub fn peek_text(title: &str, artist: &str) -> Option<String> {
     match (title.trim(), artist.trim()) {
@@ -259,6 +269,14 @@ mod tests {
         assert!(!peek_wanted(Some("a"), Some("b"), PeekGate { playing: false, ..g }));
         assert!(!peek_wanted(Some("a"), Some("b"), PeekGate { since_user_skip: Some(0.8), ..g }));
         assert!(peek_wanted(Some("a"), Some("b"), PeekGate { since_user_skip: Some(USER_SKIP_SECS + 0.1), ..g }), "an old skip");
+    }
+
+    #[test]
+    fn the_peek_pill_widens_past_the_compact_pill() {
+        let (plain, _) = dyn_style::layout::compact_size(None);
+        assert!(peek_width(120.0) > plain);
+        assert_eq!(peek_width(120.0), PEEK_MIN_W);
+        assert_eq!(peek_width(410.0), 410.0);
     }
 
     #[test]
