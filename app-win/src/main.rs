@@ -39,6 +39,8 @@ mod key_lint;
 #[cfg(windows)]
 mod layout;
 #[cfg(windows)]
+mod log;
+#[cfg(windows)]
 mod menu;
 #[cfg(windows)]
 mod motion;
@@ -70,6 +72,9 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    // Release builds have no console: log stderr and panics to a file first.
+    #[cfg(not(debug_assertions))]
+    log::init();
     if let Err(e) = run() {
         eprintln!("22nd Dynamic: {e}");
         std::process::exit(1);
