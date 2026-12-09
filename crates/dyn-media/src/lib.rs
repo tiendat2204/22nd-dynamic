@@ -109,8 +109,21 @@ fn mr_command_id(cmd: MediaCommand) -> Option<u32> {
         MediaCommand::TogglePlayPause => 2,
         MediaCommand::Next => 4,
         MediaCommand::Previous => 5,
-        MediaCommand::Seek(_) => return None,
+        MediaCommand::Seek(_) | MediaCommand::SetShuffle(_) | MediaCommand::SetRepeat(_) => return None,
     })
+}
+
+/// Adapter arguments for a command: `send <id>`, `seek <micros>`,
+/// `shuffle <mode>` or `repeat <mode>` (MediaRemote modes: shuffle 1 off,
+/// 3 tracks; repeat 1 off, 2 track, 3 playlist).
+fn adapter_args(cmd: MediaCommand) -> Option<Vec<String>> {
+    let (f, v) = match cmd {
+        MediaCommand::Seek(s) => ("seek", ((s.max(0.0) * 1_000_000.0) as u64).to_string()),
+        MediaCommand::SetShuffle(on) => ("shuffle", if on { "3" } else { "1" }.to_owned()),
+        MediaCommand::SetRepeat(m) => ("repeat", adapter::repeat_code(m).to_string()),
+        _ => ("send", mr_command_id(cmd)?.to_string()),
+    };
+    Some(vec![f.to_owned(), v])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,13 +448,7 @@ fn run_command(shared: &Shared, cmd: MediaCommand) {
     let current = shared.current.lock().unwrap().clone();
     match (mode, shared.helper.clone()) {
         (Mode::Adapter, Some(h)) => {
-            let args: Vec<String> = match (cmd, mr_command_id(cmd)) {
-                (MediaCommand::Seek(s), _) => {
-                    vec!["seek".into(), ((s.max(0.0) * 1_000_000.0) as u64).to_string()]
-                }
-                (_, Some(id)) => vec!["send".into(), id.to_string()],
-                _ => return,
-            };
+            let Some(args) = adapter_args(cmd) else { return };
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let _ = h.command(&args).stdout(Stdio::null()).status();
         }
@@ -474,6 +481,19 @@ mod tests {
         assert_eq!(mr_command_id(MediaCommand::Next), Some(4));
         assert_eq!(mr_command_id(MediaCommand::Previous), Some(5));
         assert_eq!(mr_command_id(MediaCommand::Seek(1.0)), None);
+        assert_eq!(mr_command_id(MediaCommand::SetShuffle(true)), None);
+    }
+
+    #[test]
+    fn adapter_arguments() {
+        let a = |c| adapter_args(c).unwrap().join(" ");
+        assert_eq!(a(MediaCommand::Next), "send 4");
+        assert_eq!(a(MediaCommand::Seek(1.5)), "seek 1500000");
+        assert_eq!(a(MediaCommand::SetShuffle(true)), "shuffle 3");
+        assert_eq!(a(MediaCommand::SetShuffle(false)), "shuffle 1");
+        assert_eq!(a(MediaCommand::SetRepeat(dyn_core::RepeatMode::Off)), "repeat 1");
+        assert_eq!(a(MediaCommand::SetRepeat(dyn_core::RepeatMode::One)), "repeat 2");
+        assert_eq!(a(MediaCommand::SetRepeat(dyn_core::RepeatMode::All)), "repeat 3");
     }
 
     #[test]

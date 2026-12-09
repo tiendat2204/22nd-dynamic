@@ -92,6 +92,8 @@ mod tests {
             bundle_id: "com.spotify.client".into(),
             artwork: None,
             artwork_id: art.map(String::from),
+            shuffle: None,
+            repeat: None,
         }
     }
 

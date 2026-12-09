@@ -419,10 +419,17 @@ pub mod system {
     }
 }
 
-/// Keep-expanded (pin) button: left of the gear, one tab pitch away.
-pub fn pin_rect() -> Rect {
+/// Audio output button in the tab row, one tab pitch left of the gear: opens
+/// the output picker (over the media page, which it switches to).
+pub fn output_rect() -> Rect {
     let g = gear_rect();
     Rect::new(g.x - TAB_PITCH, g.y, TAB_TARGET, TAB_TARGET)
+}
+
+/// Keep-expanded (pin) button: left of the output button (itself left of the gear), one tab pitch each.
+pub fn pin_rect() -> Rect {
+    let o = output_rect();
+    Rect::new(o.x - TAB_PITCH, o.y, TAB_TARGET, TAB_TARGET)
 }
 
 /// The neutral capsule behind the pin while pinned: the tab capsule's size,
@@ -431,6 +438,66 @@ pub fn pin_capsule_rect() -> Rect {
     let t = pin_rect();
     let (w, h) = TAB_CAPSULE;
     Rect::new(t.x + (t.w - w) / 2.0, t.y + (t.h - h) / 2.0, w, h)
+}
+
+/// Output glyph point size (the gear's).
+pub const OUTPUT_GLYPH_PT: f32 = GEAR_GLYPH_PT;
+
+/// The output picker: a sheet over the media page listing the output devices
+/// (icon, name, checkmark on the default). Rects are relative to the pages
+/// rect ([`pages_rect`]), like the tab row.
+pub mod picker {
+    use super::{Rect, CONTENT_INSET, EXPANDED, TAB_ROW};
+    use std::ops::Range;
+
+    /// Inset of the sheet from the page edges.
+    pub const SHEET_INSET: f32 = 8.0;
+    pub const SHEET_RADIUS: f32 = 16.0;
+    /// "OUTPUT" caption.
+    pub const TITLE: Rect = Rect::new(CONTENT_INSET, TAB_ROW + 4.0, EXPANDED.0 - 2.0 * CONTENT_INSET, 16.0);
+    pub const ROW_H: f32 = 28.0;
+    pub const ROW_PITCH: f32 = 30.0;
+    pub const ROW_RADIUS: f32 = ROW_H / 2.0;
+    const ROWS_TOP: f32 = TAB_ROW + 24.0;
+    const BOTTOM_PAD: f32 = 4.0;
+    const ROW_X: f32 = CONTENT_INSET - 8.0;
+    /// Device glyph and checkmark size, points.
+    pub const GLYPH_PT: f32 = 13.0;
+
+    /// The sheet behind the rows for a page `page_h` tall.
+    pub fn sheet(page_h: f32) -> Rect {
+        Rect::new(SHEET_INSET, TAB_ROW + 2.0, EXPANDED.0 - 2.0 * SHEET_INSET, page_h - 2.0 - SHEET_INSET / 2.0)
+    }
+
+    /// Visible row slot `i` (0 = top).
+    pub fn row(i: usize) -> Rect {
+        Rect::new(ROW_X, ROWS_TOP + i as f32 * ROW_PITCH, EXPANDED.0 - 2.0 * ROW_X, ROW_H)
+    }
+
+    /// Device glyph, name and checkmark inside a row rect.
+    pub fn row_parts(r: Rect) -> (Rect, Rect, Rect) {
+        let icon = Rect::new(r.x + 8.0, r.y + (r.h - 18.0) / 2.0, 22.0, 18.0);
+        let check = Rect::new(r.right() - 30.0, icon.y, 22.0, 18.0);
+        let name = Rect::new(icon.right() + 6.0, r.y + (r.h - 18.0) / 2.0, check.x - icon.right() - 12.0, 18.0);
+        (icon, name, check)
+    }
+
+    /// Row slots that fit a page `page_h` tall.
+    pub fn max_rows(page_h: f32) -> usize {
+        let avail = TAB_ROW + page_h - BOTTOM_PAD - ROWS_TOP;
+        (((avail + (ROW_PITCH - ROW_H)) / ROW_PITCH).floor().max(1.0)) as usize
+    }
+
+    /// First shown device for a wished-for `first`, with `rows` devices.
+    pub fn clamp_first(first: usize, rows: usize, page_h: f32) -> usize {
+        first.min(rows.saturating_sub(max_rows(page_h)))
+    }
+
+    /// Devices shown (indices into the rows), scrolled to `first`.
+    pub fn visible(rows: usize, first: usize, page_h: f32) -> Range<usize> {
+        let first = clamp_first(first, rows, page_h);
+        first..(first + max_rows(page_h)).min(rows)
+    }
 }
 
 /// Placeholder (no artwork) symbol size as a share of its tile.
@@ -494,6 +561,12 @@ pub mod media {
     pub const PREV: Rect = Rect::new(150.0, 124.0, 36.0, 32.0);
     pub const TOGGLE: Rect = Rect::new(192.0, 120.0, 36.0, 40.0);
     pub const NEXT: Rect = Rect::new(234.0, 124.0, 36.0, 32.0);
+    /// Shuffle / repeat, flanking the transport (shown only when the player
+    /// supports them).
+    pub const SHUFFLE: Rect = Rect::new(108.0, 124.0, 36.0, 32.0);
+    pub const REPEAT: Rect = Rect::new(276.0, 124.0, 36.0, 32.0);
+    /// Shuffle / repeat glyph point size.
+    pub const MODE_GLYPH_PT: f32 = 14.0;
     /// Lyric row, below the controls (only when the track has lyrics).
     pub const LYRIC: Rect = Rect::new(22.0, 180.0, 376.0, 20.0);
     /// The current line's translation, right under the lyric (in the
@@ -532,11 +605,40 @@ pub enum Control {
     Next,
     /// The progress bar, at this fraction (0..=1) of the track.
     Seek(f32),
+    Shuffle,
+    Repeat,
+    /// The audio output button (opens / closes the picker).
+    Output,
+    /// Row of the output picker: index into the picker's rows.
+    Device(usize),
     /// The per-track lyric offset nudge: lyrics earlier (−), later (+), and
     /// its readout (back to 0). Callers hide them without lyrics.
     NudgeEarlier,
     NudgeReset,
     NudgeLater,
+}
+
+/// The media page's optional controls, for [`control_at_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MediaChrome {
+    /// The shuffle / repeat buttons are shown.
+    pub shuffle: bool,
+    pub repeat: bool,
+    /// The output button is shown.
+    pub output: bool,
+    /// The output picker is open.
+    pub picker: Option<PickerState>,
+}
+
+/// An open output picker.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickerState {
+    /// Devices listed.
+    pub rows: usize,
+    /// First device shown (scroll).
+    pub first: usize,
+    /// Height of the media page under the tab row.
+    pub page_h: f32,
 }
 
 /// How far around the thin progress track a press still seeks (DIPs).
@@ -550,7 +652,17 @@ fn inside(r: Rect, p: (f32, f32)) -> bool {
 /// sit at `pages` ([`pages_rect`]), showing `page`. Shelf and Timer controls are
 /// [`crate::pages`]' own.
 pub fn control_at(p: (f32, f32), pages: Rect, page: Page) -> Option<Control> {
+    control_at_with(p, pages, page, &MediaChrome::default())
+}
+
+/// [`control_at`] with the media page's optional controls: shuffle / repeat,
+/// the output button and, while it is open, the output picker (which covers
+/// the page: its rows are the only controls under it).
+pub fn control_at_with(p: (f32, f32), pages: Rect, page: Page, chrome: &MediaChrome) -> Option<Control> {
     let local = (p.0 - pages.x, p.1 - pages.y);
+    if chrome.output && inside(output_rect(), local) {
+        return Some(Control::Output);
+    }
     for (n, tab) in Page::ALL.into_iter().enumerate() {
         if inside(tab_rect(n), local) {
             return Some(Control::Tab(tab));
@@ -565,16 +677,23 @@ pub fn control_at(p: (f32, f32), pages: Rect, page: Page) -> Option<Control> {
     if page != Page::Media {
         return None;
     }
+    if let Some(pk) = chrome.picker {
+        let shown = picker::visible(pk.rows, pk.first, pk.page_h);
+        return shown.clone().enumerate().find(|&(slot, _)| inside(picker::row(slot), local)).map(|(_, i)| Control::Device(i));
+    }
     let m = (local.0, local.1 - TAB_ROW);
-    for (r, c) in [
-        (media::PREV, Control::Prev),
-        (media::TOGGLE, Control::Toggle),
-        (media::NEXT, Control::Next),
-        (media::NUDGE_EARLIER, Control::NudgeEarlier),
-        (media::NUDGE_VALUE, Control::NudgeReset),
-        (media::NUDGE_LATER, Control::NudgeLater),
-    ] {
-        if inside(r, m) {
+    let buttons = [
+        (media::PREV, Control::Prev, true),
+        (media::TOGGLE, Control::Toggle, true),
+        (media::NEXT, Control::Next, true),
+        (media::SHUFFLE, Control::Shuffle, chrome.shuffle),
+        (media::REPEAT, Control::Repeat, chrome.repeat),
+        (media::NUDGE_EARLIER, Control::NudgeEarlier, true),
+        (media::NUDGE_VALUE, Control::NudgeReset, true),
+        (media::NUDGE_LATER, Control::NudgeLater, true),
+    ];
+    for (r, c, on) in buttons {
+        if on && inside(r, m) {
             return Some(c);
         }
     }
@@ -772,6 +891,74 @@ mod tests {
         // The artwork / title area is no control.
         assert_eq!(at(media::ART.x + 5.0, TAB_ROW + media::ART.y + 5.0, Page::Media), None);
         assert_eq!(seek_fraction(media::TRACK.right() + 50.0), 1.0);
+    }
+
+    #[test]
+    fn shuffle_repeat_flank_the_transport_and_hide_when_unsupported() {
+        assert!(media::SHUFFLE.right() <= media::PREV.x && media::REPEAT.x >= media::NEXT.right());
+        assert_eq!(media::SHUFFLE.y, media::PREV.y);
+        // Symmetric about the play button.
+        let mid = media::TOGGLE.x + media::TOGGLE.w / 2.0;
+        assert!(((mid - media::SHUFFLE.x) - (media::REPEAT.right() - mid)).abs() < 0.01);
+        let pages = Rect::new(10.0, 4.0, EXPANDED.0, 300.0);
+        let centre = |r: Rect| (pages.x + r.x + r.w / 2.0, pages.y + TAB_ROW + r.y + r.h / 2.0);
+        let on = MediaChrome { shuffle: true, repeat: true, ..Default::default() };
+        assert_eq!(control_at_with(centre(media::SHUFFLE), pages, Page::Media, &on), Some(Control::Shuffle));
+        assert_eq!(control_at_with(centre(media::REPEAT), pages, Page::Media, &on), Some(Control::Repeat));
+        let off = MediaChrome::default();
+        assert_eq!(control_at_with(centre(media::SHUFFLE), pages, Page::Media, &off), None);
+        assert_eq!(control_at_with(centre(media::REPEAT), pages, Page::Media, &off), None);
+        assert_eq!(control_at_with(centre(media::SHUFFLE), pages, Page::Shelf, &on), None);
+    }
+
+    #[test]
+    fn output_button_sits_left_of_the_gear_on_every_page() {
+        let o = output_rect();
+        assert!(o.right() <= gear_rect().x && o.x >= tab_rect(2).right());
+        assert_eq!(o.y, gear_rect().y);
+        let pages = Rect::new(0.0, 0.0, EXPANDED.0, 300.0);
+        let p = (o.x + o.w / 2.0, o.y + o.h / 2.0);
+        let chrome = MediaChrome { output: true, ..Default::default() };
+        assert_eq!(control_at_with(p, pages, Page::Media, &chrome), Some(Control::Output));
+        assert_eq!(control_at_with(p, pages, Page::Shelf, &chrome), Some(Control::Output));
+        assert_eq!(control_at_with(p, pages, Page::Media, &MediaChrome::default()), None);
+    }
+
+    #[test]
+    fn picker_rows_fit_the_page_and_take_the_media_controls_place() {
+        assert_eq!(picker::max_rows(EXPANDED.1), 5);
+        assert_eq!(picker::max_rows(EXPANDED.1 + LYRIC_ROW), 6);
+        let last = picker::row(picker::max_rows(EXPANDED.1) - 1);
+        assert!(last.bottom() <= TAB_ROW + EXPANDED.1, "{last:?}");
+        assert!(picker::row(0).y >= picker::TITLE.bottom());
+        let pages = Rect::new(0.0, 0.0, EXPANDED.0, TAB_ROW + EXPANDED.1);
+        let open = |rows, first| MediaChrome {
+            output: true,
+            shuffle: true,
+            picker: Some(PickerState { rows, first, page_h: EXPANDED.1 }),
+            ..Default::default()
+        };
+        let centre = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert_eq!(control_at_with(centre(picker::row(1)), pages, Page::Media, &open(3, 0)), Some(Control::Device(1)));
+        // Scrolled by two: the second visible row is device 3.
+        assert_eq!(control_at_with(centre(picker::row(1)), pages, Page::Media, &open(9, 2)), Some(Control::Device(3)));
+        // No row there.
+        assert_eq!(control_at_with(centre(picker::row(3)), pages, Page::Media, &open(3, 0)), None);
+        // The media buttons under the sheet are blocked; the tab row still works.
+        let toggle = (media::TOGGLE.x + 5.0, TAB_ROW + media::TOGGLE.y + 5.0);
+        assert_ne!(control_at_with(toggle, pages, Page::Media, &open(1, 0)), Some(Control::Toggle));
+        let o = output_rect();
+        assert_eq!(control_at_with(centre(o), pages, Page::Media, &open(3, 0)), Some(Control::Output));
+    }
+
+    #[test]
+    fn picker_scroll_is_clamped() {
+        assert_eq!(picker::clamp_first(0, 3, EXPANDED.1), 0);
+        assert_eq!(picker::clamp_first(4, 3, EXPANDED.1), 0);
+        assert_eq!(picker::clamp_first(9, 8, EXPANDED.1), 3);
+        assert_eq!(picker::clamp_first(1, 8, EXPANDED.1), 1);
+        assert_eq!(picker::visible(8, 3, EXPANDED.1), 3..8);
+        assert_eq!(picker::visible(2, 0, EXPANDED.1), 0..2);
     }
 
     fn input() -> SizeInput {
@@ -1057,10 +1244,11 @@ mod tests {
     }
 
     #[test]
-    fn pin_sits_left_of_the_gear_clear_of_the_tabs() {
+    fn pin_sits_left_of_the_output_button_clear_of_the_tabs() {
         let pin = pin_rect();
         assert_eq!((pin.w, pin.h), (28.0, 28.0));
-        assert_eq!(pin.right() + (TAB_PITCH - TAB_TARGET), gear_rect().x);
+        assert_eq!(pin.right() + (TAB_PITCH - TAB_TARGET), output_rect().x);
+        assert_eq!(output_rect().right() + (TAB_PITCH - TAB_TARGET), gear_rect().x);
         assert!(pin.x >= tab_rect(3).right() + 4.0);
         assert!(pin.bottom() <= TAB_ROW);
         // The pinned capsule is the tab capsule's size, centred on the pin.

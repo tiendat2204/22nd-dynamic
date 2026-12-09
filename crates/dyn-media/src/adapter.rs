@@ -5,7 +5,7 @@
 //! diff payload is merged key by key, where `null` removes a key.
 
 use base64::Engine as _;
-use dyn_core::NowPlaying;
+use dyn_core::{NowPlaying, RepeatMode};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -105,6 +105,35 @@ fn micros(m: &Map<String, Value>, k_micros: &str, k_secs: &str) -> Option<f64> {
     m.get(k_secs).and_then(Value::as_f64)
 }
 
+/// MediaRemote shuffle mode (1 off, 2 albums, 3 tracks) as on / off;
+/// `None` when the app doesn't report one.
+fn shuffle_from(m: &Map<String, Value>) -> Option<bool> {
+    match m.get("shuffleMode").and_then(Value::as_i64)? {
+        1 => Some(false),
+        2 | 3 => Some(true),
+        _ => None,
+    }
+}
+
+/// MediaRemote repeat mode (1 off, 2 track, 3 playlist).
+fn repeat_from(m: &Map<String, Value>) -> Option<RepeatMode> {
+    match m.get("repeatMode").and_then(Value::as_i64)? {
+        1 => Some(RepeatMode::Off),
+        2 => Some(RepeatMode::One),
+        3 => Some(RepeatMode::All),
+        _ => None,
+    }
+}
+
+/// The adapter's `repeat <mode>` argument for `m`.
+pub(crate) fn repeat_code(m: RepeatMode) -> u8 {
+    match m {
+        RepeatMode::Off => 1,
+        RepeatMode::One => 2,
+        RepeatMode::All => 3,
+    }
+}
+
 fn snapshot_from(
     m: &Map<String, Value>,
     artwork: Option<(&Arc<Vec<u8>>, &String)>,
@@ -149,6 +178,8 @@ fn snapshot_from(
         bundle_id,
         artwork: artwork.map(|(b, _)| Arc::clone(b)),
         artwork_id: artwork.map(|(_, id)| id.clone()),
+        shuffle: shuffle_from(m),
+        repeat: repeat_from(m),
     })
 }
 
@@ -210,6 +241,32 @@ mod tests {
         assert_eq!(np.playback_rate, 2.0);
         assert_eq!(np.duration, 30.5);
         assert_eq!(np.elapsed, 1.5);
+    }
+
+    #[test]
+    fn shuffle_and_repeat_modes() {
+        let mut s = AdapterState::new();
+        let np = s.apply_line(FULL).unwrap().unwrap();
+        assert_eq!((np.shuffle, np.repeat), (None, None), "absent = unsupported");
+        let np = s
+            .apply_line(r#"{"type":"data","diff":true,"payload":{"shuffleMode":3,"repeatMode":2}}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!((np.shuffle, np.repeat), (Some(true), Some(RepeatMode::One)));
+        let np = s
+            .apply_line(r#"{"type":"data","diff":true,"payload":{"shuffleMode":1,"repeatMode":3}}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!((np.shuffle, np.repeat), (Some(false), Some(RepeatMode::All)));
+        let np = s
+            .apply_line(r#"{"type":"data","diff":true,"payload":{"shuffleMode":0,"repeatMode":1}}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!((np.shuffle, np.repeat), (None, Some(RepeatMode::Off)));
+        for m in [RepeatMode::Off, RepeatMode::One, RepeatMode::All] {
+            let line = format!(r#"{{"type":"data","diff":true,"payload":{{"repeatMode":{}}}}}"#, repeat_code(m));
+            assert_eq!(s.apply_line(&line).unwrap().unwrap().repeat, Some(m));
+        }
     }
 
     #[test]

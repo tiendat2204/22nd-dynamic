@@ -15,7 +15,7 @@ use crate::shared::{Msg, Shared};
 use crate::thumb::{tracks_may_share_artwork, ThumbnailTracker};
 use crate::timeline::{is_stale_timeline, resolve_position, split_artist_album};
 use crate::winrt::{
-    aumid, current_aumid, init_mta, is_playing, read_playback, read_props, read_thumbnail,
+    aumid, current_aumid, init_mta, is_playing, read_modes, read_playback, read_props, read_thumbnail,
     read_timeline, real_sessions, request_manager, Manager, Props, Session,
 };
 use dyn_core::NowPlaying;
@@ -400,6 +400,7 @@ impl Worker {
             self.stale_until = None;
         }
         let (is_playing, rate) = read_playback(session);
+        let (shuffle, repeat) = read_modes(session);
         let raw = read_timeline(session);
         let stale = raw.is_some_and(|t| is_stale_timeline(self.prev_tl_sig, t.position, t.end));
         if let Some(t) = raw.filter(|_| !stale) {
@@ -422,6 +423,8 @@ impl Worker {
             bundle_id: id.to_owned(),
             artwork: art.map(|a| Arc::clone(&a.bytes)),
             artwork_id: art.map(|a| a.id.clone()),
+            shuffle,
+            repeat,
         };
         self.publish(Some(np));
 

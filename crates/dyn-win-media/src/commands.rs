@@ -9,12 +9,13 @@
 use crate::queue::{collapse_seeks, Job};
 use crate::select::is_ghost_aumid;
 use crate::shared::Shared;
-use crate::timeline::secs_to_ticks;
+use crate::timeline::{repeat_raw, secs_to_ticks};
 use crate::winrt::{aumid, await_op, init_mta, read_timeline, real_sessions, request_manager, Manager, Session};
 use dyn_core::MediaCommand;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
@@ -84,6 +85,8 @@ fn execute(s: &Session, cmd: MediaCommand) -> Option<bool> {
             let start = read_timeline(s).map(|t| t.start).unwrap_or(0);
             s.TryChangePlaybackPositionAsync(start + secs_to_ticks(secs))
         }
+        MediaCommand::SetShuffle(on) => s.TryChangeShuffleActiveAsync(on),
+        MediaCommand::SetRepeat(m) => s.TryChangeAutoRepeatModeAsync(MediaPlaybackAutoRepeatMode(repeat_raw(m))),
     };
     await_op(&op.ok()?, COMMAND_TIMEOUT)
 }
@@ -95,7 +98,11 @@ fn fallback_media_key(cmd: MediaCommand) {
         MediaCommand::TogglePlayPause => VK_MEDIA_PLAY_PAUSE,
         MediaCommand::Next => VK_MEDIA_NEXT_TRACK,
         MediaCommand::Previous => VK_MEDIA_PREV_TRACK,
-        MediaCommand::Play | MediaCommand::Pause | MediaCommand::Seek(_) => return,
+        MediaCommand::Play
+        | MediaCommand::Pause
+        | MediaCommand::Seek(_)
+        | MediaCommand::SetShuffle(_)
+        | MediaCommand::SetRepeat(_) => return,
     };
     send_media_key(vk);
 }

@@ -6,6 +6,7 @@
 use crate::select::is_ghost_aumid;
 use crate::thumb::Art;
 use crate::timeline::{effective_rate, RawTimeline};
+use dyn_core::RepeatMode;
 use std::sync::mpsc;
 use std::time::Duration;
 use windows::core::RuntimeType;
@@ -89,6 +90,18 @@ pub(crate) fn read_playback(s: &Session) -> (bool, f64) {
         == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     let reported = info.PlaybackRate().ok().and_then(|r| r.Value().ok());
     (playing, effective_rate(reported, playing))
+}
+
+/// Shuffle / repeat as the island shows them: `None` where the session's
+/// controls say it can't change them (the button is hidden).
+pub(crate) fn read_modes(s: &Session) -> (Option<bool>, Option<RepeatMode>) {
+    let Ok(info) = s.GetPlaybackInfo() else { return (None, None) };
+    let controls = info.Controls().ok();
+    let can_shuffle = controls.as_ref().is_some_and(|c| c.IsShuffleEnabled().unwrap_or(false));
+    let can_repeat = controls.as_ref().is_some_and(|c| c.IsRepeatEnabled().unwrap_or(false));
+    let shuffle = info.IsShuffleActive().ok().and_then(|v| v.Value().ok());
+    let repeat = info.AutoRepeatMode().ok().and_then(|v| v.Value().ok()).map(|m| m.0);
+    crate::timeline::modes(can_shuffle, shuffle, can_repeat, repeat)
 }
 
 pub(crate) fn is_playing(s: &Session) -> bool {

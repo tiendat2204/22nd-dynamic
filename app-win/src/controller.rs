@@ -301,7 +301,11 @@ fn debug_event(ev: &Event) {
         ),
         Event::NowPlaying(None) => eprintln!("[now] none"),
         Event::Lyrics(u) => eprintln!("[lyrics] {} lines from {}", u.lines.len(), u.source),
-        Event::Audio(a) => eprintln!("[audio] bluetooth {} volume {:.3}", a.default_is_bluetooth(), a.volume),
+        Event::Audio(a) => {
+            let outputs: Vec<String> =
+                a.picker_rows().iter().map(|o| format!("{}={}{}", o.id, o.name, if o.selected { "*" } else { "" })).collect();
+            eprintln!("[audio] bluetooth {} volume {:.3} outputs {outputs:?}", a.default_is_bluetooth(), a.volume)
+        }
         Event::Load(_) => {}
         other => eprintln!("[system] {other:?}"),
     }
@@ -334,8 +338,13 @@ fn handle(ev: Event) {
         | Event::Bluetooth(_)
         | Event::Hud(_)
         | Event::Fullscreen(_) => {
+            let audio = matches!(ev, Event::Audio(_));
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
+            // The output picker lists the devices: follow adds / removes / the default.
+            if audio && with_island(|i| i.display_snapshot().outputs) != Some(output_rows()) {
+                refresh();
+            }
         }
         // Wired by the UI wave (device banner, visualizer bars, notification banners).
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
@@ -492,6 +501,15 @@ impl Pointer {
                     action(&format!("seek:{}", f64::from(f) * duration));
                 }
             }
+            Control::Shuffle => action("shuffle"),
+            Control::Repeat => action("repeat"),
+            Control::Output => action("picker"),
+            Control::Device(i) => {
+                let id = with_island(|isl| isl.display_snapshot().outputs.get(i).map(|o| o.id)).flatten();
+                if let Some(id) = id {
+                    action(&format!("output:{id}"));
+                }
+            }
         }
     }
 }
@@ -530,6 +548,11 @@ impl InputSink for Pointer {
     }
 
     fn scroll_steps(&self, steps: i32) {
+        // Over the open output picker the wheel scrolls its rows (wheel up = list up).
+        if with_island(|i| i.picker_open()).unwrap_or(false) {
+            log_err("picker", with_island(|i| i.scroll_picker(-steps)).unwrap_or(Ok(())));
+            return;
+        }
         volume_steps(steps);
     }
 
@@ -874,6 +897,7 @@ pub fn refresh() {
         // A named accent wins; "Album art" uses the artwork tint.
         d.accent = named.or(accent);
         d.has_lyrics = has_lyrics;
+        d.outputs = output_rows();
         d.lyric = lyric;
         d.lyric_next = lyric_next;
         d.translation = translation;
@@ -889,6 +913,8 @@ pub fn refresh() {
                 d.position = position;
                 d.duration = n.duration;
                 d.rate = n.playback_rate;
+                d.shuffle = n.shuffle;
+                d.repeat = n.repeat;
             }
             None => {
                 d.has_media = false;
@@ -899,6 +925,8 @@ pub fn refresh() {
                 d.position = 0.0;
                 d.duration = 0.0;
                 d.rate = 0.0;
+                d.shuffle = None;
+                d.repeat = None;
             }
         }
         i.set_display(d)
@@ -963,10 +991,40 @@ fn sync_progress_tick() {
 
 // ---------------------------------------------------------------- actions
 
+/// Rows of the output picker, from the system monitor's audio state.
+fn output_rows() -> Vec<dyn_core::OutputRow> {
+    STATE.with(|s| s.borrow().sys.audio().map(|a| a.picker_rows()).unwrap_or_default())
+}
+
+/// Make output `id` the default (off the UI thread: the endpoint switch can
+/// take a moment). `DYN_OUTPUT_DRY_RUN` set: only log what would be switched
+/// (live checks that must not change the user's device).
+fn set_default_output(id: u32) {
+    let rows = output_rows();
+    let name = rows.iter().find(|o| o.id == id).map_or_else(String::new, |o| o.name.clone());
+    if std::env::var_os("DYN_OUTPUT_DRY_RUN").is_some() {
+        eprintln!("22nd Dynamic: output picker (dry run): would set the default output to {id} ({name})");
+        return;
+    }
+    if rows.iter().any(|o| o.id == id && o.selected) {
+        return; // already the default
+    }
+    let spawned = std::thread::Builder::new().name("dyn-output-switch".into()).spawn(move || {
+        if let Err(e) = dyn_win_system::set_default_output(id) {
+            eprintln!("22nd Dynamic: output {name}: {e}");
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("22nd Dynamic: output switch thread: {e}");
+    }
+}
+
 /// Island buttons and the `--action=` hook: `prev`, `next`, `toggle`,
-/// `seek:<secs>`, `activate-source`, `volume-up`, `volume-down`, `quit`,
-/// `lyrics-earlier`, `lyrics-later`, `lyrics-offset-reset` (this track's
-/// lyric offset, see [`nudge_lyrics`]), `island-hide`, `island-show`.
+/// `seek:<secs>`, `shuffle`, `repeat`, `picker` (open / close the output
+/// picker), `output:<device id>`, `activate-source`, `volume-up`,
+/// `volume-down`, `quit`, `lyrics-earlier`, `lyrics-later`,
+/// `lyrics-offset-reset` (this track's lyric offset, see [`nudge_lyrics`]),
+/// `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
     match name {
@@ -992,6 +1050,18 @@ pub fn action(name: &str) {
     }
     // Media actions need the backends (not in the demo modes).
     if !STATE.with(|s| s.borrow().started) {
+        return;
+    }
+    if name == "picker" {
+        log_err("picker", with_island(|i| i.toggle_picker().map(|_| ())).unwrap_or(Ok(())));
+        return;
+    }
+    if let Some(id) = name.strip_prefix("output:").and_then(|v| v.parse::<u32>().ok()) {
+        set_default_output(id);
+        return;
+    }
+    if name == "shuffle" || name == "repeat" {
+        play_mode(name == "shuffle");
         return;
     }
     let nudge = match name {
@@ -1049,6 +1119,34 @@ pub fn action(name: &str) {
             _ => {}
         }
     });
+}
+
+/// Shuffle (`shuffle`) or repeat tapped: send the next state to the shown
+/// session and show it at once (the player confirms with its next update).
+fn play_mode(shuffle: bool) {
+    let sent = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let target = guarded_target(s.now.as_ref(), s.raw_now.as_ref(), s.guard.is_holding());
+        let n = s.now.as_mut()?;
+        let cmd = if shuffle {
+            let next = !n.shuffle?;
+            n.shuffle = Some(next);
+            MediaCommand::SetShuffle(next)
+        } else {
+            let next = n.repeat?.next();
+            n.repeat = Some(next);
+            MediaCommand::SetRepeat(next)
+        };
+        let m = s.media.as_ref()?;
+        match &target {
+            Some(app) => m.send_to(app, cmd),
+            None => m.send(cmd),
+        }
+        Some(())
+    });
+    if sent.is_some() {
+        refresh();
+    }
 }
 
 /// Debug-build aids for screenshots and live checks: `mode:<idle|compact|
@@ -1125,6 +1223,8 @@ mod tests {
             bundle_id: app.into(),
             artwork: None,
             artwork_id: None,
+            shuffle: None,
+            repeat: None,
         }
     }
 

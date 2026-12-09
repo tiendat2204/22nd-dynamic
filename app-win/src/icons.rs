@@ -30,6 +30,13 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "play.fill" => 0xF5B0,     // PlaySolid
         "pause.fill" => 0xF8AE,    // filled Pause
         "forward.fill" => 0xF8AD,  // filled Next
+        "shuffle" => 0xE8B1,       // Shuffle
+        "repeat" => 0xE8EE,        // RepeatAll
+        "repeat.1" => 0xE8ED,      // RepeatOne
+        // Audio outputs (picker rows, the output button).
+        "hifispeaker.fill" | "airplayaudio" => 0xE7F5, // Speakers
+        "tv" => 0xE7F4,                                // TVMonitor
+        "checkmark" => 0xE73E,                         // CheckMark
         // Tabs and settings.
         "timer" => 0xE916,                        // Stopwatch
         "tray.full.fill" => 0xE7B8,               // Archive box (Shelf tab)
@@ -54,7 +61,14 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 24] = [
+    const USED: [&str; 31] = [
+        "shuffle",
+        "repeat",
+        "repeat.1",
+        "hifispeaker.fill",
+        "airplayaudio",
+        "tv",
+        "checkmark",
         "speaker.slash.fill",
         "speaker.wave.1.fill",
         "speaker.wave.2.fill",

@@ -2,7 +2,7 @@
 //! adapter is unavailable). Polls via `/usr/bin/osascript` only while one of
 //! the two apps is running.
 
-use dyn_core::{MediaCommand, NowPlaying};
+use dyn_core::{MediaCommand, NowPlaying, RepeatMode};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
@@ -17,13 +17,22 @@ const SEP: char = '\u{1f}';
 fn query_script(app: &str) -> String {
     // Spotify reports duration in ms; Music in seconds. Normalised in `parse_reply`.
     let extra = if app == "Spotify" { "artwork url of t" } else { "\"\"" };
+    // Shuffle / repeat, read in their own `try` so an old player without them
+    // still reports the track.
+    let (shuffle, repeat) = if app == "Spotify" { ("shuffling", "repeating") } else { ("shuffle enabled", "song repeat") };
     format!(
         r#"try
 tell application "{app}"
   if player state is stopped then return "stopped"
   set t to current track
   set s to ASCII character 31
-  return (name of t) & s & (artist of t) & s & (album of t) & s & ((duration of t) as string) & s & ((player position) as string) & s & ((player state) as string) & s & {extra}
+  set sh to ""
+  set rp to ""
+  try
+    set sh to ({shuffle} as string)
+    set rp to ({repeat} as string)
+  end try
+  return (name of t) & s & (artist of t) & s & (album of t) & s & ((duration of t) as string) & s & ((player position) as string) & s & ((player state) as string) & s & {extra} & s & sh & s & rp
 end tell
 on error
   return "stopped"
@@ -59,6 +68,8 @@ pub fn parse_reply(bundle_id: &str, out: &str) -> Option<Reply> {
     }
     let is_playing = f[5].trim() == "playing";
     let artwork_url = f.get(6).map(|s| s.trim()).filter(|s| s.starts_with("http")).map(str::to_owned);
+    let shuffle = f.get(7).and_then(|s| parse_bool(s));
+    let repeat = f.get(8).and_then(|s| parse_repeat(s));
     Some(Reply {
         np: NowPlaying {
             title: f[0].to_owned(),
@@ -72,9 +83,30 @@ pub fn parse_reply(bundle_id: &str, out: &str) -> Option<Reply> {
             bundle_id: bundle_id.to_owned(),
             artwork: None,
             artwork_id: None,
+            shuffle,
+            repeat,
         },
         artwork_url,
     })
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Music's `song repeat` (`off` / `one` / `all`) or Spotify's `repeating`
+/// (`true` / `false`: Spotify has no repeat-one in AppleScript).
+fn parse_repeat(s: &str) -> Option<RepeatMode> {
+    match s.trim() {
+        "off" | "false" => Some(RepeatMode::Off),
+        "all" | "true" => Some(RepeatMode::All),
+        "one" => Some(RepeatMode::One),
+        _ => None,
+    }
 }
 
 pub fn is_running(process_name: &str) -> bool {
@@ -126,6 +158,19 @@ pub fn command_script(app: &str, cmd: MediaCommand) -> String {
         MediaCommand::Next => "next track".to_owned(),
         MediaCommand::Previous => "previous track".to_owned(),
         MediaCommand::Seek(s) => format!("set player position to {:.3}", s.max(0.0)),
+        // Spotify: `shuffling` / `repeating` (no repeat-one); Music: `shuffle
+        // enabled` / `song repeat`.
+        MediaCommand::SetShuffle(on) if app == "Spotify" => format!("set shuffling to {on}"),
+        MediaCommand::SetShuffle(on) => format!("set shuffle enabled to {on}"),
+        MediaCommand::SetRepeat(m) if app == "Spotify" => format!("set repeating to {}", m.is_on()),
+        MediaCommand::SetRepeat(m) => format!(
+            "set song repeat to {}",
+            match m {
+                RepeatMode::Off => "off",
+                RepeatMode::All => "all",
+                RepeatMode::One => "one",
+            }
+        ),
     };
     format!("tell application \"{app}\" to {body}")
 }
@@ -169,5 +214,28 @@ mod tests {
             command_script("Spotify", MediaCommand::Seek(12.25)),
             "tell application \"Spotify\" to set player position to 12.250"
         );
+        assert_eq!(command_script("Spotify", MediaCommand::SetShuffle(true)), "tell application \"Spotify\" to set shuffling to true");
+        assert_eq!(command_script("Music", MediaCommand::SetShuffle(false)), "tell application \"Music\" to set shuffle enabled to false");
+        assert_eq!(
+            command_script("Spotify", MediaCommand::SetRepeat(RepeatMode::One)),
+            "tell application \"Spotify\" to set repeating to true"
+        );
+        assert_eq!(
+            command_script("Music", MediaCommand::SetRepeat(RepeatMode::One)),
+            "tell application \"Music\" to set song repeat to one"
+        );
+    }
+
+    #[test]
+    fn reads_shuffle_and_repeat_when_present() {
+        let out = "S\u{1f}A\u{1f}B\u{1f}200\u{1f}3\u{1f}playing\u{1f}\u{1f}true\u{1f}one\n";
+        let r = parse_reply(MUSIC, out).unwrap();
+        assert_eq!((r.np.shuffle, r.np.repeat), (Some(true), Some(RepeatMode::One)));
+        let out = "S\u{1f}A\u{1f}B\u{1f}200000\u{1f}3\u{1f}playing\u{1f}https://x\u{1f}false\u{1f}true\n";
+        let r = parse_reply(SPOTIFY, out).unwrap();
+        assert_eq!((r.np.shuffle, r.np.repeat), (Some(false), Some(RepeatMode::All)));
+        // Older replies (no fields) = unsupported.
+        let r = parse_reply(MUSIC, "S\u{1f}A\u{1f}B\u{1f}200\u{1f}3\u{1f}paused\u{1f}\n").unwrap();
+        assert_eq!((r.np.shuffle, r.np.repeat), (None, None));
     }
 }
