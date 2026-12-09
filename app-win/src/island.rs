@@ -759,6 +759,22 @@ fn track_look(hover: bool) -> (Rect, f32) {
     (layout::track_rect(hover), layout::track_radius(hover))
 }
 
+/// What letting go of a bar drag does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Release {
+    /// Seek here (the press already sought to where it started).
+    seek: Option<f32>,
+    /// Re-anchor the fill here at once, so it doesn't run back from the
+    /// pre-seek position until playback reports the seek.
+    anchor: Option<f32>,
+}
+
+/// Release of a drag pressed at `press`, let go over track fraction
+/// `release` (`None`: not over the expanded Media page / cancelled).
+fn release_plan(press: f32, release: Option<f32>) -> Release {
+    Release { seek: release.filter(|&b| b != press), anchor: release }
+}
+
 /// The knob, centred on the track at fraction `f` (clamped).
 fn knob_rect(f: f32) -> Rect {
     let t = media::TRACK;
@@ -829,6 +845,15 @@ impl Progress {
                 motion::rest(&self.clip, "CornerRadius.Y", radius)?;
                 set_round(&self.clip, (snap(r.w, scale), h), radius)
             }
+        }
+    }
+
+    /// Playback is now at fraction `f` (a seek just sent): the fill runs on
+    /// from there.
+    fn reanchor(&self, f: f32) {
+        if let Some(a) = self.anchor.borrow_mut().as_mut().filter(|a| a.duration > 0.0) {
+            a.pos = f64::from(f.clamp(0.0, 1.0)) * a.duration;
+            a.at = Instant::now();
         }
     }
 
@@ -1773,20 +1798,28 @@ impl Island {
         p.place_track(self.scale(), anim.as_ref())
     }
 
-    /// Dragging the progress bar with the pointer at `p` (island DIPs), or
-    /// released (`None`): the knob shows only while dragging and the fill
-    /// follows it; on release the fill runs from playback again.
-    pub fn set_scrub(&self, p: Option<(f32, f32)>) -> Result<()> {
-        let f = p.and_then(|p| self.track_fraction(p));
+    /// Dragging the progress bar with the pointer at `p` (island DIPs): the
+    /// knob shows (only while dragging) and the fill follows it.
+    pub fn set_scrub(&self, p: (f32, f32)) -> Result<()> {
+        let Some(f) = self.track_fraction(p) else { return Ok(()) };
+        self.views.expanded.progress.set_scrub(Some(f))?;
+        self.set_track_hover(true)
+    }
+
+    /// The drag pressed at fraction `press` ends with the pointer at `p`
+    /// (`None`: cancelled): the knob goes, the fill runs on from where it
+    /// was let go. Returns where to seek, if anywhere new.
+    pub fn end_scrub(&self, press: f32, p: Option<(f32, f32)>) -> Result<Option<f32>> {
+        let r = release_plan(press, p.and_then(|p| self.track_fraction(p)));
         let progress = &self.views.expanded.progress;
-        progress.set_scrub(f)?;
-        if f.is_some() {
-            self.set_track_hover(true)
-        } else if self.mode() == Mode::Expanded && self.page.get() == Page::Media {
-            progress.arm(self.compositor())
-        } else {
-            Ok(())
+        progress.set_scrub(None)?;
+        if let Some(f) = r.anchor {
+            progress.reanchor(f);
         }
+        if self.mode() == Mode::Expanded && self.page.get() == Page::Media {
+            progress.arm(self.compositor())?;
+        }
+        Ok(r.seek)
     }
 
     // ------------------------------------------------------------ layout
@@ -2032,6 +2065,15 @@ mod tests {
         assert_eq!((r0, r1), (rest.h / 2.0, hover.h / 2.0), "round caps");
         assert_eq!((rest.x, rest.w), (hover.x, hover.w));
         assert!((rest.y + rest.h / 2.0 - (hover.y + hover.h / 2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn release_seeks_only_somewhere_new_and_holds_the_fill_there() {
+        assert_eq!(release_plan(0.3, Some(0.7)), Release { seek: Some(0.7), anchor: Some(0.7) });
+        // Let go where it was pressed: that seek is already out.
+        assert_eq!(release_plan(0.3, Some(0.3)), Release { seek: None, anchor: Some(0.3) });
+        // Cancelled / island gone: nothing to seek, playback decides.
+        assert_eq!(release_plan(0.3, None), Release { seek: None, anchor: None });
     }
 
     #[test]

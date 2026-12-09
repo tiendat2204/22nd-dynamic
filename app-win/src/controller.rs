@@ -475,7 +475,7 @@ impl InputSink for Pointer {
         // A press on the progress bar seeks at once (macOS) and shows the knob.
         if matches!(c, Control::Seek(_)) {
             Pointer::activate(c);
-            scrub(Some(p));
+            scrub(p);
         }
         true
     }
@@ -486,7 +486,7 @@ impl InputSink for Pointer {
         let Some(pressed) = STATE.with(|s| s.borrow().pressed) else { return };
         if matches!(pressed, Control::Seek(_)) {
             // The knob follows the pointer along the bar.
-            scrub(Some(p));
+            scrub(p);
             return;
         }
         let under = with_island(|i| i.control_at(p)).flatten();
@@ -505,9 +505,7 @@ impl InputSink for Pointer {
         match (pressed, now) {
             // Dragged along the bar: seek where it was let go.
             (Control::Seek(a), _) => {
-                let b = with_island(|i| i.track_fraction(p)).flatten();
-                scrub(None);
-                if let Some(b) = b.filter(|&b| b != a) {
+                if let Some(b) = end_scrub(a, Some(p)) {
                     Pointer::activate(Control::Seek(b));
                 }
                 track_hover(matches!(now, Some(Control::Seek(_))));
@@ -520,17 +518,28 @@ impl InputSink for Pointer {
     fn pointer_cancel(&self) {
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
             show_press(pressed, false);
-            if matches!(pressed, Control::Seek(_)) {
-                scrub(None);
+            if let Control::Seek(a) = pressed {
+                end_scrub(a, None);
                 track_hover(false);
             }
         }
     }
 }
 
-/// Progress-bar drag at `p` (knob + held fill), or its end.
-fn scrub(p: Option<Point>) {
+/// Progress-bar drag at `p` (knob + held fill).
+fn scrub(p: Point) {
     log_err("scrub", with_island(|i| i.set_scrub(p)).unwrap_or(Ok(())));
+}
+
+/// End of a bar drag pressed at `press`: where to seek, if anywhere new.
+fn end_scrub(press: f32, p: Option<Point>) -> Option<f32> {
+    match with_island(|i| i.end_scrub(press, p))? {
+        Ok(seek) => seek,
+        Err(e) => {
+            log_err("scrub", Err(e));
+            None
+        }
+    }
 }
 
 /// The progress track grows while the pointer is over it.
