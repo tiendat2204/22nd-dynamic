@@ -1,4 +1,5 @@
-//! Backends whose events the island shows later (the UI wave): downloads and system alerts.
+//! Backends whose events the island shows later (the UI wave): downloads, system alerts and
+//! Keep Awake.
 //! Started with the controller, configured from the settings, reported through the
 //! controller's sink as `dyn_core::Event`s. Everything here is off (no thread) while its
 //! setting is off.
@@ -9,10 +10,11 @@
 
 use std::cell::RefCell;
 
+use dyn_core::awake::KeepAwakeRequest;
 use dyn_core::notice::{self, NoticeHandle};
 use dyn_core::EventSink;
 use crate::settings::Config;
-use dyn_mac_system::DownloadWatcher;
+use dyn_mac_system::{DownloadWatcher, KeepAwake};
 
 struct Backends {
     sink: EventSink,
@@ -20,6 +22,9 @@ struct Backends {
     downloads: Option<DownloadWatcher>,
     /// `system.notify_*`: which system alerts pass (`Event::Notice`).
     notices: NoticeHandle,
+    /// Keep Awake (actions `keep-awake`, `keep-awake:<minutes>`, `keep-awake:on|off`); not
+    /// persisted: it ends with the app.
+    awake: KeepAwake,
 }
 
 thread_local! {
@@ -31,7 +36,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()) }));
     sink
 }
 
@@ -47,7 +52,22 @@ pub fn apply(cfg: &Config) {
     });
 }
 
-/// `--action=` names the backends handle; `true` when `name` was one of them.
-pub fn action(_name: &str) -> bool {
+/// `--action=` names the backends handle; `true` when `name` was one of them:
+/// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`.
+pub fn action(name: &str) -> bool {
+    if let Some(r) = KeepAwakeRequest::parse(name) {
+        B.with(|b| {
+            if let Some(b) = b.borrow_mut().as_mut() {
+                b.awake.request(r);
+            }
+        });
+        return true;
+    }
     false
+}
+
+/// Keep Awake as it is now (for a menu check mark / the System page).
+#[allow(dead_code)]
+pub fn keep_awake() -> dyn_core::awake::KeepAwakeState {
+    B.with(|b| b.borrow().as_ref().map(|b| b.awake.state()).unwrap_or_default())
 }

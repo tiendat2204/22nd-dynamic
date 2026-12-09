@@ -29,6 +29,7 @@
 //! Each observer emits its current state once at start, then on change.
 
 mod audio;
+mod awake;
 mod bluetooth;
 mod brightness;
 pub mod classify;
@@ -46,6 +47,7 @@ mod startup;
 mod worker;
 
 pub use audio::{list_output_devices, read_audio_state, read_volume, set_default_output, set_muted, set_volume};
+pub use awake::KeepAwake;
 pub use brightness::read_laptop_brightness;
 pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::is_fullscreen_app_active;

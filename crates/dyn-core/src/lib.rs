@@ -7,6 +7,7 @@
 //! to the main thread.
 
 pub mod activity;
+pub mod awake;
 pub mod clock;
 pub mod download;
 pub mod input;
@@ -58,6 +59,8 @@ pub enum Event {
     /// A short system alert: output device, mic mute, battery low / full, charger watts,
     /// online / offline ([`notice::SysNotice`]).
     Notice(notice::SysNotice),
+    /// Keep Awake turned on / off (or its time ran out).
+    KeepAwake(awake::KeepAwakeState),
 }
 
 // ---------------------------------------------------------------- notifications

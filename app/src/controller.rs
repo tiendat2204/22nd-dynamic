@@ -271,7 +271,9 @@ fn handle(ev: Event) {
         }
         // Wired by the UI wave (device banner, visualizer bars, notification banners,
         // download activity).
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_) | Event::Notice(_) => {}
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Download(_)
+        | Event::Notice(_)
+        | Event::KeepAwake(_) => {}
     }
 }
 

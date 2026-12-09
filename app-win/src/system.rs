@@ -193,7 +193,8 @@ impl SystemState {
             | Event::Spectrum(_)
             | Event::Notification(_)
             | Event::Download(_)
-            | Event::Notice(_) => {
+            | Event::Notice(_)
+            | Event::KeepAwake(_) => {
                 Reaction::default()
             }
         }
