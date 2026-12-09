@@ -1,0 +1,470 @@
+//! Which activities the island shows, and where: the split island's
+//! *attached* (in the island) and *detached* (the minimal bubble beside it)
+//! slots, replacing the controllers' single last-wins activity slot.
+//!
+//! Pure and platform-free: the app feeds it media / timer state and transient
+//! events with a clock in seconds (any monotonic epoch), asks [`Arbiter::shown`]
+//! what to draw, and arms one one-shot timer at [`Arbiter::next_deadline`] that
+//! calls [`Arbiter::expire`]. A stale timer is harmless (expire is idempotent).
+//!
+//! ## Ranking (Apple "two activities", adapted)
+//!
+//! Apple orders concurrent Live Activities by relevance and attaches the most
+//! relevant one; an *alert* briefly takes over in the expanded presentation and
+//! then the island settles back. Ties go to the newest (the order in which each
+//! appears). We rank, highest first:
+//!
+//! 1. **Alert** — a system HUD (volume, brightness, keyboard backlight) or
+//!    "Focus complete": takes the attached spot for its short life, then the
+//!    island returns to what it showed. The HUD needs the wide pill (level
+//!    bar), "Focus complete" its text, so neither fits a bubble.
+//! 2. **Playing media.**
+//! 3. **A running focus timer.**
+//! 4. **Paused media** (still present, but the counting timer is more relevant).
+//! 5. **Transient** — charging, Bluetooth / AirPods: with anything ongoing it
+//!    becomes the bubble; alone it is attached.
+//!
+//! Within a rank the newest wins. The top entry is attached, the second
+//! detached; anything below stays alive (until it expires) but hidden, so a
+//! transient covered by a HUD comes back to the bubble when the HUD ends.
+//!
+//! Like today, each push gets a fresh id (a repeated identical HUD is re-shown)
+//! and a push of the same *slot* replaces the previous one (all HUD kinds share
+//! one slot; key repeat updates it in place). [`Push::arrival`] is true when
+//! the slot was empty or held another kind — the cue for the attention bounce,
+//! which level ticks must not re-fire.
+
+/// Seconds a transient activity (charging, Bluetooth) stays (both apps today).
+pub const ACTIVITY_SECS: f64 = 2.2;
+/// Seconds a HUD (volume, brightness, keyboard backlight) stays.
+pub const HUD_SECS: f64 = 1.4;
+/// Seconds the "Focus complete" alert stays.
+pub const FOCUS_DONE_SECS: f64 = 3.0;
+
+/// What a pushed activity is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Volume,
+    Brightness,
+    KeyboardBacklight,
+    Charging,
+    Bluetooth,
+    FocusDone,
+}
+
+/// Replacement slot: a push replaces the live entry of the same slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKey {
+    Hud,
+    Charging,
+    Bluetooth,
+    FocusDone,
+}
+
+impl Kind {
+    /// How long this kind stays by default.
+    pub fn secs(self) -> f64 {
+        match self {
+            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight => HUD_SECS,
+            Kind::Charging | Kind::Bluetooth => ACTIVITY_SECS,
+            Kind::FocusDone => FOCUS_DONE_SECS,
+        }
+    }
+
+    /// An alert takes the attached spot over everything else.
+    pub fn is_alert(self) -> bool {
+        !matches!(self, Kind::Charging | Kind::Bluetooth)
+    }
+
+    fn slot(self) -> SlotKey {
+        match self {
+            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight => SlotKey::Hud,
+            Kind::Charging => SlotKey::Charging,
+            Kind::Bluetooth => SlotKey::Bluetooth,
+            Kind::FocusDone => SlotKey::FocusDone,
+        }
+    }
+
+    fn rank(self) -> u8 {
+        if self.is_alert() {
+            RANK_ALERT
+        } else {
+            RANK_TRANSIENT
+        }
+    }
+}
+
+const RANK_ALERT: u8 = 5;
+const RANK_PLAYING: u8 = 4;
+const RANK_TIMER: u8 = 3;
+const RANK_PAUSED: u8 = 2;
+const RANK_TRANSIENT: u8 = 1;
+
+/// Media as far as the arbiter cares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Media {
+    #[default]
+    None,
+    Paused,
+    Playing,
+}
+
+/// One live transient / alert activity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry<T> {
+    pub kind: Kind,
+    /// Fresh per push.
+    pub id: u64,
+    pub payload: T,
+    /// Clock time (seconds) the entry disappears.
+    pub deadline: f64,
+    /// Push order, for "newest wins" within a rank.
+    seq: u64,
+}
+
+/// What a slot of the island shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Media,
+    Timer,
+    /// A pushed activity, by [`Entry::id`].
+    Activity(u64),
+}
+
+/// The arbiter's answer: attached to the island and detached in the bubble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub attached: Option<Slot>,
+    pub detached: Option<Slot>,
+}
+
+/// Result of [`Arbiter::push`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Push {
+    pub id: u64,
+    /// New arrival (empty slot or a different kind), not a level tick.
+    pub arrival: bool,
+}
+
+/// Primary / secondary activity arbiter (see the module doc).
+#[derive(Clone, Debug)]
+pub struct Arbiter<T> {
+    media: Media,
+    timer: bool,
+    entries: Vec<Entry<T>>,
+    seq: u64,
+}
+
+impl<T> Default for Arbiter<T> {
+    fn default() -> Self {
+        Arbiter { media: Media::None, timer: false, entries: Vec::new(), seq: 0 }
+    }
+}
+
+impl<T> Arbiter<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_media(&mut self, media: Media) {
+        self.media = media;
+    }
+
+    pub fn media(&self) -> Media {
+        self.media
+    }
+
+    /// A focus timer is running (counting or paused mid-session).
+    pub fn set_timer(&mut self, running: bool) {
+        self.timer = running;
+    }
+
+    pub fn timer(&self) -> bool {
+        self.timer
+    }
+
+    /// Push an activity at `now` for its kind's default duration.
+    pub fn push(&mut self, kind: Kind, payload: T, now: f64) -> Push {
+        self.push_for(kind, payload, now, kind.secs())
+    }
+
+    /// Push an activity at `now` that stays `secs` seconds.
+    pub fn push_for(&mut self, kind: Kind, payload: T, now: f64, secs: f64) -> Push {
+        self.seq += 1;
+        let id = self.seq;
+        let entry = Entry { kind, id, payload, deadline: now + secs.max(0.0), seq: self.seq };
+        let arrival = match self.entries.iter().position(|e| e.kind.slot() == kind.slot() && e.deadline > now) {
+            Some(i) => {
+                let same = self.entries[i].kind == kind;
+                self.entries[i] = entry;
+                !same
+            }
+            None => {
+                self.entries.retain(|e| e.kind.slot() != kind.slot());
+                self.entries.push(entry);
+                true
+            }
+        };
+        Push { id, arrival }
+    }
+
+    /// Drop every entry due at `now`. Returns whether anything was removed.
+    pub fn expire(&mut self, now: f64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.deadline > now);
+        self.entries.len() != before
+    }
+
+    /// When the next entry expires (arm one one-shot timer for it).
+    pub fn next_deadline(&self) -> Option<f64> {
+        self.entries.iter().map(|e| e.deadline).min_by(f64::total_cmp)
+    }
+
+    /// Remove an entry early (e.g. dismissed). Returns whether it was live.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() != before
+    }
+
+    /// The live entry with this id.
+    pub fn get(&self, id: u64) -> Option<&Entry<T>> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Live entries in push order.
+    pub fn entries(&self) -> &[Entry<T>] {
+        &self.entries
+    }
+
+    /// What the island shows now: the best-ranked candidate attached, the
+    /// second detached (call [`Arbiter::expire`] first so due entries are gone).
+    pub fn shown(&self) -> Shown {
+        // (rank, recency, slot); ongoing sources rank below every push of their rank.
+        let mut c: Vec<(u8, u64, Slot)> = self.entries.iter().map(|e| (e.kind.rank(), e.seq, Slot::Activity(e.id))).collect();
+        match self.media {
+            Media::Playing => c.push((RANK_PLAYING, 0, Slot::Media)),
+            Media::Paused => c.push((RANK_PAUSED, 0, Slot::Media)),
+            Media::None => {}
+        }
+        if self.timer {
+            c.push((RANK_TIMER, 0, Slot::Timer));
+        }
+        c.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        let mut it = c.into_iter().map(|(_, _, s)| s);
+        Shown { attached: it.next(), detached: it.next() }
+    }
+
+    /// The attached slot holds a pushed activity (the island is in its
+    /// activity presentation).
+    pub fn attached_activity(&self) -> Option<&Entry<T>> {
+        match self.shown().attached {
+            Some(Slot::Activity(id)) => self.get(id),
+            _ => None,
+        }
+    }
+
+    /// The detached bubble holds a pushed activity.
+    pub fn detached_activity(&self) -> Option<&Entry<T>> {
+        match self.shown().detached {
+            Some(Slot::Activity(id)) => self.get(id),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type A = Arbiter<&'static str>;
+
+    fn shown(a: Option<Slot>, d: Option<Slot>) -> Shown {
+        Shown { attached: a, detached: d }
+    }
+
+    #[test]
+    fn empty_shows_nothing() {
+        let a = A::new();
+        assert_eq!(a.shown(), Shown::default());
+        assert_eq!(a.next_deadline(), None);
+    }
+
+    #[test]
+    fn media_alone_is_attached() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), None));
+        a.set_media(Media::Paused);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), None));
+    }
+
+    #[test]
+    fn transient_alone_is_attached_like_today() {
+        let mut a = A::new();
+        let p = a.push(Kind::Charging, "85%", 0.0);
+        assert!(p.arrival);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(p.id)), None));
+        assert_eq!(a.attached_activity().unwrap().payload, "85%");
+    }
+
+    #[test]
+    fn playing_media_keeps_the_island_and_the_transient_goes_to_the_bubble() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        let c = a.push(Kind::Charging, "85%", 0.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(c.id))));
+        assert_eq!(a.detached_activity().unwrap().kind, Kind::Charging);
+        let b = a.push(Kind::Bluetooth, "AirPods", 0.5);
+        // Newest transient takes the bubble; the older one is hidden, alive.
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(b.id))));
+        assert!(a.get(c.id).is_some());
+    }
+
+    #[test]
+    fn hud_takes_the_island_then_returns() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        let h = a.push(Kind::Volume, "62", 0.0);
+        // Alert attached, media art in the bubble (today's HUD + bubble look).
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(h.id)), Some(Slot::Media)));
+        assert_eq!(a.next_deadline(), Some(HUD_SECS));
+        assert!(!a.expire(HUD_SECS - 0.01));
+        assert!(a.expire(HUD_SECS));
+        assert_eq!(a.shown(), shown(Some(Slot::Media), None));
+        assert!(!a.expire(10.0), "expire is idempotent");
+    }
+
+    #[test]
+    fn transient_covered_by_a_hud_comes_back_to_the_bubble() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        let c = a.push(Kind::Charging, "85%", 0.0);
+        let h = a.push(Kind::Volume, "62", 0.1);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(h.id)), Some(Slot::Media)));
+        assert_eq!(a.next_deadline(), Some(0.1 + HUD_SECS));
+        a.expire(0.1 + HUD_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(c.id))));
+        a.expire(ACTIVITY_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), None));
+    }
+
+    #[test]
+    fn two_transients_newest_attached_older_in_the_bubble() {
+        let mut a = A::new();
+        let c = a.push(Kind::Charging, "85%", 0.0);
+        let b = a.push(Kind::Bluetooth, "AirPods", 1.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(b.id)), Some(Slot::Activity(c.id))));
+        // Charging expires first; AirPods stays alone.
+        a.expire(ACTIVITY_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(b.id)), None));
+    }
+
+    #[test]
+    fn hud_over_two_transients_hides_the_older() {
+        let mut a = A::new();
+        let c = a.push(Kind::Charging, "85%", 0.0);
+        let b = a.push(Kind::Bluetooth, "AirPods", 0.1);
+        let h = a.push(Kind::Brightness, "50", 0.2);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(h.id)), Some(Slot::Activity(b.id))));
+        assert!(a.get(c.id).is_some());
+    }
+
+    #[test]
+    fn timer_ranks_between_playing_and_paused_media() {
+        let mut a = A::new();
+        a.set_timer(true);
+        assert_eq!(a.shown(), shown(Some(Slot::Timer), None));
+        a.set_media(Media::Playing);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Timer)));
+        a.set_media(Media::Paused);
+        assert_eq!(a.shown(), shown(Some(Slot::Timer), Some(Slot::Media)));
+        // A transient with media + timer is hidden behind both…
+        let c = a.push(Kind::Charging, "85%", 0.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Timer), Some(Slot::Media)));
+        // …and takes the bubble once one of them goes.
+        a.set_media(Media::None);
+        assert_eq!(a.shown(), shown(Some(Slot::Timer), Some(Slot::Activity(c.id))));
+    }
+
+    #[test]
+    fn focus_done_is_an_alert() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        let f = a.push(Kind::FocusDone, "Focus complete", 0.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(f.id)), Some(Slot::Media)));
+        assert_eq!(a.next_deadline(), Some(FOCUS_DONE_SECS));
+    }
+
+    #[test]
+    fn newest_alert_wins() {
+        let mut a = A::new();
+        let f = a.push(Kind::FocusDone, "done", 0.0);
+        let h = a.push(Kind::Volume, "10", 0.5);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(h.id)), Some(Slot::Activity(f.id))));
+    }
+
+    #[test]
+    fn hud_ticks_replace_in_place_and_only_arrivals_bounce() {
+        let mut a = A::new();
+        let p1 = a.push(Kind::Volume, "50", 0.0);
+        let p2 = a.push(Kind::Volume, "56", 0.3);
+        assert!(p1.arrival);
+        assert!(!p2.arrival, "a level tick is not an arrival");
+        assert_ne!(p1.id, p2.id, "fresh id per event, like today");
+        assert_eq!(a.entries().len(), 1);
+        // The tick extends the life.
+        assert_eq!(a.next_deadline(), Some(0.3 + HUD_SECS));
+        // Volume → brightness shares the HUD slot but is a kind change.
+        let p3 = a.push(Kind::Brightness, "40", 0.4);
+        assert!(p3.arrival);
+        assert_eq!(a.entries().len(), 1);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(p3.id)));
+        // After it expired, the same kind arrives anew.
+        a.expire(10.0);
+        assert!(a.push(Kind::Brightness, "40", 10.0).arrival);
+    }
+
+    #[test]
+    fn same_kind_after_expiry_but_before_expire_call_is_an_arrival() {
+        let mut a = A::new();
+        a.push(Kind::Charging, "a", 0.0);
+        // The one-shot hasn't fired yet, but the old entry is past its deadline.
+        let p = a.push(Kind::Charging, "b", ACTIVITY_SECS + 1.0);
+        assert!(p.arrival);
+        assert_eq!(a.entries().len(), 1);
+    }
+
+    #[test]
+    fn push_for_custom_duration_and_remove() {
+        let mut a = A::new();
+        let p = a.push_for(Kind::Bluetooth, "x", 1.0, 5.0);
+        assert_eq!(a.next_deadline(), Some(6.0));
+        assert!(a.remove(p.id));
+        assert!(!a.remove(p.id));
+        assert_eq!(a.shown(), Shown::default());
+        // Negative durations clamp to "due now".
+        a.push_for(Kind::Bluetooth, "y", 2.0, -1.0);
+        assert!(a.expire(2.0));
+    }
+
+    #[test]
+    fn next_deadline_is_the_earliest() {
+        let mut a = A::new();
+        a.push(Kind::Charging, "c", 0.0);
+        a.push(Kind::Volume, "v", 0.0);
+        assert_eq!(a.next_deadline(), Some(HUD_SECS));
+    }
+
+    #[test]
+    fn durations_match_the_apps() {
+        assert_eq!((ACTIVITY_SECS, HUD_SECS, FOCUS_DONE_SECS), (2.2, 1.4, 3.0));
+        assert_eq!(Kind::Volume.secs(), HUD_SECS);
+        assert_eq!(Kind::KeyboardBacklight.secs(), HUD_SECS);
+        assert_eq!(Kind::Charging.secs(), ACTIVITY_SECS);
+        assert_eq!(Kind::Bluetooth.secs(), ACTIVITY_SECS);
+        assert_eq!(Kind::FocusDone.secs(), FOCUS_DONE_SECS);
+        assert!(Kind::Volume.is_alert() && Kind::FocusDone.is_alert());
+        assert!(!Kind::Charging.is_alert() && !Kind::Bluetooth.is_alert());
+    }
+}

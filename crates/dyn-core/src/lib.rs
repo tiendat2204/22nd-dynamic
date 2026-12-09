@@ -6,6 +6,7 @@
 //! thread and push them through an [`EventSink`]. The app forwards each event
 //! to the main thread.
 
+pub mod activity;
 pub mod clock;
 pub mod input;
 pub mod paths;
