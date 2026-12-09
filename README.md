@@ -38,7 +38,7 @@
 **Shipping in the app today**
 
 - **Apple-grade motion.** Morphs between compact and expanded with `CASpringAnimation`, using SwiftUI's `snappy` / `smooth` spring parameters. Springs are interruptible and run on the WindowServer, not on a per-frame CPU loop.
-- **Liquid Glass with a rim light.** Uses `NSGlassEffectView` on macOS 26 and falls back to `NSVisualEffectView` on older systems. A thin gradient rim, brightest on the top edge, outlines the island, and a glint sweeps along it on expand.
+- **Liquid Glass with a rim light.** Uses `NSGlassEffectView` on macOS 26 and falls back to `NSVisualEffectView` on older systems. At rest the glass takes the island's continuous corners, so its Liquid Glass edge shows. A thin gradient rim, brightest on the top edge, outlines the island. It is tinted lightly toward the artwork's accent while media shows and is white otherwise. A soft diagonal glint runs along the top edge on expand and when an activity pops in. Reduce Motion and Reduce Transparency are respected.
 - **Notch-aware.** On Macs with a notch, the compact island is pure black and merges into the hardware notch. It only turns to glass when it expands. On other displays it is a floating glass pill.
 - **Now playing for every app.** Spotify, Apple Music, browsers, anything that reports to the system's Now Playing (works on macOS 15.4+). Shows artwork, title, artist and progress, with play/pause, next, previous and seek.
 - **Small and idle-cheap.** A single native binary, no Electron and no web view; the DMG is a few megabytes. Animations are handed to Core Animation, so the app sits near 0% CPU when idle.
