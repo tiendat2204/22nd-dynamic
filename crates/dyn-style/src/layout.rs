@@ -529,6 +529,11 @@ pub fn needs_rearm(
     !same_track || !same_playing || !same_rate || (expected_pos - new_pos).abs() > tolerance
 }
 
+/// Tab glyph point sizes so the glyphs read optically equal: Media, Shelf, Timer (audit #10).
+pub const TAB_GLYPH_PT: [f32; 3] = [14.0, 13.0, 13.0];
+/// Gear glyph point size.
+pub const GEAR_GLYPH_PT: f32 = 13.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;

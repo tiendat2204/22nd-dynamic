@@ -166,6 +166,16 @@ pub const LYRIC_ACCENT_MIX: f64 = 0.35;
 /// Opaque island fill when there is no blurred backdrop.
 pub const SOLID_FALLBACK: (f32, f32, f32) = (0.08, 0.08, 0.09);
 
+/// Paused media: fill at Secondary, equalizer bars resting at 3 pt in Tertiary, artwork scaled to 0.92.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paused {
+    pub eq_rest_h: f64,
+    pub art_scale: f64,
+}
+
+/// Paused-state look (audit #7).
+pub const PAUSED: Paused = Paused { eq_rest_h: 3.0, art_scale: 0.92 };
+
 #[cfg(test)]
 mod tests {
     use super::*;
