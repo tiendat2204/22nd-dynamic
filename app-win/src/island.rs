@@ -14,12 +14,13 @@
 //! │             move between both rects on Compact <-> Expanded, see
 //! │             [`crate::morph`]
 //! └── activity  icon + level bar or text
-//! Glass.root, just under the island
-//! └── neck      black capsule bridging island and bubble while they merge /
-//!               split (compositor expressions, see [`crate::split`])
+//! Glass.root, just under the island (both in the island's material,
+//! `Glass::add_material`; the island covers them where they overlap it)
+//! ├── neck      capsule bridging island and bubble while they merge /
+//! │             split (compositor expressions, see [`crate::split`])
+//! └── bubble    minimal bubble beside the island for the second activity
+//!               (`Display::bubble`: artwork, timer or activity glyph)
 //! Glass.overlay
-//! ├── bubble    minimal bubble beside the island for the second activity
-//! │             (`Display::bubble`: artwork, timer or activity glyph)
 //! └── dots      camera / microphone in use
 //! ```
 //!
@@ -136,6 +137,34 @@ impl Display {
     pub fn timer_compact(&self) -> bool {
         self.timer.is_some() && (!self.has_media || self.timer_attached)
     }
+
+    /// The countdown on the compact right wing: only while the pill shows
+    /// the timer ([`Display::timer_compact`], macOS `wing.setHidden`). With
+    /// the timer in the bubble (media attached) the wing stays empty, so it
+    /// never lands on the title / lyric line.
+    fn wing_text(&self) -> &str {
+        if self.timer_compact() {
+            self.timer.as_deref().unwrap_or("")
+        } else {
+            ""
+        }
+    }
+
+    /// Lines of the compact text: the lyric (plus the next lines) or the
+    /// title; none while the pill shows the timer (the countdown is on the
+    /// wing, paused media waits in the bubble).
+    fn compact_text(&self) -> String {
+        if self.timer_compact() {
+            return String::new();
+        }
+        match self.lyric.as_deref().filter(|l| !l.is_empty()) {
+            Some(l) if !self.lyric_next.is_empty() => {
+                std::iter::once(l.to_string()).chain(self.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n")
+            }
+            Some(l) => l.to_string(),
+            None => self.title.clone(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- styles (macOS fonts / alphas)
@@ -177,9 +206,9 @@ const BUTTON_SMALL: f32 = 18.0;
 const BUTTON_BIG: f32 = 24.0;
 // Tab row glyphs and the gear are drawn at Primary; their opacity is the
 // selection / hover reveal (`reveal::tab_opacity`, `reveal::opacity`).
-/// The minimal bubble's 1 DIP border (its fill is [`SPLIT_FILL`]): none at
-/// normal contrast, as on macOS; under High Contrast it is the island's
-/// system-colour outline.
+/// The minimal bubble's 1 DIP border (its fill is the island's material):
+/// none at normal contrast, as on macOS; under High Contrast it is the
+/// island's system-colour outline.
 const BUBBLE_BORDER: Rgba = (1.0, 1.0, 1.0, 0.0);
 /// Activity icon: SF Symbol 14 pt; Segoe glyphs draw smaller per em, so 16.
 const ACTIVITY_GLYPH: f32 = 16.0;
@@ -201,14 +230,26 @@ fn rgba((r, g, b, a): (f64, f64, f64, f64)) -> Rgba {
     (r as f32, g as f32, b as f32, a as f32)
 }
 
-/// Progress fill (`look::progress_fill`, as on macOS).
-fn fill_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
-    rgba(look::progress_fill(accent, playing))
+/// A white label-ramp tint (EQ, progress fill, placeholder tile) on the
+/// High Contrast ramp when `high_contrast` (`contrast::alpha`); accents and
+/// other colours pass through (macOS `contrast_rgba`).
+fn contrast_tint(c: Rgba, high_contrast: bool) -> Rgba {
+    let (r, g, b, a) = c;
+    if r >= 0.999 && g >= 0.999 && b >= 0.999 {
+        (r, g, b, crate::contrast::alpha(a, high_contrast))
+    } else {
+        c
+    }
 }
 
-/// Equalizer bars (`look::eq_tint`, as on macOS).
-fn eq_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
-    rgba(look::eq_tint(accent, playing))
+/// Progress fill (`look::progress_fill`, as on macOS), for the contrast.
+fn fill_tint(accent: Option<(f64, f64, f64)>, playing: bool, high_contrast: bool) -> Rgba {
+    contrast_tint(rgba(look::progress_fill(accent, playing)), high_contrast)
+}
+
+/// Equalizer bars (`look::eq_tint`, as on macOS), for the contrast.
+fn eq_tint(accent: Option<(f64, f64, f64)>, playing: bool, high_contrast: bool) -> Rgba {
+    contrast_tint(rgba(look::eq_tint(accent, playing)), high_contrast)
 }
 
 /// Lyric line: white with a share of the legible accent, Primary.
@@ -506,6 +547,8 @@ struct Artwork {
     root: ContainerVisual,
     clip: CompositionRoundedRectangleGeometry,
     placeholder: ContainerVisual,
+    /// The placeholder tile's fill and its colour at normal contrast.
+    tile: (CompositionColorBrush, Rgba),
     glyph: TextSurface,
     /// Glyph colour (Tertiary, or the timer orange).
     tint: Cell<Rgba>,
@@ -527,7 +570,7 @@ impl Artwork {
         }
         let placeholder = container(c, &root)?;
         placeholder.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let (bg, _) = solid(c, &placeholder, tile)?;
+        let (bg, tile_brush) = solid(c, &placeholder, tile)?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let tint = label(Label::Tertiary);
         // Sized for the tile by `set_frame`.
@@ -542,7 +585,24 @@ impl Artwork {
             "Vector3(this.Target.Size.X / 2, this.Target.Size.Y / 2, 0)",
         ))?;
         root.StartAnimation(&HSTRING::from("CenterPoint"), &centre)?;
-        Ok(Artwork { root, clip, placeholder, glyph, tint: Cell::new(tint), glyph_pt: Cell::new(None), side: Cell::new(0.0), image })
+        Ok(Artwork {
+            root,
+            clip,
+            placeholder,
+            tile: (tile_brush, tile),
+            glyph,
+            tint: Cell::new(tint),
+            glyph_pt: Cell::new(None),
+            side: Cell::new(0.0),
+            image,
+        })
+    }
+
+    /// The placeholder tile on the High Contrast ramp (the glyph follows
+    /// through the renderer).
+    fn set_high_contrast(&self, on: bool) -> Result<()> {
+        let (brush, tile) = &self.tile;
+        brush.SetColor(color(contrast_tint(*tile, on)))
     }
 
     /// Frame and corner radius; the glyph is sized for the tile. The paused
@@ -1046,7 +1106,7 @@ impl Progress {
         let clip = round_clip(c, &track, (r.w, r.h), radius)?;
         let (bg, track_brush) = solid(c, &track, label(Label::Quaternary))?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let (fill, fill_brush) = solid(c, &track, fill_tint(None, true))?;
+        let (fill, fill_brush) = solid(c, &track, fill_tint(None, true, false))?;
         fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
         // White, faded in and out over `PRESS.down` (as on macOS).
@@ -1279,8 +1339,8 @@ struct ActivityView {
 struct BubbleView {
     root: ContainerVisual,
     _rim: ShapeVisual,
-    /// 1 DIP border (white 0.16; the system-colour outline under High
-    /// Contrast). The fill is [`SPLIT_FILL`] either way.
+    /// 1 DIP border (none; the system-colour outline under High
+    /// Contrast). The fill is the island's material either way.
     rim_brush: CompositionColorBrush,
     /// Media artwork ([`Bubble::Media`]).
     art: Artwork,
@@ -1290,9 +1350,6 @@ struct BubbleView {
     out: Cell<bool>,
 }
 
-/// Fill of the split bubble and the neck: one opaque black, so where the
-/// neck runs under the bubble there is no darker overlap (no double edge).
-const SPLIT_FILL: Rgba = (0.0, 0.0, 0.0, 1.0);
 /// Glyph size in the 30 DIP bubble (shared with macOS).
 const BUBBLE_GLYPH_PT: f32 = dyn_style::layout::BUBBLE_GLYPH_PT;
 
@@ -1301,14 +1358,15 @@ const BUBBLE_GLYPH_PT: f32 = dyn_style::layout::BUBBLE_GLYPH_PT;
 pub const NECK_TIMER: usize = 7;
 
 /// The bridge neck between the island and the split bubble
-/// ([`crate::split`]): a black capsule just under the island (which hides
-/// its left end), whose offset, size and corner radius - and the bubble's
+/// ([`crate::split`]): a capsule of the island's material (a container
+/// clipped to the capsule geometry) under the island and the bubble, which
+/// hide its ends, whose offset, size and corner radius - and the bubble's
 /// squash-stretch and the neck's opacity - are compositor expressions over
 /// the springing island (`Offset`, `Size`) and bubble (`Offset`, `Opacity`).
 /// Bound once per on-switch from one expression template; nothing runs on
 /// the CPU per frame. Off (reduce motion, no spring): stopped and hidden.
 struct Neck {
-    visual: ShapeVisual,
+    visual: ContainerVisual,
     geometry: CompositionRoundedRectangleGeometry,
     /// The template (reference parameters `island`, `bubble`); each start
     /// copies it with the expression of the moment.
@@ -1320,18 +1378,18 @@ struct Neck {
 
 impl Neck {
     fn new(c: &Compositor, glass: &Glass, bubble: &ContainerVisual) -> Result<Neck> {
-        let visual = c.CreateShapeVisual()?;
+        let visual = c.CreateContainerVisual()?;
         visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let geometry = c.CreateRoundedRectangleGeometry()?;
         geometry.SetSize(Vector2 { X: 0.0, Y: 0.0 })?;
-        let shape = c.CreateSpriteShapeWithGeometry(&geometry)?;
-        shape.SetFillBrush(&c.CreateColorBrushWithColor(color(SPLIT_FILL))?)?;
-        visual.Shapes()?.Append(&shape)?;
+        visual.SetClip(&c.CreateGeometricClipWithGeometry(&geometry)?)?;
+        glass.add_material(&visual)?;
         visual.SetIsVisible(false)?;
-        // Under the island (above its shadow): the island's opaque material
-        // covers the neck's left end, the bubble (overlay) its right end.
+        // Under the bubble, which is under the island (all above the
+        // shadow): the island covers the neck's left end, the bubble its
+        // right end; the same material, so no band where they overlap.
         let island = glass.shape.island();
-        glass.root().Children()?.InsertBelow(&visual, island)?;
+        glass.root().Children()?.InsertBelow(&visual, bubble)?;
         let expr = c.CreateExpressionAnimation()?;
         expr.SetReferenceParameter(&HSTRING::from(NeckExpr::ISLAND), &island.cast::<CompositionObject>()?)?;
         expr.SetReferenceParameter(&HSTRING::from(NeckExpr::BUBBLE), &bubble.cast::<CompositionObject>()?)?;
@@ -1563,15 +1621,19 @@ impl Views {
         };
 
         let bubble = {
-            let root = container(c, &glass.overlay)?;
+            // Under the island: while it still overlaps the island's right
+            // cap (splitting, merging) the island and its content stay on
+            // top, so the bubble never covers the EQ / HUD value.
+            let root = c.CreateContainerVisual()?;
+            glass.root().Children()?.InsertBelow(&root, glass.shape.island())?;
             root.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
             root.SetOpacity(0.0)?;
             round_clip(c, &root, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
             // Squash-stretch (`crate::split::stretch`) pulls toward the island:
             // about the right edge's middle.
             root.SetCenterPoint(Vector3 { X: BUBBLE, Y: BUBBLE / 2.0, Z: 0.0 })?;
-            let (bg, _) = solid(c, &root, SPLIT_FILL)?;
-            bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            // The island's material: one piece of glass with it and the neck.
+            glass.add_material(&root)?;
             // Framed for the current scale by `Island::layout_bubble_art`.
             let art = Artwork::new(r, &root, label(Label::Quaternary))?;
             // 1 DIP border (white 0.16), like the macOS layer border.
@@ -1912,18 +1974,7 @@ impl Island {
 
     /// Lines of the compact text: the lyric (plus the next lines) or the title.
     fn compact_text(&self) -> String {
-        let d = self.display.borrow();
-        if d.timer_compact() {
-            // The countdown is on the wing; paused media waits in the bubble.
-            return String::new();
-        }
-        match d.lyric.as_deref().filter(|l| !l.is_empty()) {
-            Some(l) if !d.lyric_next.is_empty() => {
-                std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n")
-            }
-            Some(l) => l.to_string(),
-            None => d.title.clone(),
-        }
+        self.display.borrow().compact_text()
     }
 
     fn idle_text(&self) -> String {
@@ -2221,7 +2272,14 @@ impl Island {
     /// (transparency effects, Energy Saver) and whether animation effects
     /// are on (reduce motion, used from the next transition on).
     pub fn refresh_material(&self) -> Result<()> {
-        self.reduce_motion.set(!crate::accessibility::animations_enabled());
+        let reduce = !crate::accessibility::animations_enabled();
+        if reduce && !self.reduce_motion.replace(reduce) {
+            // No neck under reduce motion: release it now (bubble round,
+            // nothing bound), not at the next split or merge.
+            self.neck_merging.set(false);
+            self.views.neck.set_on(false, &self.views.bubble.root);
+        }
+        self.reduce_motion.set(reduce);
         self.update_marquee()?;
         self.glass.set_translucent(compose::translucency_allowed())?;
         self.apply_contrast(crate::accessibility::high_contrast())
@@ -2234,14 +2292,26 @@ impl Island {
     fn apply_contrast(&self, on: bool) -> Result<()> {
         let outline = crate::accessibility::contrast_outline();
         self.glass.set_high_contrast(on, outline)?;
-        // The split bubble (opaque either way, `SPLIT_FILL`, like the neck):
-        // under High Contrast its border is the island's system-colour outline.
+        // The split bubble (the island's material, which `set_high_contrast`
+        // just switched): under High Contrast its border is the island's
+        // system-colour outline.
         let bubble_rim = if on { rgb_a((outline.0.into(), outline.1.into(), outline.2.into()), 1.0) } else { BUBBLE_BORDER };
         self.views.bubble.rim_brush.SetColor(color(bubble_rim))?;
         if self.high_contrast.replace(on) == on {
             return Ok(());
         }
         self.renderer.set_high_contrast(on)?;
+        // Non-text tints on the same ramp (macOS `contrast_rgba`): the
+        // artwork placeholder tiles, the EQ bars and the progress fill.
+        let m = &self.views.morph;
+        for art in [&m.art_compact, &m.art_expanded, &self.views.bubble.art] {
+            art.set_high_contrast(on)?;
+        }
+        {
+            let d = self.display.borrow();
+            self.views.compact.eq.set_tint(eq_tint(d.accent, d.playing, on))?;
+            self.views.expanded.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, on)))?;
+        }
         let track = color(rgb_a((1.0, 1.0, 1.0), Label::Quaternary.alpha_for(on) as f32));
         self.views.activity.track_brush.SetColor(track)?;
         self.views.expanded.progress.track_brush.SetColor(track)?;
@@ -2670,8 +2740,9 @@ impl Island {
         let timer_only = d.timer_compact();
         let c = &v.compact;
         c.eq.root.SetIsVisible(!timer_only)?;
-        c.wing.visual().SetIsVisible(timer_only)?;
-        c.wing.set_text(d.timer.as_deref().unwrap_or(""))?;
+        // The text decides the wing's visibility (a `TextSurface` shows
+        // whenever it has text): empty unless the pill shows the timer.
+        c.wing.set_text(d.wing_text())?;
         let m = &v.morph;
         if timer_only {
             // 12 pt, as on macOS (not the tile's placeholder size).
@@ -2679,7 +2750,7 @@ impl Island {
         } else {
             m.art_compact.set_glyph("music.note", label(Label::Tertiary), None)?;
         }
-        c.eq.set_tint(eq_tint(d.accent, d.playing))?;
+        c.eq.set_tint(eq_tint(d.accent, d.playing, self.high_contrast.get()))?;
         self.render_artwork()?;
 
         let e = &v.expanded;
@@ -2702,7 +2773,7 @@ impl Island {
         }
         let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
         e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
-        e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing)))?;
+        e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, self.high_contrast.get())))?;
         e.lyric.set_color(lyric_tint(d.accent))?;
         // Paused media's expanded artwork rests a little smaller (macOS
         // too); the compact tile stays full size.
@@ -3044,6 +3115,53 @@ mod tests {
         assert_eq!(REMAINING.align, HAlign::Left);
         assert_eq!(SOURCE.align, HAlign::Left);
         const { assert!(SOURCE.caps && SOURCE.tracking > 0.0) };
+    }
+
+    #[test]
+    fn wing_only_with_the_timer_pill_never_over_the_lyric() {
+        // Media + lyric attached, focus timer detached into the bubble.
+        let d = Display {
+            has_media: true,
+            title: "Song".into(),
+            lyric: Some("A long lyric line".into()),
+            timer: Some("24:45".into()),
+            timer_attached: false,
+            ..Default::default()
+        };
+        assert!(!d.timer_compact());
+        assert_eq!(d.wing_text(), "");
+        assert_eq!(d.compact_text(), "A long lyric line");
+        // Timer pill (no media, or attached over paused media): the wing
+        // shows the countdown and no text shares the line.
+        for d in [
+            Display { has_media: false, ..d.clone() },
+            Display { timer_attached: true, ..d.clone() },
+        ] {
+            assert!(d.timer_compact());
+            assert_eq!(d.wing_text(), "24:45");
+            assert_eq!(d.compact_text(), "");
+        }
+        // (The text box reserves only the EQ's width, not the wider wing's:
+        // the two never share the pill, as on macOS.)
+    }
+
+    #[test]
+    fn white_tints_move_up_the_contrast_ramp_accents_stay() {
+        // Paused EQ / fill: white on the label ramp → the High Contrast ramp.
+        let paused = eq_tint(None, false, false);
+        assert_eq!(eq_tint(None, false, true).3, crate::contrast::alpha(paused.3, true));
+        assert!(eq_tint(None, false, true).3 > paused.3);
+        let fill = fill_tint(None, false, false);
+        assert_eq!(fill_tint(None, false, true).3, crate::contrast::alpha(fill.3, true));
+        // Off: the token as is.
+        assert_eq!(paused, rgba(look::eq_tint(None, false)));
+        // An accent passes through (macOS `contrast_rgba`).
+        let accent = Some((0.9, 0.2, 0.4));
+        assert_eq!(eq_tint(accent, true, true), eq_tint(accent, true, false));
+        // The placeholder tile (Quaternary) brightens too.
+        let tile = label(Label::Quaternary);
+        assert!(contrast_tint(tile, true).3 > tile.3);
+        assert_eq!(contrast_tint(tile, false), tile);
     }
 
     #[test]
