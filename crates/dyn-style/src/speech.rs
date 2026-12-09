@@ -3,8 +3,8 @@
 //! apps say the same thing. Pure strings, English for now (the one table an
 //! i18n pass changes).
 //!
-//! Display glyphs never reach speech: the "·" separator and the "✕" of a
-//! disconnected device are translated ([`spoken`]).
+//! Display glyphs never reach speech: the "·" separator, the "✕" of a
+//! disconnected device and the idle pill's "⚡" are translated ([`spoken`]).
 
 /// Text of a muted volume HUD (Windows hides it behind the bar): what tells a
 /// mute from volume 0. A slashed speaker icon (`speaker.slash…`) also means
@@ -19,13 +19,24 @@ pub fn kind(icon: &str) -> &str {
 }
 
 /// Display text made speakable: "AirPods · 80%" → "AirPods, 80%",
-/// "WH-1000 ✕" → "WH-1000 disconnected"; trimmed.
+/// "WH-1000 ✕" → "WH-1000 disconnected", "⚡85%" → "charging 85%"; a gap of
+/// two or more spaces (the idle pill's separator) becomes ", "; trimmed.
 pub fn spoken(text: &str) -> String {
-    let mut s = text.trim().replace(" · ", ", ").replace('·', ",");
+    let mut s = text.trim().replace(" · ", ", ").replace('·', ",").replace('⚡', " charging ");
     if let Some(head) = s.strip_suffix('✕') {
         s = format!("{} disconnected", head.trim_end());
     }
-    s.replace('✕', "disconnected").trim().to_string()
+    let s = s.replace('✕', " disconnected ");
+    // Words split on whitespace; a run of 2+ spaces in the display text
+    // separates parts.
+    let mut out = String::new();
+    for part in s.split("  ").map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|p| !p.is_empty()) {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&part);
+    }
+    out.replace(" ,", ",")
 }
 
 /// What a screen reader announces for an activity: "Volume 62%",
@@ -90,9 +101,9 @@ pub fn island_name(media: Option<(&str, &str, bool)>, activity: Option<String>, 
     if let Some(t) = timer.filter(|t| !t.is_empty()) {
         return timer_name(Some(t));
     }
-    match idle.trim() {
-        "" => "22nd Dynamic".into(),
-        i => i.to_string(),
+    match spoken(idle) {
+        i if i.is_empty() => "22nd Dynamic".into(),
+        i => i,
     }
 }
 
@@ -140,9 +151,12 @@ mod tests {
         assert_eq!(speech("airpods", "AirPods · 80%", None), "AirPods, 80%");
         assert_eq!(speech("headphones", "WH-1000 ✕", None), "WH-1000 disconnected");
         assert_eq!(speech("headphones", "WH-1000…", None), "WH-1000…");
-        for s in [spoken("A·B"), spoken("x ✕ y"), spoken(" ✕ ")] {
-            assert!(!s.contains('·') && !s.contains('✕'), "{s}");
+        for s in [spoken("A·B"), spoken("x ✕ y"), spoken(" ✕ "), spoken("⚡40%")] {
+            assert!(!s.contains('·') && !s.contains('✕') && !s.contains('⚡'), "{s}");
         }
+        assert_eq!(spoken("⚡85%"), "charging 85%");
+        assert_eq!(island_name(None, None, None, "12:00  ⚡85%  CPU 12% · RAM 50%"), "12:00, charging 85%, CPU 12%, RAM 50%");
+        assert_eq!(island_name(None, None, None, "⚡40%"), "charging 40%");
     }
 
     #[test]
@@ -163,7 +177,7 @@ mod tests {
         assert_eq!(island_name(media, None, None, "12:00"), "Midnight City, M83");
         assert_eq!(island_name(Some(("Song", "", false)), None, None, ""), "Song, paused");
         assert_eq!(island_name(None, None, Some("24:59"), "12:00"), "Focus timer 24:59");
-        assert_eq!(island_name(None, Some(String::new()), None, "12:00  85%"), "12:00  85%");
+        assert_eq!(island_name(None, Some(String::new()), None, "12:00  85%"), "12:00, 85%");
         assert_eq!(island_name(None, None, None, ""), "22nd Dynamic");
     }
 

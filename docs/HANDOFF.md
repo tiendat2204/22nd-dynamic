@@ -707,8 +707,8 @@ Still to check:
 1. Real activities: plug in the charger and connect AirPods with music playing → the bubble
    beside the media for 2.2 s, then merge; a volume key during it → HUD attached, the artwork in
    the bubble, charging back afterwards if still alive.
-2. Real volume keys from idle: one bounce per press burst, none on held-key ticks; mute → "Muted"
-   and no bounce ("Volume muted"); brightness while the volume HUD shows → one bounce, the
+2. Real volume keys from idle: one bounce per press burst, none on held-key ticks; mute → "Volume muted"
+   and no bounce; brightness while the volume HUD shows → one bounce, the
    number jumps (no roll).
 3. Focus timer running with music: timer bubble; pause the music → the timer attaches and the
    artwork moves to the bubble.

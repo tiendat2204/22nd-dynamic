@@ -1296,6 +1296,10 @@ const SPLIT_FILL: Rgba = (0.0, 0.0, 0.0, 1.0);
 /// Glyph size in the 30 DIP bubble (shared with macOS).
 const BUBBLE_GLYPH_PT: f32 = dyn_style::layout::BUBBLE_GLYPH_PT;
 
+/// One-shot timer id ([`Panel::start_timer`]): a bubble merge has settled
+/// ([`Island::neck_settled`]).
+pub const NECK_TIMER: usize = 7;
+
 /// The bridge neck between the island and the split bubble
 /// ([`crate::split`]): a black capsule just under the island (which hides
 /// its left end), whose offset, size and corner radius - and the bubble's
@@ -1303,10 +1307,6 @@ const BUBBLE_GLYPH_PT: f32 = dyn_style::layout::BUBBLE_GLYPH_PT;
 /// the springing island (`Offset`, `Size`) and bubble (`Offset`, `Opacity`).
 /// Bound once per on-switch from one expression template; nothing runs on
 /// the CPU per frame. Off (reduce motion, no spring): stopped and hidden.
-/// One-shot timer id ([`Panel::start_timer`]): a bubble merge has settled
-/// ([`Island::neck_settled`]).
-pub const NECK_TIMER: usize = 7;
-
 struct Neck {
     visual: ShapeVisual,
     geometry: CompositionRoundedRectangleGeometry,
