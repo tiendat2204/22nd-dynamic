@@ -183,7 +183,7 @@ pub(crate) fn scan(enumerator: &IMMDeviceEnumerator) -> Scan {
     }
 }
 
-fn default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+pub(crate) fn default_render_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
     // SAFETY: plain COM call.
     let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }.ok()?;
     let id = endpoint_id(&dev);

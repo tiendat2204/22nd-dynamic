@@ -18,21 +18,36 @@
 //! - Load: CPU/RAM every 2 s, only while [`SystemMonitor::set_load_sampling`] is on; the
 //!   thread otherwise blocks in the kernel, so idle CPU is ~0.
 //!
+//! - System HUDs (off until [`SystemMonitor::set_system_huds`]): Caps / Num Lock through a
+//!   listen-only Raw Input keyboard sink, laptop panel brightness through power-setting
+//!   notifications, USB device arrival / removal through `WM_DEVICECHANGE`, all on one hidden
+//!   message-only window that exists only while enabled.
+//!
+//! - Visualizer: [`SpectrumMonitor`] (its own thread) captures the default output through WASAPI
+//!   loopback and emits `Spectrum` bands at most ~30 Hz, only while active.
+//!
 //! Each observer emits its current state once at start, then on change.
 
 mod audio;
 mod bluetooth;
+mod brightness;
 pub mod classify;
+mod devices;
 mod fullscreen;
+mod huds;
 mod load;
+mod lockkeys;
 mod power;
 mod privacy;
+mod spectrum;
 mod startup;
 mod worker;
 
 pub use audio::{read_audio_state, read_volume, set_muted, set_volume};
+pub use brightness::read_laptop_brightness;
 pub use fullscreen::is_fullscreen_app_active;
 pub use power::read_power_state;
+pub use spectrum::SpectrumMonitor;
 pub use startup::{is_start_with_windows, set_start_with_windows};
 
 use dyn_core::EventSink;
@@ -72,6 +87,19 @@ impl SystemMonitor {
     /// The first sample arrives one interval after enabling.
     pub fn set_load_sampling(&self, on: bool) {
         self.waker.send(Msg::SetLoad(on));
+    }
+
+    /// Turns the system HUD sources on or off (default off; off costs nothing):
+    /// - `Event::Hud` with `HudKind::CapsLock` / `HudKind::NumLock` (`level` 1.0 = on,
+    ///   0.0 = off) on every toggle;
+    /// - `Event::Hud` with `HudKind::Brightness` when the built-in panel brightness changes
+    ///   (laptops only; nothing on desktops);
+    /// - `Event::Device` when a USB device is plugged in or removed (with its friendly name;
+    ///   suppressed for a few seconds after resume).
+    ///
+    /// Enabling records the current state as a baseline and emits nothing by itself.
+    pub fn set_system_huds(&self, on: bool) {
+        self.waker.send(Msg::SetSystemHuds(on));
     }
 
     /// See [`set_volume`].
