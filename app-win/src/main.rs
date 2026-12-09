@@ -117,12 +117,14 @@ mod timers {
     pub const NECK: usize = crate::island::NECK_TIMER;
 }
 
-/// Local time as `HH:MM`, and milliseconds until the next minute starts.
+/// Local time as `HH:MM` (or `h:MM AM` with the 24-hour clock off), and
+/// milliseconds until the next minute starts.
 #[cfg(windows)]
 fn clock_now() -> (String, u32) {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     let left = (60 - u32::from(t.wSecond)) * 1000 - u32::from(t.wMilliseconds);
-    (format!("{:02}:{:02}", t.wHour, t.wMinute), left.max(1) + 50)
+    let h24 = settings::read(|c| c.island.clock_24h);
+    (dyn_settings::format_clock(t.wHour.into(), t.wMinute.into(), h24), left.max(1) + 50)
 }
 
 /// The macOS `--demo` content.
@@ -334,6 +336,18 @@ fn run() -> windows::core::Result<()> {
     }
     island.panel().show();
     island.panel().start_timer(timers::CLOCK, next_ms);
+    // 12 / 24-hour clock switched: re-format now (the timer re-arms itself).
+    {
+        let weak = Rc::downgrade(&island);
+        let h24 = Cell::new(cfg.island.clock_24h);
+        settings::subscribe(Box::new(move |c| {
+            if h24.replace(c.island.clock_24h) != c.island.clock_24h {
+                if let Some(i) = weak.upgrade() {
+                    i.panel().start_timer(timers::CLOCK, 1);
+                }
+            }
+        }));
+    }
     if cycle {
         island.panel().start_timer(timers::DEMO, timers::DEMO_STEP_MS);
     }

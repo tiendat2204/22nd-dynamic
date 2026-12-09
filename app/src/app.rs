@@ -70,6 +70,15 @@ define_class!(
             }
             settings::subscribe(Box::new(move |c| {
                 island::with(|i| i.apply_settings(c));
+                // 12 / 24-hour clock switched: re-format now.
+                let clock = clock_string();
+                island::with(|i| {
+                    let mut d = i.display_snapshot();
+                    if d.clock != clock {
+                        d.clock = clock;
+                        i.set_display(d);
+                    }
+                });
                 if !demo {
                     controller::on_settings(c);
                 }
@@ -251,7 +260,8 @@ fn clock_string() -> String {
         libc_time::time(&mut t);
         libc_time::localtime_r(&t, tm.as_mut_ptr());
         let tm = tm.assume_init();
-        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+        let h24 = settings::read(|c| c.island.clock_24h);
+        dyn_settings::format_clock(tm.tm_hour.clamp(0, 23) as u32, tm.tm_min.clamp(0, 59) as u32, h24)
     }
 }
 

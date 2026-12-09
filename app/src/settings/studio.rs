@@ -1022,6 +1022,8 @@ fn island_page(p: &mut Page) {
 
     p.card(Some(t("island.group.show")));
     p.toggle(t("island.show_clock"), None, |c| c.island.show_clock, |c, v| c.island.show_clock = v);
+    let h24 = p.toggle(t("island.clock_24h"), Some(t("island.clock_24h.desc")), |c| c.island.clock_24h, |c, v| c.island.clock_24h = v);
+    p.enable_when(|c| c.island.show_clock, vec![Retained::into_super(h24)]);
     p.toggle(t("island.show_battery"), None, |c| c.island.show_battery, |c, v| c.island.show_battery = v);
     p.toggle(t("island.show_cpu_ram"), None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v);
     p.toggle(t("island.privacy_dots"), None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v);

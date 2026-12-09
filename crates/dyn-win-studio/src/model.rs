@@ -224,6 +224,8 @@ fn island(lang: Language) -> Vec<Group> {
             Some(t("island.group.show")),
             vec![
                 toggle(t("island.show_clock"), Desc::None, |c| c.island.show_clock, |c, v| c.island.show_clock = v),
+                toggle(t("island.clock_24h"), text(t("island.clock_24h.desc")), |c| c.island.clock_24h, |c, v| c.island.clock_24h = v)
+                    .when(|c| c.island.show_clock),
                 toggle(t("island.show_battery"), Desc::None, |c| c.island.show_battery, |c, v| c.island.show_battery = v),
                 toggle(t("island.show_cpu_ram"), Desc::None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v),
                 toggle(t("island.privacy_dots"), Desc::None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v),
@@ -532,7 +534,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 18);
+        assert_eq!(n, 19);
     }
 
     #[test]
@@ -669,6 +671,9 @@ mod tests {
         c.island.hover_open = false;
         assert!(!enabled(&island, "Hover delay", &c));
         assert!(enabled(&island, "Size", &c));
+        assert!(enabled(&island, "24-hour clock", &c));
+        c.island.show_clock = false;
+        assert!(!enabled(&island, "24-hour clock", &c));
 
         let lyrics = en(Section::Lyrics);
         let mut c = Config::default();
