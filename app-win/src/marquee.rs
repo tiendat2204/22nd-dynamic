@@ -6,7 +6,8 @@
 //!   `dwell`, scrolls left by one copy (`text + gap`) at `speed`, and repeats.
 //!   The surface holds two copies `gap` apart, so the loop is seamless; one
 //!   compositor keyframe animation (`Forever`, `DelayTime = dwell`) moves it.
-//!   Both ends fade. Not on screen, or animation effects off: no scroll, the
+//!   The trailing end always fades; the leading fade comes in only while
+//!   the title moves (Apple Music), keyed on the same loop. Not on screen, or animation effects off: no scroll, the
 //!   trailing fade stays.
 //!
 //! Pure: no Windows types.
@@ -78,6 +79,23 @@ pub fn look(text_w: f32, box_w: f32, scroll: bool, max_surface_w: f32) -> Look {
     }
 }
 
+/// The leading fade over one marquee loop: (keyframe progress, share of the
+/// fade width). None while resting, in over the time the text takes to move
+/// one fade width once the scroll starts, out again by the end of the scroll
+/// (a quarter of the scroll at most each way).
+pub fn leading_keys(p: &Plan) -> [(f32, f32); 5] {
+    let ramp = (MARQUEE.fade / MARQUEE.speed).min(p.scroll / 4.0);
+    let r = (ramp / p.period) as f32;
+    let end = p.scroll_end();
+    [(0.0, 0.0), (r, 1.0), (end - r, 1.0), (end, 0.0), (1.0, 0.0)]
+}
+
+/// A line of a multi-line text keeps its configured alignment when it fits;
+/// an overflowing line starts at the leading edge (its tail fades).
+pub fn keeps_alignment(line_w: f32, box_w: f32) -> bool {
+    !overflows(line_w, box_w)
+}
+
 /// Fade mask over a `box_w` box: (offset 0..1, alpha) stops of a horizontal
 /// gradient. `leading` fades the start too (marquee). The fade shrinks to
 /// half the box (a third with both ends) for very narrow boxes.
@@ -131,6 +149,30 @@ mod tests {
         assert_eq!(plan(200.0, 290.0, BIG, MARQUEE), None, "fits: no marquee");
         let still = Marquee { speed: 0.0, ..MARQUEE };
         assert_eq!(plan(400.0, 290.0, BIG, still), None);
+    }
+
+    #[test]
+    fn leading_fade_only_while_moving() {
+        let p = plan(336.0, 290.0, BIG, MARQUEE).unwrap();
+        let k = leading_keys(&p);
+        // Off at rest (start and the whole end rest), on mid-scroll.
+        assert_eq!((k[0].1, k[3].1, k[4].1), (0.0, 0.0, 0.0));
+        assert_eq!((k[1].1, k[2].1), (1.0, 1.0));
+        assert_eq!(k[3].0, p.scroll_end());
+        assert_eq!(k[4].0, 1.0);
+        // In over 20 DIP at 30 DIP/s = 2/3 s of the 13.5 s loop.
+        assert!((k[1].0 - (2.0 / 3.0 / 13.5) as f32).abs() < 1e-5);
+        assert!(k.windows(2).all(|w| w[0].0 <= w[1].0), "progress ascends");
+        // A barely-overflowing title: ramps never cross.
+        let short = plan(291.0, 290.0, BIG, MARQUEE).unwrap();
+        let k = leading_keys(&short);
+        assert!(k[1].0 <= k[2].0);
+    }
+
+    #[test]
+    fn only_overflowing_lines_lose_their_alignment() {
+        assert!(keeps_alignment(120.0, 200.0));
+        assert!(!keeps_alignment(260.0, 200.0));
     }
 
     fn near(a: (f32, f32), b: (f32, f32)) -> bool {

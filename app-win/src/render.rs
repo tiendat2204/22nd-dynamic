@@ -59,7 +59,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -581,6 +581,20 @@ struct TextState {
     scroll: bool,
 }
 
+impl TextState {
+    /// Same text, box, style (colour aside) and fade / scroll settings: a
+    /// running marquee keeps going across a redraw (e.g. a recolour).
+    fn same_motion(&self, other: &TextState) -> bool {
+        let mut style = other.style;
+        style.color = self.style.color;
+        self.text == other.text
+            && self.frame == other.frame
+            && self.style == style
+            && self.overflow == other.overflow
+            && self.scroll == other.scroll
+    }
+}
+
 /// Fade mask over the text: the surface brush seen through a gradient.
 struct Mask {
     brush: CompositionMaskBrush,
@@ -617,39 +631,82 @@ impl Redraw for TextInner {
         let visible = !state.text.is_empty() && state.frame.w > 0.0 && state.frame.h > 0.0;
         self.sprite.SetIsVisible(visible)?;
         let look = if visible { self.look(&state, scale)? } else { Look::Plain };
+        // Only a change of text, box, style, scale or scrolling restarts the
+        // brush (and a running marquee's dwell); a recolour just redraws.
+        let restart = !self.drawn.borrow().as_ref().is_some_and(|(s, k)| *k == scale && s.same_motion(&state));
         if visible {
             let (w, h) = (state.frame.w, state.frame.h);
-            // Fading / scrolling text runs on, left-aligned, one row per line.
-            let mut style = state.style;
-            let (surface_w, copies, trim) = match look {
-                Look::Plain => (w, (0.0, None), true),
-                Look::Fade => (w, (0.0, None), false),
-                Look::Scroll(p) => (p.surface_w, (p.surface_w - p.distance, Some(p.distance)), false),
+            let surface_w = match look {
+                Look::Scroll(p) => p.surface_w,
+                Look::Plain | Look::Fade => w,
             };
-            if !trim {
-                style.align = HAlign::Left;
-                style.lines = 1;
-            }
             fit_surface(&self.surface, &self.sprite, surface_w, h, scale, &self.pixels)?;
-            let layout_w = if copies.0 > 0.0 { copies.0 } else { w };
-            let layout = self.renderer.layout_with(&state.text, &style, layout_w, h, trim)?;
+            let runs = self.runs(&state, look)?;
             let color = color_f(state.style.color);
             self.renderer.draw(&self.interop, |ctx| unsafe {
                 ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let brush = ctx.CreateSolidColorBrush(&color, None)?;
-                for x in std::iter::once(0.0).chain(copies.1) {
-                    ctx.DrawTextLayout(Vector2 { X: x, Y: 0.0 }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                for (layout, x, y) in &runs {
+                    ctx.DrawTextLayout(Vector2 { X: *x, Y: *y }, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
                 Ok(())
             })?;
         }
-        self.apply_look(look, state.frame.w)?;
+        if restart {
+            self.apply_look(look, state.frame.w)?;
+        }
         *self.drawn.borrow_mut() = Some((state, scale));
         Ok(())
     }
 }
 
 impl TextInner {
+    /// The text layouts to draw and where (surface DIPs). Plain: the label
+    /// as styled. Fade / scroll: untrimmed, one row per line; a scroll draws
+    /// two copies `gap` apart. A faded multi-line text keeps its alignment
+    /// on the lines that fit; only overflowing lines start at the leading
+    /// edge.
+    fn runs(&self, state: &TextState, look: Look) -> Result<Vec<(IDWriteTextLayout, f32, f32)>> {
+        let (w, h) = (state.frame.w, state.frame.h);
+        let r = &self.renderer;
+        let mut style = state.style;
+        if look == Look::Plain {
+            return Ok(vec![(r.layout(&state.text, &style, w, h)?, 0.0, 0.0)]);
+        }
+        style.lines = 1;
+        let aligned = style;
+        style.align = HAlign::Left;
+        if let Look::Scroll(p) = look {
+            let layout = r.layout_with(&state.text, &style, p.surface_w - p.distance, h, false)?;
+            return Ok(vec![(layout.clone(), 0.0, 0.0), (layout, p.distance, 0.0)]);
+        }
+        let lines: Vec<&str> = state.text.split('\n').collect();
+        let all = r.layout_with(&state.text, &style, w, h, false)?;
+        if lines.len() < 2 || aligned.align == HAlign::Left {
+            return Ok(vec![(all, 0.0, 0.0)]);
+        }
+        // Row positions from the whole block (vertically centred in the box).
+        let mut m = DWRITE_TEXT_METRICS::default();
+        let mut rows = vec![DWRITE_LINE_METRICS::default(); lines.len()];
+        let mut count = 0u32;
+        unsafe {
+            all.GetMetrics(&mut m)?;
+            all.GetLineMetrics(Some(&mut rows), &mut count)?;
+        }
+        if count as usize != lines.len() {
+            return Ok(vec![(all, 0.0, 0.0)]);
+        }
+        let mut y = m.top;
+        let mut runs = Vec::with_capacity(lines.len());
+        for (line, row) in lines.iter().zip(&rows) {
+            let fits = marquee::keeps_alignment(r.measure(line, &aligned)?, w);
+            let s = if fits { aligned } else { style };
+            runs.push((r.layout_with(line, &s, w, row.height, false)?, 0.0, y));
+            y += row.height;
+        }
+        Ok(runs)
+    }
+
     /// How `state` is drawn: plain, faded or scrolling (measures only text
     /// that may overflow).
     fn look(&self, state: &TextState, scale: f32) -> Result<Look> {
@@ -694,13 +751,24 @@ impl TextInner {
         m.gradient.SetEndPoint(Vector2 { X: box_w.max(1.0), Y: 0.0 })?;
         let stops = m.gradient.ColorStops()?;
         stops.Clear()?;
-        for (offset, alpha) in marquee::mask_stops(box_w, leading) {
+        let mut edge = None;
+        for (i, (offset, alpha)) in marquee::mask_stops(box_w, leading).into_iter().enumerate() {
             let color = Color { A: (alpha * 255.0).round() as u8, R: 255, G: 255, B: 255 };
-            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(offset, color)?)?;
+            let stop = c.CreateColorGradientStopWithOffsetAndColor(offset, color)?;
+            stops.Append(&stop)?;
+            if leading && i == 1 {
+                // The leading fade's inner edge: at 0 (no fade) while resting.
+                stop.SetOffset(0.0)?;
+                edge = Some((stop, offset));
+            }
         }
         self.sprite.SetBrush(&m.brush)?;
         if let Look::Scroll(p) = look {
+            // Started together: one loop clock for the scroll and its fade.
             self.brush.StartAnimation(&offset_x, &scroll_animation(c, &p)?)?;
+            if let Some((stop, width)) = edge {
+                stop.StartAnimation(&HSTRING::from("Offset"), &leading_animation(c, &p, width)?)?;
+            }
         }
         Ok(())
     }
@@ -714,6 +782,20 @@ fn scroll_animation(c: &Compositor, p: &Plan) -> Result<windows::UI::Composition
     a.InsertKeyFrameWithEasingFunction(0.0, 0.0, &linear)?;
     a.InsertKeyFrameWithEasingFunction(p.scroll_end(), -p.distance, &linear)?;
     a.InsertKeyFrameWithEasingFunction(1.0, -p.distance, &linear)?;
+    a.SetDuration(crate::motion::secs(p.period))?;
+    a.SetDelayTime(crate::motion::secs(p.delay))?;
+    a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    Ok(a)
+}
+
+/// The leading fade's inner edge over the marquee loop (`marquee::leading_keys`
+/// × `width`, the fade as a gradient offset), with the scroll's timing.
+fn leading_animation(c: &Compositor, p: &Plan, width: f32) -> Result<windows::UI::Composition::ScalarKeyFrameAnimation> {
+    let linear = c.CreateLinearEasingFunction()?;
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    for (progress, share) in marquee::leading_keys(p) {
+        a.InsertKeyFrameWithEasingFunction(progress, share * width, &linear)?;
+    }
     a.SetDuration(crate::motion::secs(p.period))?;
     a.SetDelayTime(crate::motion::secs(p.delay))?;
     a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
