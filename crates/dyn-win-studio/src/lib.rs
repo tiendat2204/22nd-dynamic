@@ -12,6 +12,7 @@
 //! let host = Rc::new(StudioHost {
 //!     current: Box::new(|| settings::current()),
 //!     update: Box::new(|f| settings::update(f)),
+//!     action: Box::new(|name| controller::action(name)),
 //! });
 //! dyn_win_studio::open(host.clone(), Some("lyrics"));   // tray menu: Studio…
 //! settings::subscribe(|_| dyn_win_studio::refresh());   // keep the controls in sync
@@ -36,6 +37,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod field;
 mod layout;
 mod model;
 mod spec;
@@ -47,7 +49,7 @@ mod win;
 #[cfg(windows)]
 use std::rc::Rc;
 
-pub use model::{notification_access, set_notification_access, NotificationAccess};
+pub use model::{live_status, notification_access, set_live_status, set_notification_access, LiveStatus, NotificationAccess};
 
 /// A settings mutation handed to [`StudioHost::update`].
 #[cfg(windows)]
@@ -60,6 +62,8 @@ pub struct StudioHost {
     pub current: Box<dyn Fn() -> dyn_settings::Config>,
     /// Apply a change. The host clamps, notifies, and schedules the save.
     pub update: Box<dyn Fn(ConfigEdit)>,
+    /// Run an app action that is not a setting (`keep-awake:on`, `weather-refresh`).
+    pub action: Box<dyn Fn(&str)>,
 }
 
 /// Show the Studio window (create on first use, focus if open). Must be called on the
