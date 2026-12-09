@@ -529,6 +529,11 @@ impl Renderer {
                     DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 },
                 )?;
             }
+            if style.face == Face::Text {
+                for range in symbol_runs(text_chars(&wide)) {
+                    layout.SetFontFamilyName(w!("Segoe UI Symbol"), range)?;
+                }
+            }
             if style.tabular {
                 let typography = self.0.dwrite.CreateTypography()?;
                 typography.AddFontFeature(DWRITE_FONT_FEATURE {
@@ -1141,9 +1146,50 @@ impl ImageSurface {
     }
 }
 
+
+/// Each character of UTF-16 `wide` with its position and length in code units.
+fn text_chars(wide: &[u16]) -> impl Iterator<Item = (u32, u32, char)> + '_ {
+    let mut at = 0u32;
+    char::decode_utf16(wide.iter().copied()).map(move |c| {
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let item = (at, c.len_utf16() as u32, c);
+        at += item.1;
+        item
+    })
+}
+
+/// Pictographs in a text line (the Keep Awake cup, weather symbols) drawn
+/// in Segoe UI Symbol: one tint like the text around them, where the
+/// system fallback would pick the colour emoji font.
+fn is_symbol(c: char) -> bool {
+    matches!(c as u32, 0x2600..=0x27BF | 0x1F300..=0x1F5FF)
+}
+
+/// The ranges of [`is_symbol`] characters, adjacent ones merged.
+fn symbol_runs(chars: impl Iterator<Item = (u32, u32, char)>) -> Vec<DWRITE_TEXT_RANGE> {
+    let mut runs: Vec<DWRITE_TEXT_RANGE> = Vec::new();
+    for (at, len, _) in chars.filter(|&(_, _, c)| is_symbol(c)) {
+        match runs.last_mut() {
+            Some(r) if r.startPosition + r.length == at => r.length += len,
+            _ => runs.push(DWRITE_TEXT_RANGE { startPosition: at, length: len }),
+        }
+    }
+    runs
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictographs_get_the_symbol_font_runs() {
+        let wide: Vec<u16> = "04:05 \u{2615}  \u{1F327}\u{26C5} 24° 100%".encode_utf16().collect();
+        let runs: Vec<(u32, u32)> = symbol_runs(text_chars(&wide)).iter().map(|r| (r.startPosition, r.length)).collect();
+        // The cup at 6; the rain (a surrogate pair) and the sun-behind-cloud
+        // after it merge into one run of three code units.
+        assert_eq!(runs, [(6, 1), (9, 3)]);
+        let plain: Vec<u16> = "Quarterly report.pdf 45%".encode_utf16().collect();
+        assert!(symbol_runs(text_chars(&plain)).is_empty());
+    }
 
     #[test]
     fn token_styles_carry_tracking_and_caps() {
