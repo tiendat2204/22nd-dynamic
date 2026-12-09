@@ -1825,18 +1825,19 @@ impl Island {
             }
             return;
         }
+        let plan = self.progress.plan(std::time::Instant::now());
+        let at = |f: f32| CGRect::new(CGPoint::ZERO, CGSize::new(width * f64::from(f), height));
         if !rearm && self.progress.armed.get() {
+            // Keep the model where the fill is on screen (one tick behind at
+            // most): a snapshot — the Reduce Motion cross-fade — draws model
+            // values, not the running animation. The animation keeps running.
+            motion::no_actions(|| fill.setBounds(at(fill_model(plan))));
             return;
         }
         self.progress.armed.set(true);
-        let plan = self.progress.plan(std::time::Instant::now());
-        let at = |f: f32| CGRect::new(CGPoint::ZERO, CGSize::new(width * f64::from(f), height));
         motion::no_actions(|| {
             fill.removeAnimationForKey(&key);
-            fill.setBounds(at(match plan {
-                ProgressPlan::Still(f) => f,
-                ProgressPlan::Run { .. } => 1.0,
-            }));
+            fill.setBounds(at(fill_model(plan)));
         });
         if let ProgressPlan::Run { from, secs } = plan {
             // Real time: playback does not slow down with `DYN_SLOW`.
@@ -1849,6 +1850,10 @@ impl Island {
                 )));
             }
             anim.setDuration(secs);
+            // The model trails behind (see above), so hold the end value
+            // rather than fall back to it; every re-arm removes the animation.
+            anim.setRemovedOnCompletion(false);
+            unsafe { anim.setFillMode(objc2_quartz_core::kCAFillModeForwards) };
             fill.addAnimation_forKey(&anim, Some(&key));
         }
     }
@@ -2122,6 +2127,16 @@ fn pin_top_centre(rect: NSRect, from: NSSize, to: NSSize) -> NSRect {
         NSPoint::new(rect.origin.x + (to.width - from.width) / 2.0, rect.origin.y + to.height - from.height),
         rect.size,
     )
+}
+
+/// Model width (fraction of the track) for the progress fill: where it is on
+/// screen now. A running fill animates on from there; the model must not jump
+/// ahead to the end, or a snapshot of the layer tree (the Reduce Motion
+/// cross-fade) shows a full bar.
+fn fill_model(plan: ProgressPlan) -> f32 {
+    match plan {
+        ProgressPlan::Still(f) | ProgressPlan::Run { from: f, .. } => f,
+    }
 }
 
 /// Identity of the playing track for seek bookkeeping.
@@ -2497,6 +2512,21 @@ mod tests {
         let c = symbol("music.note", 26.0).expect("symbol");
         assert!(!std::ptr::eq(&*a, &*c), "size is part of the key");
         assert!(symbol("no.such.symbol.anywhere", 12.0).is_none());
+    }
+
+    #[test]
+    fn progress_model_follows_the_fill_not_the_end() {
+        let p = Progress::default();
+        let t0 = std::time::Instant::now();
+        p.observe(&playing(50.0), t0);
+        assert_eq!(fill_model(p.plan(t0)), 0.25, "armed: model at the start, not at 1.0");
+        // A tick 10 s later (no re-arm): the model moves with the playhead.
+        let t1 = t0 + std::time::Duration::from_secs(10);
+        assert!(!p.observe(&playing(60.0), t1));
+        assert_eq!(fill_model(p.plan(t1)), 0.3);
+        let paused = Display { playing: false, rate: 0.0, ..playing(60.0) };
+        p.observe(&paused, t1);
+        assert_eq!(fill_model(p.plan(t1)), 0.3, "paused: held");
     }
 
     #[test]
