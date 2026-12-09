@@ -20,7 +20,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSEvent, NSEventMask, NSEventModifierFlags,
     NSEventPhase, NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
     NSHapticFeedbackPerformer, NSPanel, NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL,
-    NSRunningApplication, NSWindowStyleMask, NSWorkspace,
+    NSRunningApplication, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSRect};
 use objc2_quartz_core::{CACurrentMediaTime, CATransform3D};
@@ -38,10 +38,15 @@ thread_local! {
     static KEYED: Cell<bool> = const { Cell::new(false) };
     /// The app that was frontmost when the hotkey took the keyboard.
     static PREVIOUS: RefCell<Option<Retained<NSRunningApplication>>> = const { RefCell::new(None) };
+    /// Our own window (the Studio) that was key when the hotkey took the keyboard.
+    static PREVIOUS_WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
     static LAST_HAPTIC: Cell<Option<f64>> = const { Cell::new(None) };
     static SWIPE: RefCell<Swipe> = RefCell::new(Swipe::default());
     /// The island's sideways offset under a swipe (points).
     static STRETCH: Cell<f64> = const { Cell::new(0.0) };
+    /// The host layer's own `sublayerTransform` (AppKit's bounds scale) at swipe start: the
+    /// stretch only adds to its x translation.
+    static BASE: Cell<Option<CATransform3D>> = const { Cell::new(None) };
     static DRAG: RefCell<DragWatch> = RefCell::new(DragWatch::default());
     /// The global drag monitors (kept for the app's life).
     static MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
@@ -82,6 +87,7 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
             if KEYED.with(|k| k.replace(false)) {
                 PREVIOUS.with(|p| p.borrow_mut().take());
+                PREVIOUS_WINDOW.with(|p| p.borrow_mut().take());
                 island::with(|i| i.collapse_when_mouse_leaves());
             }
         }
@@ -129,30 +135,54 @@ fn toggle() {
     }
 }
 
-/// Remember the frontmost app, activate and make the panel key.
+/// Remember the frontmost app (or our own key window, the Studio), activate and make the
+/// panel key.
 fn take_keyboard() {
     let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
     let me = NSRunningApplication::currentApplication().processIdentifier();
     if !KEYED.with(Cell::get) {
         let front = NSWorkspace::sharedWorkspace().frontmostApplication().filter(|a| a.processIdentifier() != me);
+        let own = if app.isActive() { app.keyWindow() } else { None };
+        let own = own.filter(|w| {
+            island::with(|i| {
+                let panel: &NSWindow = i.panel();
+                !std::ptr::eq(&**w, panel)
+            })
+            .unwrap_or(true)
+        });
         PREVIOUS.with(|p| *p.borrow_mut() = front);
+        PREVIOUS_WINDOW.with(|p| *p.borrow_mut() = own);
     }
     KEYED.with(|k| k.set(true));
-    NSApplication::sharedApplication(mtm).activate();
-    island::with(|i| i.panel().makeKeyAndOrderFront(None));
+    // Kept on purpose: the give-back hands the keyboard over by re-activating the app that
+    // was frontmost. Were the non-activating panel made key while that app stayed active,
+    // re-activating it would be a no-op and the still-visible panel would keep the keys.
+    app.activate();
+    island::with(|i| {
+        let panel = i.panel();
+        panel.makeKeyAndOrderFront(None);
+        // The panel itself takes the keys: Space must not press a focused button (Full
+        // Keyboard Access).
+        panel.makeFirstResponder(None);
+    });
 }
 
-/// Hand the keyboard back: re-activate the app that was frontmost (or just step aside).
-fn give_back_keyboard() {
+/// Hand the keyboard back: re-activate the app that was frontmost, or make our own window
+/// that was key (the Studio) key again, or just step aside. A no-op unless the hotkey gave
+/// the island the keyboard; `island::apply` calls it whenever the open island rests.
+pub fn give_back_keyboard() {
     if !KEYED.with(|k| k.replace(false)) {
         return;
     }
     let previous = PREVIOUS.with(|p| p.borrow_mut().take());
-    match previous.filter(|a| !a.isTerminated()) {
-        Some(app) => {
+    let window = PREVIOUS_WINDOW.with(|p| p.borrow_mut().take());
+    match (previous.filter(|a| !a.isTerminated()), window.filter(|w| w.isVisible())) {
+        (Some(app), _) => {
             app.activateWithOptions(NSApplicationActivationOptions::empty());
         }
-        None => {
+        (None, Some(window)) => window.makeKeyAndOrderFront(None),
+        (None, None) => {
             if let Some(mtm) = MainThreadMarker::new() {
                 NSApplication::sharedApplication(mtm).deactivate();
             }
@@ -167,16 +197,17 @@ fn close() {
 }
 
 fn key(e: &NSEvent) {
+    // Closed some other way meanwhile: the keys go back where they belong (this one is
+    // dropped rather than typed into the wrong place).
+    if island::with(|i| i.mode() != Mode::Expanded).unwrap_or(true) {
+        give_back_keyboard();
+        return;
+    }
     let flags = e.modifierFlags();
     let plain = !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option);
     let Some(cmd) = pure::key_command(e.keyCode(), flags.contains(NSEventModifierFlags::Shift), plain, e.isARepeat()) else {
         return;
     };
-    // Closed some other way meanwhile: the keys go back where they belong.
-    if island::with(|i| i.mode() != Mode::Expanded).unwrap_or(true) {
-        give_back_keyboard();
-        return;
-    }
     match cmd {
         KeyCmd::SeekBack | KeyCmd::SeekForward => {
             let step = if cmd == KeyCmd::SeekBack { -pure::SEEK_KEY_STEP } else { pure::SEEK_KEY_STEP };
@@ -225,19 +256,21 @@ pub fn scroll(e: &NSEvent) -> SwipeStep {
         SWIPE.with(|s| s.borrow_mut().begin());
     }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
-        let (was, dir) = SWIPE.with(|s| {
+        let (was, dir, held) = SWIPE.with(|s| {
             let mut s = s.borrow_mut();
             let was = s.horizontal();
+            // Lifted before the axis locked: the vertical travel held so far is the volume's.
+            let held = s.pending_dy();
             let dir = if phase.contains(NSEventPhase::Cancelled) {
                 s.cancel();
                 None
             } else {
                 s.end()
             };
-            (was, dir)
+            (was, dir, held)
         });
         if !was {
-            return SwipeStep::Vertical(dy);
+            return SwipeStep::Vertical(held + dy);
         }
         let action = dir.and_then(|d| island::with(|i| pure::swipe_action(i.mode(), i.has_media(), d)).flatten());
         release(action);
@@ -272,15 +305,39 @@ fn release(action: Option<SwipeAction>) {
 
 /// Move everything in the island's panel sideways by `x` points; `spring`: spring there
 /// from where it is (the release), else follow the fingers at once.
+///
+/// The host view's layer keeps its own `sublayerTransform` (AppKit puts the bounds scale of
+/// `Island::apply_scale` there), so the stretch never replaces it: the transform at swipe
+/// start is kept as the base and only its x translation (`m41`) is offset, which is the
+/// component the `translation.x` spring animates, so spring and model agree whatever the
+/// scale. Back at rest the base is restored exactly. (Chosen over moving a wrapper layer:
+/// no new layer in the panel's tree, nothing for AppKit to lay out.)
 fn stretch(x: f64, spring: Option<Spring>) {
     let Some(l) = island::with(|i| i.host().layer()).flatten() else { return };
+    let base = BASE.with(Cell::get).unwrap_or_else(|| {
+        // Swipe start (at rest: the model is the base).
+        let b = l.sublayerTransform();
+        if std::env::var_os("DYN_DEBUG").is_some() {
+            eprintln!(
+                "swipe base sublayerTransform: scale ({:.3}, {:.3}) translation ({:.1}, {:.1})",
+                b.m11, b.m22, b.m41, b.m42
+            );
+        }
+        BASE.with(|c| c.set(Some(b)));
+        b
+    });
     let from = STRETCH.with(|s| s.replace(x));
     let key = "sublayerTransform.translation.x";
-    let t = CATransform3D::new_translation(x, 0.0, 0.0);
+    let mut t = base;
+    t.m41 = base.m41 + x;
     motion::no_actions(|| l.setSublayerTransform(t));
     match spring {
-        Some(s) => motion::spring_scalar(&l, s, key, from, x),
+        Some(s) => motion::spring_scalar(&l, s, key, base.m41 + from, base.m41 + x),
         None => l.removeAnimationForKey(&objc2_foundation::NSString::from_str(key)),
+    }
+    if x == 0.0 {
+        // At rest again (the model is exactly the base): the next swipe reads it afresh.
+        BASE.with(|c| c.set(None));
     }
 }
 
@@ -307,7 +364,8 @@ pub fn start_drag_watch() {
     });
     let dragged = block2::RcBlock::new(|_e: NonNull<NSEvent>| {
         let count = drag_pasteboard().changeCount() as i64;
-        let inside = island::with(|i| !i.hidden() && near(i.screen_rect())).unwrap_or(false);
+        // The island's geometry only once the drag carries files (ordinary drags stop here).
+        let inside = || island::with(|i| !i.hidden() && near(i.screen_rect())).unwrap_or(false);
         let edge = DRAG.with(|d| d.borrow_mut().dragged(count, drag_has_files, inside));
         match edge {
             Some(DragEdge::Entered) => island::with(|i| i.drag_hover(true)),

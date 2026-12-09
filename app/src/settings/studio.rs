@@ -232,6 +232,19 @@ define_class!(
         fn perform_key_equivalent(&self, e: &NSEvent) -> bool {
             self.handle_shortcut(e) || unsafe { msg_send![super(self), performKeyEquivalent: e] }
         }
+
+        /// The shortcut recorder listens only while the Studio has the keys.
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key_window(&self) {
+            let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
+            end_recording();
+        }
+
+        #[unsafe(method(close))]
+        fn close_window(&self) {
+            end_recording();
+            let _: () = unsafe { msg_send![super(self), close] };
+        }
     }
 );
 
@@ -1541,12 +1554,9 @@ fn toggle_recording() {
         // SAFETY: AppKit hands the monitor a live event.
         let ev = unsafe { e.as_ref() };
         let studio_key = studio().is_some_and(|s| s.window.isKeyWindow());
-        if !studio_key {
-            // The Studio went away: stop, and let the key through.
-            super::dispatch_after(0.0, || {
-                stop_recording();
-                refresh_live();
-            });
+        if !recording() || !studio_key {
+            // Stopped already, or the Studio went away: let the key through.
+            let _held = stop_recording();
             return e.as_ptr();
         }
         match crate::glance::record(ev.modifierFlags().0, ev.keyCode()) {
@@ -1560,23 +1570,38 @@ fn toggle_recording() {
             crate::glance::Recorded::Set(text) => super::update(|c| c.island.hotkey = text),
         }
         HOTKEY_ERROR.with(|h| h.set(None));
-        // Not from inside the monitor's own handler.
-        super::dispatch_after(0.0, || {
-            stop_recording();
-            refresh_live();
-        });
+        // Removed now, so a second press can never be recorded too; the monitor object is
+        // held until this handler returns.
+        let _held = stop_recording();
+        refresh_live();
         std::ptr::null_mut()
     });
+    // The current shortcut must reach the recorder (and not toggle the island) meanwhile.
+    crate::backends::suspend_hotkey(true);
     // SAFETY: the block returns the event or nil, as the monitor expects.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(objc2_app_kit::NSEventMask::KeyDown, &block) };
+    if monitor.is_none() {
+        crate::backends::suspend_hotkey(false);
+    }
     RECORDER.with(|r| *r.borrow_mut() = monitor);
     refresh_live();
 }
 
-fn stop_recording() {
-    if let Some(m) = RECORDER.with(|r| r.borrow_mut().take()) {
-        // SAFETY: a monitor this module added and has not removed.
-        unsafe { NSEvent::removeMonitor(&m) };
+/// Stop listening (the monitor removed at once) and register the shortcut again. Returns
+/// the removed monitor, for a caller inside its handler to hold until it returns.
+fn stop_recording() -> Option<Retained<AnyObject>> {
+    let m = RECORDER.with(|r| r.borrow_mut().take())?;
+    // SAFETY: a monitor this module added and has not removed.
+    unsafe { NSEvent::removeMonitor(&m) };
+    crate::backends::suspend_hotkey(false);
+    Some(m)
+}
+
+/// The Studio lost the keys or closes: stop listening, if it was.
+fn end_recording() {
+    if stop_recording().is_some() {
+        HOTKEY_ERROR.with(|h| h.set(None));
+        refresh_live();
     }
 }
 

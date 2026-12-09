@@ -1067,6 +1067,18 @@ haptic pacing, `HOVER_BULGE` 1.06, `COMMIT_PT` 56, `STRETCH_PT` 22, `DRAG_NEAR_P
       away again → it rests; drop elsewhere → it rests. Window drags / text-selection drags do nothing.
 - [ ] Shelf tile right-click: Open, Share… (system services submenu: AirDrop, Mail, Messages…), Show in Finder,
       Remove from Shelf.
+- [ ] Review fixes (`fix(mac-c)`): hotkey-open, then let it close another way (move the pointer onto and off the
+      island; or press a volume key so the HUD takes over): type in the previous app right away, every key arrives
+      (none swallowed by the island).
+- [ ] Swipe on a scaled island (Studio › island size not 100 %, and on a Retina + non-Retina display): it stays its
+      size while it stretches and after it springs back (no jump to 1×). Run with `DYN_DEBUG=1`: the
+      `swipe base sublayerTransform: scale (…)` line at each swipe start shows AppKit's scale, translation ~0.
+- [ ] Studio › Island › Keyboard shortcut: click Record and press the current shortcut (⌥⌘I): it is recorded, the
+      island does not toggle; record a new one: only that one opens the island afterwards. Start recording, then
+      click another app or close the Studio: recording stops (the button shows the shortcut again), and the
+      shortcut works again. A fast double press while recording records once.
+- [ ] Studio key, press the hotkey, Esc: the Studio is key again (type into a Studio field at once); the app is not
+      deactivated. From another app it still goes back to that app.
 
 ### Risks to look at first
 

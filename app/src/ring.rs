@@ -109,6 +109,12 @@ impl ProgressRing {
         }
     }
 
+    /// The pill is not the island (expanded, resting): end the spin (an endless
+    /// render-server loop otherwise); what it shows stays for the fade-out.
+    pub fn stop(&self) {
+        self.root.removeAnimationForKey(&NSString::from_str(SPIN_KEY));
+    }
+
     /// Off: hidden, nothing running.
     pub fn hide(&self) {
         if self.root.isHidden() {

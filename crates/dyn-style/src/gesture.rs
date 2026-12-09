@@ -91,6 +91,16 @@ impl Swipe {
         }
     }
 
+    /// The vertical travel held while the axis is still undecided (nothing once it locked):
+    /// a gesture ending before it locks hands this to the volume.
+    pub fn pending_dy(&self) -> f64 {
+        if self.active && self.axis.is_none() {
+            self.dy
+        } else {
+            0.0
+        }
+    }
+
     /// A horizontal gesture is under way (the island is stretched).
     pub fn horizontal(&self) -> bool {
         self.active && self.axis == Some(Axis::Horizontal)
@@ -151,13 +161,19 @@ impl DragWatch {
         *self = DragWatch { count: Some(change_count), ..DragWatch::default() };
     }
 
-    /// A drag moved. `has_files` is asked once, when the pasteboard first changes.
-    pub fn dragged(&mut self, change_count: i64, has_files: impl FnOnce() -> bool, inside: bool) -> Option<DragEdge> {
+    /// A drag moved. `has_files` is asked once, when the pasteboard first changes; `inside`
+    /// (the pointer is in the zone) only once the drag carries files, so ordinary drags cost
+    /// no geometry.
+    pub fn dragged(&mut self, change_count: i64, has_files: impl FnOnce() -> bool, inside: impl FnOnce() -> bool) -> Option<DragEdge> {
         let start = self.count?;
         if !self.files && change_count != start && has_files() {
             self.files = true;
         }
-        if !self.files || inside == self.inside {
+        if !self.files {
+            return None;
+        }
+        let inside = inside();
+        if inside == self.inside {
             return None;
         }
         self.inside = inside;
@@ -225,7 +241,23 @@ mod tests {
         assert_eq!(s.update(0.0, 4.0), SwipeStep::Vertical(9.0));
         // Locked: sideways drift later never stretches.
         assert_eq!(s.update(30.0, 2.0), SwipeStep::Vertical(2.0));
+        assert_eq!(s.pending_dy(), 0.0, "flushed when the axis locked");
         assert_eq!(s.end(), None);
+    }
+
+    #[test]
+    fn undecided_gesture_still_holds_its_vertical_travel() {
+        let mut s = Swipe::default();
+        s.begin();
+        assert_eq!(s.update(1.0, 2.0), SwipeStep::Pending);
+        assert_eq!(s.update(-1.0, 1.5), SwipeStep::Pending);
+        // Lifted before the axis locked: this much is still owed to the volume.
+        assert_eq!(s.pending_dy(), 3.5);
+        s.end();
+        assert_eq!(s.pending_dy(), 0.0);
+        s.begin();
+        s.update(30.0, 1.0);
+        assert_eq!(s.pending_dy(), 0.0, "horizontal: nothing for the volume");
     }
 
     #[test]
@@ -262,15 +294,15 @@ mod tests {
     fn drag_watch_reports_file_drags_entering_and_leaving() {
         let mut w = DragWatch::default();
         // No button down: nothing.
-        assert_eq!(w.dragged(5, || true, true), None);
+        assert_eq!(w.dragged(5, || true, || true), None);
         w.mouse_down(5);
-        // A selection drag (pasteboard unchanged) is not a file drag.
-        assert_eq!(w.dragged(5, || panic!("not asked"), true), None);
-        assert_eq!(w.dragged(6, || true, false), None);
-        assert_eq!(w.dragged(6, || panic!("asked once"), true), Some(DragEdge::Entered));
-        assert_eq!(w.dragged(6, || true, true), None);
-        assert_eq!(w.dragged(6, || true, false), Some(DragEdge::Left));
-        assert_eq!(w.dragged(6, || true, true), Some(DragEdge::Entered));
+        // A selection drag (pasteboard unchanged) is not a file drag: no geometry asked.
+        assert_eq!(w.dragged(5, || panic!("not asked"), || panic!("no geometry")), None);
+        assert_eq!(w.dragged(6, || true, || false), None);
+        assert_eq!(w.dragged(6, || panic!("asked once"), || true), Some(DragEdge::Entered));
+        assert_eq!(w.dragged(6, || true, || true), None);
+        assert_eq!(w.dragged(6, || true, || false), Some(DragEdge::Left));
+        assert_eq!(w.dragged(6, || true, || true), Some(DragEdge::Entered));
         assert!(w.mouse_up());
         assert!(!w.mouse_up());
     }
@@ -279,7 +311,7 @@ mod tests {
     fn drag_without_files_is_ignored() {
         let mut w = DragWatch::default();
         w.mouse_down(1);
-        assert_eq!(w.dragged(2, || false, true), None);
+        assert_eq!(w.dragged(2, || false, || panic!("no geometry")), None);
         assert!(!w.mouse_up());
     }
 
