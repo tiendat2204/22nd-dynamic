@@ -5,7 +5,9 @@
 //! No Win32 here: the window builds controls from this description, and the
 //! tests below exercise every getter / setter against a [`Config`].
 
-use dyn_settings::config::{Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, Transition};
+use dyn_settings::config::{
+    Align, Config, Dock, GlassPreset, Language, Lyrics, PillWidth, Position, Transition, VisualizerStyle,
+};
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
@@ -447,15 +449,27 @@ fn lyrics(lang: Language) -> Vec<Group> {
 
 fn media(lang: Language) -> Vec<Group> {
     let t = |key: &'static str| tr(lang, key);
-    vec![group(
-        Some(t("media.group.sources")),
-        vec![toggle(
-            t("media.web_browsing_mode"),
-            text(t("media.web_browsing_mode.desc")),
-            |c| c.media.web_browsing_mode,
-            |c, v| c.media.web_browsing_mode = v,
-        )],
-    )]
+    vec![
+        group(
+            Some(t("media.group.sources")),
+            vec![toggle(
+                t("media.web_browsing_mode"),
+                text(t("media.web_browsing_mode.desc")),
+                |c| c.media.web_browsing_mode,
+                |c, v| c.media.web_browsing_mode = v,
+            )],
+        ),
+        group(
+            Some(t("media.group.visualizer")),
+            vec![choice(
+                t("media.visualizer"),
+                text(t("media.visualizer.desc")),
+                VisualizerStyle::ALL.iter().map(|s| t(s.key())).collect(),
+                |c| VisualizerStyle::ALL.iter().position(|s| *s == c.media.visualizer_style).unwrap_or(0),
+                |c, i| c.media.visualizer_style = VisualizerStyle::ALL[i.min(VisualizerStyle::ALL.len() - 1)],
+            )],
+        ),
+    ]
 }
 
 fn system(lang: Language) -> Vec<Group> {
@@ -595,7 +609,7 @@ mod tests {
         assert_eq!(shape(Section::Glass), [3, 3, 1]);
         assert_eq!(shape(Section::Island), [3, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
-        assert_eq!(shape(Section::Media), [1]);
+        assert_eq!(shape(Section::Media), [1, 1]);
         assert_eq!(shape(Section::System), [3, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
@@ -661,11 +675,20 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 7);
+        assert_eq!(n, 8);
     }
 
     #[test]
-    fn system_huds_row_has_the_windows_wording() {
+    fn visualizer_style_row_lists_every_style() {
+        let p = en(Section::Media);
+        let row = find(&p, "Style");
+        let Control::Choice { items, get, set } = &row.control else { panic!() };
+        assert_eq!(items, &["Bars", "Pulse", "Classic", "Off"]);
+        assert_eq!(get(&Config::default()), 0, "Bars by default");
+        let mut c = Config::default();
+        set(&mut c, 1);
+        assert_eq!(c.media.visualizer_style, VisualizerStyle::Pulse);
+        assert!(matches!(row.desc, Desc::Text(d) if d.contains("this PC")), "the Windows wording");
         let system = en(Section::System);
         let huds = find(&system, "Keyboard & device HUDs");
         assert!(matches!(huds.desc, Desc::Text(d) if d.contains("USB")), "the Windows wording");

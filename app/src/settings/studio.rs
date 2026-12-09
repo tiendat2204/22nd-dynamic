@@ -37,7 +37,9 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
-use super::config::{Accent, Align, Config, Dock, GlassPreset, Language, PillWidth, Position, Transition};
+use super::config::{
+    Accent, Align, Config, Dock, GlassPreset, Language, PillWidth, Position, Transition, VisualizerStyle,
+};
 use super::t;
 use super::login;
 
@@ -1218,6 +1220,17 @@ fn media_page(p: &mut Page) {
         Some(t("media.web_browsing_mode.desc")),
         |c| c.media.web_browsing_mode,
         |c, v| c.media.web_browsing_mode = v,
+    );
+
+    // macOS has no spectrum source: Bars / Pulse / Classic all loop the bars; Off stills them.
+    p.card(Some(t("media.group.visualizer")));
+    let styles: Vec<&str> = VisualizerStyle::ALL.iter().map(|s| t(s.key())).collect();
+    p.popup(
+        t("media.visualizer"),
+        Some(t("media.visualizer.desc")),
+        &styles,
+        |c| VisualizerStyle::ALL.iter().position(|s| *s == c.media.visualizer_style).unwrap_or(0),
+        |c, i| c.media.visualizer_style = VisualizerStyle::ALL[i.min(VisualizerStyle::ALL.len() - 1)],
     );
 }
 

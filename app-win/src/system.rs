@@ -447,6 +447,12 @@ pub fn bluetooth_activity(b: &BluetoothEvent) -> Activity {
     }
 }
 
+/// The visualizer listens to the output (WASAPI loopback) only while a live
+/// style's equalizer is on screen and moving: compact, playing, not hidden.
+pub fn wants_spectrum(style: dyn_settings::VisualizerStyle, eq_running: bool) -> bool {
+    style.is_live() && eq_running
+}
+
 /// Scroll-volume: from the live `volume` / `muted`, one step up or down on the 1/16 grid.
 /// Returns the new level and whether the device is still muted afterwards (the volume
 /// setter unmutes only when it raises the volume above zero, like macOS).
@@ -466,6 +472,8 @@ pub struct SystemHooks {
     // Field order is drop order: the hook thread first.
     _fullscreen: foreground::FullscreenWatcher,
     monitor: dyn_win_system::SystemMonitor,
+    /// Loopback spectrum for the visualizer (parked until [`SystemHooks::set_spectrum`]).
+    spectrum: dyn_win_system::SpectrumMonitor,
     /// Sampling as last told to the monitor (`None` = never told; it starts off).
     load_on: std::cell::Cell<Option<bool>>,
     /// System HUD sources as last told to the monitor (they start off).
@@ -479,10 +487,12 @@ impl SystemHooks {
     /// on changes only (and once at start when a fullscreen app is already frontmost).
     pub fn start(sink: EventSink, panel_hwnd: isize) -> SystemHooks {
         let monitor = dyn_win_system::SystemMonitor::start(sink.clone());
+        let spectrum = dyn_win_system::SpectrumMonitor::start(sink.clone());
         let fullscreen = foreground::FullscreenWatcher::start(sink, panel_hwnd);
         SystemHooks {
             _fullscreen: fullscreen,
             monitor,
+            spectrum,
             load_on: std::cell::Cell::new(None),
             huds_on: std::cell::Cell::new(None),
         }
@@ -493,6 +503,17 @@ impl SystemHooks {
     pub fn set_system_huds(&self, on: bool) {
         if load_change(&self.huds_on, on) {
             self.monitor.set_system_huds(on);
+        }
+    }
+
+    /// Listen to the output for the visualizer (`true`) or park the capture (`false`):
+    /// only while a live style's equalizer is on screen and media plays (see
+    /// [`wants_spectrum`]). Repeated calls are no-ops.
+    pub fn set_spectrum(&self, on: bool) {
+        if self.spectrum.is_active() != on {
+            // One line per switch (the release log): shows the capture stops when it should.
+            eprintln!("22nd Dynamic: visualizer: spectrum {}", if on { "on" } else { "off" });
+            self.spectrum.set_active(on);
         }
     }
 
@@ -747,6 +768,18 @@ mod tests {
         let mut s = with(|s| s.language = Language::Vi);
         s.at(0.0).handle(&lock(HudKind::CapsLock, false));
         assert_eq!(s.activity().unwrap().text, "Caps Lock tắt");
+    }
+
+    // ---- visualizer
+
+    #[test]
+    fn spectrum_only_for_live_styles_on_screen() {
+        use dyn_settings::VisualizerStyle as V;
+        assert!(wants_spectrum(V::Bars, true) && wants_spectrum(V::Pulse, true));
+        assert!(!wants_spectrum(V::Classic, true) && !wants_spectrum(V::Off, true));
+        for style in V::ALL {
+            assert!(!wants_spectrum(style, false), "{style:?}: not on screen / not playing");
+        }
     }
 
     // ---- activities (arbiter)

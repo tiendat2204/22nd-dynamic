@@ -12,6 +12,7 @@ pub mod input;
 pub mod paths;
 pub mod status;
 pub mod tint;
+pub mod visualizer;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
