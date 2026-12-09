@@ -221,9 +221,13 @@ pub fn spring_from(
 }
 
 /// [`spring_to`] starting `delay` seconds from now (from where the channel
-/// is now, with its velocity); no delay = [`spring_to`].
+/// is now, with its velocity); no delay = [`spring_to`]. The delay needs
+/// the channel's track (its held start value): an untracked channel starts
+/// at once (callers [`rest`] their channels first).
 pub fn spring_after(c: &Compositor, target: &impl Interface, property: &str, to: f32, spring: Spring, delay: f64) -> Result<()> {
-    match state(target, property)? {
+    let state = state(target, property)?;
+    debug_assert!(delay <= 0.0 || state.is_some(), "spring_after: delay on an untracked channel ({property})");
+    match state {
         Some((from, v0)) if delay > 0.0 => spring_from(c, target, property, from as f32, v0 as f32, to, spring, delay),
         _ => spring_to(target, property, to, &natural_motion(c, spring)?),
     }
@@ -235,7 +239,7 @@ pub fn stop(target: &impl Interface, property: &str) -> Result<()> {
     let t = now();
     TRACKS.with(|m| {
         if let Some(track) = m.borrow_mut().get_mut(&k) {
-            *track = resting(t, track.state(t).0);
+            *track = resting(t, track_state(track, t).0);
         }
     });
     target.cast::<CompositionObject>()?.StopAnimation(&HSTRING::from(property))

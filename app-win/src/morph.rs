@@ -39,8 +39,11 @@
 //!   that grows); at rest only the native-size label is opaque → crisp.
 //! - Not shared (a lyric line in the compact pill instead of the title, the
 //!   timer glyph instead of artwork, the expanded Shelf / Timer page): the
-//!   round-1 order — out first (`CONTENT.out_duration`), then in after
-//!   `CONTENT.in_delay` — so different content never overlaps (Apple).
+//!   round-1 transition in place — the wrapper jumps to the new anchor, the
+//!   outgoing view fades out where it was (counter-offset in its slot, old
+//!   scale and corner) and the incoming one fades in at its rest rect after
+//!   `CONTENT.in_delay` — so different content neither travels nor overlaps.
+//!   Decided per element: shared artwork can travel while the title doesn't.
 //!
 //! Container leads: the shape starts now, the shared content follows
 //! `timing::MORPH_CONTENT_LAG` later (Rex: 1–2 frames) when it starts from
@@ -124,7 +127,8 @@ pub fn shared(el: Element, page: Page, compact: CompactShows) -> bool {
     page == Page::Media
         && match el {
             Element::Art => compact.art_tile && compact.media_art,
-            Element::Title => compact.title,
+            // A timer-only pill's empty text is not the "Not playing" title.
+            Element::Title => compact.title && compact.media_art,
         }
 }
 
@@ -201,6 +205,40 @@ pub fn fade(change: Change, el: Element, shared: bool, was_on: bool, on: bool, l
         Change::Morph => Step { to, duration: t.out_duration, delay: 0.0 },
         Change::CrossFade(d) => Step { to, duration: d, delay: 0.0 },
     })
+}
+
+/// The wrapper springs to the new anchor (the element travels): a shared
+/// morph, or a relayout on the spring. Otherwise it is set at once.
+pub fn travels(change: Change, shared: bool) -> bool {
+    match change {
+        Change::Morph => shared,
+        Change::Relayout => true,
+        Change::Hold | Change::AtOnce | Change::CrossFade(_) => false,
+    }
+}
+
+/// A view going out that must not move: it fades out where it was (its slot
+/// counter-offset against the wrapper's jump, at its old scale and corner)
+/// and rests after this many seconds. Under reduce motion, and for unshared
+/// content, which keeps round 1's fade in place.
+pub fn stays(change: Change, shared: bool, leaving: bool) -> Option<f64> {
+    if !leaving {
+        return None;
+    }
+    match change {
+        Change::CrossFade(d) => Some(d),
+        Change::Morph if !shared => Some(timing::CONTENT.out_duration),
+        _ => None,
+    }
+}
+
+/// Where a leaving view shows now, re-expressed in its slot after the
+/// wrapper jumps to `anchor` at scale 1: the wrapper was at `at` with scale
+/// `scale` and reference `ref_old`; the view's native size is `own`.
+/// Returns (slot offset, slot scale).
+pub fn stay_transform(at: (f32, f32), scale: f32, ref_old: f32, own: f32, anchor: (f32, f32)) -> ((f32, f32), f32) {
+    let s = if ref_old > 0.0 && own > 0.0 { scale * ref_old / own } else { 1.0 };
+    (stay_offset(at, anchor), s)
 }
 
 /// The view going out stays on top while it fades (so the incoming artwork
@@ -284,7 +322,7 @@ pub fn text_local(r: Rect) -> Rect {
     Rect::new(0.0, -r.h / 2.0, r.w, r.h)
 }
 
-/// Under reduce motion the outgoing view stays put: its slot is offset by
+/// The outgoing view stays put (reduce motion, unshared content): its slot is offset by
 /// the old anchor minus the new one (the wrapper jumped to the new anchor).
 pub fn stay_offset(old: (f32, f32), new: (f32, f32)) -> (f32, f32) {
     (old.0 - new.0, old.1 - new.1)
@@ -348,6 +386,9 @@ mod tests {
         // A lyric line in the pill is not the title.
         assert!(!shared(Element::Title, Page::Media, CompactShows { title: false, ..SHOWS }));
         assert!(shared(Element::Art, Page::Media, CompactShows { title: false, ..SHOWS }));
+        // Timer-only pill: neither its empty text nor its glyph morphs.
+        let timer = CompactShows { media_art: false, ..SHOWS };
+        assert!(!shared(Element::Title, Page::Media, timer));
         // Timer glyph / no tile: the artwork isn't shared.
         assert!(!shared(Element::Art, Page::Media, CompactShows { media_art: false, ..SHOWS }));
         assert!(!shared(Element::Art, Page::Media, CompactShows { art_tile: false, ..SHOWS }));
@@ -402,6 +443,36 @@ mod tests {
         assert_eq!(fade(c, Element::Art, true, false, true, 0.0, false), Some(Step { to: 1.0, duration: d, delay: 0.0 }));
         assert_eq!(stay_offset((10.0, 6.0), (40.0, 60.0)), (-30.0, -54.0));
         assert!(outgoing_on_top(c));
+    }
+
+    #[test]
+    fn unshared_content_does_not_travel_and_fades_in_place() {
+        // Shared art and unshared title can mix in one morph.
+        assert!(travels(Change::Morph, true));
+        assert!(!travels(Change::Morph, false));
+        assert!(travels(Change::Relayout, false));
+        assert!(!travels(Change::CrossFade(0.2), true));
+        assert!(!travels(Change::AtOnce, true));
+        let out = timing::CONTENT.out_duration;
+        assert_eq!(stays(Change::Morph, false, true), Some(out));
+        assert_eq!(stays(Change::Morph, false, false), None, "incoming rests in place");
+        assert_eq!(stays(Change::Morph, true, true), None, "shared travels");
+        assert_eq!(stays(Change::CrossFade(0.2), true, true), Some(0.2));
+        assert_eq!(stays(Change::Relayout, false, true), None);
+        // Its fade-out ends before it is reset.
+        let f = fade(Change::Morph, Element::Title, false, true, false, 0.0, false).unwrap();
+        assert!(f.duration + f.delay <= stays(Change::Morph, false, true).unwrap());
+    }
+
+    #[test]
+    fn staying_view_keeps_its_rect() {
+        // Settled compact title (12 pt ref) at (40, 17); wrapper jumps to (100, 76).
+        let ((dx, dy), s) = stay_transform((40.0, 17.0), 1.0, 12.0, 12.0, (100.0, 76.0));
+        assert_eq!((dx, dy, s), (-60.0, -59.0, 1.0));
+        // Mid-flight: the wrapper was at scale 0.5 of a 64 reference; a 22 view.
+        let (_, s) = stay_transform((0.0, 0.0), 0.5, 64.0, 22.0, (0.0, 0.0));
+        assert!((s * 22.0 - 0.5 * 64.0).abs() < 1e-4);
+        assert_eq!(stay_transform((0.0, 0.0), 0.5, 0.0, 22.0, (0.0, 0.0)).1, 1.0);
     }
 
     #[test]

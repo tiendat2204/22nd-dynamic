@@ -527,6 +527,16 @@ impl Artwork {
         self.clip.SetCornerRadius(Vector2 { X: radius, Y: radius })
     }
 
+    /// Corner radius set `delay` seconds from now (its slot rests then).
+    fn corner_later(&self, c: &Compositor, radius: f32, delay: f64) -> Result<()> {
+        for p in CORNER {
+            // Recorded as resting there, for the next spring.
+            motion::rest(&self.clip, p, radius)?;
+            motion::ease(c, &self.clip, p, radius, INSTANT, delay, None)?;
+        }
+        Ok(())
+    }
+
     /// Corner radius springing (after `delay`) with the morph.
     fn spring_corner(&self, c: &Compositor, radius: f32, spring: Spring, delay: f64) -> Result<()> {
         for p in CORNER {
@@ -757,8 +767,9 @@ impl SharedMotion {
     /// (`spring`) to the anchor and re-bases its scale, or is set at once;
     /// each slot gets its resting scale and its fade. `expanded`: the island
     /// stays expanded (page switch).
-    /// Returns the delay the content follows the container with.
-    fn place(&self, c: &Compositor, k: f32, t: &ShareTarget, change: Change, spring: Option<Spring>, expanded: bool) -> Result<f64> {
+    /// Unshared content doesn't travel: the wrapper is set at once and the
+    /// outgoing view fades out where it was ([`morph::stays`]).
+    fn place(&self, c: &Compositor, k: f32, t: &ShareTarget, change: Change, spring: Option<Spring>, expanded: bool) -> Result<Placed> {
         let cfg = t.cfg as usize;
         let a = t.places.anchor[cfg];
         let anchor = (snap(a.0, k), snap(a.1, k));
@@ -767,9 +778,14 @@ impl SharedMotion {
         let old_anchor = self.shown_anchor.replace(anchor);
         let was_on = self.shown_on.replace(t.on);
         let w = &self.wrapper;
-        let lag = if change == Change::Morph { morph::lag(motion::moving(w, &WRAPPER_CHANNELS)?) } else { 0.0 };
-        match (change, spring) {
-            (Change::Morph | Change::Relayout, Some(s)) => {
+        // Where the wrapper shows now (it may be mid-flight), before it changes.
+        let at = |p: &str, rest: f32| -> Result<f32> { Ok(motion::state(w, p)?.map_or(rest, |(v, _)| v as f32)) };
+        let shown_at = (at("Offset.X", old_anchor.0)?, at("Offset.Y", old_anchor.1)?);
+        let shown_scale = at("Scale.X", 1.0)?;
+        let travels = morph::travels(change, t.shared);
+        let lag = if change == Change::Morph && travels { morph::lag(motion::moving(w, &WRAPPER_CHANNELS)?) } else { 0.0 };
+        match (travels, spring) {
+            (true, Some(s)) => {
                 // Container leads (the shape started now), content follows.
                 motion::spring_after(c, w, "Offset.X", anchor.0, s, lag)?;
                 motion::spring_after(c, w, "Offset.Y", anchor.1, s, lag)?;
@@ -789,35 +805,44 @@ impl SharedMotion {
         }
         let scales = morph::slot_scales(t.places.refs, t.cfg);
         let kids = w.Children()?;
+        let mut stays = [None; 2];
         for (i, slot) in self.slots.iter().enumerate() {
             let leaving = was_on[i] && !t.on[i];
+            stays[i] = morph::stays(change, t.shared, leaving);
             if leaving && morph::outgoing_on_top(change) {
                 kids.Remove(slot)?;
                 kids.InsertAtTop(slot)?;
             }
             let v: Visual = slot.cast()?;
-            match change {
-                Change::CrossFade(d) if leaving => {
+            match (change, stays[i]) {
+                (_, Some(d)) => {
                     // No move: it fades out where it was (the wrapper jumped),
                     // then rests like the others.
-                    let r = t.places.refs[i];
-                    let stay = if r > 0.0 && ref_old > 0.0 { ref_old / r } else { scales[i] };
-                    set_slot(&v, morph::stay_offset(old_anchor, anchor), stay)?;
+                    let (offset, stay) = morph::stay_transform(shown_at, shown_scale, ref_old, t.places.refs[i], anchor);
+                    set_slot(&v, offset, stay)?;
                     let later = |to: f32| Step { to, duration: 0.0, delay: d };
                     run_step(c, &v, &["Offset.X", "Offset.Y"], later(0.0), |v, o| v.SetOffset(Vector3 { X: o, Y: o, Z: 0.0 }))?;
                     run_step(c, &v, &["Scale.X", "Scale.Y"], later(scales[i]), |v, s| v.SetScale(Vector3 { X: s, Y: s, Z: 1.0 }))?;
                 }
                 // A relayout keeps the reference: a hidden view is left alone
                 // (it may still be fading out where it was).
-                Change::Relayout if !t.on[i] => {}
+                (Change::Relayout, _) if !t.on[i] => {}
                 _ => set_slot(&v, (0.0, 0.0), scales[i])?,
             }
             if let Some(step) = morph::fade(change, t.el, t.shared, was_on[i], t.on[i], lag, expanded) {
                 run_step(c, &v, &["Opacity"], step, |v, o| v.SetOpacity(o))?;
             }
         }
-        Ok(lag)
+        Ok(Placed { lag, stays })
     }
+}
+
+/// What [`SharedMotion::place`] did.
+struct Placed {
+    /// Delay the content follows the container with.
+    lag: f64,
+    /// Per slot: it fades out in place and rests after these seconds.
+    stays: [Option<f64>; 2],
 }
 
 /// A slot's offset and uniform scale, at once (cancelling a pending reset).
@@ -2135,14 +2160,17 @@ impl Island {
         };
         let expanded = mode == Mode::Expanded;
         let art = morph::art_places(&compact, pages);
-        let lag = m.art.place(c, k, &target(Element::Art, art), change, spring, expanded)?;
+        let placed = m.art.place(c, k, &target(Element::Art, art), change, spring, expanded)?;
         // Both tiles keep the reference's corner-to-side ratio (they cover
         // the same rect), so the corner eases 7 -> 14 as the tile grows.
         let radii = [layout::COMPACT_ART_RADIUS, media::ART_RADIUS];
         for (i, a) in [&m.art_compact, &m.art_expanded].into_iter().enumerate() {
             let r = morph::corner(radii[cfg as usize], art.refs, cfg, i);
-            match (change, spring) {
-                (Change::Morph | Change::Relayout, Some(s)) => a.spring_corner(c, r, s, lag)?,
+            let travels = morph::travels(change, morph::shared(Element::Art, page, shows));
+            match (placed.stays[i], travels, spring) {
+                // Fading out in place at its old scale: keep its corner too.
+                (Some(d), _, _) => a.corner_later(c, r, d)?,
+                (None, true, Some(s)) => a.spring_corner(c, r, s, placed.lag)?,
                 _ => a.set_corner(r)?,
             }
         }
