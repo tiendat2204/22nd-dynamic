@@ -410,6 +410,64 @@ pub fn tab_capsule_rect(n: usize) -> Rect {
     Rect::new(t.x + (t.w - w) / 2.0, t.y + (t.h - h) / 2.0, w, h)
 }
 
+/// Rex tab track: the tabs sit in a recessed pill (window + a little white)
+/// and the selected one is a raised capsule — lighter fill, a 1 px top
+/// highlight and a soft short shadow — that springs between tabs on
+/// `Springs::expand` (cross-fades on the fade path). Rects are in the tab
+/// row's coordinates, like [`tab_rect`]. The track's cap is concentric with
+/// the card: it starts where its cap clears [`EXPANDED_RADIUS`] with the same
+/// margin the row keeps from the top edge.
+pub mod tab_track {
+    use super::{concentric, corner_clear_x, Rect, CONTENT_INSET, EXPANDED_RADIUS, TAB_CAPSULE, TAB_PITCH, TAB_ROW};
+    use crate::look::ShadowSpec;
+
+    /// Capsule inset inside the track.
+    pub const INSET: f32 = 2.0;
+    /// Track height: the capsule plus its inset, the full tab row.
+    pub const H: f32 = TAB_CAPSULE.1 + 2.0 * INSET;
+    pub const RADIUS: f32 = H / 2.0;
+    /// Track top in the row.
+    pub const TOP: f32 = (TAB_ROW - H) / 2.0;
+    /// Track fill: white at this alpha over the glass (Rex: window + 6–8 %).
+    pub const FILL_WHITE: f64 = 0.07;
+    /// Raised capsule fill (white alpha, = `look::TAB_CAPSULE_WHITE`).
+    pub const CAPSULE_WHITE: f64 = crate::look::TAB_CAPSULE_WHITE;
+    /// 1 px highlight along the capsule's top edge (white alpha).
+    pub const CAPSULE_RIM_TOP: f64 = 0.20;
+    /// The capsule's faint shadow onto the track.
+    pub const CAPSULE_SHADOW: ShadowSpec = ShadowSpec { radius: 3.0, offset_y: 1.0, opacity: 0.25, fade: 0.2 };
+    /// 1 px dividers between unselected tabs: this share of the track height, white alpha.
+    pub const DIVIDER_H: f32 = 0.5;
+    pub const DIVIDER_WHITE: f64 = 0.12;
+
+    /// Selected capsule radius: concentric with the track.
+    pub fn capsule_radius() -> f32 {
+        concentric(RADIUS, INSET)
+    }
+
+    /// Track left edge.
+    pub fn left() -> f32 {
+        (CONTENT_INSET - INSET).max(corner_clear_x(EXPANDED_RADIUS, RADIUS))
+    }
+
+    /// The track around `n` tabs.
+    pub fn rect(n: usize) -> Rect {
+        let n = n.max(1) as f32;
+        Rect::new(left(), TOP, (n - 1.0) * TAB_PITCH + TAB_CAPSULE.0 + 2.0 * INSET, H)
+    }
+
+    /// The raised capsule on tab `i` (where it springs to).
+    pub fn capsule(i: usize) -> Rect {
+        Rect::new(left() + INSET + i as f32 * TAB_PITCH, TOP + INSET, TAB_CAPSULE.0, TAB_CAPSULE.1)
+    }
+
+    /// Hit target of tab `i`: the row's full height, centred on its capsule.
+    pub fn tab(i: usize) -> Rect {
+        let c = capsule(i);
+        Rect::new(c.x + (c.w - super::TAB_TARGET) / 2.0, 0.0, super::TAB_TARGET, TAB_ROW)
+    }
+}
+
 /// Settings (gear) button at the right of the tab row, on the content inset.
 pub fn gear_rect() -> Rect {
     Rect::new(EXPANDED.0 - CONTENT_INSET - TAB_TARGET, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
@@ -1425,6 +1483,37 @@ mod tests {
         }
         assert_eq!(tab_capsule_rect(1), Rect::new(54.0, 2.0, 28.0, 24.0));
         assert_eq!(TAB_CAPSULE_RADIUS, 12.0);
+    }
+
+    #[test]
+    fn tab_track_is_recessed_concentric_and_clear_of_the_buttons() {
+        use tab_track as tt;
+        assert_eq!((tt::INSET, tt::H, tt::RADIUS, tt::TOP), (2.0, 28.0, 14.0, 0.0));
+        assert_eq!(tt::capsule_radius(), TAB_CAPSULE_RADIUS);
+        // Rex layering: the raised capsule is lighter than the recessed track.
+        const { assert!(tt::CAPSULE_WHITE > tt::FILL_WHITE && tt::FILL_WHITE >= 0.06 && tt::FILL_WHITE <= 0.08) };
+        // The track's cap clears the 42 corner with the row's top margin (the
+        // pages container sits 4 below the card's top).
+        assert_eq!(tt::left(), 28.0);
+        let margin = pages_rect((420.0, 206.0), false).y + tt::TOP;
+        let (cx, cy) = (tt::left() + tt::RADIUS, margin + tt::RADIUS);
+        let gap = EXPANDED_RADIUS - tt::RADIUS - ((EXPANDED_RADIUS - cx).powi(2) + (EXPANDED_RADIUS - cy).powi(2)).sqrt();
+        assert!(gap >= margin - 1e-4, "gap {gap} margin {margin}");
+        // Four tabs: capsules on the pitch, inside the track, the track clear of the pin.
+        let track = tt::rect(4);
+        assert_eq!(track, Rect::new(28.0, 0.0, 128.0, 28.0));
+        for i in 0..4 {
+            let c = tt::capsule(i);
+            assert_eq!((c.w, c.h), TAB_CAPSULE);
+            assert_eq!(c.x - track.x, tt::INSET + i as f32 * TAB_PITCH);
+            assert!(c.right() <= track.right() && c.bottom() <= track.bottom());
+            let t = tt::tab(i);
+            assert_eq!(t.x + t.w / 2.0, c.x + c.w / 2.0);
+            assert_eq!((t.y, t.h), (0.0, TAB_ROW));
+        }
+        assert_eq!(tt::capsule(3).right() + tt::INSET, track.right());
+        assert!(track.right() < pin_rect().x);
+        assert_eq!(tt::rect(0), tt::rect(1));
     }
 
     #[test]

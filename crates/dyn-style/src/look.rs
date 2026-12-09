@@ -97,6 +97,63 @@ pub fn rim_for(size: (f32, f32)) -> RimSpec {
     RimSpec { stops: RIM.stops.map(|(pos, a)| (pos, (a * gain).min(1.0))), width: RIM.width }
 }
 
+/// Pointer-following specular highlight (Rex's "Specular highlights",
+/// `motion.specular`): while hovered, a bright spot on the rim's top edge
+/// slides to the pointer's x on `Springs::interactive`, and settles back to
+/// the centre on leave. Updated per mouse event, at most `max_hz` times a
+/// second; off under Reduce Motion / Increase Contrast / low power
+/// (`Springs::specular`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Specular {
+    /// White alpha the spot adds over the base rim.
+    pub alpha: f64,
+    /// Spot radius = this × the island width, within `min_radius..=max_radius`.
+    pub radius_ratio: f32,
+    pub min_radius: f32,
+    pub max_radius: f32,
+    /// Radial falloff: (position 0 = centre … 1 = edge, share of `alpha`).
+    pub falloff: [(f64, f64); 3],
+    /// Pointer updates per second, at most.
+    pub max_hz: f64,
+}
+
+pub const SPECULAR: Specular = Specular {
+    alpha: 0.10,
+    radius_ratio: 0.3,
+    min_radius: 24.0,
+    max_radius: 64.0,
+    falloff: [(0.0, 1.0), (0.45, 0.5), (1.0, 0.0)],
+    max_hz: 30.0,
+};
+
+impl Specular {
+    /// Spot radius on an island `island_w` wide.
+    pub fn radius(&self, island_w: f32) -> f32 {
+        let r = island_w * self.radius_ratio;
+        if r.is_finite() {
+            r.clamp(self.min_radius, self.max_radius)
+        } else {
+            self.min_radius
+        }
+    }
+
+    /// Spot centre x (island coordinates) for a pointer at `pointer_x`:
+    /// clamped onto the island, the middle for a non-finite pointer.
+    pub fn spot_x(&self, pointer_x: f32, island_w: f32) -> f32 {
+        if pointer_x.is_finite() && island_w.is_finite() {
+            pointer_x.clamp(0.0, island_w.max(0.0))
+        } else {
+            island_w.max(0.0) / 2.0
+        }
+    }
+
+    /// Whether a pointer event at `now` may move the spot, the last move
+    /// having been at `last` (seconds; `None` = never).
+    pub fn due(&self, last: Option<f64>, now: f64) -> bool {
+        last.is_none_or(|t| now - t >= 1.0 / self.max_hz - 1e-9)
+    }
+}
+
 /// Share of the artwork accent in the rim colour (the rest is white).
 pub const RIM_ACCENT_MIX: f64 = 0.30;
 
@@ -549,6 +606,28 @@ mod tests {
         }
         assert_eq!(RIM_THICK_GAIN, 1.10);
         assert_eq!(thick.width, RIM.width);
+    }
+
+    #[test]
+    fn specular_spot_follows_the_pointer_at_30_hz() {
+        let s = SPECULAR;
+        assert_eq!((s.alpha, s.max_hz), (0.10, 30.0));
+        assert_eq!(s.radius(110.0), 33.0);
+        assert_eq!(s.radius(420.0), 64.0);
+        assert_eq!(s.radius(30.0), 24.0);
+        assert_eq!(s.radius(f32::NAN), 24.0);
+        assert_eq!(s.spot_x(50.0, 250.0), 50.0);
+        assert_eq!(s.spot_x(-20.0, 250.0), 0.0);
+        assert_eq!(s.spot_x(900.0, 250.0), 250.0);
+        assert_eq!(s.spot_x(f32::NAN, 250.0), 125.0);
+        assert!(s.due(None, 0.0));
+        assert!(!s.due(Some(1.0), 1.02));
+        assert!(s.due(Some(1.0), 1.0 + 1.0 / 30.0));
+        // Falloff runs centre → edge, bright to nothing.
+        assert!(s.falloff.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1));
+        assert_eq!((s.falloff[0], s.falloff[2]), ((0.0, 1.0), (1.0, 0.0)));
+        // Over the brightest rim stop it still stays below white.
+        const { assert!(RIM.stops[0].1 * RIM_THICK_GAIN + SPECULAR.alpha <= 1.0) };
     }
 
     #[test]

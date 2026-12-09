@@ -190,6 +190,49 @@ pub struct Roll {
 
 pub const ROLL: Roll = Roll { duration: 0.18, coalesce: 0.05 };
 
+/// Glass "materialize": a new surface (bubble, HUD, alert card) emerges from
+/// the island — scale from `scale_from` about the edge facing the island,
+/// blur from `blur_from` (macOS only), opacity over the first
+/// `opacity_portion` of its spring — never a free-standing fade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Materialize {
+    pub scale_from: f64,
+    pub blur_from: f64,
+    pub opacity_portion: f64,
+}
+
+pub const MATERIALIZE: Materialize = Materialize { scale_from: 0.6, blur_from: 8.0, opacity_portion: 0.4 };
+
+impl Materialize {
+    /// What runs under `springs`: the full effect, or (fade path) a plain
+    /// opacity fade with no scale or blur.
+    pub fn under(springs: &crate::Springs) -> Materialize {
+        if springs.elastic {
+            MATERIALIZE
+        } else {
+            Materialize { scale_from: 1.0, blur_from: 0.0, opacity_portion: 1.0 }
+        }
+    }
+
+    /// Seconds the opacity takes on `spring`.
+    pub fn opacity_duration(&self, spring: crate::Spring) -> f64 {
+        spring.duration * self.opacity_portion
+    }
+
+    /// Unit anchor point (0..1, top-left origin) of a surface `child` growing
+    /// out of `island`: the point of `child` nearest the island's centre, so
+    /// a bubble right of the island grows from its left edge and a card
+    /// under it from its top.
+    pub fn anchor(child: crate::layout::Rect, island: crate::layout::Rect) -> (f32, f32) {
+        let unit = |c: f32, o: f32, len: f32| {
+            let u = (c - o) / len;
+            if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.5 }
+        };
+        let (cx, cy) = (island.x + island.w / 2.0, island.y + island.h / 2.0);
+        (unit(cx, child.x, child.w), unit(cy, child.y, child.h))
+    }
+}
+
 /// Text transition length for a speed multiplier (1 = normal, higher = faster).
 /// Speed is floored at 0.1; a non-finite speed counts as 1.
 pub fn text_transition(speed: f64) -> f64 {
@@ -277,6 +320,24 @@ mod tests {
         assert!((w - 257.5).abs() < 1e-3 && (h - 35.02).abs() < 1e-3, "{w} {h}");
         // Hold is a deliberate press, well past a click.
         const { assert!(ISLAND_PRESS.hold >= 0.3 && ISLAND_PRESS.hold < 0.5) };
+    }
+
+    #[test]
+    fn materialize_grows_out_of_the_island() {
+        use crate::layout::Rect;
+        use crate::{springs_for, MotionStyle};
+        assert_eq!(MATERIALIZE, Materialize { scale_from: 0.6, blur_from: 8.0, opacity_portion: 0.4 });
+        let n = springs_for(MotionStyle::Natural, false, false);
+        assert_eq!(Materialize::under(&n), MATERIALIZE);
+        assert!((MATERIALIZE.opacity_duration(n.pop) - 0.2).abs() < 1e-12);
+        let faded = Materialize::under(&springs_for(MotionStyle::Off, false, false));
+        assert_eq!((faded.scale_from, faded.blur_from, faded.opacity_portion), (1.0, 0.0, 1.0));
+        let island = Rect::new(100.0, 6.0, 290.0, 36.0);
+        // Bubble right of the island: from its left edge, vertical middle.
+        assert_eq!(Materialize::anchor(Rect::new(398.0, 7.0, 34.0, 34.0), island), (0.0, 0.5));
+        // A card hanging under the island: from its top centre.
+        assert_eq!(Materialize::anchor(Rect::new(55.0, 48.0, 380.0, 84.0), island), (0.5, 0.0));
+        assert_eq!(Materialize::anchor(Rect::new(0.0, 0.0, 0.0, 0.0), island), (0.5, 0.5));
     }
 
     #[test]
