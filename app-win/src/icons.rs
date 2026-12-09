@@ -42,6 +42,9 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "tray.full.fill" => 0xE7B8,               // Archive box (Shelf tab)
         "cpu" => 0xE950,                          // Processing: the chip (System tab)
         "gearshape" | "gearshape.fill" => 0xE713, // Settings
+        // Notification banners.
+        "bell.fill" => 0xEA8F, // Ringer
+        "xmark" => 0xE711,     // Cancel
         // Keep expanded (the pin): outline when off, filled when on.
         "pin" => 0xE718,      // Pin
         "pin.fill" => 0xE842, // PinnedFill
@@ -61,7 +64,9 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 31] = [
+    const USED: [&str; 33] = [
+        "bell.fill",
+        "xmark",
         "shuffle",
         "repeat",
         "repeat.1",
