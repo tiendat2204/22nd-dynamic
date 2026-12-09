@@ -224,6 +224,8 @@ mod tests {
             bundle_id: "test".into(),
             artwork: None,
             artwork_id: None,
+            shuffle: None,
+            repeat: None,
         }
     }
 
