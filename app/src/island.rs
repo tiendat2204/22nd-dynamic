@@ -205,6 +205,8 @@ pub struct Island {
     /// When the activity value last rolled (`CACurrentMediaTime`), for
     /// `timing::ROLL.coalesce`.
     roll_at: Cell<f64>,
+    /// Cancels a pending settled-value announcement (see [`announcement`]).
+    announce_gen: Cell<u64>,
 }
 
 thread_local! {
@@ -1379,6 +1381,7 @@ impl Island {
             morph_gen: Cell::new(0),
             morph_end: Cell::new(None),
             roll_at: Cell::new(0.0),
+            announce_gen: Cell::new(0),
         }
     }
 
@@ -1660,10 +1663,31 @@ impl Island {
             let delay = if shown && self.mode() == Mode::Activity { 0.0 } else { c.in_delay + c.in_duration / 2.0 };
             motion::attention(&layer(&self.activity.icon), timing::ATTENTION, delay);
         }
-        // VoiceOver: the island replaces the system HUD, so speak each new
-        // activity event (a level tick too) — its purpose and value.
-        if let Some(a) = new.as_ref().filter(|n| old.as_ref().is_none_or(|o| o.id != n.id)) {
-            crate::accessibility::announce(&crate::accessibility::activity_label(&a.icon, &a.text, a.level));
+        // VoiceOver: the island replaces the system HUD, so speak activities
+        // — on arrival at once, level ticks only as the settled final value.
+        let gen = self.announce_gen.get() + 1;
+        match announcement(old.as_ref(), new.as_ref()) {
+            Announcement::None => {}
+            Announcement::Now => {
+                self.announce_gen.set(gen); // a pending settle is stale now
+                if let Some(a) = &new {
+                    crate::accessibility::announce(&crate::accessibility::activity_label(&a.icon, &a.text, a.level));
+                }
+            }
+            Announcement::Settled => {
+                // Latest only: every tick restarts the wait; the last one speaks.
+                self.announce_gen.set(gen);
+                dispatch_after(ANNOUNCE_SETTLE, move || {
+                    with(|i| {
+                        if i.announce_gen.get() != gen {
+                            return;
+                        }
+                        if let Some(a) = i.display.borrow().activity.as_ref() {
+                            crate::accessibility::announce(&crate::accessibility::activity_label(&a.icon, &a.text, a.level));
+                        }
+                    });
+                });
+            }
         }
     }
 
@@ -2457,7 +2481,12 @@ impl Island {
         e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
         layout_times(e);
         let description = format!("{} of {}", fmt_time(d.position), fmt_time(d.duration));
-        crate::accessibility::set_slider(&e.track, d.position, d.duration, &description);
+        if d.has_media {
+            crate::accessibility::set_slider(&e.track, d.position, d.duration, &description);
+        } else {
+            // "Not playing" hides the track: no slider for VoiceOver either.
+            crate::accessibility::set_decorative(&e.track);
+        }
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
                 e.toggle.setImage(Some(&img));
@@ -3381,6 +3410,29 @@ fn attention_fires(old: Option<&Activity>, new: Option<&Activity>) -> bool {
     }
 }
 
+/// Quiet time after the last level tick before its value is announced.
+const ANNOUNCE_SETTLE: f64 = 0.5;
+
+/// What VoiceOver hears for an activity event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Announcement {
+    /// Nothing new (same event, or the activity ended).
+    None,
+    /// Speak now: an arrival, a kind change, or a new text-only event.
+    Now,
+    /// A level tick: speak the value once it has settled (latest only).
+    Settled,
+}
+
+fn announcement(old: Option<&Activity>, new: Option<&Activity>) -> Announcement {
+    let Some(n) = new else { return Announcement::None };
+    match old {
+        Some(o) if o.id == n.id => Announcement::None,
+        Some(_) if !attention_fires(old, new) && n.level.is_some() => Announcement::Settled,
+        _ => Announcement::Now,
+    }
+}
+
 /// Which way a level value rolls from `old` to `new` text: `Some(true)` up
 /// (rising), `Some(false)` down; `None` when either is not a number or they
 /// are equal (nothing to roll).
@@ -4037,6 +4089,20 @@ mod tests {
         assert!(attention_fires(Some(&v(0.2)), Some(&act("speaker.slash.fill", Some(0.0)))));
         assert!(attention_fires(Some(&v(0.2)), Some(&act("sun.max.fill", Some(0.5)))));
         assert!(!attention_fires(Some(&v(0.2)), None));
+    }
+
+    #[test]
+    fn announce_arrivals_now_and_level_ticks_once_settled() {
+        let tick = |id, l| Activity { id, ..act("speaker.wave.2.fill", Some(l)) };
+        assert_eq!(announcement(None, Some(&tick(1, 0.5))), Announcement::Now);
+        assert_eq!(announcement(Some(&tick(1, 0.5)), Some(&tick(2, 0.56))), Announcement::Settled);
+        assert_eq!(announcement(Some(&tick(2, 0.56)), Some(&tick(2, 0.56))), Announcement::None);
+        assert_eq!(announcement(Some(&tick(2, 0.5)), None), Announcement::None);
+        // Kind change (mute) and text-only events speak at once.
+        let mute = Activity { id: 3, ..act("speaker.slash.fill", Some(0.0)) };
+        assert_eq!(announcement(Some(&tick(2, 0.5)), Some(&mute)), Announcement::Now);
+        let bt = |id| Activity { id, ..act("airpods", None) };
+        assert_eq!(announcement(Some(&bt(4)), Some(&bt(5))), Announcement::Now);
     }
 
     #[test]
