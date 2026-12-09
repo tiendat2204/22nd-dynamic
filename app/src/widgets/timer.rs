@@ -735,7 +735,7 @@ fn icon_button(_mtm: MainThreadMarker, name: &str, points: CGFloat, target: &NSV
 
 /// Set `t`'s text with `tracking` points of letter spacing, in its font and
 /// `fg` (or its text colour).
-fn set_tracked(t: &NSTextField, text: &str, tracking: f64, fg: Option<&objc2_app_kit::NSColor>) {
+pub(crate) fn set_tracked(t: &NSTextField, text: &str, tracking: f64, fg: Option<&objc2_app_kit::NSColor>) {
     let Some(font) = t.font() else { return };
     let Some(fg) = fg.map(objc2::Message::retain).or_else(|| t.textColor()) else { return };
     t.setAttributedStringValue(&tracked(text, &font, &fg, tracking));

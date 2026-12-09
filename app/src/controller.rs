@@ -626,7 +626,7 @@ fn nudge_volume(up: bool) {
 pub fn refresh() {
     let timer_active = crate::widgets::timer::is_active();
     let mut translation = (None, false);
-    let (now, lyric, accent, view, has_lyrics, position, status, privacy, lyric_next) = STATE.with(|s| {
+    let (now, lyric, accent, view, has_lyrics, position, status, privacy, lyric_next, monitor) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let media = match &s.now {
             Some(n) if n.is_playing => arb::Media::Playing,
@@ -654,11 +654,18 @@ pub fn refresh() {
         }
         let privacy = if show_dots { (s.privacy.camera_in_use, s.privacy.mic_in_use) } else { (false, false) };
         let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
+        let monitor = dyn_style::sysmon::Reading {
+            load: s.load.map(|l| dyn_style::sysmon::Load { cpu: l.cpu, mem_used: l.mem_used_bytes, mem_total: l.mem_total_bytes }),
+            battery: s
+                .power
+                .filter(|p| p.has_battery)
+                .map(|p| dyn_style::sysmon::Battery { percent: p.percent, charging: p.charging }),
+        };
         let outputs = s.audio.as_ref().map(|a| a.picker_rows()).unwrap_or_default();
         // The translation row stays for the whole track once any line has one.
         let bilingual = has && crate::settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
         translation = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
-        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs))
+        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs), monitor)
     });
     let (lyric_next, outputs) = lyric_next;
     island::with(|i| {
@@ -673,6 +680,7 @@ pub fn refresh() {
         d.privacy = privacy;
         d.lyric = lyric;
         d.lyric_next = lyric_next;
+        d.monitor = monitor;
         d.outputs = outputs;
         (d.translation, d.has_translation) = translation;
         d.track_offset = now.as_ref().map_or(0.0, |n| crate::settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
@@ -782,10 +790,15 @@ fn slots(shown: Shown, entry: impl Fn(u64) -> Option<Activity>, arrival: Option<
     }
 }
 
-/// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it.
+/// CPU/RAM is sampled (every 2 s) only while the floating idle pill or the System page
+/// shows it (`dyn_style::sysmon::wants_load_sampling`).
 fn update_load_sampling() {
-    let want = crate::settings::read(|c| c.island.show_cpu_ram)
+    let idle = crate::settings::read(|c| c.island.show_cpu_ram)
         && island::with(|i| i.shows_idle_status()).unwrap_or(false);
+    let page = island::with(|i| i.system_page_visible()).unwrap_or(false);
+    // A hidden island is not a page on screen (`system_page_visible`); the idle pill, as before,
+    // has no fullscreen rule on macOS.
+    let want = dyn_style::sysmon::wants_load_sampling(idle, page, false);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if s.load_on != want {
@@ -811,6 +824,8 @@ pub fn action(name: &str) {
     match name {
         "volume-up" => return nudge_volume(true),
         "volume-down" => return nudge_volume(false),
+        // The island's mode, page or visibility changed: sample CPU / RAM only while shown.
+        "sampling" => return update_load_sampling(),
         "picker" => return island::with(|i| i.toggle_picker()).unwrap_or(()),
         "shuffle" | "repeat" => return play_mode(name == "shuffle"),
         "lyrics-earlier" => return nudge_lyrics(Some(-crate::settings::config::Lyrics::NUDGE_STEP_S)),

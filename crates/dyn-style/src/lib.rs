@@ -9,10 +9,12 @@ pub mod layout;
 pub mod look;
 pub mod marquee;
 pub mod morph;
+pub mod pin;
 pub mod position;
 pub mod speech;
 pub mod split;
 pub mod spring;
+pub mod sysmon;
 pub mod text;
 pub mod timing;
 

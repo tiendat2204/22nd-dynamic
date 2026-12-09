@@ -9,7 +9,7 @@
 //!   controller's "Focus complete"), ranked with media and the focus timer by
 //!   `dyn_core::activity::Arbiter` into the island's attached activity and
 //!   the split bubble, with their one-shot expiry, (b) the idle pill `status` text and the privacy
-//!   dots for [`Display`], (c) whether CPU/RAM sampling is wanted, and (d) the
+//!   dots for [`Display`], the System page's data, (c) whether CPU/RAM sampling is wanted, and (d) the
 //!   fullscreen auto-hide decision. No threads, no timers, no Win32: the
 //!   controller owns the one-shot timer facility: it arms one at
 //!   [`SystemState::next_deadline`] and calls [`SystemState::expire`] when it
@@ -25,11 +25,15 @@ mod foreground;
 use dyn_core::activity::{Arbiter, Kind, Media};
 use dyn_core::status::{battery_label, load_label};
 use dyn_core::{
-    AudioState, BluetoothEvent, DeviceEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState,
+    AudioState, Banner, BluetoothEvent, DeviceEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState,
     PrivacyState,
 };
+use dyn_settings::config::Notifications;
 use dyn_settings::i18n::t_in;
 use dyn_settings::{Config, Language};
+use dyn_style::sysmon;
+
+use crate::banner::{self, Change, Queue};
 
 use crate::island::{Activity, Display};
 use crate::split::{self, Split};
@@ -56,6 +60,17 @@ pub struct Settings {
     pub system_huds: bool,
     /// `system.language`: the activity texts.
     pub language: Language,
+    /// `notifications.enabled`: notification banners.
+    pub notifications: bool,
+    /// `notifications.duration_ms`: a banner's life.
+    pub notification_ms: u32,
+}
+
+impl Settings {
+    /// A banner's life in seconds (clamped to the setting's range).
+    pub fn banner_secs(&self) -> f64 {
+        Notifications { enabled: self.notifications, duration_ms: self.notification_ms }.duration_secs()
+    }
 }
 
 impl Settings {
@@ -69,6 +84,8 @@ impl Settings {
             fullscreen_autohide: c.island.fullscreen_autohide,
             system_huds: c.system.system_huds,
             language: c.system.language,
+            notifications: c.notifications.enabled,
+            notification_ms: c.notifications.duration_ms,
         }
     }
 }
@@ -94,6 +111,18 @@ pub struct Reaction {
     pub audio_route_changed: bool,
 }
 
+impl Reaction {
+    /// Both reactions' work.
+    pub fn or(self, o: Reaction) -> Reaction {
+        Reaction {
+            refresh: self.refresh || o.refresh,
+            rearm: self.rearm || o.rearm,
+            suppress: self.suppress.or(o.suppress),
+            audio_route_changed: self.audio_route_changed || o.audio_route_changed,
+        }
+    }
+}
+
 /// Everything the island derives from system events.
 #[derive(Debug, Default)]
 pub struct SystemState {
@@ -110,6 +139,12 @@ pub struct SystemState {
     now: f64,
     /// Id of the latest push that was an arrival (`Display::arrival`).
     arrival: Option<u64>,
+    /// Notification banners: the shown one (an arbiter entry) and those waiting.
+    banners: Queue,
+    /// Arbiter id of the shown banner's entry.
+    banner_entry: Option<u64>,
+    /// The pointer is over the island (a due banner stays).
+    hovered: bool,
 }
 
 impl SystemState {
@@ -155,12 +190,16 @@ impl SystemState {
             self.load = None;
         }
         let suppressed = self.suppressed();
-        Reaction {
+        let mut r = Reaction {
             refresh: (old.show_battery, old.show_cpu_ram, old.privacy_dots)
                 != (s.show_battery, s.show_cpu_ram, s.privacy_dots),
             suppress: (suppressed != was_suppressed).then_some(suppressed),
             ..Default::default()
+        };
+        if !s.notifications || suppressed {
+            r = r.or(self.clear_banners());
         }
+        r
     }
 
     // ------------------------------------------------------------ events
@@ -188,23 +227,27 @@ impl SystemState {
             }
             Event::Fullscreen(on) => {
                 self.fullscreen = *on;
-                Reaction { suppress: Some(self.suppressed()), ..Default::default() }
+                let r = Reaction { suppress: Some(self.suppressed()), ..Default::default() };
+                // A fullscreen app hides the island: what it would have shown is stale after.
+                if self.suppressed() {
+                    r.or(self.clear_banners())
+                } else {
+                    r
+                }
             }
+            Event::Notification(b) => self.on_banner(b.clone()),
             Event::Privacy(p) => {
                 let changed = self.privacy != *p;
                 self.privacy = *p;
                 Reaction { refresh: changed, ..Default::default() }
             }
             Event::Load(l) => {
-                if !self.settings.show_cpu_ram {
-                    return Reaction::default();
-                }
+                // Kept for the System page too (the idle pill's text still follows
+                // `show_cpu_ram`, `status_text`); samples only come while one wants them.
                 self.load = Some(*l);
                 Reaction { refresh: true, ..Default::default() }
             }
-            Event::NowPlaying(_) | Event::Lyrics(_) | Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {
-                Reaction::default()
-            }
+            Event::NowPlaying(_) | Event::Lyrics(_) | Event::Device(_) | Event::Spectrum(_) => Reaction::default(),
         }
     }
 
@@ -250,7 +293,83 @@ impl SystemState {
     /// The one-shot fired: drop what is due at `now`. Returns whether anything went (refresh
     /// then). Re-arm at [`SystemState::next_deadline`] after **every** call.
     pub fn expire(&mut self, now: f64) -> bool {
-        self.arbiter.expire(now)
+        // The banner first: a hovered one stays, a gone one lets the next in.
+        self.now = now;
+        let secs = self.settings.banner_secs();
+        let ch = self.banners.due(now, secs, self.hovered);
+        let r = self.sync_banner(ch);
+        self.arbiter.expire(now) | r.refresh
+    }
+
+    // ------------------------------------------------------------ banners
+
+    fn on_banner(&mut self, b: Banner) -> Reaction {
+        if !self.settings.notifications || self.suppressed() {
+            return Reaction::default();
+        }
+        let secs = self.settings.banner_secs();
+        let ch = self.banners.offer(b, self.now, secs);
+        self.sync_banner(ch)
+    }
+
+    /// The pointer entered / left the island: a due banner under it stays.
+    pub fn set_hovered(&mut self, on: bool) {
+        self.hovered = on;
+    }
+
+    /// The banner on the island (or in the bubble under a HUD), if any.
+    pub fn banner(&self) -> Option<&Banner> {
+        self.banners.current().map(|c| &c.banner)
+    }
+
+    /// The shown banner was clicked or dismissed at the clock ([`SystemState::at`]): the next
+    /// one comes, or none.
+    pub fn dismiss_banner(&mut self) -> Reaction {
+        let secs = self.settings.banner_secs();
+        let ch = self.banners.dismiss(self.now, secs);
+        self.sync_banner(ch)
+    }
+
+    /// Drop the shown banner and those waiting (banners off, island hidden).
+    pub fn clear_banners(&mut self) -> Reaction {
+        let ch = self.banners.clear();
+        self.sync_banner(ch)
+    }
+
+    /// Mirror a queue change in the arbiter (the shown banner is its notification entry).
+    fn sync_banner(&mut self, ch: Change) -> Reaction {
+        let changed = Reaction { refresh: true, rearm: true, ..Default::default() };
+        match ch {
+            Change::None => Reaction::default(),
+            Change::Show | Change::Update => {
+                let Some(cur) = self.banners.current() else { return Reaction::default() };
+                let (a, life) = (banner_activity(&cur.banner), cur.until - self.now);
+                if ch == Change::Show {
+                    // A new banner arrives afresh (bounce, announcement), even over the last.
+                    if let Some(id) = self.banner_entry.take() {
+                        self.arbiter.remove(id);
+                    }
+                }
+                let p = self.arbiter.push_for(Kind::Notification, a, self.now, life);
+                if p.arrival {
+                    self.arrival = Some(p.id);
+                }
+                self.banner_entry = Some(p.id);
+                changed
+            }
+            Change::Deadline => {
+                if let (Some(id), Some(cur)) = (self.banner_entry, self.banners.current()) {
+                    self.arbiter.set_deadline(id, cur.until);
+                }
+                Reaction { rearm: true, ..Default::default() }
+            }
+            Change::Gone => {
+                if let Some(id) = self.banner_entry.take() {
+                    self.arbiter.remove(id);
+                }
+                changed
+            }
+        }
     }
 
     /// When the next activity expires (clock seconds), if any.
@@ -306,17 +425,36 @@ impl SystemState {
         d.timer_attached = s.timer_attached;
         d.bubble = s.bubble;
         d.arrival = self.arrival;
+        d.banner = self.banner().cloned();
         d.status = self.status_text();
         d.privacy = self.privacy_dots();
+        d.monitor = self.monitor();
+    }
+
+    /// What the System page shows: the latest CPU / RAM sample and the battery (if the PC has one).
+    pub fn monitor(&self) -> sysmon::Reading {
+        sysmon::Reading {
+            load: self.load.map(|l| sysmon::Load { cpu: l.cpu, mem_used: l.mem_used_bytes, mem_total: l.mem_total_bytes }),
+            battery: self
+                .power
+                .filter(|p| p.has_battery)
+                .map(|p| sysmon::Battery { percent: p.percent, charging: p.charging }),
+        }
     }
 
     // ------------------------------------------------------------ load sampling
 
-    /// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it (and the
-    /// island is not hidden for a fullscreen app). Hand the answer to
-    /// [`SystemHooks::set_load_sampling`] after every refresh; it forwards changes only.
-    pub fn wants_load_sampling(&self, floating_idle_visible: bool) -> bool {
-        self.settings.show_cpu_ram && floating_idle_visible && !self.suppressed()
+    /// CPU/RAM is sampled (every 2 s) only while something shows it: the floating idle pill
+    /// with "CPU & RAM" on (`floating_idle_visible`), or the System page
+    /// (`system_page_visible`) — and never while the island is hidden for a fullscreen app
+    /// ([`sysmon::wants_load_sampling`]). Hand the answer to [`SystemHooks::set_load_sampling`]
+    /// after every refresh; it forwards changes only.
+    pub fn wants_load_sampling(&self, floating_idle_visible: bool, system_page_visible: bool) -> bool {
+        sysmon::wants_load_sampling(
+            self.settings.show_cpu_ram && floating_idle_visible,
+            system_page_visible,
+            self.suppressed(),
+        )
     }
 }
 
@@ -416,6 +554,18 @@ pub fn hud_activity(h: HudState) -> Activity {
         text: if h.muted { dyn_style::speech::MUTED.into() } else { String::new() },
         level: Some(if h.muted { 0.0 } else { h.level }),
         tint: (1.0, 1.0, 1.0),
+        id: 0,
+    }
+}
+
+/// A notification banner's activity: the bell (its bubble glyph) in the brand
+/// colour; the island draws the banner itself from `Display::banner`.
+pub fn banner_activity(b: &Banner) -> Activity {
+    Activity {
+        icon: banner::ICON.into(),
+        text: short(&format!("{}: {}", b.app, b.title), 60),
+        level: None,
+        tint: banner::accent_rgb(b.accent),
         id: 0,
     }
 }
@@ -521,6 +671,9 @@ impl SystemHooks {
     /// [`SystemState::wants_load_sampling`]. Only a change reaches the monitor.
     pub fn set_load_sampling(&self, on: bool) {
         if load_change(&self.load_on, on) {
+            if std::env::var_os("DYN_DEBUG").is_some() {
+                eprintln!("[load] sampling {}", if on { "on" } else { "off" });
+            }
             self.monitor.set_load_sampling(on);
         }
     }
@@ -800,6 +953,100 @@ mod tests {
         assert!(!s.expire(1.0 + HUD_SECS));
     }
 
+    fn note(app: &str, title: &str) -> Event {
+        Event::Notification(Banner {
+            id: 1,
+            app: app.into(),
+            title: title.into(),
+            body: String::new(),
+            icon: None,
+            accent: 0x0084FF,
+            badge: "M",
+            unread: 0,
+            target: dyn_core::BannerTarget { window: 0, hint: app.into() },
+        })
+    }
+
+    #[test]
+    fn a_banner_takes_the_island_over_media_for_its_duration() {
+        let mut s = with(|c| c.notification_ms = 4000);
+        s.set_sources(Media::Playing, false);
+        let r = s.at(1.0).handle(&note("Messenger", "An"));
+        assert!(r.refresh && r.rearm);
+        let mut d = Display::default();
+        s.apply_to(&mut d);
+        assert_eq!(d.activity.as_ref().map(|a| a.icon.as_str()), Some(banner::ICON));
+        assert_eq!(d.banner.as_ref().map(|b| b.title.as_str()), Some("An"));
+        assert!(matches!(d.bubble, Some(Bubble::Media)), "media waits in the bubble");
+        assert_eq!(d.arrival, d.activity.as_ref().map(|a| a.id));
+        assert_eq!(s.next_deadline(), Some(5.0));
+        assert!(s.expire(5.0));
+        s.apply_to(&mut d);
+        assert!(d.activity.is_none() && d.banner.is_none());
+        assert_eq!(s.next_deadline(), None);
+    }
+
+    #[test]
+    fn banners_queue_hover_holds_and_dismiss_shows_the_next() {
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        s.at(0.5).handle(&note("Discord", "B"));
+        assert_eq!(s.next_deadline(), Some(banner::MIN_SECS), "A cut short for B");
+        s.set_hovered(true);
+        assert!(!s.expire(banner::MIN_SECS), "hovered: A stays");
+        assert_eq!(s.banner().unwrap().title, "A");
+        assert_eq!(s.next_deadline(), Some(banner::MIN_SECS + banner::GRACE_SECS));
+        s.set_hovered(false);
+        let first = s.activity().unwrap().id;
+        assert!(s.expire(banner::MIN_SECS + banner::GRACE_SECS));
+        assert_eq!(s.banner().unwrap().title, "B");
+        let second = s.activity().unwrap();
+        assert_ne!(second.id, first);
+        assert_eq!(s.arrival(), Some(second.id), "the next banner arrives afresh");
+        let r = s.at(4.0).dismiss_banner();
+        assert!(r.refresh);
+        assert!(s.banner().is_none() && s.activity().is_none());
+    }
+
+    #[test]
+    fn banners_respect_the_switch_and_fullscreen() {
+        let mut s = with(|c| c.notifications = false);
+        assert_eq!(s.at(0.0).handle(&note("Zalo", "A")), Reaction::default());
+        assert!(s.banner().is_none());
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        // Turning banners off drops the shown one.
+        let r = s.apply_settings(Settings { notifications: false, ..Settings::default() });
+        assert!(r.refresh && s.banner().is_none() && s.activity().is_none());
+        // A fullscreen app (auto-hide on) drops it too, and later ones are ignored.
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        s.handle(&Event::Fullscreen(true));
+        assert!(s.banner().is_none());
+        s.at(1.0).handle(&note("Zalo", "B"));
+        assert!(s.banner().is_none());
+        s.handle(&Event::Fullscreen(false));
+        s.at(2.0).handle(&note("Zalo", "C"));
+        assert_eq!(s.banner().unwrap().title, "C");
+    }
+
+    #[test]
+    fn a_hud_covers_the_banner_which_comes_back() {
+        let mut s = state();
+        s.at(0.0).handle(&note("Zalo", "A"));
+        s.at(0.5).handle(&hud(0.5));
+        let mut d = Display::default();
+        s.apply_to(&mut d);
+        assert_ne!(d.activity.as_ref().unwrap().icon, banner::ICON);
+        match &d.bubble {
+            Some(Bubble::Activity(a)) => assert_eq!(a.icon, banner::ICON),
+            b => panic!("bubble {b:?}"),
+        }
+        s.expire(0.5 + HUD_SECS);
+        s.apply_to(&mut d);
+        assert_eq!(d.activity.as_ref().unwrap().icon, banner::ICON);
+    }
+
     #[test]
     fn controller_activities_go_through_the_arbiter() {
         let mut s = state();
@@ -1012,10 +1259,10 @@ mod tests {
         let mut s = with(|c| c.show_battery = false);
         s.handle(&on_battery(85));
         assert_eq!(s.status_text(), "");
-        // Load is ignored (not stored) while CPU/RAM is off.
-        let r = s.handle(&load(0.5));
-        assert_eq!(r, Reaction::default());
+        // With CPU/RAM off the sample is kept for the System page but never reaches the idle pill.
+        s.handle(&load(0.5));
         assert_eq!(s.status_text(), "");
+        assert_eq!(s.monitor().load.map(|l| l.cpu), Some(0.5));
         // No battery: nothing to show.
         let mut s = state();
         s.handle(&Event::Power(power(100, false, true, false)));
@@ -1096,24 +1343,46 @@ mod tests {
     // ---- load sampling
 
     #[test]
-    fn load_sampling_only_while_the_idle_pill_shows_it() {
+    fn load_sampling_only_while_the_idle_pill_or_the_system_page_shows_it() {
         let s = with(|c| c.show_cpu_ram = true);
-        assert!(s.wants_load_sampling(true));
-        assert!(!s.wants_load_sampling(false));
-        // Setting off: never wanted, even on the idle pill.
-        assert!(!state().wants_load_sampling(true));
+        assert!(s.wants_load_sampling(true, false));
+        assert!(!s.wants_load_sampling(false, false));
+        // Setting off: the idle pill does not need it ...
+        assert!(!state().wants_load_sampling(true, false));
+        // ... but the System page does, whatever the setting.
+        assert!(state().wants_load_sampling(false, true));
+        assert!(s.wants_load_sampling(false, true));
     }
 
     #[test]
     fn disabling_the_setting_or_fullscreen_stops_sampling() {
         let mut s = with(|c| c.show_cpu_ram = true);
-        assert!(s.wants_load_sampling(true));
+        assert!(s.wants_load_sampling(true, false));
         s.handle(&Event::Fullscreen(true));
-        assert!(!s.wants_load_sampling(true), "hidden for a fullscreen app");
+        assert!(!s.wants_load_sampling(true, false), "hidden for a fullscreen app");
+        assert!(!s.wants_load_sampling(false, true), "the page is hidden too");
         s.handle(&Event::Fullscreen(false));
-        assert!(s.wants_load_sampling(true));
+        assert!(s.wants_load_sampling(true, false));
         s.apply_settings(Settings { show_cpu_ram: false, ..s.settings() });
-        assert!(!s.wants_load_sampling(true));
+        assert!(!s.wants_load_sampling(true, false));
+        assert!(s.wants_load_sampling(false, true), "the page still wants it");
+    }
+
+    #[test]
+    fn the_monitor_reading_follows_load_and_power() {
+        let mut s = state();
+        assert_eq!(s.monitor(), dyn_style::sysmon::Reading::default());
+        // A desktop (no battery) has no battery row.
+        s.handle(&Event::Power(power(100, false, true, false)));
+        assert_eq!(s.monitor().battery, None);
+        assert!(s.handle(&load(0.25)).refresh, "a sample redraws the page");
+        let l = s.monitor().load.unwrap();
+        assert_eq!((l.cpu, l.mem_used, l.mem_total), (0.25, 8 << 30, 16 << 30));
+        let r = s.handle(&plugged(80));
+        assert!(r.refresh);
+        assert_eq!(s.monitor().battery, Some(dyn_style::sysmon::Battery { percent: 80, charging: true }));
+        s.handle(&on_battery(79));
+        assert_eq!(s.monitor().battery, Some(dyn_style::sysmon::Battery { percent: 79, charging: false }));
     }
 
     #[test]
@@ -1140,6 +1409,8 @@ mod tests {
         assert_eq!(d.title, "keep");
         assert_eq!(d.status, "42%  CPU 10% · RAM 50%");
         assert_eq!(d.privacy, (false, true));
+        assert_eq!(d.monitor, s.monitor(), "the System page's data");
+        assert_eq!(d.monitor.battery.map(|b| b.percent), Some(42));
         assert_eq!(d.activity.as_ref().map(|a| a.icon.as_str()), Some("speaker.wave.2.fill"));
         assert!(s.expire(HUD_SECS));
         s.apply_to(&mut d);

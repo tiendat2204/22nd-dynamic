@@ -1,5 +1,5 @@
-//! Strings of the Shelf and Timer pages, from `dyn_settings::i18n` (`island.shelf`,
-//! `island.drop_files`, `island.focus`, `island.focus.done`, `shelf.*`, `timer.*`).
+//! Strings of the Shelf, Timer and System Monitor pages, from `dyn_settings::i18n` (`island.shelf`,
+//! `island.drop_files`, `island.focus`, `island.focus.done`, `shelf.*`, `timer.*`, `monitor.*`).
 
 use dyn_settings::i18n::t_in;
 use dyn_settings::Language;
@@ -59,6 +59,19 @@ pub fn focus_done(lang: Language) -> &'static str {
     t_in(lang, "island.focus.done")
 }
 
+/// Row names of the System Monitor page: "CPU", "RAM", "Battery".
+pub fn metric_name(lang: Language, metric: dyn_style::sysmon::Metric) -> &'static str {
+    use dyn_style::sysmon::Metric;
+    t_in(
+        lang,
+        match metric {
+            Metric::Cpu => "monitor.cpu",
+            Metric::Ram => "monitor.ram",
+            Metric::Battery => "monitor.battery",
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,6 +104,14 @@ mod tests {
         // Chinese has no case; the text is unchanged.
         assert_eq!(status_text(Language::Zh, Status::Paused), "已暂停");
         assert_eq!(status_text(Language::Zh, Status::Ready(5)), "专注 · 5 分钟");
+    }
+
+    #[test]
+    fn system_rows_are_named_in_every_language() {
+        use dyn_style::sysmon::Metric;
+        assert_eq!(metric_name(Language::En, Metric::Cpu), "CPU");
+        assert_eq!(metric_name(Language::Vi, Metric::Battery), "Pin");
+        assert_eq!(metric_name(Language::Zh, Metric::Ram), "内存");
     }
 
     #[test]

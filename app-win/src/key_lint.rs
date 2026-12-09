@@ -11,6 +11,7 @@ fn every_used_key_exists() {
     let sources = [
         include_str!("controller.rs"),
         include_str!("island.rs"),
+        include_str!("banner.rs"),
         include_str!("tray.rs"),
         include_str!("pages/mod.rs"),
         include_str!("pages/strings.rs"),
