@@ -41,8 +41,13 @@ pub enum Event {
     Bluetooth(BluetoothEvent),
     /// Frontmost app entered / left fullscreen on the island's screen.
     Fullscreen(bool),
-    /// A system HUD key was handled (volume, brightness, keyboard backlight).
+    /// A system HUD key was handled (volume, brightness, keyboard backlight, Caps / Num Lock).
     Hud(HudState),
+    /// A removable device (USB) was plugged in or removed.
+    Device(DeviceEvent),
+    /// Audio spectrum of what is playing: five bands (bass .. treble), each 0.0..=1.0.
+    /// Only sent while the visualizer backend is active, at most ~30 times a second.
+    Spectrum([f32; 5]),
 }
 
 // ---------------------------------------------------------------- hud
@@ -52,12 +57,23 @@ pub enum HudKind {
     Volume,
     Brightness,
     KeyboardBacklight,
+    /// Caps Lock toggled: `level` 1.0 = on, 0.0 = off.
+    CapsLock,
+    /// Num Lock toggled (Windows only): `level` 1.0 = on, 0.0 = off.
+    NumLock,
+}
+
+impl HudKind {
+    /// Caps / Num Lock: an on/off state rather than a level bar.
+    pub fn is_lock_key(self) -> bool {
+        matches!(self, HudKind::CapsLock | HudKind::NumLock)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudState {
     pub kind: HudKind,
-    /// 0.0..=1.0 after the change.
+    /// 0.0..=1.0 after the change (lock keys: 1.0 = on, 0.0 = off).
     pub level: f32,
     /// Volume only: output is muted.
     pub muted: bool,
@@ -222,6 +238,20 @@ pub struct BluetoothEvent {
     pub connected: bool,
     /// Battery percent if exposed (AirPods often expose left/right/case; we take the minimum).
     pub battery: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Usb,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceEvent {
+    /// Friendly name (e.g. "SanDisk Cruzer Blade", "USB Receiver").
+    pub name: String,
+    pub kind: DeviceKind,
+    /// `true` = plugged in, `false` = removed.
+    pub connected: bool,
 }
 
 #[cfg(test)]
