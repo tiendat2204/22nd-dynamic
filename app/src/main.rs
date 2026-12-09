@@ -14,6 +14,8 @@ mod motion;
 #[cfg(target_os = "macos")]
 mod screen;
 #[cfg(target_os = "macos")]
+mod shape;
+#[cfg(target_os = "macos")]
 mod tint;
 #[cfg(target_os = "macos")]
 mod widgets;

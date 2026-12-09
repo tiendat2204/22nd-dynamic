@@ -124,6 +124,8 @@ pub struct Island {
     /// Full-panel file-drop catcher (resized with the Size setting).
     catcher: Retained<NSView>,
     body: Retained<NSView>,
+    /// Liquid Glass / vibrancy filling the body.
+    glass: Retained<NSView>,
     black: Retained<NSView>,
     rim: Rim,
     idle: Retained<NSView>,
@@ -162,6 +164,8 @@ pub struct Island {
     hover_inside: Cell<bool>,
     /// Cancels a pending fullscreen hide.
     suppress_gen: Cell<u64>,
+    /// Bumped by every `apply`; a pending glass trim only runs if still current.
+    apply_gen: Cell<u64>,
 }
 
 thread_local! {
@@ -358,6 +362,7 @@ fn symbol_button(mtm: MainThreadMarker, name: &str, points: CGFloat, target: &Ho
 /// Gradient edge light + a glint that sweeps along the rim.
 struct Rim {
     container: Retained<CALayer>,
+    edge: Retained<CAGradientLayer>,
     mask: Retained<CALayer>,
     glint: Retained<CAGradientLayer>,
 }
@@ -400,26 +405,27 @@ impl Rim {
         mask.setCornerCurve(unsafe { kCACornerCurveContinuous });
         unsafe { container.setMask(Some(&mask)) };
 
-        Rim { container, mask, glint }
+        Rim { container, edge, mask, glint }
     }
 
-    fn layout(&self, spring: Spring, bounds: CGRect, radius: CGFloat, corners: CACornerMask) {
-        motion::spring_change(&self.container, spring, || self.container.setFrame(bounds));
-        if let Some(edge) = unsafe { self.container.sublayers() }.and_then(|s| s.firstObject()) {
-            motion::spring_change(&edge, spring, || edge.setFrame(CGRect::new(CGPoint::ZERO, bounds.size)));
-        }
-        motion::spring_change(&self.mask, spring, || {
-            self.mask.setFrame(CGRect::new(CGPoint::ZERO, bounds.size));
-            self.mask.setCornerRadius(radius);
-            self.mask.setMaskedCorners(corners);
-        });
+    /// Layers that spring with the body (see [`Island::apply`]).
+    fn layers(&self) -> [&CALayer; 3] {
+        [&self.container, &self.edge, &self.mask]
+    }
+
+    /// Model geometry for the island `bounds`; the caller springs it.
+    fn set_geometry(&self, bounds: CGRect, radius: CGFloat, corners: CACornerMask) {
+        let local = CGRect::new(CGPoint::ZERO, bounds.size);
+        self.container.setFrame(bounds);
+        self.edge.setFrame(local);
+        self.mask.setFrame(local);
+        self.mask.setCornerRadius(radius);
+        self.mask.setMaskedCorners(corners);
     }
 
     /// Brightness of the edge light (0..1).
     fn set_intensity(&self, v: f32) {
-        if let Some(edge) = unsafe { self.container.sublayers() }.and_then(|s| s.firstObject()) {
-            edge.setOpacity(v.clamp(0.0, 1.0));
-        }
+        self.edge.setOpacity(v.clamp(0.0, 1.0));
     }
 
     fn set_visible(&self, on: bool) {
@@ -429,15 +435,15 @@ impl Rim {
     /// Sweep the glint across the island once.
     fn sweep(&self, bounds: CGRect) {
         let w = (bounds.size.width * GLINT.band_ratio).max(GLINT.band_min);
-        self.glint.setFrame(CGRect::new(CGPoint::new(-w, 0.0), CGSize::new(w, bounds.size.height)));
+        motion::no_actions(|| self.glint.setFrame(CGRect::new(CGPoint::new(-w, 0.0), CGSize::new(w, bounds.size.height))));
         let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("position.x")));
         unsafe {
             anim.setFromValue(Some(&NSNumber::new_f64(-w / 2.0)));
             anim.setToValue(Some(&NSNumber::new_f64(bounds.size.width + w / 2.0)));
             anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
         }
-        anim.setDuration(GLINT.duration);
-        anim.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + GLINT.delay);
+        anim.setDuration(motion::secs(GLINT.duration));
+        anim.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + motion::secs(GLINT.delay));
         unsafe { anim.setFillMode(objc2_quartz_core::kCAFillModeBoth) };
         self.glint.addAnimation_forKey(&anim, Some(&NSString::from_str("sweep")));
 
@@ -454,8 +460,8 @@ impl Rim {
                 Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(0.0)))),
             ])));
         }
-        kf.setDuration(GLINT.duration);
-        kf.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + GLINT.delay);
+        kf.setDuration(motion::secs(GLINT.duration));
+        kf.setBeginTime(objc2_quartz_core::CACurrentMediaTime() + motion::secs(GLINT.delay));
         self.glint.addAnimation_forKey(&kf, Some(&NSString::from_str("sweepFade")));
     }
 }
@@ -590,8 +596,6 @@ impl Island {
         let lift = layer_view(mtm, NSRect::new(NSPoint::ZERO, PANEL));
         let ll = layer(&lift);
         ll.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
-        ll.setShadowRadius(12.0);
-        ll.setShadowOffset(CGSize::new(0.0, -3.0));
         ll.setShadowOpacity(0.0);
         host.addSubview(&lift);
         let body = layer_view(mtm, NSRect::ZERO);
@@ -822,6 +826,7 @@ impl Island {
             lift,
             catcher: catcher_view,
             body,
+            glass,
             black,
             rim,
             idle,
@@ -851,6 +856,7 @@ impl Island {
             hover_gen: Cell::new(0),
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
+            apply_gen: Cell::new(0),
         }
     }
 
@@ -896,17 +902,27 @@ impl Island {
             && p.y <= r.origin.y + r.size.height + slack
     }
 
-    /// Soft drop shadow that follows the shape (path animated with the same spring).
-    fn layout_shadow(&self, frame: NSRect, radius: CGFloat, spring: Spring, on: bool) {
+    /// Soft drop shadow that follows the shape: the same continuous-corner
+    /// outline and corner mask as the body, its path sprung with the body's
+    /// spring and `velocity`, its opacity faded in and out.
+    fn layout_shadow(&self, frame: NSRect, radius: CGFloat, spring: Spring, velocity: f64, on: bool) {
         let l = layer(&self.lift);
         // Re-set every time: AppKit manages a backing layer's shadow properties.
-        l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
-        l.setShadowRadius(SHADOW.radius);
-        l.setShadowOffset(CGSize::new(0.0, -SHADOW.offset_y));
-        l.setShadowOpacity(if on { SHADOW.opacity as f32 } else { 0.0 });
-        let r = radius.min(frame.size.width / 2.0).min(frame.size.height / 2.0);
-        let path = unsafe { objc2_core_graphics::CGPath::with_rounded_rect(frame, r, r, std::ptr::null()) };
-        motion::spring_shadow_path(&l, spring, &path);
+        motion::no_actions(|| {
+            l.setShadowColor(Some(&objc2_core_graphics::CGColor::new_generic_gray(0.0, 1.0)));
+            l.setShadowRadius(SHADOW.radius);
+            l.setShadowOffset(CGSize::new(0.0, -SHADOW.offset_y));
+        });
+        motion::fade_shadow(&l, if on { SHADOW.opacity as f32 } else { 0.0 }, SHADOW.fade);
+        let corners = if self.geo.get().has_notch() { crate::shape::Corners::BOTTOM } else { crate::shape::Corners::ALL };
+        let path = crate::shape::path(frame, radius, corners);
+        motion::spring_shadow_path(&l, spring, velocity, &path);
+    }
+
+    /// `rect` (host / body space) snapped to whole backing pixels, so the
+    /// island and its content are crisp once the springs settle.
+    fn align(&self, rect: NSRect) -> NSRect {
+        self.lift.backingAlignedRect_options(rect, objc2_foundation::NSAlignmentOptions::AlignAllEdgesNearest)
     }
 
     /// Size setting: floating pill only (the notch island must match the hardware notch).
@@ -1129,39 +1145,88 @@ impl Island {
             Spring::SMOOTH
         };
 
-        let frame = self.rect_for(mode);
+        let frame = self.align(self.rect_for(mode));
         let radius = self.radius_for(mode, frame.size);
         let corners = self.corners_for();
-        let bl = layer(&self.body);
-        bl.setMaskedCorners(corners);
-        motion::spring_change(&bl, spring, || {
-            self.body.setFrame(frame);
-            bl.setCornerRadius(radius);
-        });
         let bounds = NSRect::new(NSPoint::ZERO, frame.size);
-        self.rim.layout(spring, bounds, radius, corners);
-
-        // Material: notch compact/idle = pure black (merges with the hardware notch);
-        // everything else = glass.
-        let black = self.geo.get().has_notch() && mode != Mode::Expanded;
-        motion::fade(&layer(&self.black), if black { 1.0 } else { self.glass_dim.get() }, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
-        let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
-        // Shadow only under glass (the notch-black island merges with the bezel).
-        self.layout_shadow(frame, radius, spring, shadow_on && !black && !self.tucked(mode));
-        self.rim.set_visible(!black && rim_on);
-        if expanding && rim_on && glint_on {
-            self.rim.sweep(bounds);
-        }
-
-        // Content cross-fade. Incoming content waits for the shape to open.
-        let layout_size = frame.size;
-        self.layout_content(mode, layout_size);
         let views: [(&NSView, Mode); 4] = [
             (&self.idle, Mode::Idle),
             (&self.compact.root, Mode::Compact),
             (&self.pages, Mode::Expanded),
             (&self.activity.root, Mode::Activity),
         ];
+
+        // Everything inside the shape springs with it, as one group led by the
+        // body (shared spring and velocity → no gap opens between the shape and
+        // its glass, black layer, rim or content, even when retargeted).
+        // Content roots stay pinned to the shape's top centre — where the
+        // island hangs from — so content holds still on screen while the shape
+        // morphs around it.
+        let bl = layer(&self.body);
+        let kl = layer(&self.black);
+        let root_layers: Vec<Retained<CALayer>> = views.iter().map(|(v, _)| layer(v)).collect();
+        let mut members: Vec<&CALayer> = vec![&bl, &kl];
+        members.extend(self.rim.layers());
+        members.extend(root_layers.iter().map(|l| &**l));
+        let mut group = motion::Group::take(&members);
+        let shown = group.bounds_of(&bl).map_or(frame.size, |b| b.size);
+        let old_size = self.body.frame().size;
+        let old_roots: Vec<NSRect> = views.iter().map(|(v, _)| v.frame()).collect();
+        let incoming = views.iter().position(|&(_, m)| m == mode).unwrap_or(0);
+        let incoming_visible = unsafe { root_layers[incoming].presentationLayer() }.is_some_and(|p| p.opacity() > 0.01);
+        // The glass can't spring: NSGlassEffectView renders through internal
+        // (SwiftUI) layers laid out at its model size, so springing its backing
+        // layer would leave the material at the target size at once — a gap
+        // while the shape is still bigger. Instead it covers both the on-screen
+        // and the target shape (plus room for overshoot) while the spring runs;
+        // the body clips it to the shape. It is trimmed to the shape once settled.
+        let glass = if animate { glass_cover(shown, frame.size) } else { frame.size };
+        let gen = self.apply_gen.get() + 1;
+        self.apply_gen.set(gen);
+        motion::no_actions(|| {
+            bl.setMaskedCorners(corners);
+            self.body.setFrame(frame);
+            bl.setCornerRadius(radius);
+            self.glass.setFrame(NSRect::new(NSPoint::ZERO, glass));
+            self.black.setFrame(bounds);
+            self.rim.set_geometry(bounds, radius, corners);
+            self.layout_content(mode, frame.size);
+            for (n, (v, m)) in views.iter().enumerate() {
+                if *m != mode {
+                    v.setFrame(self.align(pin_top_centre(old_roots[n], old_size, frame.size)));
+                }
+            }
+        });
+        if !incoming_visible {
+            // Coming in from invisible: start where it already lines up with the
+            // on-screen shape, not from wherever it was last shown.
+            let target = views[incoming].0.frame();
+            group.start_from_frame(&root_layers[incoming], pin_top_centre(target, frame.size, shown));
+        }
+        let velocity = group.spring(spring);
+        if glass != frame.size {
+            dispatch_after(motion::settle_secs(spring), move || {
+                with(|i| {
+                    if i.apply_gen.get() == gen {
+                        motion::no_actions(|| i.glass.setFrame(bounds));
+                    }
+                });
+            });
+        }
+
+        // Material: notch compact/idle = pure black (merges with the hardware notch);
+        // everything else = glass.
+        let black = self.geo.get().has_notch() && mode != Mode::Expanded;
+        motion::fade(&kl, if black { 1.0 } else { self.glass_dim.get() }, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
+        let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
+        // Shadow only under glass (the notch-black island merges with the bezel).
+        self.layout_shadow(frame, radius, spring, velocity, shadow_on && !black && !self.tucked(mode));
+        self.rim.set_visible(!black && rim_on);
+        if expanding && rim_on && glint_on {
+            self.rim.sweep(bounds);
+        }
+
+        // Content cross-fade. Incoming content waits for the shape to open.
         for (v, m) in views {
             let on = m == mode;
             v.setHidden(false);
@@ -1183,7 +1248,7 @@ impl Island {
                 }
             });
         };
-        dispatch_after(0.15, hide);
+        dispatch_after(motion::secs(0.15), hide);
 
         self.layout_bubble(mode, frame, spring);
         self.layout_dots(mode, frame, spring);
@@ -1245,11 +1310,15 @@ impl Island {
         let n = cam as u8 + mic as u8;
         let w = if n == 2 { 16.0 } else { 6.0 };
         let dl = layer(&self.dots);
-        motion::spring_change(&dl, spring, || self.dots.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, 6.0))));
-        self.dot_cam.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(6.0, 6.0)));
-        self.dot_cam.setHidden(!cam);
-        self.dot_mic.setFrame(CGRect::new(CGPoint::new(if cam { 10.0 } else { 0.0 }, 0.0), CGSize::new(6.0, 6.0)));
-        self.dot_mic.setHidden(!mic);
+        let frame = self.align(NSRect::new(NSPoint::new(x, y), NSSize::new(w, 6.0)));
+        motion::spring_change(&dl, spring, || self.dots.setFrame(frame));
+        // Plain sublayers: without this, frame and hidden would animate implicitly.
+        motion::no_actions(|| {
+            self.dot_cam.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(6.0, 6.0)));
+            self.dot_cam.setHidden(!cam);
+            self.dot_mic.setFrame(CGRect::new(CGPoint::new(if cam { 10.0 } else { 0.0 }, 0.0), CGSize::new(6.0, 6.0)));
+            self.dot_mic.setHidden(!mic);
+        });
         motion::fade(&dl, if show { 1.0 } else { 0.0 }, timing::DOTS, 0.0);
     }
 
@@ -1261,8 +1330,9 @@ impl Island {
         let docked = NSRect::new(NSPoint::new(island.origin.x + island.size.width - BUBBLE, y), NSSize::new(BUBBLE, BUBBLE));
         let out = NSRect::new(NSPoint::new(island.origin.x + island.size.width + 8.0, y), NSSize::new(BUBBLE, BUBBLE));
         let bl = layer(&self.bubble);
+        let target = self.align(if show { out } else { docked });
         motion::spring_change(&bl, spring, || {
-            self.bubble.setFrame(if show { out } else { docked });
+            self.bubble.setFrame(target);
             bl.setCornerRadius(BUBBLE / 2.0);
         });
         self.bubble_art.setFrame(NSRect::new(NSPoint::new(5.0, 5.0), NSSize::new(BUBBLE - 10.0, BUBBLE - 10.0)));
@@ -1276,7 +1346,7 @@ impl Island {
             Mode::Idle => {
                 self.idle.setFrame(full);
                 if let Some(c) = self.idle.viewWithTag(1) {
-                    c.setFrame(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0)));
+                    c.setFrame(self.align(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0))));
                 }
             }
             Mode::Compact => {
@@ -1288,11 +1358,11 @@ impl Island {
                     _ => (0.0, size.height),
                 };
                 let art = (h - 12.0).min(22.0);
-                self.compact.art.setFrame(NSRect::new(NSPoint::new(10.0, y0 + (h - art) / 2.0), NSSize::new(art, art)));
-                self.compact.eq.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 20.0, y0 + (h - 14.0) / 2.0), NSSize::new(20.0, 14.0)));
-                self.compact.wing.setFrame(NSRect::new(NSPoint::new(size.width - 10.0 - 42.0, y0 + (h - 14.0) / 2.0), NSSize::new(42.0, 14.0)));
+                self.compact.art.setFrame(self.align(NSRect::new(NSPoint::new(10.0, y0 + (h - art) / 2.0), NSSize::new(art, art))));
+                self.compact.eq.setFrame(self.align(NSRect::new(NSPoint::new(size.width - 10.0 - 20.0, y0 + (h - 14.0) / 2.0), NSSize::new(20.0, 14.0))));
+                self.compact.wing.setFrame(self.align(NSRect::new(NSPoint::new(size.width - 10.0 - 42.0, y0 + (h - 14.0) / 2.0), NSSize::new(42.0, 14.0))));
                 self.compact.lyric.setHidden(!lyric_row);
-                self.compact.lyric.setFrame(NSRect::new(NSPoint::new(12.0, 3.0), NSSize::new(size.width - 24.0, 16.0)));
+                self.compact.lyric.setFrame(self.align(NSRect::new(NSPoint::new(12.0, 3.0), NSSize::new(size.width - 24.0, 16.0))));
                 self.compact.lyric.setAlignment(crate::settings::read(|c| match c.lyrics.align {
                     crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
                     crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
@@ -1320,7 +1390,7 @@ impl Island {
                 } else {
                     objc2_app_kit::NSTextAlignment::Left
                 });
-                self.compact.text.setFrame(NSRect::new(NSPoint::new(16.0 + slot, y0 + (h - th) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + slot) - 18.0, th)));
+                self.compact.text.setFrame(self.align(NSRect::new(NSPoint::new(16.0 + slot, y0 + (h - th) / 2.0), NSSize::new(size.width - 2.0 * (16.0 + slot) - 18.0, th))));
             }
             Mode::Expanded => {
                 // Center the fixed 420×178 layout inside the island; a lyric row
@@ -1330,15 +1400,15 @@ impl Island {
                 let w = 420.0;
                 let h = 178.0 + extra;
                 let top_pad = if self.geo.get().has_notch() { 8.0 } else { 4.0 };
-                self.pages.setFrame(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW)));
-                self.tabbar.setFrame(NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW)));
-                self.expanded.root.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w, h)));
+                self.pages.setFrame(self.align(NSRect::new(NSPoint::new((size.width - w) / 2.0, size.height - h - TAB_ROW - top_pad), NSSize::new(w, h + TAB_ROW))));
+                self.tabbar.setFrame(self.align(NSRect::new(NSPoint::new(0.0, h), NSSize::new(w, TAB_ROW))));
+                self.expanded.root.setFrame(self.align(NSRect::new(NSPoint::ZERO, NSSize::new(w, h))));
                 self.expanded.root.setBoundsOrigin(NSPoint::new(0.0, -extra));
                 self.expanded.lyric.setHidden(extra == 0.0);
                 let shelf_view: &NSView = &self.shelf;
                 let timer_view: &NSView = &self.timer;
                 for v in [shelf_view, timer_view] {
-                    v.setFrame(NSRect::new(NSPoint::new(0.0, h - 178.0), crate::widgets::EXPANDED));
+                    v.setFrame(self.align(NSRect::new(NSPoint::new(0.0, h - 178.0), crate::widgets::EXPANDED)));
                 }
                 for (n, t) in self.tabs.iter().enumerate() {
                     let on = n == page as usize;
@@ -1350,22 +1420,22 @@ impl Island {
                 a.root.setFrame(full);
                 let h = size.height;
                 let wing = if let Some(n) = self.geo.get().notch { (size.width - n.width) / 2.0 } else { size.width / 2.0 };
-                a.icon.setFrame(NSRect::new(NSPoint::new(12.0, (h - 18.0) / 2.0), NSSize::new(22.0, 18.0)));
+                a.icon.setFrame(self.align(NSRect::new(NSPoint::new(12.0, (h - 18.0) / 2.0), NSSize::new(22.0, 18.0))));
                 let has_level = self.display.borrow().activity.as_ref().is_some_and(|x| x.level.is_some());
                 let right_x = size.width - wing + 6.0;
                 let right_w = wing - 18.0;
                 if has_level {
                     a.track.setHidden(false);
                     a.text.setHidden(true);
-                    a.track.setFrame(NSRect::new(NSPoint::new(right_x, (h - 5.0) / 2.0), NSSize::new(right_w, 5.0)));
+                    a.track.setFrame(self.align(NSRect::new(NSPoint::new(right_x, (h - 5.0) / 2.0), NSSize::new(right_w, 5.0))));
                 } else {
                     a.track.setHidden(true);
                     a.text.setHidden(false);
-                    a.text.setFrame(NSRect::new(NSPoint::new(right_x - 20.0, (h - 16.0) / 2.0), NSSize::new(right_w + 20.0, 16.0)));
+                    a.text.setFrame(self.align(NSRect::new(NSPoint::new(right_x - 20.0, (h - 16.0) / 2.0), NSSize::new(right_w + 20.0, 16.0))));
                 }
                 // Floating pill has room for text even with a level bar: show both.
                 if self.geo.get().notch.is_none() && has_level {
-                    a.track.setFrame(NSRect::new(NSPoint::new(size.width / 2.0 - 10.0, (h - 5.0) / 2.0), NSSize::new(size.width / 2.0 - 4.0, 5.0)));
+                    a.track.setFrame(self.align(NSRect::new(NSPoint::new(size.width / 2.0 - 10.0, (h - 5.0) / 2.0), NSSize::new(size.width / 2.0 - 4.0, 5.0))));
                 }
                 self.render_activity();
             }
@@ -1503,7 +1573,7 @@ impl Island {
             motion::fade(&layer(v), if on { 1.0 } else { 0.0 }, if on { timing::PAGE_IN } else { timing::PAGE_OUT }, if on && prev != page { timing::PAGE_IN_DELAY } else { 0.0 });
         }
         let token = page;
-        dispatch_after(timing::PAGE_HIDE_DELAY, move || {
+        dispatch_after(motion::secs(timing::PAGE_HIDE_DELAY), move || {
             with(|i| {
                 if i.page.get() == token {
                     let views: [(&NSView, Page); 3] = [(&i.expanded.root, Page::Media), (&i.shelf, Page::Shelf), (&i.timer, Page::Timer)];
@@ -1619,7 +1689,7 @@ impl Island {
         self.suppress_gen.set(gen);
         motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, timing::SUSPEND, 0.0);
         if hide {
-            dispatch_after(timing::SUSPEND_HIDE_DELAY, move || {
+            dispatch_after(motion::secs(timing::SUSPEND_HIDE_DELAY), move || {
                 with(|i| {
                     if i.suppress_gen.get() == gen {
                         i.panel.orderOut(None);
@@ -1638,6 +1708,23 @@ impl Island {
         self.bubble_art.setImage(image.or(fallback_small.as_deref()));
         self.expanded.art.setImage(image.or(fallback_big.as_deref()));
     }
+}
+
+/// Glass size that covers a shape springing from `shown` to `target` (body
+/// coordinates, anchored bottom-left like the body's bounds), with room for
+/// the spring's overshoot.
+fn glass_cover(shown: NSSize, target: NSSize) -> NSSize {
+    let pad = |a: CGFloat, b: CGFloat| a.max(b) + 0.15 * (a - b).abs() + 2.0;
+    NSSize::new(pad(shown.width, target.width).ceil(), pad(shown.height, target.height).ceil())
+}
+
+/// `rect`, laid out in a shape of size `from`, moved so it keeps its place
+/// relative to the top centre of a shape of size `to` (y-up coordinates).
+fn pin_top_centre(rect: NSRect, from: NSSize, to: NSSize) -> NSRect {
+    NSRect::new(
+        NSPoint::new(rect.origin.x + (to.width - from.width) / 2.0, rect.origin.y + to.height - from.height),
+        rect.size,
+    )
 }
 
 /// Identity of the playing track for seek bookkeeping.
@@ -1670,7 +1757,7 @@ fn push_transition(v: &NSView) {
         }
         t.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(kCAMediaTimingFunctionEaseInEaseOut)));
     }
-    t.setDuration(timing::text_transition(speed));
+    t.setDuration(motion::secs(timing::text_transition(speed)));
     l.addAnimation_forKey(&t, Some(&NSString::from_str("text")));
 }
 
