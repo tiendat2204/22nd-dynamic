@@ -594,16 +594,16 @@ impl Rim {
         motion::fade(&self.container, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, if on { timing::RIM_FADE_DELAY } else { 0.0 });
     }
 
-    /// Sweep the glint once along the top edge of an island of `bounds`: a
-    /// band tilted by `GLINT.tilt` over the top half (the rim mask leaves only
-    /// the top edge and the upper sides lit).
-    fn sweep(&self, bounds: CGRect) {
-        let half = bounds.size.height / 2.0;
-        let band = (bounds.size.width * GLINT.band_ratio).max(GLINT.band_min);
-        let w = band + half * GLINT.tilt.tan();
-        let (start, end) = glint_points(w, half, band, GLINT.tilt);
+    /// Sweep the glint once along the top edge of an island of `bounds` with
+    /// corner `radius`: a band tilted by `GLINT.tilt` over the top `radius`
+    /// points only (see [`glint_frame`]), so the rim mask leaves just the top
+    /// edge and its corners lit, as on Windows.
+    fn sweep(&self, bounds: CGRect, radius: CGFloat) {
+        let (frame, band) = glint_frame(bounds.size, radius);
+        let (w, r) = (frame.size.width, frame.size.height);
+        let (start, end) = glint_points(w, r, band, GLINT.tilt);
         motion::no_actions(|| {
-            self.glint.setFrame(CGRect::new(CGPoint::new(-w, half), CGSize::new(w, half)));
+            self.glint.setFrame(frame);
             self.glint.setStartPoint(start);
             self.glint.setEndPoint(end);
         });
@@ -645,6 +645,17 @@ fn rim_stops((r, g, b): (f64, f64, f64)) -> Vec<Retained<NSColor>> {
 /// `startPoint` / `endPoint` (unit coordinates) for a glint layer `w` × `h`
 /// points whose bands lean `tilt` radians off vertical (top towards +x, y up)
 /// and whose gradient runs 0 → 1 over `band` points measured horizontally.
+/// Glint layer frame (parked just left of the island) and band width for an
+/// island of `size` with corner `radius`: the top `radius.min(h / 2)` points
+/// (never thinner than the hairline), wide enough for the tilted band. AppKit
+/// layers are not flipped, so the top edge is at `y = h`.
+fn glint_frame(size: CGSize, radius: CGFloat) -> (CGRect, CGFloat) {
+    let r = radius.min(size.height / 2.0).max(2.0 * RIM.width);
+    let band = (size.width * GLINT.band_ratio).max(GLINT.band_min);
+    let w = band + r * GLINT.tilt.tan();
+    (CGRect::new(CGPoint::new(-w, size.height - r), CGSize::new(w, r)), band)
+}
+
 fn glint_points(w: CGFloat, h: CGFloat, band: CGFloat, tilt: f64) -> (CGPoint, CGPoint) {
     let (sin, cos) = tilt.sin_cos();
     // Isolines of a gradient (du, dv) in unit space have the point-space
@@ -1491,7 +1502,7 @@ impl Island {
         let new_activity = mode == Mode::Activity && prev != Mode::Activity;
         let reduce_motion = crate::accessibility::reduce_motion();
         if glint_fires(animate && (expanding || new_activity), rim_on && glint_on && !black, reduce_motion) {
-            self.rim.sweep(bounds);
+            self.rim.sweep(bounds, radius);
         } else if reduce_motion {
             self.rim.stop_sweep();
         }
@@ -2461,6 +2472,20 @@ mod tests {
         // The gradient spans `band` points horizontally.
         let span = glint_t(p, w, h, 50.0 + band, 10.0) - t0;
         assert!((span - 1.0).abs() < 1e-9, "{span}");
+    }
+
+    #[test]
+    fn glint_frame_stays_on_the_top_edge() {
+        // Expanded: radius 36 on a ~200 pt tall island → only the top 36 pt.
+        let (f, band) = glint_frame(CGSize::new(400.0, 200.0), 36.0);
+        assert!((f.size.height - 36.0).abs() < 1e-9);
+        assert!((f.origin.y - 164.0).abs() < 1e-9, "top edge, unflipped: {}", f.origin.y);
+        assert!((f.origin.y + f.size.height - 200.0).abs() < 1e-9);
+        assert!((f.origin.x + f.size.width).abs() < 1e-9, "parked left of the island");
+        assert!((f.size.width - (band + 36.0 * GLINT.tilt.tan())).abs() < 1e-9);
+        // Compact pill: radius ≥ h/2 → the top half, as before.
+        let (f, _) = glint_frame(CGSize::new(200.0, 32.0), 100.0);
+        assert!((f.size.height - 16.0).abs() < 1e-9 && (f.origin.y - 16.0).abs() < 1e-9);
     }
 
     /// Highest value a track reaches from `start` on (sampled every ms for 3 s).

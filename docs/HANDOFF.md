@@ -271,7 +271,6 @@ Type-checked only (`check-windows.sh`); never run on Windows.
   - The outgoing content's `CenterPoint` drifts 1–2 px.
   - Press opacity is sprung with bounce (clamped).
 - **macOS look:**
-  - The glint lights the top half including the upper sides. Check by eye (hand-check 4).
   - An animated glass preset change cross-fades the whole `NSGlassEffectView` subtree.
   - `widgets/` and `studio.rs` have their own uncached SF Symbol helpers.
 - **Tidy:**
