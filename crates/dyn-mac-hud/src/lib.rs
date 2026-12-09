@@ -129,7 +129,7 @@ impl HudInterceptor {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let s = shared.clone();
         let worker = std::thread::Builder::new()
-            .name("dyn-hud-worker".into())
+            .name("dyn-mac-hud-worker".into())
             .spawn(move || tap::run_worker(job_rx, s, sink, ready_tx))
             .map_err(|e| HudError::Thread(e.to_string()))?;
         // Backends probed → availability flags are meaningful before the first key.
@@ -138,7 +138,7 @@ impl HudInterceptor {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let s = shared.clone();
         let tap_thread = match std::thread::Builder::new()
-            .name("dyn-hud-tap".into())
+            .name("dyn-mac-hud-tap".into())
             .spawn(move || tap::run_tap(s, job_tx, swallow, started_tx))
         {
             Ok(t) => t,

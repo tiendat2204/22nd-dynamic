@@ -15,10 +15,10 @@ use dyn_core::{
     active_line, AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LyricLine,
     MediaCommand, NowPlaying, PowerState,
 };
-use dyn_hud::HudInterceptor;
+use dyn_mac_hud::HudInterceptor;
 use dyn_lyrics::LyricsService;
 use dyn_media::{ArtDecision, ArtworkGate, MediaController, MusicGuard};
-use dyn_system::SystemMonitor;
+use dyn_mac_system::SystemMonitor;
 use objc2::rc::Retained;
 use objc2::AllocAnyThread;
 use objc2_app_kit::NSImage;
@@ -131,7 +131,7 @@ pub fn start() {
 /// Start the HUD interceptor. Replacing the system HUD needs Accessibility to
 /// swallow keys; otherwise (or when the setting is off) it only mirrors changes.
 fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
-    let swallow = replace && dyn_hud::accessibility_trusted(true);
+    let swallow = replace && dyn_mac_hud::accessibility_trusted(true);
     match HudInterceptor::start(sink.clone(), swallow) {
         Ok(h) => (Some(h), swallow),
         Err(_) if swallow => match HudInterceptor::start(sink, false) {
@@ -200,7 +200,7 @@ fn observe_fullscreen() -> Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
     let block = block2::RcBlock::new(|_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
         // Fullscreen transitions animate; check once they settle.
-        island::dispatch_after(0.6, || handle(Event::Fullscreen(dyn_system::is_fullscreen_app_active())));
+        island::dispatch_after(0.6, || handle(Event::Fullscreen(dyn_mac_system::is_fullscreen_app_active())));
     });
     let names = unsafe { [NSWorkspaceDidActivateApplicationNotification, NSWorkspaceActiveSpaceDidChangeNotification] };
     names
@@ -528,11 +528,11 @@ fn short(s: &str, max: usize) -> String {
 fn nudge_volume(up: bool) {
     // Read the *current* default device directly: the cached state can lag a
     // device switch, and `set_volume` compares against the live device.
-    let live = dyn_system::read_audio_state();
+    let live = dyn_mac_system::read_audio_state();
     let (vol, muted) = (live.volume, live.muted);
     let step = 1.0 / 16.0;
     let target = ((vol / step).round() * step + if up { step } else { -step }).clamp(0.0, 1.0);
-    if dyn_system::set_volume(target).is_ok() {
+    if dyn_mac_system::set_volume(target).is_ok() {
         // `set_volume` unmutes only when raising; lowering keeps a muted device muted.
         let still_muted = muted && !up;
         STATE.with(|s| {

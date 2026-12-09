@@ -56,7 +56,7 @@ impl RunLoopThread {
     pub fn spawn(sink: EventSink, bt_status: Arc<Mutex<BluetoothStatus>>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<(SendSource, SendRunLoop)>();
         let handle = std::thread::Builder::new()
-            .name("dyn-system-runloop".into())
+            .name("dyn-mac-system-runloop".into())
             .spawn(move || {
                 // SAFETY: all CF objects created here are used and released on this thread.
                 unsafe {
@@ -106,7 +106,7 @@ impl RunLoopThread {
                     // Released by the owner after join (it still holds the pointer).
                 }
             })
-            .expect("spawn dyn-system-runloop");
+            .expect("spawn dyn-mac-system-runloop");
         let (stop_src, rl) = rx.recv().expect("run-loop thread failed to start");
         Self {
             stop_src,

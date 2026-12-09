@@ -1,9 +1,9 @@
-//! Prints system events for a few seconds: `cargo run -p dyn-system --example monitor [secs]`.
+//! Prints system events for a few seconds: `cargo run -p dyn-mac-system --example monitor [secs]`.
 
 #[cfg(target_os = "macos")]
 use dyn_core::{Event, EventSink};
 #[cfg(target_os = "macos")]
-use dyn_system::SystemMonitor;
+use dyn_mac_system::SystemMonitor;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
@@ -33,7 +33,7 @@ fn main() {
     });
     let mon = SystemMonitor::start(sink);
     // Exercise the control path without changing anything: write back current values.
-    let a = dyn_system::read_audio_state();
+    let a = dyn_mac_system::read_audio_state();
     println!(
         "control round-trip: set_volume({:.3}) -> {:?}, set_muted({}) -> {:?}",
         a.volume,
@@ -46,7 +46,7 @@ fn main() {
     println!("bluetooth status: {:?}", mon.bluetooth_status());
     println!(
         "fullscreen app active: {}",
-        dyn_system::is_fullscreen_app_active()
+        dyn_mac_system::is_fullscreen_app_active()
     );
     std::thread::sleep(Duration::from_secs(secs).saturating_sub(Duration::from_millis(300)));
     println!("bluetooth status at end: {:?}", mon.bluetooth_status());

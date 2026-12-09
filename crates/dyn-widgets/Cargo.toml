@@ -6,4 +6,5 @@ license.workspace = true
 description = "Platform-neutral logic for the island's Shelf and Focus timer tabs"
 
 [dependencies]
+dyn-core.workspace = true
 serde_json.workspace = true

@@ -1,5 +1,5 @@
 [package]
-name = "dyn-hud"
+name = "dyn-mac-hud"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

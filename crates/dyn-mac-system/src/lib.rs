@@ -3,9 +3,9 @@
 //!
 //! Everything is event-driven and runs off the main thread:
 //!
-//! - **`dyn-system-runloop`** thread: owns a CFRunLoop hosting the IOKit power-source
+//! - **`dyn-mac-system-runloop`** thread: owns a CFRunLoop hosting the IOKit power-source
 //!   notification and IOBluetooth connect/disconnect notifications.
-//! - **`dyn-system-worker`** thread: receives CoreAudio / CoreMediaIO property-listener
+//! - **`dyn-mac-system-worker`** thread: receives CoreAudio / CoreMediaIO property-listener
 //!   pings, coalesces them, re-reads state and emits only on change. It also samples
 //!   CPU/RAM every 2 s, but only while [`SystemMonitor::set_load_sampling`] is on;
 //!   otherwise it blocks, so idle CPU is ~0.
@@ -56,9 +56,9 @@ impl SystemMonitor {
         let ctx = worker::ListenerCtx::leak(tx.clone());
         let wsink = sink.clone();
         let worker = std::thread::Builder::new()
-            .name("dyn-system-worker".into())
+            .name("dyn-mac-system-worker".into())
             .spawn(move || worker::run(rx, wsink, ctx))
-            .expect("spawn dyn-system-worker");
+            .expect("spawn dyn-mac-system-worker");
         let bt_status = Arc::new(Mutex::new(BluetoothStatus::Starting));
         let runloop = runloop::RunLoopThread::spawn(sink, bt_status.clone());
         Self {

@@ -1,7 +1,7 @@
 #![cfg(windows)]
 //! System observers for 22nd Dynamic on Windows: power, CPU/RAM load, camera/mic in use,
 //! audio outputs + volume, Bluetooth audio connect/disconnect, fullscreen detection and
-//! start-with-Windows. Mirrors the API of the macOS `dyn_system` crate.
+//! start-with-Windows. Mirrors the API of the macOS `dyn_mac_system` crate.
 //!
 //! Everything is event-driven and runs off the main thread, on one worker thread
 //! (`dyn-win-system`):

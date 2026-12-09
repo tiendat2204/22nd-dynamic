@@ -50,10 +50,11 @@ pub type SharedShelf = Rc<RefCell<Shelf>>;
 impl Shelf {
     pub const MAX: usize = 24;
 
-    /// `~/Library/Application Support/22nd Dynamic/shelf.json`
+    /// `~/Library/Application Support/22nd Dynamic/shelf.json` (via `dyn_core::paths`).
     pub fn default_store() -> PathBuf {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-        home.join("Library/Application Support/22nd Dynamic/shelf.json")
+        dyn_core::paths::data_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp").join(dyn_core::paths::APP_DIR))
+            .join("shelf.json")
     }
 
     /// Load from `store`; a missing or corrupt file gives an empty shelf.

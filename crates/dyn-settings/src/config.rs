@@ -470,13 +470,7 @@ impl Config {
 /// macOS, `%APPDATA%\22nd Dynamic\config.json` on Windows, `~/.config/22nd Dynamic/config.json`
 /// elsewhere. `None` if the base environment variable is not set.
 pub fn default_path() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
-    #[cfg(target_os = "windows")]
-    let dir = PathBuf::from(std::env::var_os("APPDATA")?);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let dir = PathBuf::from(std::env::var_os("HOME")?).join(".config");
-    Some(dir.join("22nd Dynamic").join("config.json"))
+    Some(dyn_core::paths::data_dir()?.join("config.json"))
 }
 
 /// Overlay `input` onto `default` one leaf at a time, keeping only the leaves

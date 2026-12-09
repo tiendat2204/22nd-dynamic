@@ -1,13 +1,14 @@
 //! Shared types for 22nd Dynamic.
 //!
 //! This crate is the contract between the feature crates (`dyn-media`,
-//! `dyn-lyrics`, `dyn-system`) and the AppKit front end in `app`.
+//! `dyn-lyrics`, `dyn-mac-system`) and the AppKit front end in `app`.
 //! Feature crates never touch AppKit; they produce [`Event`]s on a background
 //! thread and push them through an [`EventSink`]. The app forwards each event
 //! to the main thread.
 
 pub mod clock;
 pub mod input;
+pub mod paths;
 pub mod status;
 pub mod tint;
 

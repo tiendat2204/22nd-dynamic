@@ -130,7 +130,7 @@ Still to check by hand on Windows:
 
 ## Notes
 
-- macOS-only: `app`, `dyn-system` and `dyn-hud` link AppKit/CoreAudio/IOKit and will
+- macOS-only: `app`, `dyn-mac-system` and `dyn-mac-hud` link AppKit/CoreAudio/IOKit and will
   not build on Windows/Linux. `dyn-core`, `dyn-media` and `dyn-lyrics` build and test anywhere.
 - Code adapted from DynamicRust (GPL-3.0) carries an "Adapted from DynamicRust" comment;
   `THIRD_PARTY_NOTICES.md` entry still to be added by the owner.

@@ -50,8 +50,8 @@ The items below are either built as library crates but not yet wired into the ap
 | Feature | Status |
 |---|---|
 | Synced lyrics (LRCLIB, then NetEase as a fallback), with disk cache and offset | crate done (`dyn-lyrics`), not wired yet |
-| System monitor: battery, charging, CPU/RAM, camera/mic in use | crate done (`dyn-system`), not wired yet |
-| Volume / brightness / keyboard-backlight HUD replacement | crate in progress (`dyn-hud`) |
+| System monitor: battery, charging, CPU/RAM, camera/mic in use | crate done (`dyn-mac-system`), not wired yet |
+| Volume / brightness / keyboard-backlight HUD replacement | crate in progress (`dyn-mac-hud`) |
 | Charging and AirPods / Bluetooth activities | in development |
 | Studio settings: glass presets, accent colors, EN / VI / 中文 | in development |
 | File shelf with AirDrop | in development |
@@ -158,14 +158,22 @@ _Screenshots of the Windows build will be added here._
 
 The Windows build (`app-win`) is also one process: a Win32 panel window whose visuals are `Windows.UI.Composition` layers, animated by the DWM compositor. Text and artwork are drawn with Direct2D / DirectWrite into composition surfaces only when they change. The Windows backends feed the same `dyn-core` events as the macOS ones.
 
+One repo and one workspace build both apps. Crates follow one naming rule:
+
+- `dyn-*`: shared by both apps, no `cfg(target_os)` in their logic (OS paths live in `dyn_core::paths`).
+- `dyn-mac-*`: macOS only; empty crates on other targets.
+- `dyn-win-*`: Windows only; empty crates on other targets.
+
+CI runs clippy and tests on both `macos-latest` and `windows-latest`. A `v*` tag builds the macOS DMG and the Windows zip and publishes both in one GitHub Release.
+
 | Crate | Role |
 |---|---|
 | `app` | The app binary: window and panel setup, screen and notch detection, the island layer tree, springs, glass and rim |
 | `crates/dyn-core` | Shared types and the event contract between the feature crates and the app. Feature crates never touch AppKit |
 | `crates/dyn-media` | Now playing for every app through a bundled MediaRemote helper, with an AppleScript fallback |
 | `crates/dyn-lyrics` | Synced lyrics: LRCLIB and NetEase clients, LRC parser, timing, disk cache |
-| `crates/dyn-system` | Event-driven system observers: power and charging, CPU/RAM, camera/mic in use, audio outputs and volume, Bluetooth audio, fullscreen detection |
-| `crates/dyn-hud` | Volume / brightness / keyboard-backlight HUD replacement through `CGEventTap` |
+| `crates/dyn-mac-system` | Event-driven system observers: power and charging, CPU/RAM, camera/mic in use, audio outputs and volume, Bluetooth audio, fullscreen detection |
+| `crates/dyn-mac-hud` | Volume / brightness / keyboard-backlight HUD replacement through `CGEventTap` |
 | `crates/dyn-settings` | The persisted settings model (`config.json`: lenient loading, clamping) and the EN / VI / 中文 string table, shared by both apps. No UI toolkit |
 | `crates/dyn-widgets` | Platform-neutral logic behind the Focus timer and Shelf tabs. No UI toolkit |
 | `crates/dyn-win-media` | Windows now playing through the Global System Media Transport Controls (GSMTC), plus playback commands |
@@ -178,8 +186,8 @@ flowchart LR
   subgraph Sources
     M[dyn-media<br/>now playing]
     L[dyn-lyrics<br/>LRCLIB · NetEase]
-    S[dyn-system<br/>battery · CPU · mic]
-    H[dyn-hud<br/>media keys]
+    S[dyn-mac-system<br/>battery · CPU · mic]
+    H[dyn-mac-hud<br/>media keys]
   end
   M & L & S & H -->|dyn-core events| C[app controller<br/>activity arbiter]
   C --> I[Island<br/>CALayer tree]

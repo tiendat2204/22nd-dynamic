@@ -168,13 +168,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// `~/.config/22nd Dynamic/shelf.json` elsewhere. `None` if the base
 /// environment variable is not set.
 pub fn default_path() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
-    #[cfg(target_os = "windows")]
-    let dir = PathBuf::from(std::env::var_os("APPDATA")?);
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let dir = PathBuf::from(std::env::var_os("HOME")?).join(".config");
-    Some(dir.join("22nd Dynamic").join("shelf.json"))
+    Some(dyn_core::paths::data_dir()?.join("shelf.json"))
 }
 
 /// Name shown under a shelf tile: the file name, without the extension that

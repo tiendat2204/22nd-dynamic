@@ -3,7 +3,7 @@
 #[cfg(target_os = "macos")]
 use dyn_core::{Event, HudKind};
 #[cfg(target_os = "macos")]
-use dyn_hud::{accessibility_trusted, input_monitoring_granted, read_level, HudInterceptor};
+use dyn_mac_hud::{accessibility_trusted, input_monitoring_granted, read_level, HudInterceptor};
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
