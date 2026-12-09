@@ -3,7 +3,7 @@
 //!
 //! Previous / current / next lines under the transport
 //! (`media::lyric_rows`), the neighbours dimmed. On a step forward the lines
-//! spring up one row (`Spring::SMOOTH`, `position.y`) and the emphasis
+//! spring up one row (the style's collapse spring, `position.y`) and the emphasis
 //! follows (`dyn_style::lyric_scroll`).
 //!
 //! Karaoke (`Transition::Karaoke`): an accent copy of the current line whose
@@ -27,7 +27,7 @@ use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, NSPoint, NSRect, NSS
 use objc2_quartz_core::{CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction};
 
 use super::{flip, layer, role_label};
-use crate::motion::{self, Spring};
+use crate::motion;
 
 const SCROLL_KEY: &str = "lyricScroll";
 const FILL_KEY: &str = "karaokeFill";
@@ -123,7 +123,7 @@ impl LyricArea {
         if old == new {
             return;
         }
-        let animate = animate && !crate::accessibility::reduce_motion();
+        let animate = animate && !crate::motion::fades();
         let (arrive, leaving) = arrivals(&old, &new, animate);
         let texts = [leaving.unwrap_or_default(), new.prev, new.cur, new.next];
         let tr = self.translation.get();
@@ -145,12 +145,12 @@ impl LyricArea {
                     // AppKit's y grows upwards: the row below starts lower.
                     let dy = row_frame(from, tr).origin.y - row_frame(i, tr).origin.y;
                     let y = l.position().y;
-                    motion::spring_key(&l, Spring::SMOOTH, 0.0, 0.0, "position.y", SCROLL_KEY, y + dy, y);
+                    motion::spring_key(&l, motion::springs().collapse, 0.0, 0.0, "position.y", SCROLL_KEY, y + dy, y);
                     motion::fade_from(&l, emphasis(from).0, op, EMPHASIS_SECS, 0.0);
                     if i == CUR {
                         let f = layer(&self.fill);
                         let fy = f.position().y;
-                        motion::spring_key(&f, Spring::SMOOTH, 0.0, 0.0, "position.y", SCROLL_KEY, fy + dy, fy);
+                        motion::spring_key(&f, motion::springs().collapse, 0.0, 0.0, "position.y", SCROLL_KEY, fy + dy, fy);
                     }
                 }
             }

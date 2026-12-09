@@ -1,0 +1,400 @@
+//! Pure pieces of the Apple + Rex polish on macOS: which spring runs which
+//! axis, where rolled digits sit, what a press looks like, when the alert
+//! card shows, and how system notices read. No AppKit, so the tests run on
+//! every host (`cargo test -p twentysecond-dynamic`).
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
+use dyn_core::notice::SysNotice;
+use dyn_style::status::Status;
+use dyn_style::timing::{ContentTransition, Materialize, CONTENT, GLYPH_PRESS};
+use dyn_style::{Spring, Springs};
+
+// ---------------------------------------------------------------- axes (G2)
+
+/// The two springs of a staggered morph and the height's start lag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Axes {
+    pub w: Spring,
+    pub h: Spring,
+    /// Seconds the height waits (unslowed).
+    pub h_delay: f64,
+}
+
+/// The height's lag on expand ("widen, then drip down").
+pub const H_LAG: f64 = 0.02;
+
+/// Expand: width leads (8 % quicker), height drips (4 % slower, [`H_LAG`]
+/// later). Collapse: the height retracts first (7 % quicker), the width
+/// follows (2 % slower). Both keep `base`'s bounce, so Natural expand
+/// (0.5 / 0.15) gives 0.46 and 0.52, Natural collapse (0.45 / 0) ≈ 0.46 and
+/// 0.42 — the G2 numbers.
+pub fn axes(base: Spring, expanding: bool) -> Axes {
+    let k = |f: f64| Spring { duration: base.duration * f, ..base };
+    if expanding {
+        Axes { w: k(0.92), h: k(1.04), h_delay: H_LAG }
+    } else {
+        Axes { w: k(1.02), h: k(0.93), h_delay: 0.0 }
+    }
+}
+
+/// Whether a move from `prev_expanded` to `next_expanded` staggers its axes,
+/// and which way (`Some(true)` = expanding). Only an animated, elastic morph
+/// into or out of the card, and never while the bubble's split path shapes
+/// the body (its outline is one path on one spring).
+pub fn stagger(elastic: bool, animate: bool, split: bool, prev_expanded: bool, next_expanded: bool) -> Option<bool> {
+    if !elastic || !animate || split || prev_expanded == next_expanded {
+        None
+    } else {
+        Some(next_expanded)
+    }
+}
+
+// ---------------------------------------------------------------- press (G6, G7)
+
+/// What a glyph button looks like pressed (`down`) or at rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphLook {
+    pub scale: f64,
+    pub platter_alpha: f64,
+    pub platter_scale: f64,
+    /// The pointer glow spreads (down) / fades (up).
+    pub glow: bool,
+}
+
+/// The glyph shrinks to `GLYPH_PRESS.scale` (no dim) over a white platter
+/// growing from `platter_scale_from`, with a pointer glow. The fade path
+/// (Off / Reduce Motion) keeps the platter as an opacity change only;
+/// Increase Contrast keeps the platter and drops the glow.
+pub fn glyph_look(down: bool, fade: bool, high_contrast: bool) -> GlyphLook {
+    let p = GLYPH_PRESS;
+    if !down {
+        return GlyphLook { scale: 1.0, platter_alpha: 0.0, platter_scale: if fade { 1.0 } else { p.platter_scale_from }, glow: false };
+    }
+    GlyphLook {
+        scale: if fade { 1.0 } else { p.scale },
+        platter_alpha: p.platter_alpha,
+        platter_scale: 1.0,
+        glow: !fade && !high_contrast,
+    }
+}
+
+/// The island swells under a press: elastic motion only, never the card.
+pub fn swells(elastic: bool, expanded: bool) -> bool {
+    elastic && !expanded
+}
+
+/// A press held `ISLAND_PRESS.hold` opens the island (Apple's long-press):
+/// with hover-to-open off (a hover would have opened it already), on the
+/// resting island, while the button is still down and the press never
+/// became a drag.
+pub fn hold_expands(hover_open: bool, expanded: bool, still_down: bool, dragged: bool) -> bool {
+    !hover_open && !expanded && still_down && !dragged
+}
+
+// ---------------------------------------------------------------- tab track (Rex #3)
+
+/// The 1 px divider between tab `i` and `i + 1` shows only between two
+/// unselected tabs (Rex: no line beside the raised capsule).
+pub fn divider_visible(i: usize, selected: usize) -> bool {
+    i != selected && i + 1 != selected
+}
+
+// ---------------------------------------------------------------- digits (G4)
+
+/// How a rolled value sits in its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Left x of each glyph of a value whose glyphs are `widths` wide, laid out
+/// in a label `bounds_w` wide with `inset` on the aligned side (the text
+/// field cell's own padding).
+pub fn slot_xs(widths: &[f64], bounds_w: f64, align: Align, inset: f64) -> Vec<f64> {
+    let total: f64 = widths.iter().sum();
+    let mut x = match align {
+        Align::Left => inset,
+        Align::Center => (bounds_w - total) / 2.0,
+        Align::Right => bounds_w - inset - total,
+    };
+    widths
+        .iter()
+        .map(|w| {
+            let at = x;
+            x += w;
+            at
+        })
+        .collect()
+}
+
+/// A roll's travel `dy` (`dyn_style::roll`, down positive) in a layer
+/// whose y grows downwards (`flipped`) or upwards.
+pub fn layer_dy(dy: f32, flipped: bool) -> f64 {
+    if flipped {
+        f64::from(dy)
+    } else {
+        -f64::from(dy)
+    }
+}
+
+// ---------------------------------------------------------------- symbols (G5)
+
+/// A glyph swap that plays the Replace effect (play ⇄ pause, mute ⇄
+/// unmute): a different symbol where one was already shown.
+pub fn replaces(old: Option<&str>, new: &str) -> bool {
+    old.is_some_and(|o| o != new)
+}
+
+// ---------------------------------------------------------------- materialize (G13)
+
+/// The content transition of a surface growing out of the island: the
+/// usual timing, from `m`'s scale and blur.
+pub fn materialize(m: Materialize) -> ContentTransition {
+    ContentTransition { scale: m.scale_from, blur: m.blur_from, ..CONTENT }
+}
+
+// ---------------------------------------------------------------- specular (G12)
+
+/// The pointer-following rim spot may run: the setting, the motion budget
+/// (`Springs::specular`: not Off / Reduce Motion / low power), not Increase
+/// Contrast, and only where the rim shows (rim light on, glass not black).
+pub fn specular_on(setting: bool, springs: &Springs, high_contrast: bool, rim_shown: bool) -> bool {
+    setting && springs.specular && !high_contrast && rim_shown
+}
+
+// ---------------------------------------------------------------- alert card (G8)
+
+/// An arriving activity with a status is presented as the alert card;
+/// level ticks and plain activities stay in the pill.
+pub fn shows_card(status: Option<Status>, arrival: bool) -> bool {
+    status.is_some() && arrival
+}
+
+/// How a system notice reads on the card: glyph, status, title (an i18n key
+/// or the text itself) and subtitle key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoticeCard {
+    pub icon: &'static str,
+    pub status: Status,
+    pub title: Text,
+    pub subtitle: Option<Text>,
+}
+
+/// A string on the card: an i18n key, or literal text (a device name).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Text {
+    Key(&'static str),
+    Literal(String),
+}
+
+/// System notice → card (Rex vocabulary): changes the user made or wanted
+/// are Done, a battery that wants the charger Blocked ("Needs you"), a lost
+/// connection Error.
+pub fn notice_card(n: &SysNotice) -> NoticeCard {
+    use Text::{Key, Literal};
+    match n {
+        SysNotice::OutputChanged { name } => {
+            let l = name.to_lowercase();
+            let icon = if l.contains("airpods") {
+                "airpods"
+            } else if l.contains("headphone") || l.contains("buds") {
+                "headphones"
+            } else {
+                "hifispeaker.fill"
+            };
+            NoticeCard { icon, status: Status::Done, title: Literal(name.clone()), subtitle: Some(Key("system.notify_output")) }
+        }
+        SysNotice::MicMuted(m) => NoticeCard {
+            icon: if *m { "mic.slash.fill" } else { "mic.fill" },
+            status: Status::Done,
+            title: Key("system.notify_mic"),
+            subtitle: m.then_some(Key("island.muted")),
+        },
+        SysNotice::BatteryLow { percent, .. } => NoticeCard {
+            icon: if *percent <= 10 { "battery.0" } else { "battery.25" },
+            status: Status::Blocked,
+            title: Key("island.low_battery"),
+            subtitle: Some(Literal(format!("{percent}%"))),
+        },
+        SysNotice::BatteryFull => NoticeCard { icon: "battery.100", status: Status::Done, title: Key("island.charged"), subtitle: Some(Literal("100%".into())) },
+        SysNotice::ChargingWatts(w) => NoticeCard {
+            icon: "bolt.fill",
+            status: Status::Done,
+            title: Key("island.charging"),
+            subtitle: Some(Literal(format!("{w} W"))),
+        },
+        SysNotice::Network { online } => NoticeCard {
+            icon: if *online { "wifi" } else { "wifi.slash" },
+            status: if *online { Status::Done } else { Status::Error },
+            title: Key("system.notify_network"),
+            subtitle: None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------- dev flags
+
+/// `--glass-merge`: the macOS 26 `NSGlassEffectContainerView` experiment.
+pub fn glass_merge_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--glass-merge")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dyn_style::{springs_for, MotionStyle};
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn expand_widens_then_drips() {
+        let n = Springs::NATURAL;
+        let a = axes(n.expand, true);
+        assert!(close(a.w.duration, 0.46) && close(a.h.duration, 0.52), "{a:?}");
+        assert_eq!((a.w.bounce, a.h.bounce), (0.15, 0.15));
+        assert_eq!(a.h_delay, H_LAG);
+        assert!(a.w.duration < a.h.duration);
+        // Collapse: height first, no lag.
+        let c = axes(n.collapse, false);
+        assert!(c.h.duration < c.w.duration && c.h_delay == 0.0, "{c:?}");
+        assert!((c.w.duration - 0.46).abs() < 0.01 && (c.h.duration - 0.42).abs() < 0.01, "{c:?}");
+        assert_eq!(c.w.bounce, 0.0);
+    }
+
+    #[test]
+    fn stagger_only_for_elastic_card_moves() {
+        assert_eq!(stagger(true, true, false, false, true), Some(true));
+        assert_eq!(stagger(true, true, false, true, false), Some(false));
+        assert_eq!(stagger(true, true, false, true, true), None, "page change: one spring");
+        assert_eq!(stagger(true, true, false, false, false), None);
+        assert_eq!(stagger(false, true, false, false, true), None, "fade path / low elastic");
+        assert_eq!(stagger(true, false, false, false, true), None, "jump");
+        assert_eq!(stagger(true, true, true, false, true), None, "split path");
+    }
+
+    #[test]
+    fn glyph_press_is_apple_shrink_platter_and_glow() {
+        let down = glyph_look(true, false, false);
+        assert_eq!(down, GlyphLook { scale: 0.90, platter_alpha: 0.14, platter_scale: 1.0, glow: true });
+        let up = glyph_look(false, false, false);
+        assert_eq!((up.scale, up.platter_alpha, up.glow), (1.0, 0.0, false));
+        assert_eq!(up.platter_scale, GLYPH_PRESS.platter_scale_from);
+        // Increase Contrast: platter only.
+        assert!(!glyph_look(true, false, true).glow);
+        assert_eq!(glyph_look(true, false, true).platter_alpha, 0.14);
+        // Fade path: no scale anywhere, platter by opacity alone.
+        let f = glyph_look(true, true, false);
+        assert_eq!((f.scale, f.platter_scale, f.glow), (1.0, 1.0, false));
+        assert_eq!(glyph_look(false, true, false).platter_scale, 1.0);
+    }
+
+    #[test]
+    fn island_press_swells_and_holds() {
+        assert!(swells(true, false));
+        assert!(!swells(false, false) && !swells(true, true));
+        assert!(hold_expands(false, false, true, false));
+        assert!(!hold_expands(true, false, true, false), "hover already opens");
+        assert!(!hold_expands(false, true, true, false));
+        assert!(!hold_expands(false, false, false, false), "released early: a click");
+        assert!(!hold_expands(false, false, true, true), "became a drag");
+    }
+
+    #[test]
+    fn dividers_skip_the_selected_tab() {
+        // Four tabs, three dividers (0|1, 1|2, 2|3); tab 1 selected.
+        let shown: Vec<bool> = (0..3).map(|i| divider_visible(i, 1)).collect();
+        assert_eq!(shown, [false, false, true]);
+        let shown: Vec<bool> = (0..3).map(|i| divider_visible(i, 0)).collect();
+        assert_eq!(shown, [false, true, true]);
+        let shown: Vec<bool> = (0..3).map(|i| divider_visible(i, 3)).collect();
+        assert_eq!(shown, [true, true, false]);
+    }
+
+    #[test]
+    fn digits_line_up_like_the_label() {
+        let w = [7.0, 7.0, 3.0, 7.0, 7.0];
+        assert_eq!(slot_xs(&w, 60.0, Align::Right, 2.0), vec![27.0, 34.0, 41.0, 44.0, 51.0]);
+        assert_eq!(slot_xs(&w, 60.0, Align::Left, 2.0), vec![2.0, 9.0, 16.0, 19.0, 26.0]);
+        assert_eq!(slot_xs(&w, 61.0, Align::Center, 2.0), vec![15.0, 22.0, 29.0, 32.0, 39.0]);
+        assert!(slot_xs(&[], 60.0, Align::Right, 2.0).is_empty());
+        assert_eq!(layer_dy(5.0, true), 5.0);
+        assert_eq!(layer_dy(5.0, false), -5.0);
+    }
+
+    #[test]
+    fn only_a_changed_glyph_replaces() {
+        assert!(replaces(Some("play.fill"), "pause.fill"));
+        assert!(!replaces(Some("play.fill"), "play.fill"));
+        assert!(!replaces(None, "play.fill"), "first image: no effect");
+    }
+
+    #[test]
+    fn materialize_grows_from_the_token() {
+        let t = materialize(dyn_style::timing::MATERIALIZE);
+        assert_eq!((t.scale, t.blur), (0.6, 8.0));
+        assert_eq!((t.in_delay, t.in_duration, t.out_duration), (CONTENT.in_delay, CONTENT.in_duration, CONTENT.out_duration));
+        let off = materialize(Materialize::under(&springs_for(MotionStyle::Off, false, false)));
+        assert_eq!((off.scale, off.blur), (1.0, 0.0));
+    }
+
+    #[test]
+    fn specular_needs_setting_budget_and_rim() {
+        let n = springs_for(MotionStyle::Natural, false, false);
+        assert!(specular_on(true, &n, false, true));
+        assert!(!specular_on(false, &n, false, true));
+        assert!(!specular_on(true, &n, true, true), "Increase Contrast");
+        assert!(!specular_on(true, &n, false, false), "no rim / notch black");
+        assert!(!specular_on(true, &springs_for(MotionStyle::Natural, false, true), false, true), "low power");
+        assert!(!specular_on(true, &springs_for(MotionStyle::Off, false, false), false, true));
+    }
+
+    #[test]
+    fn statused_arrivals_get_the_card() {
+        assert!(shows_card(Some(Status::Done), true));
+        assert!(!shows_card(Some(Status::Done), false), "a tick of a shown card");
+        assert!(!shows_card(None, true), "HUDs stay pills");
+    }
+
+    #[test]
+    fn notices_read_in_rex_vocabulary() {
+        let c = notice_card(&SysNotice::OutputChanged { name: "AirPods Pro".into() });
+        assert_eq!((c.icon, c.status), ("airpods", Status::Done));
+        assert_eq!(c.title, Text::Literal("AirPods Pro".into()));
+        assert_eq!(notice_card(&SysNotice::OutputChanged { name: "MacBook Speakers".into() }).icon, "hifispeaker.fill");
+        let low = notice_card(&SysNotice::BatteryLow { percent: 10, threshold: 10 });
+        assert_eq!((low.status, low.icon), (Status::Blocked, "battery.0"));
+        assert_eq!(low.subtitle, Some(Text::Literal("10%".into())));
+        assert_eq!(notice_card(&SysNotice::Network { online: false }).status, Status::Error);
+        assert_eq!(notice_card(&SysNotice::Network { online: true }).status, Status::Done);
+        assert_eq!(notice_card(&SysNotice::MicMuted(true)).icon, "mic.slash.fill");
+        assert_eq!(notice_card(&SysNotice::MicMuted(false)).subtitle, None);
+        assert_eq!(notice_card(&SysNotice::ChargingWatts(96)).subtitle, Some(Text::Literal("96 W".into())));
+        // Every key the cards use exists in the shared table.
+        for n in [
+            SysNotice::OutputChanged { name: "x".into() },
+            SysNotice::MicMuted(true),
+            SysNotice::BatteryLow { percent: 20, threshold: 20 },
+            SysNotice::BatteryFull,
+            SysNotice::ChargingWatts(30),
+            SysNotice::Network { online: false },
+        ] {
+            let c = notice_card(&n);
+            for t in [Some(c.title), c.subtitle].into_iter().flatten() {
+                if let Text::Key(k) = t {
+                    assert!(dyn_settings::i18n::has_key(k), "{k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glass_merge_is_opt_in() {
+        assert!(glass_merge_flag(&["app".into(), "--glass-merge".into()]));
+        assert!(!glass_merge_flag(&["app".into(), "--glass-merged".into()]));
+        assert!(!glass_merge_flag(&[]));
+    }
+}

@@ -60,6 +60,11 @@ define_class!(
             crate::accessibility::observe(|| {
                 island::with(|i| i.accessibility_changed());
             });
+            // Low Power Mode switched: the motion budget (`Springs`) changes
+            // (no specular, no glint, no decorative loops); re-apply the same way.
+            crate::power::observe(|| {
+                island::with(|i| i.accessibility_changed());
+            });
 
             tick_clock();
             if !demo {
@@ -137,6 +142,7 @@ define_class!(
                                     id: 1 + n as u64,
                                     // As the arbiter would: the first push arrives, ticks don't.
                                     arrival: n == 0,
+                                    ..Default::default()
                                 });
                                 // HUD attached, media in the bubble.
                                 d.bubble = d.has_media.then_some(island::Bubble::Media);
