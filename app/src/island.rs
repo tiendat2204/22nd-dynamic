@@ -2120,6 +2120,7 @@ impl Island {
         set_role_text(&e.source, TextRole::Source, &d.source);
         e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
         e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
+        layout_times(e);
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
                 e.toggle.setImage(Some(&img));
@@ -3189,6 +3190,21 @@ fn build_eq(mtm: MainThreadMarker) -> Retained<NSView> {
         root.addSublayer(&bar);
     }
     v
+}
+
+/// Elapsed / remaining labels at their token rects, widened away from the
+/// track when the text (measured like every other label: `label_width`)
+/// doesn't fit — "100:00" or "-123:45" never truncate (`media::fit_time`,
+/// as on Windows). Frames are only touched when they change.
+fn layout_times(e: &ExpandedView) {
+    use tok_layout::media as m;
+    let h = crate::widgets::EXPANDED.height;
+    for (label, rect, grow_left) in [(&e.elapsed, m::ELAPSED, true), (&e.remaining, m::REMAINING, false)] {
+        let frame = flip(m::fit_time(rect, label_width(label) as f32, grow_left), h);
+        if label.frame() != frame {
+            label.setFrame(frame);
+        }
+    }
 }
 
 /// The tab row is showing (the pages container is neither hidden nor faded

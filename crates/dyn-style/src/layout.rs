@@ -344,6 +344,17 @@ pub mod media {
     pub const NEXT: Rect = Rect::new(234.0, 124.0, 36.0, 32.0);
     /// Lyric row, below the controls (only when the track has lyrics).
     pub const LYRIC: Rect = Rect::new(22.0, 180.0, 376.0, 20.0);
+
+    /// A time label rect (`ELAPSED` / `REMAINING`) widened to `needed_w`
+    /// (the text's measured width, each app's measuring slack included) when
+    /// the text doesn't fit, growing away from the track (elapsed to the
+    /// left, remaining to the right) so the `TIME_GAP` stays put. Long times
+    /// ("100:00", "-123:45": podcasts, audiobooks) never truncate.
+    pub fn fit_time(r: Rect, needed_w: f32, grow_left: bool) -> Rect {
+        let w = r.w.max(needed_w);
+        let x = if grow_left { r.right() - w } else { r.x };
+        Rect::new(x, r.y, w, r.h)
+    }
 }
 
 /// A control of the expanded island under the pointer.
@@ -774,6 +785,24 @@ mod tests {
         // Both times on the 22 / 398 content inset.
         assert_eq!(media::ELAPSED.x, 22.0);
         assert_eq!(media::REMAINING.right(), 398.0);
+    }
+
+    #[test]
+    fn time_labels_grow_away_from_the_track() {
+        // Fits: the token rect as is.
+        assert_eq!(media::fit_time(media::ELAPSED, 30.0, true), media::ELAPSED);
+        assert_eq!(media::fit_time(media::REMAINING, 30.0, false), media::REMAINING);
+        // Too wide ("-123:45"): elapsed keeps its right edge, remaining its left.
+        let e = media::fit_time(media::ELAPSED, 50.0, true);
+        assert_eq!(e.right(), media::ELAPSED.right());
+        assert_eq!(e.w, 50.0);
+        let r = media::fit_time(media::REMAINING, 50.0, false);
+        assert_eq!(r.x, media::REMAINING.x);
+        assert_eq!(r.w, 50.0);
+        // Never narrower than the token, never off the gap.
+        assert_eq!(media::fit_time(media::ELAPSED, 0.0, true), media::ELAPSED);
+        assert_eq!(media::TRACK.x - e.right(), media::TIME_GAP);
+        assert_eq!(r.x - media::TRACK.right(), media::TIME_GAP);
     }
 
     #[test]

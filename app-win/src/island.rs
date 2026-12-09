@@ -158,14 +158,6 @@ fn fit_width(measured: f32) -> f32 {
     }
 }
 
-/// A time label rect widened to fit `text_w`, growing away from the track
-/// (elapsed to the left, remaining to the right) so the gap stays put.
-fn fit_time(r: Rect, text_w: f32, grow_left: bool) -> Rect {
-    let w = r.w.max(fit_width(text_w));
-    let x = if grow_left { r.right() - w } else { r.x };
-    Rect::new(x, r.y, w, r.h)
-}
-
 /// Progress fill: the artwork accent made legible on the dark glass (white
 /// without one) while playing; Secondary white while paused.
 fn fill_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> Rgba {
@@ -2185,8 +2177,8 @@ impl Island {
         let e = &self.views.expanded;
         let elapsed_w = self.renderer.measure(&e.elapsed.text(), &ELAPSED)?;
         let remaining_w = self.renderer.measure(&e.remaining.text(), &REMAINING)?;
-        e.elapsed.set_frame(fit_time(media::ELAPSED, elapsed_w, true))?;
-        e.remaining.set_frame(fit_time(media::REMAINING, remaining_w, false))
+        e.elapsed.set_frame(media::fit_time(media::ELAPSED, fit_width(elapsed_w), true))?;
+        e.remaining.set_frame(media::fit_time(media::REMAINING, fit_width(remaining_w), false))
     }
 
     /// Split the media activity into a bubble beside the island while a
@@ -2455,20 +2447,6 @@ mod tests {
         assert_eq!(fit_width(0.0), 0.0);
         assert_eq!(fit_width(120.0), 120.0 + MEASURE_SLACK);
         const { assert!(MEASURE_SLACK > 0.0 && MEASURE_SLACK <= 1.0) };
-    }
-
-    #[test]
-    fn time_labels_grow_away_from_the_track() {
-        // Fits: the token rect as is.
-        assert_eq!(fit_time(media::ELAPSED, 30.0, true), media::ELAPSED);
-        assert_eq!(fit_time(media::REMAINING, 30.0, false), media::REMAINING);
-        // Too wide: elapsed keeps its right edge, remaining its left edge.
-        let e = fit_time(media::ELAPSED, 50.0, true);
-        assert_eq!(e.right(), media::ELAPSED.right());
-        assert!(e.w >= 50.0);
-        let r = fit_time(media::REMAINING, 50.0, false);
-        assert_eq!(r.x, media::REMAINING.x);
-        assert!(r.w >= 50.0);
     }
 
     #[test]
