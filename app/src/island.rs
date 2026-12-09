@@ -166,6 +166,11 @@ pub struct Display {
     pub repeat: Option<dyn_core::RepeatMode>,
     /// Audio outputs for the picker (`AudioState::picker_rows`).
     pub outputs: Vec<dyn_core::OutputRow>,
+    // ---- Wave C (`crate::glance`)
+    /// "Up Next" peek: "Title · Artist" for a moment after a track change —
+    /// the compact pill widens to it (floating) or shows it in the row under
+    /// the notch.
+    pub peek: Option<String>,
 }
 
 pub struct Island {
@@ -2186,6 +2191,10 @@ impl Island {
     fn size_for(&self, mode: Mode) -> NSSize {
         match (self.geo.get().notch, mode) {
             (Some(n), Mode::Idle) => n,
+            (Some(n), Mode::Compact) if self.peek_shows() => {
+                // The peek's row is wider than the lyric's: a title and artist.
+                NSSize::new(n.width + 2.0 * 90.0, n.height + COMPACT_LYRIC_ROW)
+            }
             (Some(n), Mode::Compact) if self.compact_lyric_visible() => {
                 NSSize::new(n.width + 2.0 * 46.0, n.height + COMPACT_LYRIC_ROW)
             }
@@ -2298,7 +2307,12 @@ impl Island {
         if !self.lyric_pill() {
             return None;
         }
-        let (lines, width, icon) = crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon));
+        let (lines, width, icon) = if self.peek_shows() {
+            // The peek: one line, as wide as it reads, with the artwork.
+            (1, crate::settings::config::PillWidth::Auto, true)
+        } else {
+            crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon))
+        };
         // Measure in the mode the pill draws in: a centred line needs a few
         // points more than a natural-aligned one.
         self.set_compact_text_mode(Some(lines.max(1)));
@@ -2332,6 +2346,9 @@ impl Island {
     /// Notch displays can't show text in the compact pill (the notch hides the
     /// centre), so the lyric goes in a row below the notch.
     fn compact_lyric_visible(&self) -> bool {
+        if self.peek_shows() {
+            return true;
+        }
         if !self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
             return false;
         }
@@ -3057,9 +3074,22 @@ impl Island {
         }
     }
 
-    /// A lyric line is showing in the floating compact pill.
+    /// The "Up Next" peek is on (media in the compact island).
+    fn peek_shows(&self) -> bool {
+        let d = self.display.borrow();
+        compact_media(&d) && d.peek.is_some()
+    }
+
+    /// A lyric line (or the peek, sized the same way) is showing in the
+    /// floating compact pill.
     fn lyric_pill(&self) -> bool {
-        if self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
+        if self.geo.get().has_notch() {
+            return false;
+        }
+        if self.peek_shows() {
+            return true;
+        }
+        if !crate::settings::read(|c| c.lyrics.enabled) {
             return false;
         }
         let d = self.display.borrow();
@@ -3072,6 +3102,8 @@ impl Island {
     fn floating_compact_size(&self) -> NSSize {
         use crate::settings::config::PillWidth;
         let (w, h) = tok_layout::compact_size(self.lyric_pill_spec());
+        // The peek widens the pill, never narrows it below the title pill.
+        let w = if self.peek_shows() { w.max(tok_layout::compact_size(None).0) } else { w };
         // Keep room for the shadow and privacy dots inside the *scaled* panel too.
         let max = (self.space().width - 80.0).max(PillWidth::MIN);
         NSSize::new(CGFloat::from(w).min(max), CGFloat::from(h))
@@ -3751,10 +3783,12 @@ impl Island {
         let ns = |s: &str| NSString::from_str(s);
         let lyric = d.lyric.as_deref().filter(|l| !l.is_empty());
         // Multi-line lyric pill: the current line plus the next ones.
-        let compact_text = match lyric {
-            Some(l) if !d.lyric_next.is_empty() => std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n"),
-            Some(l) => l.to_string(),
-            None => d.title.clone(),
+        let peek = d.peek.as_deref().filter(|_| compact_media(&d));
+        let compact_text = match (peek, lyric) {
+            (Some(p), _) => p.to_string(),
+            (None, Some(l)) if !d.lyric_next.is_empty() => std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n"),
+            (None, Some(l)) => l.to_string(),
+            (None, None) => d.title.clone(),
         };
         let mut faded_text_changed = false;
         if self.compact.text.stringValue().to_string() != compact_text {
@@ -3762,7 +3796,7 @@ impl Island {
             self.compact.text.setStringValue(&ns(&compact_text));
             faded_text_changed = true;
         }
-        let notch_lyric = d.lyric.as_deref().filter(|l| !l.trim().is_empty()).unwrap_or(&d.title);
+        let notch_lyric = peek.or(d.lyric.as_deref().filter(|l| !l.trim().is_empty())).unwrap_or(&d.title);
         if self.compact.lyric.stringValue().to_string() != notch_lyric {
             push_transition(&self.compact.lyric);
             self.compact.lyric.setStringValue(&ns(notch_lyric));
@@ -4192,6 +4226,12 @@ impl Island {
     /// Hidden from the status menu ([`Island::set_user_hidden`]).
     pub fn user_hidden(&self) -> bool {
         self.hidden_for.get().1
+    }
+
+    /// Off screen for any reason (a fullscreen app, the status menu).
+    pub fn hidden(&self) -> bool {
+        let (fullscreen, user) = self.hidden_for.get();
+        fullscreen || user
     }
 
     fn sync_hidden(&self, hide: bool) {

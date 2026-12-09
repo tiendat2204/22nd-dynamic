@@ -83,6 +83,11 @@ struct State {
     /// "Replace system HUD" as last applied (the interceptor is restarted when it changes).
     hud_replace: bool,
     sink: Option<EventSink>,
+    // ---- Wave C (`crate::glance`)
+    /// The "Up Next" line while the peek shows.
+    peek: Option<String>,
+    /// Next / previous last pressed on the island (no peek right after).
+    user_skip_at: Option<Instant>,
 }
 
 thread_local! {
@@ -95,6 +100,7 @@ thread_local! {
     static EPOCH: Instant = Instant::now();
     static ART_GEN: Cell<u64> = const { Cell::new(0) };
     static GUARD_GEN: Cell<u64> = const { Cell::new(0) };
+    static PEEK_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Sink that hops every event onto the main queue.
@@ -300,6 +306,7 @@ fn handle(ev: Event) {
 
 fn on_now_playing(np: Option<NowPlaying>) {
     let now = Instant::now();
+    let mut peek_input = None;
     let (np, track_changed, recheck, guard_expiry) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.raw_now = np.clone();
@@ -315,6 +322,17 @@ fn on_now_playing(np: Option<NowPlaying>) {
         if let Some(n) = &np {
             let last = s.last_track.take();
             let changed_for_art = last.as_ref().map(|l| l.track_key()) != Some(n.track_key());
+            // "Up Next": the last track seen survives `None` gaps between tracks.
+            peek_input = Some((
+                crate::glance::PeekInput {
+                    had_track: last.is_some(),
+                    changed: changed_for_art,
+                    playing: n.is_playing,
+                    since_user_skip: s.user_skip_at.map(|t| t.elapsed().as_secs_f64()),
+                    ..Default::default()
+                },
+                crate::glance::peek_text(&n.title, &n.artist),
+            ));
             let d = s.art_gate.observe(last.as_ref(), n, changed_for_art, now);
             apply_art(&mut s, d, n);
             s.clock.observe(&n.track_key(), n.position_now(), n.playback_rate, n.is_playing, n.duration, now);
@@ -330,6 +348,11 @@ fn on_now_playing(np: Option<NowPlaying>) {
         (np, changed, s.art_gate.recheck_at(), guard_expiry)
     });
     schedule_guard_recheck(guard_expiry);
+    if let Some((input, text)) = peek_input {
+        if input.changed {
+            start_peek(input, text);
+        }
+    }
     if track_changed {
         if let Some(n) = &np {
             if STATE.with(|s| s.borrow().lyrics_enabled) {
@@ -343,6 +366,30 @@ fn on_now_playing(np: Option<NowPlaying>) {
     push_artwork();
     schedule_lyrics();
     refresh();
+}
+
+/// A new track: show "Title · Artist" for `glance::PEEK_SECS` when
+/// `glance::peeks` says so (island closed and on screen, not just skipped
+/// from the island); any older peek ends either way. `refresh` follows.
+fn start_peek(mut input: crate::glance::PeekInput, text: Option<String>) {
+    let (expanded, hidden) = island::with(|i| (i.mode() == island::Mode::Expanded, i.hidden())).unwrap_or((true, true));
+    input.expanded = expanded;
+    input.hidden = hidden;
+    let peek = text.filter(|_| crate::glance::peeks(input));
+    let gen = PEEK_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    let on = peek.is_some();
+    STATE.with(|s| s.borrow_mut().peek = peek);
+    if on {
+        island::dispatch_after(crate::glance::PEEK_SECS, move || {
+            if PEEK_GEN.with(|g| g.get()) == gen {
+                STATE.with(|s| s.borrow_mut().peek = None);
+                refresh();
+            }
+        });
+    }
 }
 
 /// While the guard holds a track, nothing may arrive from the source (a clip
@@ -775,8 +822,10 @@ pub fn refresh() {
         (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs), monitor)
     });
     let (lyric_next, outputs) = lyric_next;
+    let peek = STATE.with(|s| s.borrow().peek.clone());
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
+        d.peek = peek;
         d.activity = view.activity;
         d.bubble = view.bubble;
         d.timer_attached = view.timer_attached;
@@ -968,6 +1017,10 @@ pub fn action(name: &str) {
         });
         schedule_lyrics();
         return;
+    }
+    if matches!(name, "prev" | "next") {
+        // Skipped from the island: the new track needs no peek.
+        STATE.with(|s| s.borrow_mut().user_skip_at = Some(Instant::now()));
     }
     let cmd = match name {
         "prev" => Some(MediaCommand::Previous),
