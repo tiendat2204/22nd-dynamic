@@ -20,12 +20,7 @@ pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
-/// Scale a 96-dpi value to `dpi`, rounding.
-pub fn scale(v: i32, dpi: u32) -> i32 {
-    ((i64::from(v) * i64::from(dpi) + if v >= 0 { 48 } else { -48 }) / 96) as i32
-}
-
-
+pub use crate::layout::{scale, RectI};
 
 pub fn make_lparam(lo: i32, hi: i32) -> LPARAM {
     LPARAM(((hi as u32 as usize) << 16 | (lo as u32 as usize & 0xFFFF)) as isize)
@@ -33,37 +28,6 @@ pub fn make_lparam(lo: i32, hi: i32) -> LPARAM {
 
 pub fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> LRESULT {
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }
-}
-
-/// Integer rectangle (x, y, width, height).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RectI {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-impl RectI {
-    pub fn new(x: i32, y: i32, w: i32, h: i32) -> RectI {
-        RectI { x, y, w, h }
-    }
-
-    pub fn right(&self) -> i32 {
-        self.x + self.w
-    }
-
-    pub fn bottom(&self) -> i32 {
-        self.y + self.h
-    }
-
-    pub fn to_rect(self) -> RECT {
-        RECT { left: self.x, top: self.y, right: self.right(), bottom: self.bottom() }
-    }
-
-    pub fn offset(self, dx: i32, dy: i32) -> RectI {
-        RectI { x: self.x + dx, y: self.y + dy, ..self }
-    }
 }
 
 // ------------------------------------------------------------------ palette

@@ -14,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::gfx::Gfx;
 use super::util::{argb, scale, wide};
+use crate::layout;
 
 const CLASS: PCWSTR = w!("DynStudioSwatch");
 /// `WM_COMMAND` notification code: the user picked another accent.
@@ -26,7 +27,13 @@ fn accents() -> Vec<Accent> {
     Accent::NAMED.iter().copied().chain([Accent::AlbumArt]).collect()
 }
 
-/// Control width at `dpi`.
+/// Dot size and gap in pixels for a control `width` px wide: nominal when it fits, smaller
+/// when the row had to squeeze it (see `layout::swatch_metrics`).
+fn metrics(width: i32, dpi: u32) -> (i32, i32) {
+    layout::swatch_metrics(width, accents().len() as i32, scale(DOT, dpi), scale(GAP, dpi))
+}
+
+/// Natural control width at `dpi`.
 pub fn width(dpi: u32) -> i32 {
     let n = accents().len() as i32;
     n * scale(DOT, dpi) + (n - 1) * scale(GAP, dpi)
@@ -127,8 +134,8 @@ fn paint(hwnd: HWND) {
         let _ = DeleteObject(bg.into());
         if let Some(gfx) = Gfx::new(mem) {
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let d = scale(DOT, dpi) as f32;
-            let gap = scale(GAP, dpi) as f32;
+            let (d, gap) = metrics(w, dpi);
+            let (d, gap) = (d as f32, gap as f32);
             let inset = d / 6.0;
             let top = (h as f32 - d) / 2.0;
             let sel = GetWindowLongPtrW(hwnd, GWLP_USERDATA) - 1;
@@ -189,8 +196,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                let step = scale(DOT, dpi) + scale(GAP, dpi);
-                choose(hwnd, (x / step.max(1)) as isize);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let (d, gap) = metrics(rc.right, dpi);
+                choose(hwnd, (x / (d + gap).max(1)) as isize);
             }
             LRESULT(0)
         }

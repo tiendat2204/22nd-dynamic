@@ -36,8 +36,10 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod layout;
 mod model;
 mod spec;
+mod switch;
 
 #[cfg(windows)]
 mod win;
