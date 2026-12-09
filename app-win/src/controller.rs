@@ -680,8 +680,10 @@ impl InputSink for Pointer {
     }
 
     fn hover(&self, inside: bool) {
-        // A due banner under the pointer stays (`banner::GRACE_SECS` at a time).
-        STATE.with(|s| s.borrow_mut().sys.set_hovered(inside));
+        // A due banner under the pointer stays (`banner::GRACE_SECS` at a
+        // time); an alert card's dwell pauses.
+        STATE.with(|s| s.borrow_mut().sys.at(now_s()).set_hovered(inside));
+        arm_expiry();
         log_err("hover", with_island(|i| i.set_hover_inside(inside)).unwrap_or(Ok(())));
         // Auto-hide may have tucked / revealed the idle pill.
         sync_load_sampling();

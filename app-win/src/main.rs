@@ -16,6 +16,8 @@
 //! `--page=<media|shelf|timer|system>` picks the
 //! expanded page; `--simulate-device-lost` replaces the
 //! rendering device after 3 s (device-lost recovery check).
+//! `--demo-alert=<focus|working|blocked|error|bt|usb>` shows the alert card;
+//! `--demo-roll` ticks a volume level every 0.9 s (digit roll).
 //! `--action=<name>` hands an action to the running instance and exits
 //! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`, `volume-up`,
 //! `volume-down`, `quit`; debug builds add `mode:<name>`, `page:<name>`,
@@ -132,6 +134,11 @@ mod timers {
     /// `--demo-lyrics`: the next placeholder lyric line.
     pub const LYRICS: usize = 0x31;
     pub const LYRICS_STEP_MS: u32 = 3200;
+    /// `--demo-alert=…`: show the alert card.
+    pub const ALERT: usize = 0x41;
+    /// `--demo-roll`: the next volume level (digit roll), every 0.9 s.
+    pub const ROLL: usize = 0x42;
+    pub const ROLL_STEP_MS: u32 = 900;
     /// A bubble merge has settled: release the neck.
     pub const NECK: usize = crate::island::NECK_TIMER;
 }
@@ -232,6 +239,36 @@ fn demo_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// `--demo-alert=<focus|working|blocked|error|bt|usb>`: an alert-card activity.
+#[cfg(windows)]
+fn demo_alert_activity(kind: &str) -> island::Activity {
+    use dyn_style::status::Status;
+    let status = |s: Status, text: &str| {
+        let (r, g, b, _) = s.tint();
+        island::Activity { icon: s.symbol().into(), text: text.into(), level: None, tint: (r, g, b), id: 0 }
+    };
+    match kind {
+        "working" => status(Status::Working, "Building release"),
+        "blocked" => status(Status::Blocked, "Needs your input"),
+        "error" => status(Status::Error, "Build failed"),
+        "bt" => island::Activity {
+            icon: "airpods".into(),
+            text: "AirPods Pro · 80%".into(),
+            level: None,
+            tint: (0.35, 0.65, 1.0),
+            id: 0,
+        },
+        "usb" => island::Activity {
+            icon: "cable.connector".into(),
+            text: "Kingston connected".into(),
+            level: None,
+            tint: (0.2, 0.83, 0.6),
+            id: 0,
+        },
+        _ => pages::focus_done_activity(settings::read(|c| c.system.language), 0),
+    }
+}
+
 /// `--demo-split`'s bubble: a charging activity beside the playing media.
 #[cfg(windows)]
 fn charging_bubble(id: u64) -> island::Bubble {
@@ -267,8 +304,10 @@ fn run() -> windows::core::Result<()> {
     let demo_activity = has("--demo-activity");
     let demo_split = has("--demo-split");
     let demo_lyrics = has("--demo-lyrics");
-    let cycle = has("--demo") && hold.is_none() && !demo_activity && !demo_split;
-    let demo = cycle || demo_activity || demo_split || hold.is_some();
+    let demo_alert = args.iter().find_map(|a| a.strip_prefix("--demo-alert=")).map(str::to_string);
+    let demo_roll = has("--demo-roll");
+    let cycle = has("--demo") && hold.is_none() && !demo_activity && !demo_split && demo_alert.is_none() && !demo_roll;
+    let demo = cycle || demo_activity || demo_split || hold.is_some() || demo_alert.is_some() || demo_roll;
     if let Some(action) = args.iter().find_map(|a| a.strip_prefix("--action=")) {
         if !ui::send_action(action) {
             eprintln!("22nd Dynamic is not running (or not answering)");
@@ -297,6 +336,8 @@ fn run() -> windows::core::Result<()> {
     // Demo song position: 84 s at launch, advancing in real time.
     let demo_pos = move || 84.0 + started.elapsed().as_secs_f64() % 150.0;
     let step = Rc::new(Cell::new(Mode::Idle));
+    let roll_step = Rc::new(Cell::new(0usize));
+    let alert_kind = demo_alert.clone();
 
     let handler = {
         let island = island.clone();
@@ -339,6 +380,27 @@ fn run() -> windows::core::Result<()> {
                     d.activity = Some(island::Activity { id, ..volume_activity() });
                     d.arrival = Some(id);
                     d.bubble = Some(island::Bubble::Media);
+                    island.set_display(d)
+                }
+                PanelEvent::Timer(timers::ALERT) => {
+                    let mut d = island.display_snapshot();
+                    let id = demo_id();
+                    d.activity = Some(island::Activity { id, ..demo_alert_activity(alert_kind.as_deref().unwrap_or("")) });
+                    d.arrival = Some(id);
+                    island.set_display(d)
+                }
+                PanelEvent::Timer(timers::ROLL) => {
+                    island.panel().start_timer(timers::ROLL, timers::ROLL_STEP_MS);
+                    const LEVELS: [f32; 6] = [0.62, 0.63, 0.71, 0.48, 0.5, 1.0];
+                    let n = roll_step.get();
+                    roll_step.set(n + 1);
+                    let mut d = island.display_snapshot();
+                    // One activity (same id): its level ticks.
+                    let id = d.activity.as_ref().map_or_else(demo_id, |a| a.id);
+                    d.activity = Some(island::Activity { id, level: Some(LEVELS[n % LEVELS.len()]), ..volume_activity() });
+                    if n == 0 {
+                        d.arrival = Some(id);
+                    }
                     island.set_display(d)
                 }
                 PanelEvent::Timer(timers::SPLIT) => {
@@ -427,6 +489,12 @@ fn run() -> windows::core::Result<()> {
     }
     if demo_split {
         island.panel().start_timer(timers::SPLIT, 800);
+    }
+    if demo_alert.is_some() {
+        island.panel().start_timer(timers::ALERT, 800);
+    }
+    if demo_roll {
+        island.panel().start_timer(timers::ROLL, 800);
     }
     if demo_lyrics && demo {
         island.panel().start_timer(timers::LYRICS, 400);

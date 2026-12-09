@@ -5,7 +5,8 @@
 //! them live in `island.rs` / `compose.rs`.
 
 use dyn_style::layout::{Mode, Rect};
-use dyn_style::symbol::SymbolTiming;
+use dyn_style::status::Status;
+use dyn_style::symbol::{SymbolEffect, SymbolTiming};
 use dyn_style::{Spring, Springs};
 
 // ---------------------------------------------------------------- axis stagger
@@ -134,6 +135,50 @@ pub fn specular_on(setting: bool, springs: &Springs, high_contrast: bool, rim_on
     setting && springs.specular && !high_contrast && rim_on
 }
 
+// ---------------------------------------------------------------- alert card
+
+/// What the alert card shows (`dyn_style::alert`): the activity's glyph and
+/// tint in the tile, a title and an optional subtitle, and the glyph's
+/// symbol effect on arrival.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlertContent {
+    pub title: String,
+    pub subtitle: String,
+    /// The Rex status it reads as (tile tint, effect, `Working` pulses).
+    pub status: Status,
+    pub effect: SymbolEffect,
+}
+
+/// The status glyphs an activity can carry (Rex vocabulary,
+/// `Status::symbol`), and the alert-worthy events: focus timer done (the
+/// glyph wiggles: the timer ended), a USB device in / out, a Bluetooth
+/// device connecting / leaving. Indicators (volume, brightness, charging,
+/// lock keys) and notification banners stay on the pill. `None`: not an alert.
+pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
+    let card = |title: &str, subtitle: &str, status: Status, effect: SymbolEffect| AlertContent {
+        title: title.trim().to_string(),
+        subtitle: subtitle.trim().to_string(),
+        status,
+        effect,
+    };
+    let status = [Status::Working, Status::Blocked, Status::Done, Status::Error].into_iter().find(|s| s.symbol() == icon);
+    match icon {
+        // The focus timer's "done" (`pages::focus_done_activity`).
+        "checkmark.circle.fill" => Some(card(text, "", Status::Done, SymbolEffect::Wiggle)),
+        "cable.connector" => Some(card(text, "", Status::Done, SymbolEffect::Bounce)),
+        "cable.connector.slash" => Some(card(text, "", Status::Error, SymbolEffect::Wiggle)),
+        "airpods" | "headphones" => {
+            // "AirPods · 80%" → "AirPods" over "80%"; "AirPods ✕" left.
+            let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
+            match title.strip_suffix('✕') {
+                Some(name) => Some(card(name, "", Status::Error, SymbolEffect::Bounce)),
+                None => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
+            }
+        }
+        _ => status.map(|s| card(text, "", s, s.effect())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +213,26 @@ mod tests {
         assert_eq!(axis_plan(s, (250.0, 34.0), (290.0, 36.0), true), AxisPlan::uniform(s));
         assert_eq!(axis_plan(s, (f32::NAN, 34.0), (420.0, 206.0), true), AxisPlan::uniform(s));
         assert_eq!(AxisPlan::uniform(s).settle_spring(), s);
+    }
+
+    #[test]
+    fn alerts_are_the_alert_worthy_events_only() {
+        let done = alert_for("checkmark.circle.fill", "Focus done").unwrap();
+        assert_eq!((done.title.as_str(), done.subtitle.as_str()), ("Focus done", ""));
+        assert_eq!((done.status, done.effect), (Status::Done, SymbolEffect::Wiggle), "the timer ended");
+        let bt = alert_for("airpods", "AirPods Pro · 80%").unwrap();
+        assert_eq!((bt.title.as_str(), bt.subtitle.as_str(), bt.effect), ("AirPods Pro", "80%", SymbolEffect::Bounce));
+        let gone = alert_for("headphones", "WH-1000 ✕").unwrap();
+        assert_eq!((gone.title.as_str(), gone.status), ("WH-1000", Status::Error));
+        assert_eq!(alert_for("cable.connector.slash", "USB removed").unwrap().effect, SymbolEffect::Wiggle);
+        // The Rex status glyphs read as their status.
+        let working = alert_for(Status::Working.symbol(), "Building").unwrap();
+        assert_eq!((working.status, working.effect), (Status::Working, SymbolEffect::Pulse));
+        assert_eq!(alert_for(Status::Blocked.symbol(), "Needs input").unwrap().effect, SymbolEffect::Bounce);
+        // Indicators and banners stay on the pill.
+        for icon in ["speaker.wave.2.fill", "sun.max.fill", "battery.75.bolt", "capslock.fill", crate::banner::ICON] {
+            assert_eq!(alert_for(icon, "x"), None, "{icon}");
+        }
     }
 
     #[test]

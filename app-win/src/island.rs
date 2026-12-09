@@ -51,11 +51,12 @@ use dyn_settings::{Config, Transition};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::look::{self, accent_on_dark, rim_color, Label, LYRIC_ACCENT_MIX};
 use dyn_style::look::SPECULAR;
+use dyn_style::symbol::SymbolEffect;
 use dyn_style::{speech, springs_for, timing, GlassLook, Motion, Springs};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Color;
 use windows::UI::Composition::{
-    CompositionColorBrush, CompositionObject,
+    AnimationIterationBehavior, CompositionColorBrush, CompositionObject,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, ExpressionAnimation, ShapeVisual, SpriteVisual,
     Visual,
 };
@@ -516,7 +517,7 @@ fn glint_fires(prev: Mode, mode: Mode, springing: bool) -> bool {
 
 // ---------------------------------------------------------------- press feedback
 
-//// Scale of a glyph while held (`down`) or released (Apple / Liquid Glass,
+/// Scale of a glyph while held (`down`) or released (Apple / Liquid Glass,
 /// `timing::GLYPH_PRESS`: it shrinks, no dim); no scaling on the fade path
 /// (the platter alone shows the press).
 fn press_look(down: bool, fade: bool) -> f32 {
@@ -750,6 +751,141 @@ impl Button {
         motion::ease(c, &l, "Opacity", 1.0, t.duration, 0.0, Some(motion::CONTENT_EASE))
     }
 }
+// ---------------------------------------------------------------- alert card
+
+/// Title / subtitle of the alert card (`dyn_style::alert`).
+const ALERT_TITLE: TextStyle = token(TextRole::Title).align(HAlign::Left);
+const ALERT_SUBTITLE: TextStyle = token(TextRole::Artist).align(HAlign::Left);
+/// Tile fill: the glyph's tint at this alpha.
+const ALERT_TILE_ALPHA: f32 = 0.18;
+
+/// The alert card's parts: a round tile with the glyph (carrying the symbol
+/// effects), a title and a subtitle (`alert::rects`).
+struct AlertView {
+    root: ContainerVisual,
+    tile_brush: CompositionColorBrush,
+    /// Holds the glyph; Scale / rotation / opacity effects about its centre.
+    glyph_root: ContainerVisual,
+    glyph: TextSurface,
+    title: TextSurface,
+    subtitle: TextSurface,
+    /// The pulse (Working) is running.
+    pulsing: Cell<bool>,
+}
+
+impl AlertView {
+    fn build(r: &Renderer, parent: &ContainerVisual) -> Result<AlertView> {
+        let c = r.compositor();
+        let root = container(c, parent)?;
+        root.SetIsVisible(false)?;
+        let rr = dyn_style::alert::rects();
+        let (tile, tile_brush) = solid(c, &root, (1.0, 1.0, 1.0, ALERT_TILE_ALPHA))?;
+        tile.SetOffset(Vector3 { X: rr.tile.x, Y: rr.tile.y, Z: 0.0 })?;
+        tile.SetSize(Vector2 { X: rr.tile.w, Y: rr.tile.h })?;
+        round_clip(c, &tile, (rr.tile.w, rr.tile.h), rr.tile_radius)?;
+        let glyph_root = container(c, &root)?;
+        glyph_root.SetCenterPoint(Vector3 { X: rr.tile.x + rr.tile.w / 2.0, Y: rr.tile.y + rr.tile.h / 2.0, Z: 0.0 })?;
+        for p in ["Scale.X", "Scale.Y"] {
+            motion::rest(&glyph_root, p, 1.0)?;
+        }
+        let glyph = TextSurface::new(r, TextStyle::icon(dyn_style::alert::GLYPH_PT, label(Label::Primary)))?;
+        add(&glyph_root, glyph.visual())?;
+        let title = TextSurface::new(r, ALERT_TITLE)?;
+        add(&root, title.visual())?;
+        let subtitle = TextSurface::new(r, ALERT_SUBTITLE)?;
+        add(&root, subtitle.visual())?;
+        Ok(AlertView { root, tile_brush, glyph_root, glyph, title, subtitle, pulsing: Cell::new(false) })
+    }
+
+    /// Place the parts (the card's frame is the island's).
+    fn layout(&self) -> Result<()> {
+        let rr = dyn_style::alert::rects();
+        self.glyph.set_frame(rr.tile)?;
+        // One line: centred on the card; two: title over subtitle.
+        let one = self.subtitle.text().is_empty();
+        let title = if one { Rect::new(rr.title.x, (dyn_style::alert::SIZE.1 - rr.title.h) / 2.0, rr.title.w, rr.title.h) } else { rr.title };
+        self.title.set_frame(title)?;
+        self.subtitle.set_frame(rr.subtitle)
+    }
+
+    fn show(&self, al: &polish::AlertContent, icon: &str, tint: Rgba, springs: &Springs) -> Result<()> {
+        self.glyph.set_text(&glyph_str(icon))?;
+        self.glyph.set_color(tint)?;
+        self.tile_brush.SetColor(color((tint.0, tint.1, tint.2, ALERT_TILE_ALPHA)))?;
+        self.title.set_text(&al.title)?;
+        let relayout = self.subtitle.text().is_empty() != al.subtitle.is_empty();
+        self.subtitle.set_text(&al.subtitle)?;
+        if relayout {
+            self.layout()?;
+        }
+        // Working pulses while shown (a decorative loop: not under the
+        // fade path or low power).
+        let pulse = al.effect == SymbolEffect::Pulse && SymbolEffect::Pulse.allowed(springs);
+        if pulse != self.pulsing.get() {
+            if pulse {
+                self.pulse()?;
+            } else {
+                self.stop_loops()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opacity breathing forever (`SymbolEffect::Pulse`): one key-frame
+    /// animation started once, run by DWM.
+    fn pulse(&self) -> Result<()> {
+        let t = SymbolEffect::Pulse.timing();
+        let c = self.root.Compositor()?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        for (p, v) in polish::pulse_keys(&t) {
+            a.InsertKeyFrame(p, v)?;
+        }
+        a.SetDuration(motion::secs(t.duration))?;
+        a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+        self.glyph_root.StartAnimation(&HSTRING::from("Opacity"), &a)?;
+        self.pulsing.set(true);
+        Ok(())
+    }
+
+    fn stop_loops(&self) -> Result<()> {
+        if self.pulsing.replace(false) {
+            self.glyph_root.StopAnimation(&HSTRING::from("Opacity"))?;
+            self.glyph_root.SetOpacity(1.0)?;
+        }
+        Ok(())
+    }
+
+    /// The arrival effect on the glyph: bounce (`springs.pop`) or wiggle
+    /// (rotation key frames). After the content's in-delay unless the card
+    /// is `on_screen` already. Nothing the budget does not allow.
+    fn effect(&self, c: &Compositor, effect: SymbolEffect, springs: &Springs, on_screen: bool) -> Result<()> {
+        if !effect.allowed(springs) {
+            return Ok(());
+        }
+        let delay = if on_screen { 0.0 } else { timing::CONTENT.in_delay };
+        let t = effect.timing();
+        match effect {
+            SymbolEffect::Bounce => {
+                for p in ["Scale.X", "Scale.Y"] {
+                    motion::spring_from(c, &self.glyph_root, p, t.scale as f32, 0.0, 1.0, springs.pop, delay)?;
+                }
+                Ok(())
+            }
+            SymbolEffect::Wiggle => {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                for (p, v) in polish::wiggle_keys(&t) {
+                    a.InsertKeyFrame(p, v)?;
+                }
+                a.SetDuration(motion::secs(t.duration))?;
+                a.SetDelayTime(motion::secs(delay))?;
+                self.glyph_root.StartAnimation(&HSTRING::from("RotationAngleInDegrees"), &a)
+            }
+            // Pulse runs while shown (`show`); replace is the toggle's.
+            SymbolEffect::Pulse | SymbolEffect::Replace => Ok(()),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- tab track
 
 /// Tab `n`'s glyph box: a 28 × 28 target centred on its capsule in the track.
@@ -1563,6 +1699,9 @@ struct ActivityView {
     kind: RefCell<Option<String>>,
     /// What was last announced to screen readers ([`split::Spoken`]).
     spoken: RefCell<split::Spoken>,
+    /// The alert card's parts (drawn instead of the pill's for an
+    /// alert-worthy activity, [`polish::alert_for`]).
+    alert: AlertView,
     /// The notification banner (drawn instead of the parts above while the
     /// attached activity is a banner).
     banner: banner_view::BannerView,
@@ -1878,6 +2017,7 @@ impl Views {
             fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
             let banner = banner_view::BannerView::build(r, &root)?;
+            let alert = AlertView::build(r, &root)?;
             ActivityView {
                 root,
                 icon_root,
@@ -1893,6 +2033,7 @@ impl Views {
                 kind: RefCell::new(None),
                 spoken: RefCell::new(split::Spoken::default()),
                 banner,
+                alert,
             }
         };
 
@@ -2391,6 +2532,9 @@ impl Island {
             if let Some(l) = self.banner_layout()? {
                 return Ok(l.size);
             }
+            if self.alert_on().is_some() {
+                return Ok(dyn_style::alert::SIZE);
+            }
         }
         let input = SizeInput {
             idle_text_w: if mode == Mode::Idle { self.renderer.measure(&self.idle_text(), &IDLE_CLOCK)? } else { 0.0 },
@@ -2406,6 +2550,12 @@ impl Island {
     fn banner_on(&self) -> Option<dyn_core::Banner> {
         let d = self.display.borrow();
         d.activity.as_ref().filter(|a| a.icon == crate::banner::ICON).and(d.banner.clone())
+    }
+
+    /// The alert card's content, while the attached activity is one.
+    fn alert_on(&self) -> Option<polish::AlertContent> {
+        let d = self.display.borrow();
+        d.activity.as_ref().and_then(|a| polish::alert_for(&a.icon, &a.text))
     }
 
     /// The island shows a notification banner (attached).
@@ -2676,6 +2826,11 @@ impl Island {
         }
         if layer_on != morph::slot_for(prev).is_some() || how.is_none() {
             move_content(c, layer, content_move(layer_on, how))?;
+        }
+        // A HUD / alert materializes out of the island (scale 0.6 → 1 on the
+        // pop spring, opacity over its first 40 %).
+        if transition && mode == Mode::Activity && matches!(how, Some(Motion::Spring(_))) {
+            self.materialize(&self.views.activity.root)?;
         }
         self.update_eq()?;
         self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
@@ -3060,6 +3215,7 @@ impl Island {
                 if let Some(l) = self.banner_layout()? {
                     a.banner.layout(&l)?;
                 }
+                a.alert.layout()?;
                 self.render_activity(false)?;
             }
         }
@@ -3488,9 +3644,37 @@ impl Island {
         };
         let banner = d.banner.as_ref().filter(|_| act.icon == crate::banner::ICON);
         a.banner.set_visible(banner.is_some())?;
+        let alert = polish::alert_for(&act.icon, &act.text).filter(|_| banner.is_none());
+        a.alert.root.SetIsVisible(alert.is_some())?;
         for v in [a.icon_root.cast::<Visual>()?, a.text.visual().cast()?, a.value.root().cast()?] {
-            v.SetIsVisible(banner.is_none())?;
+            v.SetIsVisible(banner.is_none() && alert.is_none())?;
         }
+        if let Some(al) = alert {
+            // The alert card replaces the icon / text / level parts.
+            a.track.SetIsVisible(false)?;
+            a.level.set(None);
+            *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
+            let springs = self.springs.get();
+            a.alert.show(&al, &act.icon, rgb_a(act.tint, 1.0), &springs)?;
+            let words = speech::speech(&act.icon, &act.text, None);
+            let fresh = a.spoken.borrow_mut().should(cue, live::kind(&act.icon), &words);
+            drop(d);
+            if cue {
+                let on_screen = self.mode() == Mode::Activity;
+                a.alert.effect(self.compositor(), al.effect, &springs, on_screen)?;
+                // Rex attention shine: a card replacing another on screen
+                // (entering, the mode change glints already).
+                if on_screen && springs.glint && self.glass.rim_on() && self.cfg.borrow().glass.glint {
+                    let (w, h) = dyn_style::alert::SIZE;
+                    self.glass.sweep(w, h / 2.0)?;
+                }
+            }
+            if fresh {
+                crate::uia::announce(&words);
+            }
+            return Ok(());
+        }
+        a.alert.stop_loops()?;
         if let Some(b) = banner {
             // The banner replaces the icon / text / level parts.
             a.track.SetIsVisible(false)?;
@@ -3573,6 +3757,22 @@ impl Island {
         Ok(())
     }
 
+    /// Grow `v` in out of the island (`timing::MATERIALIZE` under the motion
+    /// budget; its centre point is the island's). Nothing on the fade path.
+    fn materialize(&self, v: &ContainerVisual) -> Result<()> {
+        let springs = self.springs.get();
+        let m = timing::Materialize::under(&springs);
+        if springs.fade || m.scale_from >= 1.0 {
+            return Ok(());
+        }
+        let c = self.compositor();
+        v.SetOpacity(0.0)?;
+        for p in ["Scale.X", "Scale.Y"] {
+            motion::spring_from(c, v, p, m.scale_from as f32, 0.0, 1.0, springs.pop, 0.0)?;
+        }
+        motion::ease(c, v, "Opacity", 1.0, m.opacity_duration(springs.pop), 0.0, Some(motion::CONTENT_EASE))
+    }
+
     /// The activity icon's attention bounce (`timing::ATTENTION`): it jumps
     /// to `scale` and springs back to 1 on the attention spring — after the
     /// content's `in_delay` unless the activity is `on_screen` already.
@@ -3580,7 +3780,7 @@ impl Island {
     fn attention(&self, on_screen: bool) -> Result<()> {
         let root = &self.views.activity.icon_root;
         let springs = self.springs.get();
-        if !dyn_style::symbol::SymbolEffect::Bounce.allowed(&springs) {
+        if !SymbolEffect::Bounce.allowed(&springs) {
             for p in ["Scale.X", "Scale.Y"] {
                 motion::rest(root, p, 1.0)?;
             }
