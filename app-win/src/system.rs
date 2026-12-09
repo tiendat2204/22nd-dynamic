@@ -9,7 +9,7 @@
 //!   controller's "Focus complete"), ranked with media and the focus timer by
 //!   `dyn_core::activity::Arbiter` into the island's attached activity and
 //!   the split bubble, with their one-shot expiry, (b) the idle pill `status` text and the privacy
-//!   dots for [`Display`], (c) whether CPU/RAM sampling is wanted, and (d) the
+//!   dots for [`Display`], the System page's data, (c) whether CPU/RAM sampling is wanted, and (d) the
 //!   fullscreen auto-hide decision. No threads, no timers, no Win32: the
 //!   controller owns the one-shot timer facility: it arms one at
 //!   [`SystemState::next_deadline`] and calls [`SystemState::expire`] when it
@@ -28,6 +28,7 @@ use dyn_core::{
     AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState, PrivacyState,
 };
 use dyn_settings::Config;
+use dyn_style::sysmon;
 
 use crate::island::{Activity, Display};
 use crate::split::{self, Split};
@@ -179,9 +180,8 @@ impl SystemState {
                 Reaction { refresh: changed, ..Default::default() }
             }
             Event::Load(l) => {
-                if !self.settings.show_cpu_ram {
-                    return Reaction::default();
-                }
+                // Kept for the System page too (the idle pill's text still follows
+                // `show_cpu_ram`, `status_text`); samples only come while one wants them.
                 self.load = Some(*l);
                 Reaction { refresh: true, ..Default::default() }
             }
@@ -289,15 +289,33 @@ impl SystemState {
         d.arrival = self.arrival;
         d.status = self.status_text();
         d.privacy = self.privacy_dots();
+        d.monitor = self.monitor();
+    }
+
+    /// What the System page shows: the latest CPU / RAM sample and the battery (if the PC has one).
+    pub fn monitor(&self) -> sysmon::Reading {
+        sysmon::Reading {
+            load: self.load.map(|l| sysmon::Load { cpu: l.cpu, mem_used: l.mem_used_bytes, mem_total: l.mem_total_bytes }),
+            battery: self
+                .power
+                .filter(|p| p.has_battery)
+                .map(|p| sysmon::Battery { percent: p.percent, charging: p.charging }),
+        }
     }
 
     // ------------------------------------------------------------ load sampling
 
-    /// CPU/RAM is sampled (every 2 s) only while the floating idle pill shows it (and the
-    /// island is not hidden for a fullscreen app). Hand the answer to
-    /// [`SystemHooks::set_load_sampling`] after every refresh; it forwards changes only.
-    pub fn wants_load_sampling(&self, floating_idle_visible: bool) -> bool {
-        self.settings.show_cpu_ram && floating_idle_visible && !self.suppressed()
+    /// CPU/RAM is sampled (every 2 s) only while something shows it: the floating idle pill
+    /// with "CPU & RAM" on (`floating_idle_visible`), or the System page
+    /// (`system_page_visible`) — and never while the island is hidden for a fullscreen app
+    /// ([`sysmon::wants_load_sampling`]). Hand the answer to [`SystemHooks::set_load_sampling`]
+    /// after every refresh; it forwards changes only.
+    pub fn wants_load_sampling(&self, floating_idle_visible: bool, system_page_visible: bool) -> bool {
+        sysmon::wants_load_sampling(
+            self.settings.show_cpu_ram && floating_idle_visible,
+            system_page_visible,
+            self.suppressed(),
+        )
     }
 }
 
@@ -418,6 +436,9 @@ impl SystemHooks {
     /// [`SystemState::wants_load_sampling`]. Only a change reaches the monitor.
     pub fn set_load_sampling(&self, on: bool) {
         if load_change(&self.load_on, on) {
+            if std::env::var_os("DYN_DEBUG").is_some() {
+                eprintln!("[load] sampling {}", if on { "on" } else { "off" });
+            }
             self.monitor.set_load_sampling(on);
         }
     }
@@ -814,10 +835,10 @@ mod tests {
         let mut s = with(|c| c.show_battery = false);
         s.handle(&on_battery(85));
         assert_eq!(s.status_text(), "");
-        // Load is ignored (not stored) while CPU/RAM is off.
-        let r = s.handle(&load(0.5));
-        assert_eq!(r, Reaction::default());
+        // With CPU/RAM off the sample is kept for the System page but never reaches the idle pill.
+        s.handle(&load(0.5));
         assert_eq!(s.status_text(), "");
+        assert_eq!(s.monitor().load.map(|l| l.cpu), Some(0.5));
         // No battery: nothing to show.
         let mut s = state();
         s.handle(&Event::Power(power(100, false, true, false)));
@@ -898,24 +919,46 @@ mod tests {
     // ---- load sampling
 
     #[test]
-    fn load_sampling_only_while_the_idle_pill_shows_it() {
+    fn load_sampling_only_while_the_idle_pill_or_the_system_page_shows_it() {
         let s = with(|c| c.show_cpu_ram = true);
-        assert!(s.wants_load_sampling(true));
-        assert!(!s.wants_load_sampling(false));
-        // Setting off: never wanted, even on the idle pill.
-        assert!(!state().wants_load_sampling(true));
+        assert!(s.wants_load_sampling(true, false));
+        assert!(!s.wants_load_sampling(false, false));
+        // Setting off: the idle pill does not need it ...
+        assert!(!state().wants_load_sampling(true, false));
+        // ... but the System page does, whatever the setting.
+        assert!(state().wants_load_sampling(false, true));
+        assert!(s.wants_load_sampling(false, true));
     }
 
     #[test]
     fn disabling_the_setting_or_fullscreen_stops_sampling() {
         let mut s = with(|c| c.show_cpu_ram = true);
-        assert!(s.wants_load_sampling(true));
+        assert!(s.wants_load_sampling(true, false));
         s.handle(&Event::Fullscreen(true));
-        assert!(!s.wants_load_sampling(true), "hidden for a fullscreen app");
+        assert!(!s.wants_load_sampling(true, false), "hidden for a fullscreen app");
+        assert!(!s.wants_load_sampling(false, true), "the page is hidden too");
         s.handle(&Event::Fullscreen(false));
-        assert!(s.wants_load_sampling(true));
+        assert!(s.wants_load_sampling(true, false));
         s.apply_settings(Settings { show_cpu_ram: false, ..s.settings() });
-        assert!(!s.wants_load_sampling(true));
+        assert!(!s.wants_load_sampling(true, false));
+        assert!(s.wants_load_sampling(false, true), "the page still wants it");
+    }
+
+    #[test]
+    fn the_monitor_reading_follows_load_and_power() {
+        let mut s = state();
+        assert_eq!(s.monitor(), dyn_style::sysmon::Reading::default());
+        // A desktop (no battery) has no battery row.
+        s.handle(&Event::Power(power(100, false, true, false)));
+        assert_eq!(s.monitor().battery, None);
+        assert!(s.handle(&load(0.25)).refresh, "a sample redraws the page");
+        let l = s.monitor().load.unwrap();
+        assert_eq!((l.cpu, l.mem_used, l.mem_total), (0.25, 8 << 30, 16 << 30));
+        let r = s.handle(&plugged(80));
+        assert!(r.refresh);
+        assert_eq!(s.monitor().battery, Some(dyn_style::sysmon::Battery { percent: 80, charging: true }));
+        s.handle(&on_battery(79));
+        assert_eq!(s.monitor().battery, Some(dyn_style::sysmon::Battery { percent: 79, charging: false }));
     }
 
     #[test]
@@ -942,6 +985,8 @@ mod tests {
         assert_eq!(d.title, "keep");
         assert_eq!(d.status, "42%  CPU 10% · RAM 50%");
         assert_eq!(d.privacy, (false, true));
+        assert_eq!(d.monitor, s.monitor(), "the System page's data");
+        assert_eq!(d.monitor.battery.map(|b| b.percent), Some(42));
         assert_eq!(d.activity.as_ref().map(|a| a.icon.as_str()), Some("speaker.wave.2.fill"));
         assert!(s.expire(HUD_SECS));
         s.apply_to(&mut d);

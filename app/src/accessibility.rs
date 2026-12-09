@@ -141,7 +141,7 @@ pub mod label {
     pub const NEXT: &str = "Next track";
     pub const PLAY: &str = "Play";
     pub const PAUSE: &str = "Pause";
-    pub const TABS: [&str; 3] = ["Media", "Shelf", "Timer"];
+    pub const TABS: [&str; 4] = ["Media", "Shelf", "Timer", "System"];
     pub const SETTINGS: &str = "Settings";
     pub const KEEP_EXPANDED: &str = "Keep expanded";
     pub const POSITION: &str = "Playback position";

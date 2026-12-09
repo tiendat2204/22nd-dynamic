@@ -131,6 +131,9 @@ pub struct Display {
     pub privacy: (bool, bool),
     /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
     pub lyric_next: Vec<String>,
+    /// What the System Monitor page shows: the latest CPU / RAM sample (only
+    /// while sampling runs) and the battery, if any.
+    pub monitor: dyn_style::sysmon::Reading,
 }
 
 pub struct Island {
@@ -163,7 +166,7 @@ pub struct Island {
     /// Expanded container: tab row + pages.
     pages: Retained<NSView>,
     tabbar: Retained<NSView>,
-    tabs: [Retained<NSButton>; 3],
+    tabs: [Retained<NSButton>; 4],
     gear: Retained<NSButton>,
     /// Keep expanded (pin), left of the gear; the neutral capsule behind it
     /// shows while pinned.
@@ -181,6 +184,7 @@ pub struct Island {
     tab_capsule: Retained<NSView>,
     shelf: Retained<crate::widgets::shelf::ShelfView>,
     timer: Retained<crate::widgets::timer::TimerView>,
+    system: crate::widgets::system::SystemView,
     page: Cell<Page>,
     /// Progress-bar drag in flight: (track identity, position) to seek to on mouse-up.
     pending_seek: RefCell<Option<(String, f64)>>,
@@ -236,6 +240,8 @@ pub struct Island {
     hover_inside: Cell<bool>,
     /// Cancels a pending fullscreen hide.
     suppress_gen: Cell<u64>,
+    /// Hidden for a fullscreen app ([`Island::set_suppressed`]).
+    suppressed: Cell<bool>,
     /// Bumped by every `apply`; a pending glass trim only runs if still current.
     apply_gen: Cell<u64>,
     /// W4 shared-element morph (see `morph`): host-space layer in the
@@ -378,6 +384,8 @@ define_class!(
         fn action_tab_shelf(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Shelf)); }
         #[unsafe(method(actionTabTimer:))]
         fn action_tab_timer(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Timer)); }
+        #[unsafe(method(actionTabSystem:))]
+        fn action_tab_system(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::System)); }
         #[unsafe(method(actionSettings:))]
         fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
         #[unsafe(method(actionPin:))]
@@ -1289,6 +1297,9 @@ impl Island {
         timer.setWantsLayer(true);
         timer.setHidden(true);
         pages.addSubview(&timer);
+        let system = crate::widgets::system::SystemView::new(mtm, page_frame);
+        system.root.setHidden(true);
+        pages.addSubview(&system.root);
         let tabbar = layer_view(mtm, NSRect::ZERO);
         // Selection: a neutral capsule behind the selected tab (accent is for state only).
         let tab_capsule = layer_view(mtm, flip(tok_layout::tab_capsule_rect(0), TAB_ROW));
@@ -1305,6 +1316,7 @@ impl Island {
             symbol_button(mtm, "music.note", pt(0), &host, sel!(actionTabMedia:)),
             symbol_button(mtm, "tray.full.fill", pt(1), &host, sel!(actionTabShelf:)),
             symbol_button(mtm, "timer", pt(2), &host, sel!(actionTabTimer:)),
+            symbol_button(mtm, "cpu", pt(3), &host, sel!(actionTabSystem:)),
         ];
         for (n, t) in tabs.iter().enumerate() {
             t.setFrame(flip(tok_layout::tab_rect(n), TAB_ROW));
@@ -1459,7 +1471,7 @@ impl Island {
         }
         layer(&clip).addSublayer(&morph);
         // Content transitions blur these views' layers (CIFilter in `filters`).
-        for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer] {
+        for v in [&*idle, &*compact.root, &*pages, &*activity.root, &*expanded.root, &*shelf, &*timer, &*system.root] {
             v.setLayerUsesCoreImageFilters(true);
         }
 
@@ -1492,6 +1504,7 @@ impl Island {
             tab_capsule,
             shelf,
             timer,
+            system,
             page: Cell::new(Page::Media),
             pending_seek: RefCell::new(None),
             track_area: RefCell::new(None),
@@ -1523,6 +1536,7 @@ impl Island {
             hover_gen: Cell::new(0),
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
+            suppressed: Cell::new(false),
             apply_gen: Cell::new(0),
             morph,
             ghosts,
@@ -1657,7 +1671,12 @@ impl Island {
     /// What the expanded pages' heights depend on (`layout::page_height`).
     fn page_state(&self) -> tok_layout::PageState {
         let d = self.display.borrow();
-        tok_layout::PageState { has_media: d.has_media, lyrics: d.has_lyrics, shelf_count: self.shelf.count() }
+        tok_layout::PageState {
+            has_media: d.has_media,
+            lyrics: d.has_lyrics,
+            shelf_count: self.shelf.count(),
+            battery: d.monitor.battery.is_some(),
+        }
     }
 
     /// Height of the shown expanded page, without the tab row.
@@ -2012,7 +2031,7 @@ impl Island {
         let page_layers: Vec<Retained<CALayer>> = if pages_children_spring(mode, incoming_visible) {
             let shelf_view: &NSView = &self.shelf;
             let timer_view: &NSView = &self.timer;
-            [&*self.tabbar, &*self.expanded.root, shelf_view, timer_view].map(layer).into()
+            [&*self.tabbar, &*self.expanded.root, shelf_view, timer_view, &*self.system.root].map(layer).into()
         } else {
             Vec::new()
         };
@@ -2191,6 +2210,10 @@ impl Island {
         self.layout_dots(mode, frame, spring);
         self.update_tracking(mode);
         self.sync_progress();
+        // The System page is sampled only while it is on screen.
+        if prev != mode {
+            self.host.fire("sampling");
+        }
     }
 
     /// A lyric line is showing in the floating compact pill.
@@ -2211,6 +2234,12 @@ impl Island {
         // Keep room for the shadow and privacy dots inside the *scaled* panel too.
         let max = (self.space().width - 80.0).max(PillWidth::MIN);
         NSSize::new(CGFloat::from(w).min(max), CGFloat::from(h))
+    }
+
+    /// The System Monitor page is on screen (expanded on it, not hidden for a
+    /// fullscreen app): the controller samples CPU / RAM only then (and for the idle pill).
+    pub fn system_page_visible(&self) -> bool {
+        !self.suppressed.get() && dyn_style::sysmon::system_page_visible(self.mode(), self.page.get())
     }
 
     /// The floating idle pill (which shows battery / CPU & RAM) is what rests on screen.
@@ -2485,7 +2514,7 @@ impl Island {
                 self.tabbar.setFrame(self.align(f.tabbar));
                 let shelf_view: &NSView = &self.shelf;
                 let timer_view: &NSView = &self.timer;
-                for v in [&*self.expanded.root, shelf_view, timer_view] {
+                for v in [&*self.expanded.root, shelf_view, timer_view, &*self.system.root] {
                     v.setFrame(self.align(f.page));
                     v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
                 }
@@ -2735,6 +2764,7 @@ impl Island {
         // through `contrast_rgba`), the shelf pills and timer chips here.
         self.shelf.style_header(reveal_alpha(self.reveal.get(), high), 0.0, true);
         self.timer.restyle();
+        self.system.restyle();
         // The bubble's material is the island's (HC dim included); its
         // hairline (its own outline) follows in `apply` / `bubble_hairline`.
         self.shelf.reload();
@@ -2867,6 +2897,8 @@ impl Island {
         }
         self.compact_timer.set(timer_only);
 
+        // The System Monitor page (a no-op when nothing changed).
+        self.system.apply(&d.monitor, d.accent);
         let e = &self.expanded;
         e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
         self.update_title();
@@ -3038,7 +3070,12 @@ impl Island {
 
     pub fn set_page(&self, page: Page) {
         let prev = self.page.replace(page);
-        let views: [(&NSView, Page); 3] = [(&self.expanded.root, Page::Media), (&self.shelf, Page::Shelf), (&self.timer, Page::Timer)];
+        let views: [(&NSView, Page); 4] = [
+            (&self.expanded.root, Page::Media),
+            (&self.shelf, Page::Shelf),
+            (&self.timer, Page::Timer),
+            (&self.system.root, Page::System),
+        ];
         for (v, p) in views {
             let on = p == page;
             if on {
@@ -3052,7 +3089,12 @@ impl Island {
         dispatch_after(motion::secs(timing::PAGE_HIDE_DELAY), move || {
             with(|i| {
                 if i.page.get() == token {
-                    let views: [(&NSView, Page); 3] = [(&i.expanded.root, Page::Media), (&i.shelf, Page::Shelf), (&i.timer, Page::Timer)];
+                    let views: [(&NSView, Page); 4] = [
+                        (&i.expanded.root, Page::Media),
+                        (&i.shelf, Page::Shelf),
+                        (&i.timer, Page::Timer),
+                        (&i.system.root, Page::System),
+                    ];
                     for (v, p) in views {
                         v.setHidden(p != token);
                     }
@@ -3062,6 +3104,9 @@ impl Island {
         });
         if self.mode() == Mode::Expanded {
             self.apply(Mode::Expanded, true);
+        }
+        if prev != page {
+            self.host.fire("sampling");
         }
     }
 
@@ -3191,6 +3236,10 @@ impl Island {
         // off screen; bring it back with orderFront.
         let gen = self.suppress_gen.get() + 1;
         self.suppress_gen.set(gen);
+        // A hidden System page is not sampled.
+        if self.suppressed.replace(hide) != hide {
+            self.host.fire("sampling");
+        }
         motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, timing::SUSPEND, 0.0);
         if hide {
             dispatch_after(motion::secs(timing::SUSPEND_HIDE_DELAY), move || {
@@ -3762,6 +3811,7 @@ fn tok_page(page: Page) -> tok_layout::Page {
         Page::Media => tok_layout::Page::Media,
         Page::Shelf => tok_layout::Page::Shelf,
         Page::Timer => tok_layout::Page::Timer,
+        Page::System => tok_layout::Page::System,
     }
 }
 

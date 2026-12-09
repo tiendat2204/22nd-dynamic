@@ -38,7 +38,7 @@ pub fn contains(r: Rect, p: (f32, f32)) -> bool {
 /// Height of the Shelf / Timer page (without the tab row) holding
 /// `shelf_count` items: the island's expanded height follows it.
 pub fn page_h(page: Page, shelf_count: usize) -> f32 {
-    page_height(page, PageState { has_media: true, lyrics: false, shelf_count })
+    page_height(page, PageState { has_media: true, lyrics: false, shelf_count, battery: false })
 }
 
 /// The page area is 420 wide and `page_h` high.
@@ -316,7 +316,7 @@ mod tests {
     /// below the island's edge, so this is `page_h - 4`, not `page_h`.
     fn shown_h(page: Page) -> f32 {
         use crate::layout::{size_for, Mode, SizeInput};
-        let state = PageState { has_media: true, lyrics: false, shelf_count: 0 };
+        let state = PageState { has_media: true, lyrics: false, shelf_count: 0, battery: false };
         let island = size_for(Mode::Expanded, &SizeInput { page, page_state: Some(state), ..SizeInput::default() });
         island.1 - ORIGIN.1
     }
@@ -341,6 +341,23 @@ mod tests {
             (timer::STATUS.y, timer::DIGITS.y, timer::RESET.y, timer::CHIPS_Y),
             (10.0, 29.0, 43.0, 107.0)
         );
+    }
+
+    /// The System Monitor rows sit inside what shows of their page, with the
+    /// same room under the last bar as above the first row (the page's top pad
+    /// cuts the bottom 4 DIP).
+    #[test]
+    fn system_rows_fit_what_shows_of_their_page() {
+        use crate::layout::{size_for, system, Mode, SizeInput};
+        for (rows, battery) in [(2, false), (3, true)] {
+            let state = PageState { has_media: false, lyrics: false, shelf_count: 0, battery };
+            let island = size_for(Mode::Expanded, &SizeInput { page: Page::System, page_state: Some(state), ..SizeInput::default() });
+            let shown = island.1 - ORIGIN.1;
+            let last = system::bar(rows - 1);
+            assert!(last.bottom() < shown, "{rows} rows: the last bar ends at {} of {shown}", last.bottom());
+            let below = shown - last.bottom();
+            assert!((below - system::TOP).abs() <= 4.0, "{rows} rows: {below} below, {} above", system::TOP);
+        }
     }
 
     // ---- shelf

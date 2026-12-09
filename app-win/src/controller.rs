@@ -349,13 +349,13 @@ fn on_expiry() {
     }
 }
 
-/// CPU/RAM is sampled only while the floating idle pill shows it.
+/// CPU/RAM is sampled only while the floating idle pill or the System page shows it.
 fn sync_load_sampling() {
-    let Some(visible) = with_island(|i| i.shows_idle_status()) else { return };
+    let Some((idle, page)) = with_island(|i| (i.shows_idle_status(), i.system_page_visible())) else { return };
     STATE.with(|s| {
         let s = s.borrow();
         if let Some(h) = s.hooks.as_ref() {
-            h.set_load_sampling(s.sys.wants_load_sampling(visible));
+            h.set_load_sampling(s.sys.wants_load_sampling(idle, page));
         }
     });
 }
@@ -979,7 +979,7 @@ pub fn action(name: &str) {
 }
 
 /// Debug-build aids for screenshots and live checks: `mode:<idle|compact|
-/// expanded|activity>`, `page:<media|shelf|timer>`, `settings:<json>` (merged
+/// expanded|activity>`, `page:<media|shelf|timer|system>`, `settings:<json>` (merged
 /// into the settings like a Studio change). True if
 /// `name` was one.
 #[cfg(debug_assertions)]
@@ -996,11 +996,7 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     if let Some(p) = name.strip_prefix("page:") {
-        let page = match p {
-            "shelf" => Page::Shelf,
-            "timer" => Page::Timer,
-            _ => Page::Media,
-        };
+        let page = Page::from_name(p).unwrap_or(Page::Media);
         log_err("page", with_island(|i| i.set_page(page)).unwrap_or(Ok(())));
         return true;
     }

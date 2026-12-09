@@ -129,6 +129,9 @@ pub struct Display {
     pub status: String,
     /// Camera, microphone in use (privacy dots).
     pub privacy: (bool, bool),
+    /// What the System Monitor page shows: the latest CPU / RAM sample (only
+    /// while sampling runs) and the battery, if any.
+    pub monitor: dyn_style::sysmon::Reading,
 }
 
 impl Display {
@@ -1275,7 +1278,7 @@ struct ExpandedView {
     _tabbar: ContainerVisual,
     /// Neutral capsule behind the selected tab.
     capsule: SpriteVisual,
-    tabs: [Button; 3],
+    tabs: [Button; 4],
     gear: Button,
     /// Keep expanded (pin) and the neutral capsule behind it while pinned.
     pin: Button,
@@ -1291,9 +1294,10 @@ struct ExpandedView {
     toggle: Button,
     next: Button,
     lyric: CrossText,
-    /// Page containers of the Shelf and Timer ([`crate::pages`] fills them).
+    /// Page containers of the Shelf, Timer and System Monitor ([`crate::pages`] fills them).
     shelf: ContainerVisual,
     timer: ContainerVisual,
+    system: ContainerVisual,
 }
 
 /// Shared elements of the compact pill and the expanded Media page (W4,
@@ -1522,6 +1526,7 @@ impl Views {
                 button("music.note", pt[0], on, &tabbar)?,
                 button("tray.full.fill", pt[1], on, &tabbar)?,
                 button("timer", pt[2], on, &tabbar)?,
+                button("cpu", pt[3], on, &tabbar)?,
             ];
             for (n, t) in tabs.iter().enumerate() {
                 t.set_frame(layout::tab_rect(n))?;
@@ -1561,6 +1566,7 @@ impl Views {
             };
             let shelf = page()?;
             let timer = page()?;
+            let system = page()?;
             ExpandedView {
                 root,
                 _tabbar: tabbar,
@@ -1581,10 +1587,11 @@ impl Views {
                 lyric,
                 shelf,
                 timer,
+                system,
             }
         };
 
-        let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer)?;
+        let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer, &expanded.system)?;
 
         // Above the compact and expanded roots, below the activity.
         let morph = {
@@ -1978,6 +1985,12 @@ impl Island {
         )
     }
 
+    /// The System Monitor page is on screen (expanded on it, not hidden for a
+    /// fullscreen app): the controller samples CPU / RAM only then (and for the idle pill).
+    pub fn system_page_visible(&self) -> bool {
+        !self.suppressed.get() && dyn_style::sysmon::system_page_visible(self.mode(), self.page.get())
+    }
+
     /// The mode and hover settings, for the input layer.
     pub fn input_state(&self) -> crate::input::InputState {
         let c = self.cfg.borrow();
@@ -2058,7 +2071,12 @@ impl Island {
     /// What the expanded page's height follows (`layout::page_height`).
     fn page_state(&self) -> PageState {
         let d = self.display.borrow();
-        PageState { has_media: d.has_media, lyrics: d.has_lyrics, shelf_count: self.views.pages.shelf_count() }
+        PageState {
+            has_media: d.has_media,
+            lyrics: d.has_lyrics,
+            shelf_count: self.views.pages.shelf_count(),
+            battery: d.monitor.battery.is_some(),
+        }
     }
 
     /// The shelf went empty or got items ([`crate::pages::PagesEvent::ShelfEmptied`]):
@@ -2174,7 +2192,7 @@ impl Island {
         let prev = self.page.replace(page);
         let e = &self.views.expanded;
         let c = self.compositor();
-        for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer)] {
+        for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer), (&e.system, Page::System)] {
             let on = p == page;
             fade(c, v, if on { 1.0 } else { 0.0 }, if on { timing::PAGE_IN } else { timing::PAGE_OUT }, if on && prev != page { timing::PAGE_IN_DELAY } else { 0.0 }, true)?;
         }
@@ -2822,6 +2840,7 @@ impl Island {
         e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, self.high_contrast.get())))?;
         e.lyric.set_color(lyric_tint(d.accent))?;
+        v.pages.set_system(&d.monitor, d.accent)?;
         // Paused media's expanded artwork rests a little smaller (macOS
         // too); the compact tile stays full size.
         let scale = look::expanded_art_scale(d.has_media, d.playing) as f32;
@@ -2994,7 +3013,7 @@ mod tests {
     #[test]
     fn pages_follow_the_content_height() {
         use layout::{page_heights, size_for, PageState};
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, battery: false };
         let size = |page, s| size_for(Mode::Expanded, &SizeInput { page, page_state: Some(s), ..SizeInput::default() });
         for (page, s, h) in [
             (Page::Media, st(true, false, 0), page_heights::MEDIA),
@@ -3003,6 +3022,8 @@ mod tests {
             (Page::Shelf, st(true, true, 0), page_heights::SHELF_EMPTY),
             (Page::Shelf, st(false, false, 2), page_heights::SHELF),
             (Page::Timer, st(true, false, 0), page_heights::TIMER),
+            (Page::System, st(true, true, 3), page_heights::SYSTEM),
+            (Page::System, PageState { battery: true, ..st(false, false, 0) }, page_heights::SYSTEM_BATTERY),
         ] {
             let sz = size(page, s);
             let r = pages_rect(sz);

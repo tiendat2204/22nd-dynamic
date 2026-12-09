@@ -177,6 +177,10 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.lyrics.none", "No lyrics", "Không có lời", "暂无歌词"),
     ("island.camera", "Camera in use", "Camera đang bật", "摄像头使用中"),
     ("island.microphone", "Microphone in use", "Micro đang bật", "麦克风使用中"),
+    // ---- System Monitor page
+    ("monitor.cpu", "CPU", "CPU", "CPU"),
+    ("monitor.ram", "RAM", "RAM", "内存"),
+    ("monitor.battery", "Battery", "Pin", "电池"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the
