@@ -33,6 +33,16 @@ pub const STRETCH: f32 = 0.12;
 /// island (seconds after the merge starts), so the neck visibly widens first.
 pub const MERGE_FADE_DELAY: f64 = 0.12;
 
+/// Seconds until a merge on `spring` has settled (well under 0.1 % of the
+/// travel left), when the neck's expressions are released: 10 time
+/// constants of the slowest decaying mode, never under the spring's own
+/// duration.
+pub fn settle_secs(spring: dyn_style::Spring) -> f64 {
+    let (w, z) = (spring.omega(), spring.zeta());
+    let decay = if z < 1.0 { z * w } else { w * (z - (z * z - 1.0).sqrt()) };
+    (10.0 / decay.max(1e-3)).max(spring.duration)
+}
+
 /// What the detached bubble shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Bubble<A> {
@@ -132,45 +142,30 @@ impl Cues {
 }
 
 /// The attached activity's last announcement: an arrival is spoken; after
-/// it, a level tick of the same kind (a new push id, same arrival) is spoken
-/// when its words change. Anything else - an activity returning from under a
-/// HUD, a re-render - is silent.
+/// it, a new event of the attached kind (a level tick: a new push id) is
+/// spoken when its words change, whatever arrived elsewhere meanwhile (a
+/// bubble arrival does not silence the attached HUD). Anything else - an
+/// activity returning from under a HUD (another kind), a re-render - is
+/// silent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Spoken {
-    arrival: Option<u64>,
     kind: String,
     words: String,
 }
 
 impl Spoken {
-    /// Whether to announce `words` for an attached activity of `kind`
-    /// (`cue` = [`Cue::attached`], `arrival` = the latest arrival id).
-    pub fn should(&mut self, cue: bool, arrival: Option<u64>, kind: &str, words: &str) -> bool {
-        let tick = !cue && arrival.is_some() && arrival == self.arrival && kind == self.kind && words != self.words;
-        if cue {
-            self.arrival = arrival;
-            self.kind = kind.to_string();
-        }
-        let speak = (cue || tick) && !words.is_empty();
-        if cue || tick {
-            self.words = words.to_string();
-        }
-        speak
+    /// Whether to announce `words` for the attached activity of `kind`
+    /// (`cue` = [`Cue::attached`]).
+    pub fn should(&mut self, cue: bool, kind: &str, words: &str) -> bool {
+        let tick = !cue && !self.kind.is_empty() && kind == self.kind && words != self.words;
+        self.kind = kind.to_string();
+        self.words = words.to_string();
+        (cue || tick) && !words.is_empty()
     }
 
     /// No activity attached any more: a tick can no longer follow.
     pub fn clear(&mut self) {
         *self = Spoken::default();
-    }
-}
-
-/// The island's accessible name: what is attached, then what the bubble
-/// shows ("Midnight City, M83. Charging, 85%").
-pub fn accessible_name(attached: String, bubble: Option<String>) -> String {
-    match bubble.filter(|b| !b.is_empty()) {
-        Some(b) if !attached.is_empty() => format!("{attached}. {b}"),
-        Some(b) => b,
-        None => attached,
     }
 }
 
@@ -480,33 +475,47 @@ mod tests {
     fn returning_activity_is_not_spoken_twice_but_ticks_are() {
         let mut s = Spoken::default();
         // Charging arrives alone (attached), announced.
-        assert!(s.should(true, Some(1), "battery", "Charging, 85%"));
+        assert!(s.should(true, "battery", "Charging, 85%"));
         // A re-render: silent.
-        assert!(!s.should(false, Some(1), "battery", "Charging, 85%"));
+        assert!(!s.should(false, "battery", "Charging, 85%"));
         // Volume key: the HUD arrives, announced; a tick with new words too.
-        assert!(s.should(true, Some(2), "speaker", "Volume 50%"));
-        assert!(s.should(false, Some(2), "speaker", "Volume 56%"));
-        assert!(!s.should(false, Some(2), "speaker", "Volume 56%"), "same words");
-        // The HUD expires, charging (old id, latest arrival still the HUD)
-        // comes back attached: silent.
-        assert!(!s.should(false, Some(2), "battery", "Charging, 85%"));
+        assert!(s.should(true, "speaker", "Volume 50%"));
+        assert!(s.should(false, "speaker", "Volume 56%"));
+        assert!(!s.should(false, "speaker", "Volume 56%"), "same words");
+        // The HUD expires, charging (an older id) comes back attached: silent.
+        assert!(!s.should(false, "battery", "Charging, 85%"));
+        // A later step of the returned activity is spoken (macOS: same family).
+        assert!(s.should(false, "battery", "Charging, 86%"));
         // Nothing attached, then the same kind with no arrival: silent.
         s.clear();
-        assert!(!s.should(false, Some(2), "speaker", "Volume 60%"));
+        assert!(!s.should(false, "speaker", "Volume 60%"));
         // Empty words are never spoken.
-        assert!(!s.should(true, Some(4), "x", ""));
-    }
-
-    #[test]
-    fn accessible_name_says_both() {
-        assert_eq!(accessible_name("Midnight City, M83".into(), Some("Charging, 85%".into())), "Midnight City, M83. Charging, 85%");
-        assert_eq!(accessible_name("Volume 50%".into(), None), "Volume 50%");
-        assert_eq!(accessible_name("Volume 50%".into(), Some(String::new())), "Volume 50%");
-        assert_eq!(accessible_name(String::new(), Some("Timer 24:59".into())), "Timer 24:59");
+        assert!(!s.should(true, "x", ""));
     }
 
     fn island() -> Rect {
         Rect::new(175.0, 6.0, 200.0, 36.0)
+    }
+
+    #[test]
+    fn the_neck_is_released_soon_after_a_merge_settles() {
+        use dyn_style::Spring;
+        for s in [Spring::SMOOTH, Spring::SNAPPY, Spring::BOUNCY] {
+            let t = settle_secs(s);
+            assert!(t >= s.duration && t < 2.0, "{s:?}: {t}");
+            let (pos, vel) = s.state_at(t, 0.0, 1.0, 0.0);
+            assert!((pos - 1.0).abs() < 1e-2 && vel.abs() < 1e-1, "{s:?} at {t}: {pos} {vel}");
+        }
+    }
+
+    #[test]
+    fn hud_ticks_keep_speaking_after_an_arrival_elsewhere() {
+        let mut s = Spoken::default();
+        assert!(s.should(true, "speaker", "Volume 50%"));
+        // Charging arrives into the bubble (the latest arrival moves on):
+        // the attached HUD's ticks are still spoken.
+        assert!(s.should(false, "speaker", "Volume 56%"));
+        assert!(s.should(false, "speaker", "Volume 62%"));
     }
 
     #[test]

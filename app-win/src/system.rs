@@ -313,8 +313,9 @@ pub fn short(s: &str, max: usize) -> String {
 }
 
 /// SF Symbol name of the volume glyph for a level (see `icons.rs`).
+/// Slashed only when muted (as macOS); volume 0 is the low wave ("Volume 0%").
 pub fn volume_icon(level: f32, muted: bool) -> &'static str {
-    if muted || level <= 0.0 {
+    if muted {
         "speaker.slash.fill"
     } else if level < 0.34 {
         "speaker.wave.1.fill"
@@ -344,8 +345,8 @@ pub fn hud_activity(h: HudState) -> Activity {
     Activity {
         icon: icon.into(),
         // Not drawn (the bar replaces the text); tells a screen reader a
-        // mute from volume 0 (`live::speech`).
-        text: if h.muted { crate::live::MUTED.into() } else { String::new() },
+        // mute from volume 0 (`dyn_style::speech::speech`).
+        text: if h.muted { dyn_style::speech::MUTED.into() } else { String::new() },
         level: Some(if h.muted { 0.0 } else { h.level }),
         tint: (1.0, 1.0, 1.0),
         id: 0,
@@ -505,7 +506,7 @@ mod tests {
 
     #[test]
     fn volume_icon_thresholds() {
-        assert_eq!(volume_icon(0.0, false), "speaker.slash.fill");
+        assert_eq!(volume_icon(0.0, false), "speaker.wave.1.fill", "volume 0 is not muted");
         assert_eq!(volume_icon(0.5, true), "speaker.slash.fill");
         assert_eq!(volume_icon(0.01, false), "speaker.wave.1.fill");
         assert_eq!(volume_icon(0.339, false), "speaker.wave.1.fill");
@@ -525,7 +526,7 @@ mod tests {
         // Muted: slash icon and an empty bar, whatever the stored level.
         let m = hud_activity(HudState { kind: HudKind::Volume, level: 0.62, muted: true });
         assert_eq!((m.icon.as_str(), m.level), ("speaker.slash.fill", Some(0.0)));
-        assert_eq!(m.text, crate::live::MUTED, "spoken, not drawn");
+        assert_eq!(m.text, dyn_style::speech::MUTED, "spoken, not drawn");
         let b = hud_activity(HudState { kind: HudKind::Brightness, level: 0.3, muted: false });
         assert_eq!(b.icon, "sun.max.fill");
         let k = hud_activity(HudState { kind: HudKind::KeyboardBacklight, level: 0.3, muted: false });

@@ -80,6 +80,13 @@ pub struct Natural {
     spring: Spring,
 }
 
+impl Natural {
+    /// The spring this animation runs.
+    pub fn spring(&self) -> Spring {
+        self.spring
+    }
+}
+
 /// A [`Natural`] spring animation for `spring`.
 pub fn natural_motion(compositor: &Compositor, spring: Spring) -> Result<Natural> {
     let anim = compositor.CreateSpringScalarAnimation()?;

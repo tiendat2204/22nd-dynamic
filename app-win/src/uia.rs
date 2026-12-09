@@ -7,7 +7,7 @@
 //! an `IRawElementProviderSimple` ([`Provider`]) that adds to the window's
 //! own (host) provider:
 //!
-//! - **Name**: what the island shows ([`crate::live::island_name`]: the
+//! - **Name**: what the island shows (`dyn_style::speech::island_name`: the
 //!   activity — "Volume 62%" — or "title, artist", the timer, the clock);
 //! - **ControlType** Group, **LiveSetting** Polite, not keyboard focusable.
 //!

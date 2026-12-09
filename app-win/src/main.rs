@@ -113,6 +113,8 @@ mod timers {
     /// `--demo-split`: split / merge the bubble.
     pub const SPLIT: usize = 6;
     pub const SPLIT_STEP_MS: u32 = 2500;
+    /// A bubble merge has settled: release the neck.
+    pub const NECK: usize = crate::island::NECK_TIMER;
 }
 
 /// Local time as `HH:MM`, and milliseconds until the next minute starts.
@@ -288,6 +290,10 @@ fn run() -> windows::core::Result<()> {
                     None => Ok(()),
                 },
                 PanelEvent::Timer(timers::DEVICE) => island.renderer().recover(),
+                PanelEvent::Timer(timers::NECK) => {
+                    island.neck_settled();
+                    Ok(())
+                }
                 PanelEvent::Timer(_) => Ok(()),
                 PanelEvent::Relayout => island.relayout(),
                 PanelEvent::Material => island.refresh_material(),

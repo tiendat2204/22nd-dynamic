@@ -33,8 +33,9 @@
 //! `Scale.X` keyframe animation over the remaining time, only while expanded)
 //! and the glint sweep on expand and when an activity pops in.
 //!
-//! Liveliness ([`crate::live`]): an arriving activity's icon bounces once
-//! (`timing::ATTENTION`, not under reduce motion), its level value rolls up
+//! Liveliness ([`crate::live`], [`crate::split::Cues`]): an arriving
+//! activity's icon bounces once (`timing::ATTENTION`, not under reduce
+//! motion), its level value rolls up
 //! or down with the change (`timing::ROLL`), and its bar springs
 //! (`Spring::SMOOTH`, no overshoot). The gear, the unselected tabs and the
 //! shelf's Clear pill rest dim and fade up while the pointer is near
@@ -48,7 +49,7 @@ use std::time::Instant;
 use dyn_settings::{Config, Transition};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::look::{self, accent_on_dark, rim_color, Label, LYRIC_ACCENT_MIX};
-use dyn_style::{motion as how_to_move, timing, GlassLook, Motion};
+use dyn_style::{motion as how_to_move, speech, timing, GlassLook, Motion};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Color;
 use windows::UI::Composition::{
@@ -176,9 +177,10 @@ const BUTTON_SMALL: f32 = 18.0;
 const BUTTON_BIG: f32 = 24.0;
 // Tab row glyphs and the gear are drawn at Primary; their opacity is the
 // selection / hover reveal (`reveal::tab_opacity`, `reveal::opacity`).
-/// The minimal bubble's 1 DIP border (macOS layer border; its fill is
-/// [`SPLIT_FILL`]); under High Contrast the border is `HC.stroke_alpha`.
-const BUBBLE_BORDER: Rgba = (1.0, 1.0, 1.0, 0.16);
+/// The minimal bubble's 1 DIP border (its fill is [`SPLIT_FILL`]): none at
+/// normal contrast, as on macOS; under High Contrast it is the island's
+/// system-colour outline.
+const BUBBLE_BORDER: Rgba = (1.0, 1.0, 1.0, 0.0);
 /// Activity icon: SF Symbol 14 pt; Segoe glyphs draw smaller per em, so 16.
 const ACTIVITY_GLYPH: f32 = 16.0;
 /// Extra width given to a text box sized from a measurement, so rounding
@@ -1291,8 +1293,8 @@ struct BubbleView {
 /// Fill of the split bubble and the neck: one opaque black, so where the
 /// neck runs under the bubble there is no darker overlap (no double edge).
 const SPLIT_FILL: Rgba = (0.0, 0.0, 0.0, 1.0);
-/// Glyph size in the 30 DIP bubble (the timer glyph's size).
-const BUBBLE_GLYPH_PT: f32 = layout::TIMER_GLYPH_PT;
+/// Glyph size in the 30 DIP bubble (shared with macOS).
+const BUBBLE_GLYPH_PT: f32 = dyn_style::layout::BUBBLE_GLYPH_PT;
 
 /// The bridge neck between the island and the split bubble
 /// ([`crate::split`]): a black capsule just under the island (which hides
@@ -1301,6 +1303,10 @@ const BUBBLE_GLYPH_PT: f32 = layout::TIMER_GLYPH_PT;
 /// the springing island (`Offset`, `Size`) and bubble (`Offset`, `Opacity`).
 /// Bound once per on-switch from one expression template; nothing runs on
 /// the CPU per frame. Off (reduce motion, no spring): stopped and hidden.
+/// One-shot timer id ([`Panel::start_timer`]): a bubble merge has settled
+/// ([`Island::neck_settled`]).
+pub const NECK_TIMER: usize = 7;
+
 struct Neck {
     visual: ShapeVisual,
     geometry: CompositionRoundedRectangleGeometry,
@@ -1652,6 +1658,9 @@ pub struct Island {
     high_contrast: Cell<bool>,
     /// Arbiter arrivals already cued ([`split::Cues`]).
     cues: Cell<split::Cues>,
+    /// A merge is in flight: the neck stays bound until [`NECK_TIMER`]
+    /// fires ([`Island::neck_settled`]).
+    neck_merging: Cell<bool>,
     /// Hover-reveal bands holding the pointer ([`Island::set_pointer`]).
     reveal: Cell<Bands>,
     /// Last pointer position over the island (island DIPs), `None` when
@@ -1697,6 +1706,7 @@ impl Island {
             reduce_motion: Cell::new(!crate::accessibility::animations_enabled()),
             high_contrast: Cell::new(false),
             cues: Cell::new(split::Cues::default()),
+            neck_merging: Cell::new(false),
             reveal: Cell::new(Bands::default()),
             pointer: Cell::new(None),
         };
@@ -2525,8 +2535,21 @@ impl Island {
     fn layout_bubble(&self, mode: Mode, place: placement::Placement, spring: Option<&Natural>, animate: bool) -> Result<()> {
         let show = self.bubble_shown(mode, place.tucked);
         let b = &self.views.bubble;
-        let goo = self.views.neck.set_on(spring.is_some() && !self.reduce_motion.get(), &b.root);
         let was_out = b.out.replace(show);
+        // The neck's expressions are bound only while a bubble is involved
+        // (out, splitting or merging): at rest with none the island idles
+        // with nothing bound. A merge keeps them until it has settled.
+        let animated = spring.is_some() && !self.reduce_motion.get();
+        let merging = animated && was_out && !show;
+        if !animated || show {
+            self.neck_merging.set(false);
+        }
+        let goo = self.views.neck.set_on(animated && (show || was_out || self.neck_merging.get()), &b.root);
+        if merging && goo {
+            self.neck_merging.set(true);
+            let ms = spring.map_or(0.0, |s| split::settle_secs(s.spring()) * 1000.0);
+            self.panel().start_timer(NECK_TIMER, ms.ceil() as u32);
+        }
         let plan = split::bubble_plan(show, was_out, mode == Mode::Expanded, spring.is_some(), goo, animate);
         let k = self.scale();
         if plan.from_docked {
@@ -2541,6 +2564,18 @@ impl Island {
         match plan.fade {
             Some((dur, delay)) => fade(self.compositor(), &b.root, to, dur, delay, true),
             None => fade(self.compositor(), &b.root, to, 0.0, 0.0, false),
+        }
+    }
+
+    /// [`NECK_TIMER`] fired: a merge has settled; release the neck's
+    /// expressions unless a bubble is out again.
+    pub fn neck_settled(&self) {
+        if !self.neck_merging.replace(false) {
+            return;
+        }
+        let b = &self.views.bubble;
+        if !b.out.get() {
+            self.views.neck.set_on(false, &b.root);
         }
     }
 
@@ -2578,7 +2613,7 @@ impl Island {
         b.glyph.set_content(&text, TextStyle::icon(BUBBLE_GLYPH_PT, tint), Rect::new(0.0, 0.0, BUBBLE, BUBBLE))?;
         // An activity arriving straight into the bubble is announced too.
         let words = match bubble {
-            Bubble::Activity(a) if cue => Some(live::speech(&a.icon, &a.text, a.level)),
+            Bubble::Activity(a) if cue => Some(speech::speech(&a.icon, &a.text, a.level)),
             _ => None,
         };
         // Not while holding the display: UIA may pump messages.
@@ -2693,20 +2728,25 @@ impl Island {
         self.render_activity(cue.attached)
     }
 
-    /// The island's accessible name ([`live::island_name`], [`crate::uia`]).
+    /// The island's accessible name (`dyn_style::speech`, [`crate::uia`]).
     fn update_accessible_name(&self) {
-        let d = self.display.borrow();
-        let activity = d.activity.as_ref().map(|a| live::speech(&a.icon, &a.text, a.level));
-        let media = d.has_media.then_some((d.title.as_str(), d.artist.as_str(), d.playing));
-        // The timer attached over paused media names the island; the media
-        // is then the bubble.
-        let attached = live::island_name(media.filter(|_| !d.timer_compact()), activity, d.timer.as_deref(), &self.idle_text());
-        let bubble = d.bubble.as_ref().map(|b| match b {
-            Bubble::Media => live::island_name(media, None, None, ""),
-            Bubble::Timer => live::island_name(None, None, d.timer.as_deref(), ""),
-            Bubble::Activity(a) => live::speech(&a.icon, &a.text, a.level),
-        });
-        crate::uia::set_name(&split::accessible_name(attached, bubble));
+        let idle = self.idle_text();
+        let name = {
+            let d = self.display.borrow();
+            let activity = d.activity.as_ref().map(|a| speech::speech(&a.icon, &a.text, a.level));
+            let media = d.has_media.then_some((d.title.as_str(), d.artist.as_str(), d.playing));
+            // The timer attached over paused media names the island; the media
+            // is then the bubble.
+            let attached = speech::island_name(media.filter(|_| !d.timer_compact()), activity, d.timer.as_deref(), &idle);
+            let bubble = d.bubble.as_ref().map(|b| match b {
+                Bubble::Media => speech::media_name(&d.title, &d.artist, d.playing),
+                Bubble::Timer => speech::timer_name(d.timer.as_deref()),
+                Bubble::Activity(a) => speech::speech(&a.icon, &a.text, a.level),
+            });
+            speech::with_bubble(attached, bubble)
+        };
+        // Not while holding the display: UIA may pump messages.
+        crate::uia::set_name(&name);
     }
 
     /// Rim colour for what the island shows now: the accent (30 %) while it
@@ -2714,14 +2754,19 @@ impl Island {
     fn update_rim(&self) -> Result<()> {
         let rgb = {
             let d = self.display.borrow();
-            rim_color(d.accent, shows_media(self.mode(), self.page.get(), d.has_media))
+            let mode = self.mode();
+            // The timer holding the compact pill over paused media: white,
+            // as macOS.
+            let media = d.has_media && !(mode == Mode::Compact && d.timer_compact());
+            rim_color(d.accent, shows_media(mode, self.page.get(), media))
         };
         self.glass.set_rim_color(rgb, true)
     }
 
-    /// The activity's icon, text or level bar and value. An arriving
-    /// activity ([`live::arrives`]) bounces its icon and is announced; a
-    /// level change rolls the value ([`live::roll`]) and springs the bar.
+    /// The activity's icon, text or level bar and value. An arrival shown
+    /// here first (`cue`, [`split::Cues`]) bounces its icon and is announced;
+    /// a level change rolls the value ([`live::roll`], reset by
+    /// [`live::arrives`] on a kind change) and springs the bar.
     fn render_activity(&self, cue: bool) -> Result<()> {
         let d = self.display.borrow();
         let a = &self.views.activity;
@@ -2793,8 +2838,8 @@ impl Island {
         }
         // Screen readers hear each arrival and its level ticks (rapid ones
         // collapse to the latest, see `uia::announce`), not a returning one.
-        let words = live::speech(&act.icon, &act.text, act.level);
-        let fresh = a.spoken.borrow_mut().should(cue, d.arrival, live::kind(&act.icon), &words);
+        let words = speech::speech(&act.icon, &act.text, act.level);
+        let fresh = a.spoken.borrow_mut().should(cue, live::kind(&act.icon), &words);
         // Not while holding the display: UIA may pump messages.
         drop(d);
         if fresh {

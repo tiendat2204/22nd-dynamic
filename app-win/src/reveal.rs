@@ -14,8 +14,9 @@
 use dyn_style::layout::{Page, Rect, TAB_ROW};
 use dyn_style::timing::REVEAL;
 
-/// How far beyond a band the pointer still reveals it, DIPs.
-pub const SLACK: f32 = 8.0;
+/// How far beyond a band the pointer still reveals it, DIPs (`REVEAL.slack`,
+/// shared with macOS).
+pub const SLACK: f32 = REVEAL.slack as f32;
 
 /// Which bands hold the pointer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
