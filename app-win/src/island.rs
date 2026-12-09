@@ -3516,7 +3516,7 @@ mod tests {
     fn placeholder_glyph_never_below_ten_points() {
         assert_eq!(placeholder_pt(64.0), 28.0);
         assert_eq!(placeholder_pt(22.0), 10.0);
-        assert_eq!(placeholder_pt(BUBBLE - 10.0), 10.0);
+        assert_eq!(placeholder_pt(BUBBLE - 10.0), 11.0);
         assert_eq!(placeholder_pt(0.0), layout::MIN_GLYPH_PT);
     }
 

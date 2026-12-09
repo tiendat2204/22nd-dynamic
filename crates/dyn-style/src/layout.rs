@@ -21,8 +21,14 @@ pub const LYRIC_AREA: f32 = 66.0;
 /// Extra height under the lyric row for its translation line
 /// (`lyrics.show_translation`, bilingual lyrics).
 pub const TRANSLATION_ROW: f32 = 18.0;
-/// Diameter of the minimal bubble.
-pub const BUBBLE: f32 = 30.0;
+/// Height (and round diameter) of the minimal bubble: the compact island's
+/// height, as Apple's minimal presentation is the island's height.
+pub const BUBBLE: f32 = 34.0;
+/// The bubble widens into an oval for wide content (`12:04`) up to this
+/// multiple of its height (Apple's minimal: 36.67–45 pt wide).
+pub const BUBBLE_MAX_ASPECT: f32 = 1.23;
+/// Side padding of wide bubble content.
+pub const BUBBLE_PAD: f32 = 6.0;
 /// Gap between the screen top and the floating island.
 pub const FLOAT_GAP: f32 = 6.0;
 /// Size of the expanded island's page content (macOS `widgets::EXPANDED`).
@@ -253,13 +259,46 @@ pub fn size_for(mode: Mode, input: &SizeInput) -> (f32, f32) {
     }
 }
 
+/// Corner radius of the expanded card (Apple's island: 44 at ≤ 160 tall).
+pub const EXPANDED_RADIUS: f32 = 42.0;
+
 /// Corner radius (macOS `radius_for`, floating case): a capsule, except the
 /// expanded card.
 pub fn radius_for(mode: Mode, size: (f32, f32)) -> f32 {
     match mode {
-        Mode::Expanded => 36.0,
+        Mode::Expanded => EXPANDED_RADIUS,
         _ => size.1 / 2.0,
     }
+}
+
+/// Smallest radius [`concentric`] gives (badges, Rex's 4 pt).
+pub const CONCENTRIC_MIN: f32 = 4.0;
+
+/// Radius of a shape nested `inset` inside a parent of radius `outer_r`, so
+/// both corners share a centre: `outer_r − inset`, at least
+/// [`CONCENTRIC_MIN`] (also for non-finite input).
+pub fn concentric(outer_r: f32, inset: f32) -> f32 {
+    let r = outer_r - inset;
+    if r.is_finite() {
+        r.max(CONCENTRIC_MIN)
+    } else {
+        CONCENTRIC_MIN
+    }
+}
+
+/// Left edge from which a pill of radius `r` that keeps a margin `m` from a
+/// card's top edge also keeps `m` from the card's corner arc (radius
+/// `outer_r`): its cap centre must be at least `outer_r` in, so `outer_r − r`.
+pub fn corner_clear_x(outer_r: f32, r: f32) -> f32 {
+    (outer_r - r).max(0.0)
+}
+
+/// The minimal bubble's size for content `content_w` wide: a circle, widening
+/// into an oval (padding [`BUBBLE_PAD`] a side) up to [`BUBBLE_MAX_ASPECT`].
+pub fn bubble_size(content_w: f32) -> (f32, f32) {
+    let w = content_w + 2.0 * BUBBLE_PAD;
+    let w = if w.is_finite() { w.clamp(BUBBLE, BUBBLE * BUBBLE_MAX_ASPECT) } else { BUBBLE };
+    (w, BUBBLE)
 }
 
 /// Island rect inside the panel: centred, `FLOAT_GAP` below the screen top
@@ -1068,10 +1107,56 @@ mod tests {
     fn radii_match_macos_floating() {
         for m in Mode::ALL {
             let s = size_for(m, &input());
-            let want = if m == Mode::Expanded { 36.0 } else { s.1 / 2.0 };
+            let want = if m == Mode::Expanded { 42.0 } else { s.1 / 2.0 };
             assert_eq!(radius_for(m, s), want);
         }
         assert_eq!(radius_for(Mode::Idle, (110.0, 30.0)), 15.0);
+        assert_eq!(EXPANDED_RADIUS, 42.0);
+        // Every expanded page is tall enough to keep the radius (no pinched capsule).
+        for h in [page_heights::NOT_PLAYING, page_heights::SYSTEM, page_heights::TIMER] {
+            assert!(EXPANDED_RADIUS <= (h + TAB_ROW) / 2.0, "{h}");
+        }
+    }
+
+    #[test]
+    fn concentric_radii() {
+        // r = parent r − inset (WWDC25 356), floored.
+        assert_eq!(concentric(42.0, 6.0), 36.0);
+        assert_eq!(concentric(17.0, 6.0), 11.0);
+        assert_eq!(concentric(14.0, 2.0), 12.0);
+        assert_eq!(concentric(10.0, 9.0), CONCENTRIC_MIN);
+        assert_eq!(concentric(f32::NAN, 2.0), CONCENTRIC_MIN);
+        assert_eq!(concentric(20.0, f32::NAN), CONCENTRIC_MIN);
+        // The compact art tile in a 34 pill sits 6 in: concentric would be 11.
+        assert_eq!(concentric(17.0, compact_rects((250.0, 34.0), None).art.x), 11.0);
+    }
+
+    #[test]
+    fn corner_clearance_for_pills_under_a_corner() {
+        // A pill of radius r touching the top margin keeps that margin to the
+        // corner arc only when its cap centre is at least R in from the side.
+        assert_eq!(corner_clear_x(42.0, 14.0), 28.0);
+        assert_eq!(corner_clear_x(10.0, 14.0), 0.0);
+        let (big_r, r, margin) = (42.0_f32, 14.0_f32, 4.0_f32);
+        let x = corner_clear_x(big_r, r);
+        let (cx, cy) = (x + r, margin + r);
+        let gap = big_r - r - ((big_r - cx).powi(2) + (big_r - cy).powi(2)).sqrt();
+        assert!((gap - margin).abs() < 1e-4, "{gap}");
+    }
+
+    #[test]
+    fn bubble_is_the_compact_height_and_ovals_for_wide_content() {
+        assert_eq!(BUBBLE, 34.0);
+        assert_eq!(BUBBLE, compact_size(None).1, "Apple's minimal = the island height");
+        assert_eq!(bubble_size(0.0), (BUBBLE, BUBBLE));
+        assert_eq!(bubble_size(BUBBLE_GLYPH_PT), (BUBBLE, BUBBLE));
+        // "12:04" at the bubble's text size grows it into an oval…
+        let (w, h) = bubble_size(26.0);
+        assert_eq!((w, h), (26.0 + 2.0 * BUBBLE_PAD, BUBBLE));
+        // …up to 1.23× (Apple 36.67–45).
+        assert_eq!(bubble_size(500.0), (BUBBLE * BUBBLE_MAX_ASPECT, BUBBLE));
+        assert_eq!(BUBBLE_MAX_ASPECT, 1.23);
+        assert_eq!(bubble_size(f32::NAN), (BUBBLE, BUBBLE));
     }
 
     #[test]
@@ -1420,11 +1505,12 @@ mod tests {
         let island = island_rect((290.0, 36.0));
         let out = bubble_rect(island, true);
         assert_eq!(out.x, island.right() + 8.0);
-        assert_eq!(out.y, island.y + 3.0);
+        // Centred on the 36 activity pill.
+        assert_eq!(out.y, island.y + 1.0);
         let docked = bubble_rect(island, false);
         assert_eq!(docked.right(), island.right());
         let d = dots_rect(island, true, true);
-        assert_eq!(d.x, island.right() + 6.0 + 40.0);
+        assert_eq!(d.x, island.right() + 6.0 + 44.0);
         assert_eq!(d.w, 16.0);
         assert_eq!(dots_rect(island, false, false).w, 6.0);
     }

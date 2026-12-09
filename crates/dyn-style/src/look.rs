@@ -49,6 +49,54 @@ pub struct ShadowSpec {
 
 pub const SHADOW: ShadowSpec = ShadowSpec { radius: 8.0, offset_y: 2.0, opacity: 0.3, fade: 0.2 };
 
+/// Shadow of the capsules (idle, compact, activity, bubble): small glass
+/// casts a short, faint shadow.
+pub const SHADOW_THIN: ShadowSpec = ShadowSpec { radius: 6.0, offset_y: 2.0, opacity: 0.18, fade: SHADOW.fade };
+/// Shadow of the cards (alert, expanded): bigger glass casts deeper.
+pub const SHADOW_THICK: ShadowSpec = ShadowSpec { radius: 24.0, offset_y: 10.0, opacity: 0.35, fade: SHADOW.fade };
+/// Heights between which the island goes from thin to thick: the tallest
+/// capsule (activity, 36) and the shortest card (the alert card, 84).
+pub const THIN_H: f32 = 36.0;
+pub const THICK_H: f32 = 84.0;
+/// Rim alphas are this much stronger on a card (the "thicker" edge).
+pub const RIM_THICK_GAIN: f64 = 1.10;
+
+/// How "thick" glass of `size` looks: 0 for capsules, 1 for cards, linear in
+/// the height between [`THIN_H`] and [`THICK_H`] (so the values can ride the
+/// shape's own spring). Non-finite sizes count as thin.
+pub fn thickness(size: (f32, f32)) -> f64 {
+    let t = (size.1 - THIN_H) / (THICK_H - THIN_H);
+    if t.is_finite() {
+        f64::from(t.clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Drop shadow for an island of `size`: [`SHADOW_THIN`] → [`SHADOW_THICK`]
+/// by [`thickness`]. Spring radius, offset and opacity with the shape.
+pub fn shadow_for(size: (f32, f32)) -> ShadowSpec {
+    let t = thickness(size);
+    let (a, b) = (SHADOW_THIN, SHADOW_THICK);
+    ShadowSpec {
+        radius: lerp(a.radius, b.radius, t),
+        offset_y: lerp(a.offset_y, b.offset_y, t),
+        opacity: lerp(a.opacity, b.opacity, t),
+        fade: a.fade,
+    }
+}
+
+/// Rim for an island of `size`: [`RIM`] with its alphas raised by up to
+/// [`RIM_THICK_GAIN`] by [`thickness`] (capped at 1).
+pub fn rim_for(size: (f32, f32)) -> RimSpec {
+    let gain = lerp(1.0, RIM_THICK_GAIN, thickness(size));
+    RimSpec { stops: RIM.stops.map(|(pos, a)| (pos, (a * gain).min(1.0))), width: RIM.width }
+}
+
 /// Share of the artwork accent in the rim colour (the rest is white).
 pub const RIM_ACCENT_MIX: f64 = 0.30;
 
@@ -463,6 +511,44 @@ mod tests {
         for v in [c.0, c.1, c.2] {
             assert!((0.0..=1.0).contains(&v));
         }
+    }
+
+    #[test]
+    fn shadow_grows_from_capsule_to_card() {
+        // Idle, compact and activity capsules: the thin shadow.
+        for size in [(110.0, 30.0), (250.0, 34.0), (290.0, 36.0)] {
+            assert_eq!(shadow_for(size), SHADOW_THIN, "{size:?}");
+            assert_eq!(thickness(size), 0.0);
+        }
+        // Alert card and expanded: the thick one.
+        for size in [(380.0, 84.0), (420.0, 206.0), (420.0, 290.0)] {
+            assert_eq!(shadow_for(size), SHADOW_THICK, "{size:?}");
+            assert_eq!(thickness(size), 1.0);
+        }
+        assert_eq!((SHADOW_THIN.radius, SHADOW_THIN.offset_y, SHADOW_THIN.opacity), (6.0, 2.0, 0.18));
+        assert_eq!((SHADOW_THICK.radius, SHADOW_THICK.offset_y, SHADOW_THICK.opacity), (24.0, 10.0, 0.35));
+        // Halfway up the height range: halfway along every value (linear, so it
+        // can ride the shape's own spring).
+        let mid = shadow_for((300.0, 60.0));
+        assert!((mid.radius - 15.0).abs() < 1e-9 && (mid.offset_y - 6.0).abs() < 1e-9, "{mid:?}");
+        assert!((mid.opacity - 0.265).abs() < 1e-9, "{mid:?}");
+        assert_eq!(mid.fade, SHADOW.fade);
+        // Monotonic, and garbage sizes give the thin shadow.
+        let r = |h: f32| shadow_for((300.0, h)).radius;
+        assert!(r(40.0) < r(50.0) && r(50.0) < r(80.0));
+        assert_eq!(shadow_for((f32::NAN, f32::NAN)), SHADOW_THIN);
+    }
+
+    #[test]
+    fn rim_is_ten_percent_brighter_on_cards() {
+        assert_eq!(rim_for((250.0, 34.0)), RIM);
+        let thick = rim_for((420.0, 206.0));
+        for (a, b) in thick.stops.iter().zip(RIM.stops) {
+            assert_eq!(a.0, b.0);
+            assert!((a.1 - (b.1 * RIM_THICK_GAIN).min(1.0)).abs() < 1e-12);
+        }
+        assert_eq!(RIM_THICK_GAIN, 1.10);
+        assert_eq!(thick.width, RIM.width);
     }
 
     #[test]
