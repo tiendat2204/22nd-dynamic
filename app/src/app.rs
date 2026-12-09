@@ -35,7 +35,8 @@ define_class!(
             let args: Vec<String> = std::env::args().collect();
             let cfg = settings::load();
             let fake_notch = args.iter().any(|a| a == "--fake-notch") || cfg.island.fake_notch;
-            let demo = args.iter().any(|a| a == "--demo");
+            let demo_split = args.iter().any(|a| a == "--demo-split");
+            let demo = demo_split || args.iter().any(|a| a == "--demo");
 
             // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
             if let Some(kind) = widgets::Preview::from_args(&args) {
@@ -129,6 +130,12 @@ define_class!(
                         });
                     }
                 }
+                // `--demo-split` (as on Windows): a charging bubble splits out of
+                // the compact media and merges back, every `DYN_DEMO_TICK` s (2.5).
+                if demo_split {
+                    let tick = std::env::var("DYN_DEMO_TICK").ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(2.5);
+                    demo_split_step(tick, 1);
+                }
             }
             // Dev: `--a11y-flip=secs` flips Increase Contrast at runtime every
             // `secs` (three times: on → off → on) through the live restyle path.
@@ -214,6 +221,26 @@ impl AppDelegate {
         item.setMenu(Some(&menu));
         let _ = self.ivars().status.set(item);
     }
+}
+
+/// `--demo-split`: step `n` shows (odd) or merges (even) a charging bubble
+/// beside the demo media, then re-arms itself `tick` s later.
+fn demo_split_step(tick: f64, n: u64) {
+    island::dispatch_after(tick, move || {
+        island::with(|i| {
+            let mut d = i.display_snapshot();
+            d.bubble = (n % 2 == 1 && d.has_media).then(|| island::Bubble::Activity {
+                id: n,
+                // As the arbiter would: each split is a fresh arrival.
+                arrival: true,
+                icon: "battery.100.bolt".into(),
+                tint: dyn_style::look::SYSTEM_GREEN,
+                label: "Charging, 85%".into(),
+            });
+            i.set_display(d);
+        });
+        demo_split_step(tick, n + 1);
+    });
 }
 
 fn clock_string() -> String {
