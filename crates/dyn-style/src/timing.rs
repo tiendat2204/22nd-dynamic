@@ -93,9 +93,11 @@ pub struct Reveal {
     pub shown: crate::look::Label,
     /// Fade either way, seconds.
     pub fade: f64,
+    /// How far beyond a band the pointer still reveals it, points.
+    pub slack: f64,
 }
 
-pub const REVEAL: Reveal = Reveal { idle: crate::look::Label::Tertiary, shown: crate::look::Label::Primary, fade: 0.15 };
+pub const REVEAL: Reveal = Reveal { idle: crate::look::Label::Tertiary, shown: crate::look::Label::Primary, fade: 0.15, slack: 8.0 };
 
 /// Activity icon attention bounce: on arrival or a kind change (not on level
 /// ticks) the icon jumps to `scale` and springs back to 1. None under Reduce
@@ -167,6 +169,7 @@ mod tests {
         // Research: 120–180 ms.
         assert!((0.12..=0.18).contains(&REVEAL.fade));
         assert_eq!(REVEAL.fade, 0.15);
+        assert_eq!(REVEAL.slack, 8.0);
         assert_eq!(ATTENTION, Attention { scale: 1.12, spring: Spring::BOUNCY });
         // Spec: amplitude ≤ 1.15, done well inside Apple's 2 s.
         const { assert!(ATTENTION.scale > 1.0 && ATTENTION.scale <= 1.15) };

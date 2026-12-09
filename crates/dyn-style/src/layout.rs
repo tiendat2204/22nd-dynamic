@@ -349,6 +349,10 @@ pub const MIN_GLYPH_PT: f32 = 10.0;
 /// SF Symbol `timer` at 12 on macOS, the Segoe glyph at 12 on Windows.
 pub const TIMER_GLYPH_PT: f32 = 12.0;
 
+/// The split bubble's symbol (timer, activity icon) in its 30 pt circle,
+/// points, on both apps.
+pub const BUBBLE_GLYPH_PT: f32 = 14.0;
+
 /// Placeholder symbol point size for a `tile`-sized artwork tile, whole points
 /// (64 → 28, 22 → 10), never below [`MIN_GLYPH_PT`] (the 20 pt bubble tile
 /// would get 9).
@@ -929,6 +933,8 @@ mod tests {
         // The timer-only glyph is fixed, above the floor.
         assert_eq!(TIMER_GLYPH_PT, 12.0);
         const { assert!(TIMER_GLYPH_PT >= MIN_GLYPH_PT) };
+        assert_eq!(BUBBLE_GLYPH_PT, 14.0);
+        const { assert!(BUBBLE_GLYPH_PT >= MIN_GLYPH_PT && BUBBLE_GLYPH_PT < BUBBLE) };
     }
 
     #[test]

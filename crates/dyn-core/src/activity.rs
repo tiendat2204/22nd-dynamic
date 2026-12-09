@@ -17,7 +17,10 @@
 //! 1. **Alert** — a system HUD (volume, brightness, keyboard backlight) or
 //!    "Focus complete": takes the attached spot for its short life, then the
 //!    island returns to what it showed. The HUD needs the wide pill (level
-//!    bar), "Focus complete" its text, so neither fits a bubble.
+//!    bar), "Focus complete" its text, so neither is meant for the bubble —
+//!    with one exception: the two alerts can coexist (a HUD pushed during
+//!    "Focus complete"), and then the newest is attached and the other is
+//!    the bubble (icon only, its text not shown) until one expires.
 //! 2. **Playing media.**
 //! 3. **A running focus timer.**
 //! 4. **Paused media** (still present, but the counting timer is more relevant).
