@@ -16,6 +16,46 @@ Done and seen running:
 Built, not yet hand-tested: Studio window, shelf drag-drop + AirDrop,
 charging / AirPods activities, HUD key replacement, fullscreen auto-hide, seek bar.
 
+## Wave C (macOS) — UI for the Wave A backends, needs a Mac test
+
+Type-checked only (`bash scripts/check-macos.sh` clean; pure rules in `app/src/glance.rs` and
+`polish::notice_card` unit-tested on Windows). New files: `app/src/glance.rs` (pure),
+`app/src/ring.rs` (download ring), `app/src/idle_glance.rs` (idle pill glyphs).
+
+Hand-check (action → expected):
+
+1. **Up Next peek.** Let a Spotify / Music track end (or skip from the app / media keys) with the
+   island closed → the compact pill widens to "Title · Artist" for ~2.5 s, then shrinks back
+   (springs both ways). Notch Mac (`--fake-notch`): the row under the notch shows it instead.
+   No peek: when skipping with the island's own ⏭ / ⏮ (within 3 s), while expanded, in a
+   fullscreen app / "Hide island", for the first track after launch, or when paused.
+2. **Download pill.** Studio › System › Downloads on. Download a large file in Chrome / Safari
+   → a pill with a blue ring around a small arrow, the file name, and "46%" rolling up (size
+   unknown: a spinning arc and "12.3 MB"). Beside playing music it is the bubble. Two at once →
+   "name +1". Cancel it → the pill goes. Finish → the green Done card ("Downloaded · Click to
+   show in Finder"); click the card → Finder selects the file (file moved → opens Downloads).
+   Check the ring starts at 12 o'clock and fills **clockwise** (layer y-up assumption), is
+   crisp on Retina, and Reduce Motion stops the spin / arc spring.
+3. **System alert cards** (Studio › System › Alerts). Switch output (AirPods ↔ speakers), mute
+   / unmute the mic, Wi-Fi off / on, plug in a charger (watts), battery at 20 % / full → each
+   is the alert card with its own title + subtitle, in en / vi / zh (System › Language). Over
+   playing media the card takes the island; press a volume key during a card → the HUD wins,
+   the notice waits in the bubble, comes back after.
+4. **Keep Awake.** Status menu › Keep Awake → check mark; floating idle pill shows a small cup
+   left of the clock (nothing to see on a notch display). `pmset -g assertions` lists it.
+   Keep Awake for 1 Hour → that item checked, Studio › System › Keep awake reads "On until
+   <time>" (clock setting 12 / 24 h). Studio switch / "For 1 hour" button do the same; the menu
+   follows. Quit the app → assertion gone.
+5. **Weather.** Studio › System › Weather on, City "Hanoi", Look up → within seconds the "Now"
+   row reads "24°C · Partly Cloudy · H:26° L:18° · Hanoi" and the idle pill ends with the SF
+   weather glyph + "24°". °C ↔ °F → row says "Looking up…" until the new fetch, then the new
+   unit. Off → glyph and temperature leave the pill. Unknown city → stays "Looking up…".
+6. **Shortcut recorder.** Studio › Island › Keyboard shortcut: click "⌥⌘I" → it says "Type
+   shortcut…"; press ⌃⇧Space → saved, button shows it, the new shortcut toggles the island
+   from another app. ⇧A alone → the row explains it needs ⌃/⌥/⌘ and keeps listening; Esc →
+   stops, old shortcut kept; Delete → no shortcut (switch off). ⌘W while listening is recorded,
+   not "close window". Click into another app while listening → typing there is unaffected.
+
 ## macOS gap fill — merged to `main` 2026-12-08, needs a Mac test
 
 Plan: `docs/superpowers/plans/2026-12-08-mac-gap-fill.md`. Verified on Windows only:

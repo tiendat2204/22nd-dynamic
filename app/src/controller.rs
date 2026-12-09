@@ -631,10 +631,12 @@ fn on_download(ev: &dyn_core::download::DownloadEvent) {
         let done = s.downloads.apply(ev);
         (done, s.downloads.shown())
     });
-    show_download_progress(shown);
+    // The card first: the island goes from the pill straight to it (no
+    // collapse in between when the pill is taken away).
     if let Some(name) = done {
         show_download_done(name);
     }
+    show_download_progress(shown);
 }
 
 /// Downloads turned off: forget them and take the pill away.
