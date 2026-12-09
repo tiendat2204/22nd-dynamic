@@ -77,15 +77,14 @@ pub fn hold_expands(mode: Mode, hover_open: bool) -> bool {
     swells(mode) && !hover_open
 }
 
-/// The swollen island: `size` × `swell` about its centre, from its top-left
-/// `offset`. Returns (size, offset).
-pub fn swell(size: (f32, f32), offset: (f32, f32), swell: f64) -> ((f32, f32), (f32, f32)) {
-    let k = swell as f32;
-    let (w, h) = (size.0 * k, size.1 * k);
-    if !(w.is_finite() && h.is_finite()) {
-        return (size, offset);
+/// The island's scale while pressed (`on`): `ISLAND_PRESS.swell` about its
+/// centre, none on the fade path or in a mode that does not swell.
+pub fn swell_scale(on: bool, mode: Mode, fade: bool) -> f32 {
+    if on && swells(mode) && !fade {
+        dyn_style::timing::ISLAND_PRESS.swell as f32
+    } else {
+        1.0
     }
-    ((w, h), (offset.0 - (w - size.0) / 2.0, offset.1 - (h - size.1) / 2.0))
 }
 
 /// Where the press glow starts for a pointer at `p` over `control` (both in
@@ -173,10 +172,10 @@ mod tests {
 
     #[test]
     fn swell_grows_three_percent_about_the_centre() {
-        let ((w, h), (x, y)) = swell((250.0, 34.0), (195.0, 6.0), 1.03);
-        assert!((w - 257.5).abs() < 1e-3 && (h - 35.02).abs() < 1e-3);
-        assert!((x + w / 2.0 - (195.0 + 125.0)).abs() < 1e-3 && (y + h / 2.0 - 23.0).abs() < 1e-3);
-        assert_eq!(swell((250.0, 34.0), (1.0, 2.0), f64::NAN), ((250.0, 34.0), (1.0, 2.0)));
+        assert!((swell_scale(true, Mode::Compact, false) - 1.03).abs() < 1e-6);
+        assert_eq!(swell_scale(false, Mode::Compact, false), 1.0);
+        assert_eq!(swell_scale(true, Mode::Compact, true), 1.0, "fade path");
+        assert_eq!(swell_scale(true, Mode::Expanded, false), 1.0, "the card never swells");
         for m in [Mode::Idle, Mode::Compact, Mode::Activity] {
             assert!(swells(m) && hold_expands(m, false) && !hold_expands(m, true));
         }

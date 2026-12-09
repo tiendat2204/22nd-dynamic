@@ -749,6 +749,70 @@ impl Button {
         motion::ease(c, &l, "Opacity", 1.0, t.duration, 0.0, Some(motion::CONTENT_EASE))
     }
 }
+// ---------------------------------------------------------------- tab track
+
+/// Tab `n`'s glyph box: a 28 × 28 target centred on its capsule in the track.
+fn tab_glyph_rect(n: usize) -> Rect {
+    let t = layout::tab_track::tab(n);
+    Rect::new(t.x, (layout::TAB_ROW - layout::TAB_TARGET) / 2.0, layout::TAB_TARGET, layout::TAB_TARGET)
+}
+
+/// The recessed track behind the four tabs (white `FILL_WHITE`, fully round).
+fn tab_track(c: &Compositor, parent: &ContainerVisual) -> Result<()> {
+    use layout::tab_track as tt;
+    let r = tt::rect(4);
+    let (track, _) = solid(c, parent, (1.0, 1.0, 1.0, tt::FILL_WHITE as f32))?;
+    track.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+    track.SetSize(Vector2 { X: r.w, Y: r.h })?;
+    round_clip(c, &track, (r.w, r.h), tt::RADIUS)?;
+    Ok(())
+}
+
+/// The raised capsule: a faint shadow onto the track (`CAPSULE_SHADOW`, as
+/// nested rings), the fill, and a 1 px light along its top edge.
+fn tab_capsule(c: &Compositor, parent: &ContainerVisual) -> Result<ContainerVisual> {
+    use layout::tab_track as tt;
+    let root = container(c, parent)?;
+    let (w, h) = layout::TAB_CAPSULE;
+    let radius = tt::capsule_radius();
+    let spec = tt::CAPSULE_SHADOW;
+    let sp = compose::spread(&spec);
+    let shadow = c.CreateShapeVisual()?;
+    shadow.SetOffset(Vector3 { X: -sp, Y: -sp, Z: 0.0 })?;
+    shadow.SetSize(Vector2 { X: w + 2.0 * sp, Y: h + 2.0 * sp + spec.offset_y as f32 })?;
+    for (o, alpha) in compose::shadow_rings(&spec, 4) {
+        let g = c.CreateRoundedRectangleGeometry()?;
+        g.SetOffset(Vector2 { X: sp - o, Y: sp - o + spec.offset_y as f32 })?;
+        set_round(&g, (w + 2.0 * o, h + 2.0 * o), radius + o)?;
+        let ring = c.CreateSpriteShapeWithGeometry(&g)?;
+        ring.SetFillBrush(&c.CreateColorBrushWithColor(color((0.0, 0.0, 0.0, alpha)))?)?;
+        shadow.Shapes()?.Append(&ring)?;
+    }
+    root.Children()?.InsertAtTop(&shadow)?;
+    let (fill, _) = solid(c, &root, (1.0, 1.0, 1.0, tt::CAPSULE_WHITE as f32))?;
+    fill.SetSize(Vector2 { X: w, Y: h })?;
+    round_clip(c, &fill, (w, h), radius)?;
+    // Top-edge light: the outline stroked with a gradient that is gone by
+    // the middle.
+    let rim = c.CreateShapeVisual()?;
+    rim.SetSize(Vector2 { X: w, Y: h })?;
+    let g = c.CreateRoundedRectangleGeometry()?;
+    set_round(&g, (w, h), radius)?;
+    rim.SetClip(&c.CreateGeometricClipWithGeometry(&g)?)?;
+    let brush = c.CreateLinearGradientBrush()?;
+    brush.SetStartPoint(Vector2 { X: 0.5, Y: 0.0 })?;
+    brush.SetEndPoint(Vector2 { X: 0.5, Y: 1.0 })?;
+    for (o, a) in [(0.0, tt::CAPSULE_RIM_TOP as f32), (0.45, 0.0)] {
+        brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(o, color((1.0, 1.0, 1.0, a)))?)?;
+    }
+    let stroke = c.CreateSpriteShapeWithGeometry(&g)?;
+    stroke.SetStrokeBrush(&brush)?;
+    stroke.SetStrokeThickness(2.0)?;
+    rim.Shapes()?.Append(&stroke)?;
+    root.Children()?.InsertAtTop(&rim)?;
+    Ok(root)
+}
+
 /// Spring a visual's offset (whole pixels at rest) — or jump.
 fn move_to(v: &impl Interface, x: f32, y: f32, scale: f32, spring: Option<&Natural>) -> Result<()> {
     let (x, y) = (snap(x, scale), snap(y, scale));
@@ -1437,8 +1501,9 @@ struct ExpandedView {
     /// Tab row + pages.
     root: ContainerVisual,
     _tabbar: ContainerVisual,
-    /// Neutral capsule behind the selected tab.
-    capsule: SpriteVisual,
+    /// The raised capsule on the selected tab, inside the recessed track
+    /// (Rex tab track, `layout::tab_track`).
+    capsule: ContainerVisual,
     tabs: [Button; 4],
     gear: Button,
     /// Keep expanded (pin) and the neutral capsule behind it while pinned.
@@ -1684,13 +1749,13 @@ impl Views {
         let expanded = {
             let root = container(c, content)?;
             let tabbar = container(c, &root)?;
-            // Below the glyphs; placed on the selected tab by `layout_content`.
-            let (capsule, _) = solid(c, &tabbar, (1.0, 1.0, 1.0, look::TAB_CAPSULE_WHITE as f32))?;
-            let (cw, ch) = layout::TAB_CAPSULE;
-            capsule.SetSize(Vector2 { X: cw, Y: ch })?;
-            round_clip(c, &capsule, (cw, ch), layout::TAB_CAPSULE_RADIUS)?;
-            let cap0 = layout::tab_capsule_rect(0);
+            // Below the glyphs: the recessed track, and the raised capsule
+            // placed on the selected tab by `layout_content`.
+            tab_track(c, &tabbar)?;
+            let capsule = tab_capsule(c, &tabbar)?;
+            let cap0 = layout::tab_track::capsule(0);
             capsule.SetOffset(Vector3 { X: cap0.x, Y: cap0.y, Z: 0.0 })?;
+            let (cw, ch) = layout::TAB_CAPSULE;
             let button = |symbol: &str, size: f32, tint: Rgba, parent: &ContainerVisual| -> Result<Button> {
                 let t = TextSurface::new(r, TextStyle::icon(size, tint))?;
                 t.set_text(&glyph_str(symbol))?;
@@ -1705,7 +1770,7 @@ impl Views {
                 button("cpu", pt[3], on, &tabbar)?,
             ];
             for (n, t) in tabs.iter().enumerate() {
-                t.set_frame(layout::tab_rect(n))?;
+                t.set_frame(tab_glyph_rect(n))?;
                 t.label.visual().SetOpacity(reveal::tab_opacity(n == 0, false, false))?;
             }
             let gear = button("gearshape.fill", layout::GEAR_GLYPH_PT, on, &tabbar)?;
@@ -2290,8 +2355,16 @@ impl Island {
             return None;
         }
         let size = self.size_for(Mode::Expanded).ok()?;
+        let pages = pages_rect(size);
+        // The tabs sit in the track (`layout::tab_track`), not on the
+        // shared layout's tab pitch.
+        let local = (p.0 - pages.x, p.1 - pages.y);
+        let hit = |r: Rect| local.0 >= r.x && local.0 < r.x + r.w && local.1 >= r.y && local.1 < r.y + r.h;
+        if let Some(n) = (0..4).find(|&n| hit(layout::tab_track::tab(n))) {
+            return Some(layout::Control::Tab(Page::ALL[n]));
+        }
         let chrome = self.views.extras.chrome(&self.display.borrow(), self.media_page_h());
-        let control = layout::control_at_with(p, pages_rect(size), self.page.get(), &chrome);
+        let control = layout::control_at_with(p, pages, self.page.get(), &chrome).filter(|c| !matches!(c, layout::Control::Tab(_)));
         let d = self.display.borrow();
         control.filter(|&c| live_control(c, d.has_media, d.has_lyrics))
     }
@@ -2754,6 +2827,17 @@ impl Island {
         self.refresh_reveal()
     }
 
+    /// The press swell (`on`: the island is held, `ISLAND_PRESS`): the
+    /// resting island grows 3 % about its centre on the interactive spring
+    /// and springs back on release ([`polish::swell_scale`]).
+    pub fn swell(&self, on: bool) -> Result<()> {
+        let springs = self.springs.get();
+        let k = polish::swell_scale(on, self.mode(), springs.fade);
+        let (w, h) = self.shown_size.get();
+        let spring = (!springs.fade).then_some(if on { springs.interactive } else { springs.expand });
+        self.glass.shape.swell(k, Vector2 { X: w, Y: h }, spring)
+    }
+
     /// The motion budget for the current style, Reduce Motion and Energy
     /// Saver (`dyn_style::springs_for`); the fade path is `reduce_motion`.
     fn resolve_springs(&self) {
@@ -2967,7 +3051,7 @@ impl Island {
                 // Tab highlight: the capsule moves to the selected tab; the
                 // glyphs are drawn at Primary and the unselected ones fade to
                 // their reveal opacity (dim unless the pointer is near).
-                let cap = layout::tab_capsule_rect(page as usize);
+                let cap = layout::tab_track::capsule(page as usize);
                 let cap_anim = match capsule_spring(animate, &self.springs.get(), was_expanded) {
                     Some(s) => Some(motion::natural_motion(self.compositor(), s)?),
                     None => None,
@@ -3758,6 +3842,19 @@ mod tests {
     #[test]
     fn lyric_tint_is_white_without_accent() {
         assert_eq!(lyric_tint(None), (1.0, 1.0, 1.0, Label::Primary.alpha() as f32));
+    }
+
+    #[test]
+    fn tab_glyphs_sit_on_their_track_capsules() {
+        for n in 0..4 {
+            let (g, cap) = (tab_glyph_rect(n), layout::tab_track::capsule(n));
+            assert!((g.x + g.w / 2.0 - (cap.x + cap.w / 2.0)).abs() < 1e-4, "{n}");
+            assert!((g.y + g.h / 2.0 - (cap.y + cap.h / 2.0)).abs() < 1e-4, "{n}");
+        }
+        // Clear of the expanded card's corner (Rex `left` = 28).
+        assert_eq!(tab_glyph_rect(0).x, 30.0);
+        let track = layout::tab_track::rect(4);
+        assert!(track.x + track.w < layout::pin_rect().x, "the track ends before the pin");
     }
 
     #[test]

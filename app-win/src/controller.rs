@@ -796,14 +796,21 @@ impl InputSink for Pointer {
     }
 
     fn drag_begin(&self) -> bool {
-        with_island(|i| crate::dock::begin(i)).unwrap_or(false)
+        let armed = with_island(|i| crate::dock::begin(i)).unwrap_or(false);
+        if armed {
+            island_press(true);
+        }
+        armed
     }
 
     fn drag_move(&self, dx: i32, dy: i32, free: bool) {
+        // A drag is not a hold (the swell stays while it is carried).
+        ISLAND_HOLD.with(|h| h.set((h.get().0, false)));
         with_island(|i| crate::dock::moved(i, dx, dy, free));
     }
 
     fn drag_end(&self, free: bool) -> bool {
+        island_press(false);
         with_island(|i| crate::dock::end(i, free)).unwrap_or(false)
     }
 
@@ -848,6 +855,34 @@ fn holds_press(pressed: Control, under: Option<Control>) -> bool {
 thread_local! {
     /// The control drawn pressed, so a drag only animates on a change.
     static PRESS_SHOWN: Cell<Option<Control>> = const { Cell::new(None) };
+    /// The island press: (generation, held and not moved). A hold of
+    /// `ISLAND_PRESS.hold` on a resting island opens it.
+    static ISLAND_HOLD: Cell<(u64, bool)> = const { Cell::new((0, false)) };
+}
+
+/// The island itself went down (`true`, no control under the pointer) or
+/// was let go / dragged away: swell or settle, and arm the hold.
+fn island_press(down: bool) {
+    let (gen, _) = ISLAND_HOLD.with(|h| h.get());
+    let gen = gen.wrapping_add(1);
+    ISLAND_HOLD.with(|h| h.set((gen, down)));
+    log_err("swell", with_island(|i| i.swell(down)).unwrap_or(Ok(())));
+    if !down {
+        return;
+    }
+    let state = with_island(|i| i.input_state());
+    if !state.is_some_and(|s| crate::polish::hold_expands(s.mode, s.hover_open)) {
+        return;
+    }
+    crate::ui::dispatch_after(dyn_style::timing::ISLAND_PRESS.hold, move || {
+        if ISLAND_HOLD.with(|h| h.get()) != (gen, true) {
+            return;
+        }
+        // Held: open now (the release then finds it open), settling the swell.
+        ISLAND_HOLD.with(|h| h.set((gen, false)));
+        log_err("swell", with_island(|i| i.swell(false)).unwrap_or(Ok(())));
+        log_err("hold", with_island(|i| if i.mode() != Mode::Expanded { i.apply(Mode::Expanded, true) } else { Ok(()) }).unwrap_or(Ok(())));
+    });
 }
 
 /// Draw `c` pressed (`down`, the glow from the pointer `at`) or released,

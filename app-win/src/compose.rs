@@ -114,7 +114,7 @@ const THICK_RINGS: usize = 18;
 
 /// How far a shadow reaches past the island's edge (DIPs): 3 σ of the
 /// Gaussian, σ = `radius` / 2 (Core Animation's `shadowRadius` is about 2 σ).
-fn spread(spec: &ShadowSpec) -> f32 {
+pub(crate) fn spread(spec: &ShadowSpec) -> f32 {
     1.5 * spec.radius as f32
 }
 
@@ -141,7 +141,7 @@ fn glow(d: f32, sigma: f32, opacity: f32) -> f32 {
 /// springing shape under a DPI scale (a `LayerVisual` `DropShadow` is cast
 /// and clipped in unscaled pixels: it sat off to the left), so the blur is
 /// built from shapes: plain fills, no seams between rings.
-fn shadow_rings(spec: &ShadowSpec, n: usize) -> Vec<(f32, f32)> {
+pub(crate) fn shadow_rings(spec: &ShadowSpec, n: usize) -> Vec<(f32, f32)> {
     let sigma = spec.radius as f32 / 2.0;
     let step = spread(spec) / n as f32;
     let target: Vec<f32> = (0..n).map(|i| glow((i as f32 + 0.5) * step, sigma, spec.opacity as f32)).collect();
@@ -191,6 +191,30 @@ impl Shape {
         motion::spring_after(c, i, "Offset.X", offset.X, w, wd)?;
         motion::spring_after(c, i, "Size.Y", size.Y, h, hd)?;
         motion::spring_after(c, i, "Offset.Y", offset.Y, h, hd)
+    }
+
+    /// Scale the island (and its shadow) to `k` about its centre, `size`
+    /// (the island's target size): the press swell. Springs on `spring`;
+    /// jumps without one.
+    pub fn swell(&self, k: f32, size: Vector2, spring: Option<Spring>) -> Result<()> {
+        let centre = Vector3 { X: size.X / 2.0, Y: size.Y / 2.0, Z: 0.0 };
+        let shadow: ContainerVisual = self.shadow.clone();
+        for v in [&self.island, &shadow] {
+            v.SetCenterPoint(centre)?;
+            match spring {
+                Some(s) => {
+                    let anim = motion::natural_motion(&self.compositor, s)?;
+                    motion::spring_to(v, "Scale.X", k, &anim)?;
+                    motion::spring_to(v, "Scale.Y", k, &anim)?;
+                }
+                None => {
+                    motion::rest(v, "Scale.X", k)?;
+                    motion::rest(v, "Scale.Y", k)?;
+                    v.SetScale(Vector3 { X: k, Y: k, Z: 1.0 })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The island's container (its `Offset` / `Size` spring with the shape):
