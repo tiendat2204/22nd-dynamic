@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn translation_selection() {
-        let line = |text: &str, tr: Option<&str>| dyn_core::LyricLine { start: 0.0, text: text.into(), translation: tr.map(Into::into) };
+        let line = |text: &str, tr: Option<&str>| dyn_core::LyricLine { start: 0.0, text: text.into(), translation: tr.map(Into::into), ..Default::default() };
         let mut l = Lyrics::default();
         assert!(!l.show_translation);
         let a = line("你好", Some("hello"));
