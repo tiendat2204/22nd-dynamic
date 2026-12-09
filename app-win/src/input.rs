@@ -486,6 +486,11 @@ mod win {
         scroll: Scroll,
         swipe: dyn_core::gesture::Swipe,
         zone: Option<Zone>,
+        /// The hit window ([`apply_zone`]), to re-place it for a drag nearby.
+        hit: Option<Weak<HitWindow>>,
+        /// A drag may be nearing: the hit window reaches this many pixels past
+        /// the zone on every side ([`set_drag_near`]); 0 otherwise.
+        drag_px: i32,
         /// The panel window (pointer positions for auto-hide are in its client pixels).
         panel: Option<HWND>,
         /// Raw Input is registered on this hit window (auto-hide on, island visible).
@@ -552,7 +557,11 @@ mod win {
         let current = INPUT.with(|i| i.borrow().zone);
         let plan = crate::placement::plan_hit(current, zone, spring);
         place_hit(&panel.hit_window(), plan.now);
-        INPUT.with(|i| i.borrow_mut().panel = Some(panel.hwnd()));
+        INPUT.with(|i| {
+            let mut i = i.borrow_mut();
+            i.panel = Some(panel.hwnd());
+            i.hit = Some(panel.hit_window());
+        });
         // The springing zone watches the target's reveal zone: one sync covers both.
         sync_raw_input(panel);
         if let Some((secs, settled)) = plan.settle {
@@ -565,16 +574,36 @@ mod win {
     /// panel is gone).
     fn place_hit(hit: &Weak<HitWindow>, zone: Zone) {
         let Some(hit) = hit.upgrade() else { return };
-        hit.set_rect(
-            windows::Win32::Foundation::RECT {
-                left: zone.hit.left,
-                top: zone.hit.top,
-                right: zone.hit.right,
-                bottom: zone.hit.bottom,
-            },
-            zone.corner,
-        );
+        // A drag may be nearing: reach past the island (`crate::dragnear`).
+        let by = INPUT.with(|i| i.borrow().drag_px);
+        let r = crate::dragnear::grow(zone.hit, by);
+        let corner = if r == zone.hit { zone.corner } else { zone.corner + by };
+        hit.set_rect(windows::Win32::Foundation::RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, corner);
         INPUT.with(|i| i.borrow_mut().zone = Some(zone));
+    }
+
+    /// Grow the hit window (the drop target) by `dragnear`'s margin while a
+    /// drag may be nearing (`on`), or shrink it back.
+    pub fn set_drag_near(on: bool) {
+        let (zone, hit, was) = INPUT.with(|i| {
+            let i = i.borrow();
+            (i.zone, i.hit.clone(), i.drag_px)
+        });
+        let Some(zone) = zone else { return };
+        let want = if on { crate::dragnear::margin_px(zone.k) } else { 0 };
+        if want == was {
+            return;
+        }
+        INPUT.with(|i| i.borrow_mut().drag_px = want);
+        if let Some(hit) = hit {
+            place_hit(&hit, zone);
+        }
+    }
+
+    /// Client pixels of the hit window → panel-client pixels.
+    fn client_origin(i: &Input, z: &Zone) -> (i32, i32) {
+        let by = if z.hit.is_empty() { 0 } else { i.drag_px };
+        (z.hit.left - by, z.hit.top - by)
     }
 
     /// The island is hidden for a fullscreen app (or shown again): stop watching the
@@ -681,7 +710,13 @@ mod win {
     /// A point in hit-window client pixels in the island's design DIPs (origin
     /// at its top-left), once the island has been placed.
     pub fn island_point(x: i32, y: i32) -> Option<Point> {
-        INPUT.with(|i| i.borrow().zone.map(|z| z.island_point(z.hit.left + x, z.hit.top + y)))
+        INPUT.with(|i| {
+            let i = i.borrow();
+            i.zone.map(|z| {
+                let (ox, oy) = client_origin(&i, &z);
+                z.island_point(ox + x, oy + y)
+            })
+        })
     }
 
     /// The signed low word of a mouse message's `lParam` (GET_X_LPARAM).
@@ -700,7 +735,8 @@ mod win {
     fn locate(x: i32, y: i32) -> (bool, Point) {
         INPUT.with(|i| match i.borrow().zone {
             Some(z) => {
-                let (px, py) = (z.hit.left + x, z.hit.top + y);
+                let (ox, oy) = client_origin(&i.borrow(), &z);
+                let (px, py) = (ox + x, oy + y);
                 (z.on_island(px, py), z.island_point(px, py))
             }
             None => (true, (x as f32, y as f32)),

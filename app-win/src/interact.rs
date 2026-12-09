@@ -15,9 +15,17 @@ fn log_err(what: &str, r: Option<windows::core::Result<()>>) {
     }
 }
 
-/// Install the keyboard handler (once, at attach).
+/// Install the keyboard handler and watch for drags nearing the island
+/// (once, at attach).
 pub fn attach() {
     keys::set_handler(on_key);
+    crate::dragnear::start();
+}
+
+/// Let go of the hooks (shutdown).
+pub fn shutdown() {
+    crate::dragnear::stop();
+    keys::release(false);
 }
 
 /// The global hotkey: open the island and take the keyboard, or close it and

@@ -229,6 +229,7 @@ pub fn shutdown() {
         t.with(|t| t.cancel());
     }
     crate::backends::shutdown();
+    crate::interact::shutdown();
     let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
     drop(old); // backends stop their threads
     if let Some(island) = ISLAND.with(|i| i.borrow_mut().take()) {
@@ -1537,6 +1538,11 @@ fn dev_action(name: &str) -> bool {
     }
     if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
         log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
+        return true;
+    }
+    // `drag-zone:on|off`: grow the drop target as if a drag were nearing.
+    if let Some(v) = name.strip_prefix("drag-zone:") {
+        crate::input::set_drag_near(v == "on");
         return true;
     }
     if let Some(p) = name.strip_prefix("page:") {
