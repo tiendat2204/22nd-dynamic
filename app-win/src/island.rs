@@ -750,7 +750,7 @@ struct Anchor {
 }
 
 /// Knob diameter while the bar is dragged (round 2 #6: knob only then).
-const KNOB: f32 = 12.0;
+const KNOB: f32 = dyn_style::layout::KNOB;
 
 /// Track rect (media-page DIPs) and cap radius, at rest or hovered.
 fn track_look(hover: bool) -> (Rect, f32) {
