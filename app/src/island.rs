@@ -454,18 +454,16 @@ fn mono_label(mtm: MainThreadMarker, size: CGFloat, alpha: f64) -> Retained<NSTe
     t
 }
 
-/// Width a label needs to show its text untruncated: its widest line plus
-/// the field's insets. Measured from the text itself, so it does not depend
-/// on the label's current frame or line settings (`fittingSize` and
-/// `cellSizeForBounds` of a field that may wrap grow with its frame).
+/// Width a label needs to show its text untruncated: the cell's own size for
+/// its text with unbounded room (insets included, independent of the label's
+/// current frame, unlike `fittingSize`), plus slack for pixel alignment.
 fn label_width(t: &NSTextField) -> CGFloat {
-    use objc2_app_kit::NSAttributedStringNSStringDrawing;
-    (t.attributedStringValue().size().width + 2.0 * LABEL_INSET).ceil()
+    let free = NSRect::new(NSPoint::ZERO, NSSize::new(1.0e6, 1.0e6));
+    t.cell().map_or(0.0, |c| c.cellSizeForBounds(free).width + ALIGN_SLACK).ceil()
 }
 
-/// Horizontal room a truncating text field needs on each side of its text
-/// before it starts to clip (measured: 2 pt cell inset + 2 pt line padding).
-const LABEL_INSET: CGFloat = 4.0;
+/// Room for `align` snapping the text frame to whole pixels.
+const ALIGN_SLACK: CGFloat = 1.0;
 
 /// Cache key of an SF Symbol image: name, point size and weight (as bits).
 type SymbolKey = (String, u64, u64);
@@ -1298,6 +1296,19 @@ impl Island {
         self.idle.viewWithTag(1).map_or(0.0, |v| v.fittingSize().width) as f32
     }
 
+    /// Line count and alignment of the compact text: a lyric pill
+    /// (`Some(lines)`) follows the lyric settings, a title is one left line.
+    fn set_compact_text_mode(&self, lyric_lines: Option<u8>) {
+        use objc2_app_kit::NSTextAlignment;
+        let t = &self.compact.text;
+        t.setMaximumNumberOfLines(isize::from(lyric_lines.unwrap_or(1)));
+        t.setAlignment(match lyric_lines.map(|_| crate::settings::read(|c| c.lyrics.align)) {
+            Some(crate::settings::Align::Center) => NSTextAlignment::Center,
+            Some(crate::settings::Align::Right) => NSTextAlignment::Right,
+            Some(crate::settings::Align::Left) | None => NSTextAlignment::Left,
+        });
+    }
+
     /// The floating lyric pill as `dyn_style::layout` sees it: measured line
     /// width and the lyric settings. `None` when no lyric pill shows.
     fn lyric_pill_spec(&self) -> Option<tok_layout::LyricPill> {
@@ -1305,6 +1316,9 @@ impl Island {
             return None;
         }
         let (lines, width, icon) = crate::settings::read(|c| (c.lyrics.pill_lines, c.lyrics.pill_width, c.lyrics.show_icon));
+        // Measure in the mode the pill draws in: a centred line needs a few
+        // points more than a natural-aligned one.
+        self.set_compact_text_mode(Some(lines.max(1)));
         let text_w = label_width(&self.compact.text) as f32;
         Some(tok_layout::LyricPill { text_w, lines, width, icon })
     }
@@ -1733,7 +1747,6 @@ impl Island {
                 // Text only fits on floating pills (the notch hides the centre).
                 let show_text = !self.geo.get().has_notch();
                 let lyric_pill = self.lyric_pill();
-                let align = crate::settings::read(|c| c.lyrics.align);
                 // Laid out in the top band (`h` high); flipping in the full
                 // height puts the band at the top.
                 // The same spec `floating_compact_size` sized the pill from
@@ -1756,16 +1769,7 @@ impl Island {
                 self.compact.text.setHidden(!show_text);
                 // Lyric pill without icon: artwork hidden, text uses the room.
                 self.compact.art.setHidden(!rects.show_art);
-                self.compact.text.setMaximumNumberOfLines(isize::from(rects.lines));
-                self.compact.text.setAlignment(if lyric_pill {
-                    match align {
-                        crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
-                        crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
-                        crate::settings::Align::Right => objc2_app_kit::NSTextAlignment::Right,
-                    }
-                } else {
-                    objc2_app_kit::NSTextAlignment::Left
-                });
+                self.set_compact_text_mode(lyric_pill.then_some(rects.lines));
                 self.compact.text.setFrame(r(rects.text));
             }
             Mode::Expanded => {
