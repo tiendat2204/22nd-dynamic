@@ -571,6 +571,12 @@ impl SystemHooks {
         SystemHooks { _fullscreen: fullscreen, monitor, load_on: std::cell::Cell::new(None) }
     }
 
+    /// `system.replace_windows_osd`: hide Windows' own volume / brightness flyout (a repeat of
+    /// the same value costs nothing).
+    pub fn set_replace_windows_osd(&self, on: bool) {
+        self.monitor.set_replace_windows_osd(on);
+    }
+
     /// Turn CPU/RAM sampling (every 2 s, `Event::Load`) on or off; see
     /// [`SystemState::wants_load_sampling`]. Only a change reaches the monitor.
     pub fn set_load_sampling(&self, on: bool) {
