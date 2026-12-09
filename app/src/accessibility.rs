@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
-use objc2_foundation::NSNotification;
+use objc2_foundation::{NSNotification, NSOperationQueue};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -88,7 +88,8 @@ pub fn observe(on_change: impl Fn() + 'static) {
         center.addObserverForName_object_queue_usingBlock(
             Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
             None,
-            None,
+            // Main queue: the island lives in main-thread-local storage.
+            Some(&NSOperationQueue::mainQueue()),
             &block,
         )
     };

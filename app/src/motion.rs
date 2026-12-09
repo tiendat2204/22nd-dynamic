@@ -242,10 +242,17 @@ impl Group {
         match motion_for(spring, crate::accessibility::reduce_motion()) {
             Motion::Spring(spring) => self.run(spring),
             Motion::Fade { duration } => {
-                self.cross_fade(duration);
+                if self.moved() {
+                    self.cross_fade(duration);
+                }
                 0.0
             }
         }
+    }
+
+    /// Some layer's model geometry differs from what was captured.
+    fn moved(&self) -> bool {
+        self.items.iter().any(|(layer, from)| geo_moved(from, &Geo::of(layer)))
     }
 
     fn run(self, spring: Spring) -> f64 {
@@ -288,6 +295,11 @@ impl Group {
         fade.setDuration(secs(duration));
         parent.addAnimation_forKey(&fade, Some(&NSString::from_str("reducedFade")));
     }
+}
+
+/// `from` and `to` differ in a way [`Group::spring`] would animate.
+fn geo_moved(from: &Geo, to: &Geo) -> bool {
+    from.bounds != to.bounds || from.position != to.position || (from.radius - to.radius).abs() > 0.01
 }
 
 /// How a change with `spring` moves: the spring itself, or — with Reduce
@@ -479,13 +491,25 @@ thread_local! {
 /// what is on screen; the blur filter is dropped once in, so text rests crisp
 /// and no offscreen pass remains.
 pub fn content_in(layer: &CALayer, t: &ContentTransition) {
-    content(layer, t, true, false);
+    let reduced = crate::accessibility::reduce_motion();
+    content(layer, &content_transition(t, reduced), true, reduced);
 }
 
 /// Send content out: fade, shrink to `t.scale` and blur to `t.blur` over
 /// `t.out_duration`.
 pub fn content_out(layer: &CALayer, t: &ContentTransition) {
-    content(layer, t, false, false);
+    let reduced = crate::accessibility::reduce_motion();
+    content(layer, &content_transition(t, reduced), false, reduced);
+}
+
+/// `t`, or with Reduce Motion a plain [`REDUCED_FADE`](dyn_style::timing::REDUCED_FADE)
+/// cross-fade: no delay, no scale, no blur.
+fn content_transition(t: &ContentTransition, reduced: bool) -> ContentTransition {
+    if !reduced {
+        return *t;
+    }
+    let fade = dyn_style::timing::REDUCED_FADE;
+    ContentTransition { out_duration: fade, in_duration: fade, in_delay: 0.0, scale: 1.0, blur: 0.0 }
 }
 
 /// One content transition; `reduced` (Reduce Motion) fades only.
@@ -602,6 +626,32 @@ mod tests {
             assert_eq!(motion_for(s, true), fade);
             assert_eq!(motion_for(s, false), Motion::Spring(s));
         }
+    }
+
+    #[test]
+    fn reduced_content_is_a_short_plain_fade() {
+        let t = dyn_style::timing::CONTENT;
+        assert_eq!(content_transition(&t, false), t);
+        let r = content_transition(&t, true);
+        let fade = dyn_style::timing::REDUCED_FADE;
+        assert_eq!((r.in_duration, r.out_duration, r.in_delay), (fade, fade, 0.0));
+        assert_eq!((r.scale, r.blur), (1.0, 0.0));
+        // So the reduced looks only fade.
+        assert_eq!(Look::hidden(&r, true), Look { opacity: 0.0, ..Look::SHOWN });
+    }
+
+    #[test]
+    fn unchanged_geometry_does_not_cross_fade() {
+        let g = Geo { bounds: CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 34.0)), position: CGPoint::new(100.0, 17.0), radius: 17.0 };
+        assert!(!geo_moved(&g, &g));
+        assert!(!geo_moved(&g, &Geo { radius: 17.005, ..g }));
+        assert!(geo_moved(&g, &Geo { radius: 20.0, ..g }));
+        assert!(geo_moved(&g, &Geo { position: CGPoint::new(101.0, 17.0), ..g }));
+        assert!(geo_moved(&g, &Geo { bounds: CGRect::new(CGPoint::ZERO, CGSize::new(210.0, 34.0)), ..g }));
+        // A group whose model never changed reports no move.
+        let layer = CALayer::new();
+        layer.setBounds(g.bounds);
+        assert!(!Group::take(&[&layer]).moved());
     }
 
     #[test]
