@@ -845,6 +845,93 @@ What's new (both apps unless marked):
 4. Output picker switches the real default device; shuffle/repeat on Spotify desktop.
 5. Drag/snap/lock, pin, System page, Show/Hide from the tray, Reset — as on macOS.
 
+## Apple + Rex polish (macOS) — Wave B, 2026-12-10
+
+Built on Windows (`bash scripts/check-macos.sh` clean, `polish.rs` unit tests
+pass on the host); **not yet run on a Mac**. Everything is Core Animation:
+CPU work per event only, no per-frame code.
+
+### What changed (app/)
+
+- `motion::springs()` is the one source of springs: Studio's motion style
+  (Snappy / Natural / Off), Reduce Motion and Low Power Mode (`power.rs`:
+  `NSProcessInfo.isLowPowerModeEnabled` + the power-state notification,
+  `DYN_LOW_POWER=1` forces it). Off / Reduce Motion = fades everywhere.
+- Expand: width leads, height drips (`Group::spring_axes`, `polish::axes`);
+  collapse retracts the height first. Not while the bubble is split.
+- Shadow radius / offset / opacity (`look::shadow_for`) and the rim's
+  brightness (`look::rim_for`) spring with the shape; shadow keeps its path.
+- Expanded radius 42 (`EXPANDED_RADIUS`).
+- Press: glyph buttons shrink to 0.90 with a white platter and a radial glow
+  at the pointer (`fx.rs`); the floating island swells 3 % under a press and
+  opens after a 0.35 s hold (hover-to-open off only).
+- Rex tab track: recessed pill, raised capsule (top highlight + shadow)
+  springing between tabs, 1 px dividers between unselected tabs.
+- SF Symbol effects (`NSSymbolEffect`, macOS 14+; wiggle 15+) with CA
+  fallbacks: play/pause replace, activity bounce, timer-done wiggle.
+- Digit roll (`digits.rs`): activity value, compact timer, idle clock line —
+  one `CATextLayer` per character, only changed digits move.
+- Rim specular: a radial spot under the pointer along the top edge
+  (tracking-area `mouseMoved`, ≤ 30 Hz); off with the setting, Reduce
+  Motion / Off, Low Power, Increase Contrast, the black notch island.
+- Alert card (380 × 84, dwell 3.5 s, hover holds it): statused activities —
+  system notices (`Event::Notice`, Rex vocabulary) and timer done. A HUD
+  arriving takes the island back.
+- Materialize: activity / alert content and the split bubble grow out of the
+  island (scale 0.6 → 1, blur removed at rest).
+- `--glass-merge` (macOS 26 only, dev flag): island + bubble glass inside an
+  `NSGlassEffectContainerView` instead of the metaball mask.
+
+### Hand-check — Apple + Rex polish (macOS, owner)
+
+1. **Motion style**: Studio → Motion → Snappy / Natural / Off. Natural
+   overshoots a little; Off and System Settings → Reduce Motion only fade.
+   Turn on Low Power Mode: glint, EQ bars and the specular spot stop; springs
+   stay. Toggle it back: they return without a relaunch.
+2. **Shadow / rim**: expand and collapse — the shadow deepens with the
+   expanded card and shrinks back on the same spring (no lag, no pop at the
+   end); the rim is a touch brighter when expanded.
+3. **Press**: press and hold prev / play / next — glyph shrinks, a faint
+   platter + glow under the pointer, springs back on release (watch for the
+   platter showing *above* a glyph, or a leftover disc). Press the floating
+   pill (hover-to-open off): it swells slightly; hold 0.35 s → it opens;
+   press-and-drag still moves it with no swell left behind.
+4. **Tab track**: four tabs sit in a recessed pill; the selected capsule
+   slides with a small spring; dividers only between unselected tabs.
+5. **Radii**: expanded card corners (42) look concentric with the track and
+   artwork; notch mode unchanged.
+6. **Expand**: width opens first, height follows a beat later (Natural);
+   collapse feels reversed. Check nothing clips mid-morph (content, glass gap).
+7. **Symbols**: play/pause swaps with the replace effect; a volume / charging
+   arrival bounces its glyph once; timer done wiggles. On macOS 13 the CA
+   fallbacks should look similar. Watch that a bounce is not cut short by a
+   level tick.
+8. **Digit roll**: change volume with keys — only changed digits roll (up when
+   rising); the focus timer's seconds roll down; the idle clock's minute
+   rolls. Check the digits sit exactly where the label's text sat (vertical
+   offset, Retina sharpness) and nothing smears at 60/120 Hz.
+9. **Specular**: move the pointer slowly along the expanded island — a soft
+   spot follows on the top rim only; leaves fade it. Off with Studio's
+   specular switch, Increase Contrast, Low Power, and the black notch island.
+10. **Alert card**: plug/unplug headphones, mute the mic, hit 100 % battery,
+    drop Wi-Fi — a 380 × 84 card with a tinted tile, title, subtitle; it goes
+    after ~3.5 s, stays while hovered, resumes on leave; a volume key during a
+    card replaces it with the HUD. Notch Mac: the card hangs below the notch.
+11. **Materialize**: a HUD / card / split bubble grows from the island with a
+    brief blur that is gone at rest (text crisp after).
+12. **Glass merge**: on macOS 26 run with `--glass-merge`, split the bubble
+    (charge with media playing) — the two glasses should merge with real
+    lensing; without the flag the gooey join is unchanged.
+
+### Risks to look at first
+
+- Digit roll layer alignment vs. the hidden label (font features through
+  `CATextLayer`, top inset) — compare with the flag off by reverting
+  `DigitRoll::attach` if it is off by a point.
+- Native symbol effects vs. `render_activity` re-setting the image on ticks.
+- `mouseMoved:` delivery via the tracking area on a non-key panel.
+- Glass merge: experimental, unverified API use (`msg_send`).
+
 ## Verified on a real Mac (2026-12-09)
 
 Real app, real Chrome/YouTube media, pointer driven with CGEvents (no clicks by hand yet):
