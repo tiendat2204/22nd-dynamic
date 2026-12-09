@@ -184,15 +184,6 @@ fn lyric_tint(accent: Option<(f64, f64, f64)>) -> Rgba {
     (mix(r), mix(g), mix(b), Label::Primary.alpha() as f32)
 }
 
-/// Artwork scale: paused media rests a little smaller (Apple Music).
-fn art_scale(has_media: bool, playing: bool) -> f32 {
-    if has_media && !playing {
-        look::PAUSED.art_scale as f32
-    } else {
-        1.0
-    }
-}
-
 /// Equalizer bar scale at rest: `PAUSED.eq_rest_h` of the bar height.
 fn eq_rest_scale() -> f32 {
     (look::PAUSED.eq_rest_h as f32 / layout::eq_bar(0).h).min(1.0)
@@ -545,7 +536,7 @@ impl Artwork {
             }
             return self.root.SetScale(Vector3 { X: to, Y: to, Z: 1.0 });
         }
-        let anim = motion::natural_motion(c, Spring::SMOOTH)?;
+        let anim = motion::natural_motion(c, look::ART_SCALE_SPRING)?;
         motion::spring_to(&self.root, "Scale.X", to, &anim)?;
         motion::spring_to(&self.root, "Scale.Y", to, &anim)
     }
@@ -2273,11 +2264,11 @@ impl Island {
         e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing)))?;
         e.lyric.set_color(lyric_tint(d.accent))?;
-        let scale = art_scale(d.has_media, d.playing);
+        // Paused media's expanded artwork rests a little smaller (macOS
+        // too); the compact tile stays full size.
+        let scale = look::expanded_art_scale(d.has_media, d.playing) as f32;
         if self.shown_art_scale.replace(Some(scale)) != Some(scale) {
-            let reduce = self.reduce_motion.get();
-            m.art_compact.set_scale(comp, scale, reduce)?;
-            m.art_expanded.set_scale(comp, scale, reduce)?;
+            m.art_expanded.set_scale(comp, scale, self.reduce_motion.get())?;
         }
         self.update_rim()?;
         self.render_activity()
@@ -2473,13 +2464,6 @@ mod tests {
     #[test]
     fn lyric_tint_is_white_without_accent() {
         assert_eq!(lyric_tint(None), (1.0, 1.0, 1.0, Label::Primary.alpha() as f32));
-    }
-
-    #[test]
-    fn paused_media_art_rests_smaller() {
-        assert_eq!(art_scale(true, false), look::PAUSED.art_scale as f32);
-        assert_eq!(art_scale(true, true), 1.0);
-        assert_eq!(art_scale(false, false), 1.0, "timer-only / nothing playing");
     }
 
     #[test]

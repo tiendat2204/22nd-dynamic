@@ -2125,9 +2125,13 @@ impl Island {
             if let Some(img) = symbol(if d.playing { "pause.fill" } else { "play.fill" }, 24.0) {
                 e.toggle.setImage(Some(&img));
             }
-            // Paused artwork settles back a little (Apple Music).
-            let scale = if d.playing { 1.0 } else { dyn_style::look::PAUSED.art_scale };
-            motion::spring_scale(&layer(&e.art), scale, Spring::SNAPPY);
+        }
+        // Paused media's expanded artwork settles back a little (Apple Music;
+        // `look::expanded_art_scale`, as on Windows). The compact tile and the
+        // "Not playing" placeholder stay full size.
+        let art_scale = dyn_style::look::expanded_art_scale(d.has_media, d.playing);
+        if (layer(&e.art).transform().m11 - art_scale).abs() > 1e-6 {
+            motion::spring_scale(&layer(&e.art), art_scale, dyn_style::look::ART_SCALE_SPRING);
         }
         let lyric = d.lyric.clone().unwrap_or_default();
         if *self.shown_lyric.borrow() != lyric {

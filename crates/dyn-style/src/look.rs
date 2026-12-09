@@ -173,9 +173,36 @@ pub struct Paused {
 /// Paused-state look (audit #7).
 pub const PAUSED: Paused = Paused { eq_rest_h: 3.0, art_scale: 0.92 };
 
+/// Scale of the expanded Media page's artwork at rest: paused media settles
+/// to `PAUSED.art_scale` (Apple Music), playing media is full size. Only the
+/// expanded artwork: the compact tile, the minimal bubble and the "Not
+/// playing" / timer placeholder (`has_media == false`) always stay at 1.
+pub fn expanded_art_scale(has_media: bool, playing: bool) -> f64 {
+    if has_media && !playing {
+        PAUSED.art_scale
+    } else {
+        1.0
+    }
+}
+
+/// The paused / playing artwork scale springs with this on both apps (Reduce
+/// Motion: each app's in-place change instead — a cross-fade on macOS, at
+/// once on Windows).
+pub const ART_SCALE_SPRING: crate::Spring = crate::Spring::SNAPPY;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_paused_media_art_rests_smaller() {
+        assert_eq!(expanded_art_scale(true, false), PAUSED.art_scale);
+        assert_eq!(expanded_art_scale(true, true), 1.0);
+        // Nothing playing ("Not playing" placeholder) / timer only: full size.
+        assert_eq!(expanded_art_scale(false, false), 1.0);
+        assert_eq!(expanded_art_scale(false, true), 1.0);
+        assert_eq!(ART_SCALE_SPRING, crate::Spring::SNAPPY);
+    }
 
     #[test]
     fn rim_stops_run_top_to_bottom() {
