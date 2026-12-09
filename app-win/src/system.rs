@@ -25,9 +25,11 @@ mod foreground;
 use dyn_core::activity::{Arbiter, Kind, Media};
 use dyn_core::status::{battery_label, load_label};
 use dyn_core::{
-    AudioState, BluetoothEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState, PrivacyState,
+    AudioState, BluetoothEvent, DeviceEvent, Event, EventSink, HudKind, HudState, LoadSample, PowerState,
+    PrivacyState,
 };
-use dyn_settings::Config;
+use dyn_settings::i18n::t_in;
+use dyn_settings::{Config, Language};
 
 use crate::island::{Activity, Display};
 use crate::split::{self, Split};
@@ -50,6 +52,10 @@ pub struct Settings {
     pub privacy_dots: bool,
     /// `island.fullscreen_autohide`: hide the island while a fullscreen app is frontmost.
     pub fullscreen_autohide: bool,
+    /// `system.system_huds`: Caps / Num Lock, laptop brightness and USB device activities.
+    pub system_huds: bool,
+    /// `system.language`: the activity texts.
+    pub language: Language,
 }
 
 impl Settings {
@@ -61,6 +67,8 @@ impl Settings {
             show_cpu_ram: c.island.show_cpu_ram,
             privacy_dots: c.island.privacy_dots,
             fullscreen_autohide: c.island.fullscreen_autohide,
+            system_huds: c.system.system_huds,
+            language: c.system.language,
         }
     }
 }
@@ -168,9 +176,16 @@ impl SystemState {
                 Reaction { audio_route_changed: was != a.default_is_bluetooth(), ..Default::default() }
             }
             Event::Bluetooth(b) => self.on_bluetooth(b),
-            // Lock-key HUDs get their own glyph in the UI wave; until then they show nothing.
-            Event::Hud(h) if h.kind.is_lock_key() => Reaction::default(),
+            // Lock keys, laptop brightness and USB devices come from the monitor's system HUD
+            // sources, behind `system.system_huds` (volume always shows).
+            Event::Hud(h) if is_system_hud(h.kind) && !self.settings.system_huds => Reaction::default(),
+            Event::Hud(h) if h.kind.is_lock_key() => {
+                self.push(Kind::LockKey, lock_activity(*h, self.settings.language))
+            }
             Event::Hud(h) => self.push(hud_kind(h.kind), hud_activity(*h)),
+            Event::Device(d) if self.settings.system_huds => {
+                self.push(Kind::Device, device_activity(d, self.settings.language))
+            }
             Event::Fullscreen(on) => {
                 self.fullscreen = *on;
                 Reaction { suppress: Some(self.suppressed()), ..Default::default() }
@@ -335,8 +350,53 @@ pub fn hud_kind(k: HudKind) -> Kind {
     match k {
         HudKind::Volume => Kind::Volume,
         HudKind::Brightness => Kind::Brightness,
-        // Not pushed yet (see `handle`); a HUD-slot kind keeps the mapping total.
-        HudKind::KeyboardBacklight | HudKind::CapsLock | HudKind::NumLock => Kind::KeyboardBacklight,
+        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+        HudKind::CapsLock | HudKind::NumLock => Kind::LockKey,
+    }
+}
+
+/// On Windows these HUDs come only from the monitor's system HUD sources
+/// (`system.system_huds`): the lock keys and the laptop panel's brightness.
+pub fn is_system_hud(k: HudKind) -> bool {
+    k.is_lock_key() || k == HudKind::Brightness
+}
+
+/// Caps / Num Lock: the key's glyph and "Caps Lock on" / "… off", bright when
+/// on, dim when off (`level` 1.0 = on).
+pub fn lock_activity(h: HudState, lang: Language) -> Activity {
+    let on = h.level >= 0.5;
+    let (icon, key) = match (h.kind, on) {
+        (HudKind::NumLock, true) => ("number.square.fill", "island.num_lock.on"),
+        (HudKind::NumLock, false) => ("number.square", "island.num_lock.off"),
+        (_, true) => ("capslock.fill", "island.caps_lock.on"),
+        (_, false) => ("capslock", "island.caps_lock.off"),
+    };
+    Activity {
+        icon: icon.into(),
+        text: t_in(lang, key).into(),
+        level: None,
+        tint: if on { (1.0, 1.0, 1.0) } else { LOCK_OFF_TINT },
+        id: 0,
+    }
+}
+
+/// A lock key turned off: dimmed.
+const LOCK_OFF_TINT: (f64, f64, f64) = (0.6, 0.6, 0.64);
+/// A USB device plugged in (green) / removed (red).
+const DEVICE_IN_TINT: (f64, f64, f64) = (0.2, 0.83, 0.6);
+const DEVICE_OUT_TINT: (f64, f64, f64) = (0.97, 0.44, 0.44);
+
+/// "SanDisk Cruzer connected" / "… removed" with the USB glyph.
+pub fn device_activity(d: &DeviceEvent, lang: Language) -> Activity {
+    let name = d.name.trim();
+    let name = if name.is_empty() { t_in(lang, "island.device.unnamed").to_string() } else { short(name, 16) };
+    let key = if d.connected { "island.device.connected" } else { "island.device.removed" };
+    Activity {
+        icon: if d.connected { "cable.connector".into() } else { "cable.connector.slash".into() },
+        text: t_in(lang, key).replace("{n}", &name),
+        level: None,
+        tint: if d.connected { DEVICE_IN_TINT } else { DEVICE_OUT_TINT },
+        id: 0,
     }
 }
 
@@ -408,6 +468,8 @@ pub struct SystemHooks {
     monitor: dyn_win_system::SystemMonitor,
     /// Sampling as last told to the monitor (`None` = never told; it starts off).
     load_on: std::cell::Cell<Option<bool>>,
+    /// System HUD sources as last told to the monitor (they start off).
+    huds_on: std::cell::Cell<Option<bool>>,
 }
 
 impl SystemHooks {
@@ -418,7 +480,20 @@ impl SystemHooks {
     pub fn start(sink: EventSink, panel_hwnd: isize) -> SystemHooks {
         let monitor = dyn_win_system::SystemMonitor::start(sink.clone());
         let fullscreen = foreground::FullscreenWatcher::start(sink, panel_hwnd);
-        SystemHooks { _fullscreen: fullscreen, monitor, load_on: std::cell::Cell::new(None) }
+        SystemHooks {
+            _fullscreen: fullscreen,
+            monitor,
+            load_on: std::cell::Cell::new(None),
+            huds_on: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Caps / Num Lock, laptop brightness and USB device sources on or off
+    /// (`system.system_huds`). Only a change reaches the monitor.
+    pub fn set_system_huds(&self, on: bool) {
+        if load_change(&self.huds_on, on) {
+            self.monitor.set_system_huds(on);
+        }
     }
 
     /// Turn CPU/RAM sampling (every 2 s, `Event::Load`) on or off; see
@@ -589,6 +664,89 @@ mod tests {
         assert_eq!(hud_kind(HudKind::Volume), Kind::Volume);
         assert_eq!(hud_kind(HudKind::Brightness), Kind::Brightness);
         assert_eq!(hud_kind(HudKind::KeyboardBacklight), Kind::KeyboardBacklight);
+        assert_eq!(hud_kind(HudKind::CapsLock), Kind::LockKey);
+        assert_eq!(hud_kind(HudKind::NumLock), Kind::LockKey);
+    }
+
+    // ---- system HUDs (lock keys, brightness, USB)
+
+    fn lock(kind: HudKind, on: bool) -> Event {
+        Event::Hud(HudState { kind, level: if on { 1.0 } else { 0.0 }, muted: false })
+    }
+
+    fn usb(name: &str, connected: bool) -> Event {
+        Event::Device(DeviceEvent { name: name.into(), kind: dyn_core::DeviceKind::Usb, connected })
+    }
+
+    #[test]
+    fn lock_keys_show_glyph_and_on_off_text() {
+        let on = lock_activity(HudState { kind: HudKind::CapsLock, level: 1.0, muted: false }, Language::En);
+        assert_eq!((on.icon.as_str(), on.text.as_str(), on.level), ("capslock.fill", "Caps Lock on", None));
+        assert_eq!(on.tint, (1.0, 1.0, 1.0));
+        let off = lock_activity(HudState { kind: HudKind::CapsLock, level: 0.0, muted: false }, Language::En);
+        assert_eq!((off.icon.as_str(), off.text.as_str()), ("capslock", "Caps Lock off"));
+        assert_ne!(off.tint, on.tint, "dim when off");
+        let num = lock_activity(HudState { kind: HudKind::NumLock, level: 1.0, muted: false }, Language::Vi);
+        assert_eq!((num.icon.as_str(), num.text.as_str()), ("number.square.fill", "Num Lock bật"));
+        let num = lock_activity(HudState { kind: HudKind::NumLock, level: 0.0, muted: false }, Language::Zh);
+        assert_eq!((num.icon.as_str(), num.text.as_str()), ("number.square", "数字锁定已关闭"));
+    }
+
+    #[test]
+    fn devices_show_their_name() {
+        let d = DeviceEvent { name: " SanDisk Cruzer ".into(), kind: dyn_core::DeviceKind::Usb, connected: true };
+        let a = device_activity(&d, Language::En);
+        assert_eq!((a.icon.as_str(), a.text.as_str()), ("cable.connector", "SanDisk Cruzer connected"));
+        let gone = device_activity(&DeviceEvent { connected: false, ..d.clone() }, Language::Vi);
+        assert_eq!((gone.icon.as_str(), gone.text.as_str()), ("cable.connector.slash", "Đã tháo SanDisk Cruzer"));
+        assert_ne!(a.tint, gone.tint);
+        let long = DeviceEvent { name: "Generic Mass Storage Device Of Doom".into(), ..d.clone() };
+        assert_eq!(device_activity(&long, Language::En).text, "Generic Mass St… connected");
+        let unnamed = DeviceEvent { name: "  ".into(), ..d };
+        assert_eq!(device_activity(&unnamed, Language::En).text, "USB device connected");
+    }
+
+    #[test]
+    fn system_huds_go_through_the_arbiter_when_on() {
+        let mut s = state();
+        assert!(s.settings().system_huds, "on by default");
+        let r = s.at(1.0).handle(&lock(HudKind::CapsLock, true));
+        assert!(r.refresh && r.rearm);
+        assert_eq!(s.activity().unwrap().text, "Caps Lock on");
+        assert_eq!(s.next_deadline(), Some(1.0 + HUD_SECS));
+        // A volume HUD replaces it (same HUD slot).
+        s.at(1.2).handle(&hud(0.5));
+        assert_eq!(s.activity().unwrap().icon, "speaker.wave.2.fill");
+        assert!(s.expire(1.2 + HUD_SECS) && s.activity().is_none());
+        s.at(5.0).handle(&usb("Kingston", true));
+        assert_eq!(s.activity().unwrap().text, "Kingston connected");
+        assert_eq!(s.next_deadline(), Some(5.0 + ACTIVITY_SECS));
+        s.at(6.0).handle(&Event::Hud(HudState { kind: HudKind::Brightness, level: 0.4, muted: false }));
+        assert_eq!(s.activity().unwrap().level, Some(0.4), "brightness: an alert over the device");
+    }
+
+    #[test]
+    fn system_huds_off_shows_nothing_but_volume() {
+        let mut s = with(|s| s.system_huds = false);
+        for ev in [
+            lock(HudKind::CapsLock, true),
+            lock(HudKind::NumLock, false),
+            usb("Kingston", true),
+            Event::Hud(HudState { kind: HudKind::Brightness, level: 0.4, muted: false }),
+        ] {
+            assert_eq!(s.at(1.0).handle(&ev), Reaction::default(), "{ev:?}");
+            assert!(s.activity().is_none());
+        }
+        s.at(1.0).handle(&hud(0.5));
+        assert!(s.activity().is_some(), "volume is not a system HUD");
+        assert!(!is_system_hud(HudKind::Volume) && !is_system_hud(HudKind::KeyboardBacklight));
+    }
+
+    #[test]
+    fn hud_texts_follow_the_language() {
+        let mut s = with(|s| s.language = Language::Vi);
+        s.at(0.0).handle(&lock(HudKind::CapsLock, false));
+        assert_eq!(s.activity().unwrap().text, "Caps Lock tắt");
     }
 
     // ---- activities (arbiter)

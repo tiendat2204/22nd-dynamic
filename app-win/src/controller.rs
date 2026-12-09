@@ -228,6 +228,12 @@ fn apply_settings(cfg: &Config) {
 fn on_settings(cfg: &Config) {
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
+    // Lock keys / brightness / USB sources.
+    STATE.with(|s| {
+        if let Some(h) = s.borrow().hooks.as_ref() {
+            h.set_system_huds(cfg.system.system_huds);
+        }
+    });
     let (relyric, refilter) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
@@ -337,6 +343,7 @@ fn handle(ev: Event) {
         | Event::Privacy(_)
         | Event::Bluetooth(_)
         | Event::Hud(_)
+        | Event::Device(_)
         | Event::Fullscreen(_) => {
             let audio = matches!(ev, Event::Audio(_));
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
@@ -346,8 +353,8 @@ fn handle(ev: Event) {
                 refresh();
             }
         }
-        // Wired by the UI wave (device banner, visualizer bars, notification banners).
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
+        // Wired by the UI wave (visualizer bars, notification banners).
+        Event::Spectrum(_) | Event::Notification(_) => {}
     }
 }
 
@@ -1160,6 +1167,10 @@ fn dev_action(name: &str) -> bool {
         }
         return true;
     }
+    if let Some(ev) = name.strip_prefix("hud:").and_then(dev_hud_event) {
+        handle(ev);
+        return true;
+    }
     if let Some(m) = name.strip_prefix("mode:").and_then(Mode::from_name) {
         log_err("mode", with_island(|i| i.apply(m, true)).unwrap_or(Ok(())));
         return true;
@@ -1174,6 +1185,31 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Debug builds: a system HUD event as if the monitor had seen it
+/// (`hud:caps-on`, `hud:num-off`, `hud:bright:0.4`, `hud:usb-in:<name>`,
+/// `hud:usb-out:<name>`), to try the HUDs without the keys / a device.
+#[cfg(debug_assertions)]
+fn dev_hud_event(spec: &str) -> Option<Event> {
+    use dyn_core::{DeviceEvent, DeviceKind, HudKind, HudState};
+    let lock = |kind, on: bool| Event::Hud(HudState { kind, level: if on { 1.0 } else { 0.0 }, muted: false });
+    let usb = |name: &str, connected| Event::Device(DeviceEvent { name: name.into(), kind: DeviceKind::Usb, connected });
+    Some(match spec {
+        "caps-on" => lock(HudKind::CapsLock, true),
+        "caps-off" => lock(HudKind::CapsLock, false),
+        "num-on" => lock(HudKind::NumLock, true),
+        "num-off" => lock(HudKind::NumLock, false),
+        _ => {
+            if let Some(level) = spec.strip_prefix("bright:").and_then(|v| v.parse::<f32>().ok()) {
+                Event::Hud(HudState { kind: HudKind::Brightness, level: level.clamp(0.0, 1.0), muted: false })
+            } else if let Some(name) = spec.strip_prefix("usb-in:") {
+                usb(name, true)
+            } else {
+                usb(spec.strip_prefix("usb-out:")?, false)
+            }
+        }
+    })
 }
 
 /// App id of the shown track when it differs from the raw now-playing app

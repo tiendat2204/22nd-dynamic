@@ -478,6 +478,12 @@ fn system(lang: Language) -> Vec<Group> {
                     |c| c.system.bluetooth_activity,
                     |c, v| c.system.bluetooth_activity = v,
                 ),
+                toggle(
+                    t("system.system_huds"),
+                    text(t("system.system_huds.desc")),
+                    |c| c.system.system_huds,
+                    |c, v| c.system.system_huds = v,
+                ),
             ],
         ),
         group(
@@ -590,7 +596,7 @@ mod tests {
         assert_eq!(shape(Section::Island), [3, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1]);
-        assert_eq!(shape(Section::System), [2, 3]);
+        assert_eq!(shape(Section::System), [3, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -612,7 +618,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 22);
+        assert_eq!(n, 23);
     }
 
     #[test]
@@ -656,6 +662,13 @@ mod tests {
             }
         }
         assert_eq!(n, 7);
+    }
+
+    #[test]
+    fn system_huds_row_has_the_windows_wording() {
+        let system = en(Section::System);
+        let huds = find(&system, "Keyboard & device HUDs");
+        assert!(matches!(huds.desc, Desc::Text(d) if d.contains("USB")), "the Windows wording");
     }
 
     #[test]

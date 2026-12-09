@@ -1234,6 +1234,9 @@ fn system_page(p: &mut Page) {
     p.toggle(t("system.bluetooth"), Some(t("system.bluetooth.desc")), |c| c.system.bluetooth_activity, |c, v| {
         c.system.bluetooth_activity = v
     });
+    p.toggle(t("system.system_huds"), Some(t("system.system_huds.desc")), |c| c.system.system_huds, |c, v| {
+        c.system.system_huds = v
+    });
 
     p.card(Some(t("system.group.general")));
     p.toggle_with(

@@ -56,6 +56,10 @@ pub enum Kind {
     Charging,
     Bluetooth,
     FocusDone,
+    /// Caps / Num Lock turned on or off: a HUD (shares the HUD slot).
+    LockKey,
+    /// A removable (USB) device plugged in or removed: a transient.
+    Device,
 }
 
 /// Replacement slot: a push replaces the live entry of the same slot.
@@ -65,29 +69,31 @@ enum SlotKey {
     Charging,
     Bluetooth,
     FocusDone,
+    Device,
 }
 
 impl Kind {
     /// How long this kind stays by default.
     pub fn secs(self) -> f64 {
         match self {
-            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight => HUD_SECS,
-            Kind::Charging | Kind::Bluetooth => ACTIVITY_SECS,
+            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight | Kind::LockKey => HUD_SECS,
+            Kind::Charging | Kind::Bluetooth | Kind::Device => ACTIVITY_SECS,
             Kind::FocusDone => FOCUS_DONE_SECS,
         }
     }
 
     /// An alert takes the attached spot over everything else.
     pub fn is_alert(self) -> bool {
-        !matches!(self, Kind::Charging | Kind::Bluetooth)
+        !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device)
     }
 
     fn slot(self) -> SlotKey {
         match self {
-            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight => SlotKey::Hud,
+            Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight | Kind::LockKey => SlotKey::Hud,
             Kind::Charging => SlotKey::Charging,
             Kind::Bluetooth => SlotKey::Bluetooth,
             Kind::FocusDone => SlotKey::FocusDone,
+            Kind::Device => SlotKey::Device,
         }
     }
 
@@ -502,5 +508,24 @@ mod tests {
         assert_eq!(Kind::FocusDone.secs(), FOCUS_DONE_SECS);
         assert!(Kind::Volume.is_alert() && Kind::FocusDone.is_alert());
         assert!(!Kind::Charging.is_alert() && !Kind::Bluetooth.is_alert());
+        assert_eq!((Kind::LockKey.secs(), Kind::Device.secs()), (HUD_SECS, ACTIVITY_SECS));
+        assert!(Kind::LockKey.is_alert() && !Kind::Device.is_alert());
+    }
+
+    #[test]
+    fn a_lock_key_replaces_the_hud_and_a_device_keeps_its_own_slot() {
+        let mut a: Arbiter<&str> = Arbiter::new();
+        a.push(Kind::Volume, "vol", 0.0);
+        let caps = a.push(Kind::LockKey, "caps", 0.1);
+        assert!(caps.arrival, "another kind in the HUD slot");
+        assert_eq!(a.entries().len(), 1, "the lock key took the volume HUD's slot");
+        let usb = a.push(Kind::Device, "usb", 0.2);
+        let bt = a.push(Kind::Bluetooth, "airpods", 0.3);
+        assert_eq!(a.entries().len(), 3, "device and Bluetooth do not replace each other");
+        // The lock key is an alert: attached over the newer transients.
+        assert_eq!(a.attached_activity().unwrap().id, caps.id);
+        a.expire(0.1 + HUD_SECS);
+        assert_eq!(a.attached_activity().unwrap().id, bt.id, "newest transient");
+        assert_eq!(a.detached_activity().unwrap().id, usb.id);
     }
 }

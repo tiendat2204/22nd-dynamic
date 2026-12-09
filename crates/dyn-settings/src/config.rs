@@ -415,6 +415,8 @@ pub struct System {
     pub replace_system_hud: bool,
     pub charging_activity: bool,
     pub bluetooth_activity: bool,
+    /// Caps Lock / Num Lock, laptop brightness (Windows) and USB device (Windows) activities.
+    pub system_huds: bool,
     pub launch_at_login: bool,
     pub language: Language,
 }
@@ -425,6 +427,7 @@ impl Default for System {
             replace_system_hud: true,
             charging_activity: true,
             bluetooth_activity: true,
+            system_huds: true,
             launch_at_login: false,
             language: Language::En,
         }
@@ -1081,5 +1084,12 @@ mod tests {
         c.position.top_offset = f64::INFINITY;
         c.clamp();
         assert_eq!((c.position.custom, c.position.top_offset), (None, 0.0));
+    }
+
+    #[test]
+    fn system_huds_default_on() {
+        assert!(Config::default().system.system_huds);
+        let c = Config::from_json(r#"{"system": {"system_huds": false}}"#);
+        assert!(!c.system.system_huds && c.system.charging_activity);
     }
 }

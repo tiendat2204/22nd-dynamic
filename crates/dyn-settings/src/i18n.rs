@@ -140,6 +140,9 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("system.charging.desc", "Show an activity when power is connected.", "Hiện hoạt động khi cắm sạc.", "接入电源时显示活动。"),
     ("system.bluetooth", "Bluetooth devices", "Thiết bị Bluetooth", "蓝牙设备"),
     ("system.bluetooth.desc", "Show AirPods and other devices as they connect.", "Hiện AirPods và thiết bị khác khi kết nối.", "AirPods 等设备连接时显示。"),
+    ("system.system_huds", "Keyboard & device HUDs", "HUD bàn phím & thiết bị", "键盘与设备提示"),
+    ("system.system_huds.desc", "Show Caps Lock turning on and off.", "Hiện khi bật hoặc tắt Caps Lock.", "显示大写锁定的开启与关闭。"),
+    ("system.system_huds.desc.win", "Caps Lock, Num Lock, laptop brightness and USB devices.", "Caps Lock, Num Lock, độ sáng laptop và thiết bị USB.", "大写锁定、数字锁定、笔记本亮度与 USB 设备。"),
     ("system.launch_at_login", "Launch at login", "Mở khi đăng nhập", "登录时启动"),
     ("system.language", "Language", "Ngôn ngữ", "语言"),
     ("system.reset", "Reset to defaults", "Khôi phục mặc định", "恢复默认设置"),
@@ -200,6 +203,13 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.lyrics.none", "No lyrics", "Không có lời", "暂无歌词"),
     ("island.camera", "Camera in use", "Camera đang bật", "摄像头使用中"),
     ("island.microphone", "Microphone in use", "Micro đang bật", "麦克风使用中"),
+    ("island.caps_lock.on", "Caps Lock on", "Caps Lock bật", "大写锁定已开启"),
+    ("island.caps_lock.off", "Caps Lock off", "Caps Lock tắt", "大写锁定已关闭"),
+    ("island.num_lock.on", "Num Lock on", "Num Lock bật", "数字锁定已开启"),
+    ("island.num_lock.off", "Num Lock off", "Num Lock tắt", "数字锁定已关闭"),
+    ("island.device.connected", "{n} connected", "Đã kết nối {n}", "{n} 已连接"),
+    ("island.device.removed", "{n} removed", "Đã tháo {n}", "{n} 已移除"),
+    ("island.device.unnamed", "USB device", "Thiết bị USB", "USB 设备"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

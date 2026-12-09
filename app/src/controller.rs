@@ -103,6 +103,9 @@ pub fn start() {
     let system = SystemMonitor::start(sink.clone());
     let replace_hud = crate::settings::read(|c| c.system.replace_system_hud);
     let (hud, _swallowing) = start_hud(sink.clone(), replace_hud);
+    if let Some(h) = hud.as_ref() {
+        h.set_caps_lock_hud(crate::settings::read(|c| c.system.system_huds));
+    }
     let observers = observe_fullscreen();
     crate::widgets::timer::set_on_update(refresh);
     crate::widgets::timer::set_on_finish(|| {
@@ -185,6 +188,12 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             s.hud_replace = cfg.system.replace_system_hud;
         });
     }
+    // The Caps Lock HUD (`system.system_huds`; also after a restart above).
+    STATE.with(|s| {
+        if let Some(h) = s.borrow().hud.as_ref() {
+            h.set_caps_lock_hud(cfg.system.system_huds);
+        }
+    });
     if relyric && cfg.lyrics.enabled {
         STATE.with(|s| {
             let s = s.borrow();
@@ -527,10 +536,34 @@ fn on_bluetooth(b: BluetoothEvent) {
     );
 }
 
+/// Caps Lock (Num Lock on Windows only): the key's glyph and "Caps Lock on" /
+/// "… off", bright when on, dim when off (`system.system_huds`).
+fn on_lock_key(h: HudState) {
+    if !crate::settings::read(|c| c.system.system_huds) {
+        return;
+    }
+    let on = h.level >= 0.5;
+    let (icon, key) = match (h.kind, on) {
+        (HudKind::NumLock, true) => ("number.square.fill", "island.num_lock.on"),
+        (HudKind::NumLock, false) => ("number.square", "island.num_lock.off"),
+        (_, true) => ("capslock.fill", "island.caps_lock.on"),
+        (_, false) => ("capslock", "island.caps_lock.off"),
+    };
+    show_activity(
+        Kind::LockKey,
+        Activity {
+            icon: icon.into(),
+            text: crate::settings::t(key).into(),
+            level: None,
+            tint: if on { (1.0, 1.0, 1.0) } else { (0.6, 0.6, 0.64) },
+            ..Default::default()
+        },
+    );
+}
+
 fn on_hud(h: HudState) {
     let icon = match h.kind {
-        // Lock-key HUDs get their own glyph in the UI wave; until then they show nothing.
-        HudKind::CapsLock | HudKind::NumLock => return,
+        HudKind::CapsLock | HudKind::NumLock => return on_lock_key(h),
         // Slashed only when actually muted (VoiceOver: "Volume muted");
         // volume 0 is the wave symbol filled to 0 ("Volume 0%").
         HudKind::Volume if h.muted => "speaker.slash.fill",
@@ -543,7 +576,8 @@ fn on_hud(h: HudState) {
     let kind = match h.kind {
         HudKind::Volume => Kind::Volume,
         HudKind::Brightness => Kind::Brightness,
-        HudKind::KeyboardBacklight | HudKind::CapsLock | HudKind::NumLock => Kind::KeyboardBacklight,
+        HudKind::KeyboardBacklight => Kind::KeyboardBacklight,
+        HudKind::CapsLock | HudKind::NumLock => Kind::LockKey,
     };
     show_activity(
         kind,
