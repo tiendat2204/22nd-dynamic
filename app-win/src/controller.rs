@@ -19,7 +19,7 @@
 //! ([`Pointer`], the input layer's sink), the Shelf / Timer page events, the
 //! tray icon, and keeps an open Studio in sync with the settings.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -471,6 +471,7 @@ impl InputSink for Pointer {
     fn pointer_down(&self, p: Point) -> bool {
         let Some(c) = with_island(|i| i.control_at(p)).flatten() else { return false };
         STATE.with(|s| s.borrow_mut().pressed = Some(c));
+        show_press(c, true);
         // A press on the progress bar seeks at once (macOS).
         if matches!(c, Control::Seek(_)) {
             Pointer::activate(c);
@@ -478,8 +479,17 @@ impl InputSink for Pointer {
         true
     }
 
+    fn pointer_drag(&self, p: Point) {
+        // A held button lets go while the pointer is off it, and presses
+        // again when it comes back.
+        let Some(pressed) = STATE.with(|s| s.borrow().pressed) else { return };
+        let under = with_island(|i| i.control_at(p)).flatten();
+        show_press(pressed, holds_press(pressed, under));
+    }
+
     fn pointer_up(&self, p: Point) {
         let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) else { return };
+        show_press(pressed, false);
         let now = with_island(|i| i.control_at(p)).flatten();
         match (pressed, now) {
             // Released somewhere else on the bar: seek there.
@@ -491,8 +501,29 @@ impl InputSink for Pointer {
     }
 
     fn pointer_cancel(&self) {
-        STATE.with(|s| s.borrow_mut().pressed = None);
+        if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
+            show_press(pressed, false);
+        }
     }
+}
+
+/// The pointer keeps a press on `pressed` while it is over that control.
+fn holds_press(pressed: Control, under: Option<Control>) -> bool {
+    under == Some(pressed)
+}
+
+thread_local! {
+    /// The control drawn pressed, so a drag only animates on a change.
+    static PRESS_SHOWN: Cell<Option<Control>> = const { Cell::new(None) };
+}
+
+/// Draw `c` pressed (`down`) or released, if that changes anything.
+fn show_press(c: Control, down: bool) {
+    let want = down.then_some(c);
+    if PRESS_SHOWN.with(|s| s.replace(want)) == want {
+        return;
+    }
+    log_err("press", with_island(|i| i.press(c, down)).unwrap_or(Ok(())));
 }
 
 // ---------------------------------------------------------------- media
@@ -896,6 +927,14 @@ fn guarded_target(shown: Option<&NowPlaying>, raw: Option<&NowPlaying>, holding:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_holds_only_over_its_control() {
+        assert!(holds_press(Control::Next, Some(Control::Next)));
+        assert!(!holds_press(Control::Next, Some(Control::Prev)));
+        assert!(!holds_press(Control::Tab(Page::Media), Some(Control::Tab(Page::Shelf))));
+        assert!(!holds_press(Control::Toggle, None));
+    }
 
     fn np(title: &str, app: &str) -> NowPlaying {
         NowPlaying {

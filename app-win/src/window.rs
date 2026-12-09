@@ -70,7 +70,8 @@ pub enum PanelEvent {
     /// if it moved or resized the panel, re-apply the composition scale and
     /// the hit rect.
     Relayout,
-    /// Transparency / power settings may have changed: re-check the material.
+    /// Transparency / power / animation settings may have changed: re-check
+    /// the material and reduce motion.
     Material,
     /// The rendering device was replaced: redraw all content surfaces.
     DeviceReplaced,
@@ -466,6 +467,11 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         }
         WM_DEVICE_REPLACED => {
             dispatch(PanelEvent::DeviceReplaced);
+            LRESULT(0)
+        }
+        crate::accessibility::WM_ACCESSIBILITY => {
+            // Animation or transparency effects switched (`UISettings`).
+            dispatch(PanelEvent::Material);
             LRESULT(0)
         }
         WM_DESTROY => {

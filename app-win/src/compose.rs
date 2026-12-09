@@ -15,7 +15,8 @@
 //!     ├── rim      (ShapeVisual: the same geometry stroked with a gradient,
 //!     │             `look::RIM` stops top → bottom, colour `look::rim_color`)
 //!     └── glint    (ShapeVisual clipped to the top edge: the same stroke with
-//!                   a narrow tilted highlight that sweeps across once on expand)
+//!                   a narrow tilted highlight that sweeps across once on expand
+//!                   and when an activity pops in)
 //! overlay (ContainerVisual above the island, unclipped: minimal bubble, privacy dots)
 //! ```
 //!
@@ -30,10 +31,8 @@
 use std::cell::Cell;
 
 use windows::core::{Interface, Result, HSTRING};
-use windows::Foundation::TimeSpan;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -54,30 +53,13 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
     Color { A: c(a), R: c(r), G: c(g), B: c(b) }
 }
 
-fn secs(s: f64) -> TimeSpan {
-    TimeSpan { Duration: (s.max(0.0) * 1e7).round() as i64 }
-}
-
-/// Ease scalar `property` of `target` to `to` over `duration` (after
-/// `delay`), from the value it shows now.
-fn ease_scalar(c: &Compositor, target: &impl Interface, property: &str, to: f32, duration: f64, delay: f64) -> Result<()> {
-    let a = c.CreateScalarKeyFrameAnimation()?;
-    a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
-    a.InsertKeyFrame(1.0, to)?;
-    a.SetDuration(secs(duration))?;
-    if delay > 0.0 {
-        a.SetDelayTime(secs(delay))?;
-    }
-    target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &a)
-}
-
 /// Ease colour `property` of `target` to `to` over `duration`, from the
 /// colour it shows now.
 fn ease_color(c: &Compositor, target: &impl Interface, property: &str, to: Color, duration: f64) -> Result<()> {
     let a = c.CreateColorKeyFrameAnimation()?;
     a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
     a.InsertKeyFrame(1.0, to)?;
-    a.SetDuration(secs(duration))?;
+    a.SetDuration(motion::secs(duration))?;
     target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &a)
 }
 
@@ -141,25 +123,18 @@ impl Shape {
 }
 
 /// Is a blurred backdrop available right now? No when the user turned
-/// transparency effects off, or Energy Saver is on (Windows drops blur then).
+/// transparency effects off (`accessibility::transparency_enabled`), or
+/// Energy Saver is on (Windows drops blur then).
 pub fn translucency_allowed() -> bool {
-    unsafe {
-        let mut value: u32 = 1;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        let err = RegGetValueW(
-            HKEY_CURRENT_USER,
-            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            windows::core::w!("EnableTransparency"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut value as *mut u32 as *mut _),
-            Some(&mut size),
-        );
-        let transparency = err.is_err() || value != 0;
-        let mut power = SYSTEM_POWER_STATUS::default();
-        let saver = GetSystemPowerStatus(&mut power).is_ok() && power.SystemStatusFlag == 1;
-        transparency && !saver
-    }
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // SAFETY: `power` is a valid out-parameter.
+    let saver = unsafe { GetSystemPowerStatus(&mut power) }.is_ok() && power.SystemStatusFlag == 1;
+    material_is_glass(crate::accessibility::transparency_enabled(), saver)
+}
+
+/// Blurred glass only with transparency effects on and Energy Saver off.
+fn material_is_glass(transparency: bool, energy_saver: bool) -> bool {
+    transparency && !energy_saver
 }
 
 /// The composition side of the island window.
@@ -401,8 +376,8 @@ impl Glass {
         b.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         b.SetEndPoint(glint_axis(band, tilt))?;
         let (from, to) = glint_travel(width, height, band, tilt);
-        let delay = secs(GLINT.delay);
-        let duration = secs(GLINT.duration);
+        let delay = motion::secs(GLINT.delay);
+        let duration = motion::secs(GLINT.duration);
         let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
         let travel = c.CreateScalarKeyFrameAnimation()?;
         travel.InsertKeyFrame(0.0, from)?;
@@ -441,9 +416,9 @@ impl Glass {
         }
         let c = &self._compositor;
         ease_color(c, &self.tint_brush, "Color", tint, timing::RIM_FADE)?;
-        ease_scalar(c, &self.dim, "Opacity", dim, timing::RIM_FADE, 0.0)?;
+        motion::ease(c, &self.dim, "Opacity", dim, timing::RIM_FADE, 0.0, None)?;
         let delay = if switched_on { timing::RIM_FADE_DELAY } else { 0.0 };
-        ease_scalar(c, &self.rim, "Opacity", rim, timing::RIM_FADE, delay)
+        motion::ease(c, &self.rim, "Opacity", rim, timing::RIM_FADE, delay, None)
     }
 
     /// Rim colour (sRGB 0..1, `look::rim_color`), faded over `RIM_FADE`
@@ -470,7 +445,7 @@ impl Glass {
     pub fn set_shadow(&self, on: bool, animate: bool) -> Result<()> {
         let to = shadow_opacity(on);
         if animate {
-            ease_scalar(&self._compositor, &self.drop_shadow, "Opacity", to, SHADOW.fade, 0.0)
+            motion::ease(&self._compositor, &self.drop_shadow, "Opacity", to, SHADOW.fade, 0.0, None)
         } else {
             motion::stop(&self.drop_shadow, "Opacity")?;
             self.drop_shadow.SetOpacity(to)
@@ -501,6 +476,13 @@ mod tests {
         assert!((rim_opacity(&on) - 0.6).abs() < 1e-6);
         assert_eq!(rim_opacity(&GlassLook { rim_light: false, ..on }), 0.0);
         assert_eq!(rim_opacity(&GlassLook { rim_intensity: 3.0, ..on }), 1.0);
+    }
+
+    #[test]
+    fn solid_without_transparency_or_on_energy_saver() {
+        assert!(material_is_glass(true, false));
+        assert!(!material_is_glass(false, false));
+        assert!(!material_is_glass(true, true));
     }
 
     #[test]

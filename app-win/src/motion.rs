@@ -56,6 +56,7 @@ use std::time::Instant;
 use windows::core::{IUnknown, Interface, Result, HSTRING};
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
 use windows::UI::Composition::{CompositionObject, Compositor, SpringScalarNaturalMotionAnimation};
+use windows_numerics::Vector2;
 
 pub use dyn_style::Spring;
 use dyn_style::SpringTrack;
@@ -108,14 +109,19 @@ fn key(target: &impl Interface, property: &str) -> Result<Key> {
     Ok((target.cast::<IUnknown>()?.as_raw() as usize, property.to_owned()))
 }
 
-/// The run that starts at `now` towards `to`: from where `prev` predicts the
-/// channel is, keeping its velocity; at rest (`v0` 0) when the channel has no
-/// history (its on-screen value is then unknown, so no velocity is guessed).
-pub fn next_track(prev: Option<SpringTrack>, now: f64, to: f64, spring: Spring) -> SpringTrack {
-    match prev {
-        Some(p) => p.retarget(now, to, spring),
-        None => SpringTrack { spring, start: now, from: to, to, v0: 0.0 },
-    }
+/// The run that starts at `now` towards `to`, from where `prev` predicts the
+/// channel is and keeping its velocity. `None` when the channel has no
+/// history: its on-screen value is unknown, so the run starts with `v0` 0 and
+/// nothing is recorded (a guessed start would give the next retarget a
+/// made-up velocity; it starts from rest too until a [`rest`] or [`stop`]).
+pub fn next_track(prev: Option<SpringTrack>, now: f64, to: f64, spring: Spring) -> Option<SpringTrack> {
+    prev.map(|p| p.retarget(now, to, spring))
+}
+
+/// Initial velocity (units/s) for a run: the track's, 0 without one or when
+/// it isn't finite.
+fn initial_velocity(track: Option<SpringTrack>) -> f32 {
+    track.map_or(0.0, |t| if t.v0.is_finite() { t.v0 as f32 } else { 0.0 })
 }
 
 /// A channel held still at `value` from `now` on.
@@ -131,11 +137,12 @@ pub fn spring_to(target: &impl Interface, property: &str, value: f32, anim: &Nat
     let track = TRACKS.with(|m| {
         let mut m = m.borrow_mut();
         let next = next_track(m.get(&k).copied(), t, value as f64, anim.spring);
-        m.insert(k, next);
+        if let Some(n) = next {
+            m.insert(k, n);
+        }
         next
     });
-    let v0 = if track.v0.is_finite() { track.v0 as f32 } else { 0.0 };
-    anim.anim.SetInitialVelocity(v0)?;
+    anim.anim.SetInitialVelocity(initial_velocity(track))?;
     anim.anim.SetFinalValue(&boxed(value)?)?;
     target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &anim.anim)
 }
@@ -160,6 +167,46 @@ pub fn rest(target: &impl Interface, property: &str, value: f32) -> Result<()> {
     let t = now();
     TRACKS.with(|m| m.borrow_mut().insert(k, resting(t, value as f64)));
     target.cast::<CompositionObject>()?.StopAnimation(&HSTRING::from(property))
+}
+
+/// Seconds as a Composition `TimeSpan` (100 ns ticks; negative = 0).
+pub fn secs(s: f64) -> TimeSpan {
+    TimeSpan { Duration: (s.max(0.0) * 1e7).round() as i64 }
+}
+
+/// A cubic-bezier easing curve: its two control points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Curve(pub (f32, f32), pub (f32, f32));
+
+/// Content transitions (`timing::CONTENT`): a strong ease-out.
+pub const CONTENT_EASE: Curve = Curve((0.2, 0.0), (0.0, 1.0));
+
+/// Ease scalar `property` of `target` (e.g. `"Opacity"`, `"Scale.X"`) to `to`
+/// over `duration` after `delay` (seconds), from the value it shows now:
+/// along `curve`, or Composition's default keyframe easing.
+pub fn ease(
+    c: &Compositor,
+    target: &impl Interface,
+    property: &str,
+    to: f32,
+    duration: f64,
+    delay: f64,
+    curve: Option<Curve>,
+) -> Result<()> {
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+    match curve {
+        Some(Curve((x1, y1), (x2, y2))) => {
+            let e = c.CreateCubicBezierEasingFunction(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 })?;
+            a.InsertKeyFrameWithEasingFunction(1.0, to, &e)?;
+        }
+        None => a.InsertKeyFrame(1.0, to)?,
+    }
+    a.SetDuration(secs(duration))?;
+    if delay > 0.0 {
+        a.SetDelayTime(secs(delay))?;
+    }
+    target.cast::<CompositionObject>()?.StartAnimation(&HSTRING::from(property), &a)
 }
 
 #[cfg(test)]
@@ -191,19 +238,34 @@ mod tests {
     }
 
     #[test]
-    fn first_run_starts_at_rest() {
+    fn untracked_channel_starts_at_rest_and_records_nothing() {
         let t = next_track(None, 1.0, 40.0, Spring::SNAPPY);
-        assert_eq!((t.from, t.to, t.v0, t.start), (40.0, 40.0, 0.0, 1.0));
+        assert_eq!(t, None);
+        assert_eq!(initial_velocity(t), 0.0);
+        // So the next retarget of that channel also starts from rest.
+        assert_eq!(initial_velocity(next_track(t, 1.1, 0.0, Spring::SMOOTH)), 0.0);
     }
 
     #[test]
     fn retarget_carries_velocity() {
-        let first = next_track(Some(resting(0.0, 0.0)), 0.0, 100.0, Spring::SNAPPY);
+        let first = next_track(Some(resting(0.0, 0.0)), 0.0, 100.0, Spring::SNAPPY).unwrap();
         assert_eq!(first.v0, 0.0);
         let (pos, vel) = first.state(0.1);
         assert!(vel > 0.0);
-        let back = next_track(Some(first), 0.1, 0.0, Spring::SMOOTH);
+        let back = next_track(Some(first), 0.1, 0.0, Spring::SMOOTH).unwrap();
+        assert_eq!(initial_velocity(Some(back)), back.v0 as f32);
         assert!((back.from - pos).abs() < 1e-9 && (back.v0 - vel).abs() < 1e-9);
         assert_eq!(back.to, 0.0);
+    }
+
+    #[test]
+    fn timespan_from_seconds() {
+        assert_eq!(secs(0.28).Duration, 2_800_000);
+        assert_eq!(secs(-1.0).Duration, 0);
+    }
+
+    #[test]
+    fn content_ease_is_a_strong_ease_out() {
+        assert_eq!(CONTENT_EASE, Curve((0.2, 0.0), (0.0, 1.0)));
     }
 }

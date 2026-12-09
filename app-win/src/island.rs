@@ -17,12 +17,14 @@
 //! ```
 //!
 //! Content is drawn by [`crate::render`] only when it changes. Everything that
-//! moves runs on the compositor: content cross-fades (outgoing 0.10 s,
-//! incoming 0.28 s after 0.10 s, as on macOS), the equalizer (looping
+//! moves runs on the compositor: mode content transitions (`timing::CONTENT`:
+//! the outgoing content fades and shrinks to 0.96, the incoming grows back in
+//! after a short delay; a plain cross-fade under reduce motion), press
+//! feedback on the media buttons and the tab row, the equalizer (looping
 //! keyframes, only while playing and visible), the title / lyric text
 //! transitions (Fade / Slide / Wipe, see [`crate::transition`]), the progress fill (one linear
 //! `Scale.X` keyframe animation over the remaining time, only while expanded)
-//! and the glint sweep on expand.
+//! and the glint sweep on expand and when an activity pops in.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -31,9 +33,8 @@ use std::time::Instant;
 use dyn_settings::{Config, Transition};
 use dyn_style::text::{self as tokens, TextRole};
 use dyn_style::look::{rim_color, LYRIC_ACCENT_MIX};
-use dyn_style::{timing, GlassLook};
+use dyn_style::{motion as how_to_move, timing, GlassLook, Motion};
 use windows::core::{Interface, Result, HSTRING};
-use windows::Foundation::TimeSpan;
 use windows::UI::Color;
 use windows::UI::Composition::{
     AnimationDirection, AnimationIterationBehavior, CompositionColorBrush,
@@ -45,7 +46,7 @@ use crate::compose::{self, Glass};
 use crate::icons::glyph_str;
 use crate::layout::{self, media, snap, LyricPill, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
-use crate::motion::{self, Natural, Spring};
+use crate::motion::{self, secs, Natural, Spring};
 use crate::placement;
 use crate::render::{HAlign, ImageSurface, Renderer, Rgba, TextStyle, TextSurface, Weight};
 use crate::transition::{self, Leg, OpacityCurve};
@@ -153,10 +154,6 @@ fn rgb_a((r, g, b): (f64, f64, f64), a: f32) -> Rgba {
     (r as f32, g as f32, b as f32, a)
 }
 
-fn secs(s: f64) -> TimeSpan {
-    TimeSpan { Duration: (s.max(0.0) * 1e7).round() as i64 }
-}
-
 fn container(c: &Compositor, parent: &ContainerVisual) -> Result<ContainerVisual> {
     let v = c.CreateContainerVisual()?;
     parent.Children()?.InsertAtTop(&v)?;
@@ -221,14 +218,159 @@ fn fade(c: &Compositor, v: &impl Interface, to: f32, duration: f64, delay: f64, 
         motion::stop(&v, "Opacity")?;
         return v.SetOpacity(to);
     }
-    let a = c.CreateScalarKeyFrameAnimation()?;
-    a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
-    a.InsertKeyFrame(1.0, to)?;
-    a.SetDuration(secs(duration))?;
-    if delay > 0.0 {
-        a.SetDelayTime(secs(delay))?;
+    motion::ease(c, &v, "Opacity", to, duration, delay, None)
+}
+
+// ---------------------------------------------------------------- content transitions
+
+/// One channel of a content transition: go to `to` over `duration` after
+/// `delay` (seconds). Duration 0 = set at once (after `delay`, if any).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Step {
+    to: f32,
+    duration: f64,
+    delay: f64,
+}
+
+impl Step {
+    const fn now(to: f32) -> Step {
+        Step { to, duration: 0.0, delay: 0.0 }
     }
-    v.StartAnimation(&HSTRING::from("Opacity"), &a)
+}
+
+/// How a mode's content root goes on (`on`) or off screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ContentMove {
+    opacity: Step,
+    /// Uniform scale about the island's centre.
+    scale: Step,
+}
+
+/// The content transition for `how` the island moves (`None` = no animation):
+/// with a spring, the iOS one (`timing::CONTENT`: out fades and shrinks to
+/// `scale`, in waits `in_delay` then grows back); under reduce motion a
+/// plain cross-fade (no scaling on screen: incoming content is set to full
+/// size while invisible, outgoing content is shrunk once it has faded out).
+/// Hidden content always rests at `CONTENT.scale`, so it grows in next time.
+fn content_move(on: bool, how: Option<Motion>) -> ContentMove {
+    let small = timing::CONTENT.scale as f32;
+    let t = timing::CONTENT;
+    match (how, on) {
+        (None, true) => ContentMove { opacity: Step::now(1.0), scale: Step::now(1.0) },
+        (None, false) => ContentMove { opacity: Step::now(0.0), scale: Step::now(small) },
+        (Some(Motion::Fade { duration }), true) => {
+            ContentMove { opacity: Step { to: 1.0, duration, delay: 0.0 }, scale: Step::now(1.0) }
+        }
+        (Some(Motion::Fade { duration }), false) => ContentMove {
+            opacity: Step { to: 0.0, duration, delay: 0.0 },
+            scale: Step { to: small, duration: 0.0, delay: duration },
+        },
+        (Some(Motion::Spring(_)), true) => ContentMove {
+            opacity: Step { to: 1.0, duration: t.in_duration, delay: t.in_delay },
+            scale: Step { to: 1.0, duration: t.in_duration, delay: t.in_delay },
+        },
+        (Some(Motion::Spring(_)), false) => ContentMove {
+            opacity: Step { to: 0.0, duration: t.out_duration, delay: 0.0 },
+            scale: Step { to: small, duration: t.out_duration, delay: 0.0 },
+        },
+    }
+}
+
+/// Shortest keyframe animation used for a delayed "set at once" (seconds).
+const INSTANT: f64 = 0.001;
+
+/// Run one channel group (`props`) of a content transition on `v`.
+fn run_step(c: &Compositor, v: &Visual, props: &[&str], step: Step, set: impl Fn(&Visual, f32) -> Result<()>) -> Result<()> {
+    if step.duration <= 0.0 && step.delay <= 0.0 {
+        for p in props {
+            motion::stop(v, p)?;
+        }
+        return set(v, step.to);
+    }
+    for p in props {
+        motion::ease(c, v, p, step.to, step.duration.max(INSTANT), step.delay, Some(motion::CONTENT_EASE))?;
+    }
+    Ok(())
+}
+
+/// Move a mode's content root in or out ([`content_move`]).
+fn move_content(c: &Compositor, v: &impl Interface, m: ContentMove) -> Result<()> {
+    let v: Visual = v.cast()?;
+    run_step(c, &v, &["Opacity"], m.opacity, |v, o| v.SetOpacity(o))?;
+    run_step(c, &v, &["Scale.X", "Scale.Y"], m.scale, |v, s| v.SetScale(Vector3 { X: s, Y: s, Z: 1.0 }))
+}
+
+/// The island's centre in a content root's coordinates (the root sits at
+/// `origin` inside the island).
+fn content_center(size: (f32, f32), origin: (f32, f32)) -> Vector3 {
+    Vector3 { X: size.0 / 2.0 - origin.0, Y: size.1 / 2.0 - origin.1, Z: 0.0 }
+}
+
+/// The glint sweeps when the island opens or an activity pops in, only
+/// while the shape springs (not under reduce motion, not for a jump).
+fn glint_fires(prev: Mode, mode: Mode, springing: bool) -> bool {
+    springing && prev != mode && matches!(mode, Mode::Expanded | Mode::Activity)
+}
+
+// ---------------------------------------------------------------- press feedback
+
+/// Scale and opacity of a pressable while held (`down`) or released; no
+/// scaling under reduce motion.
+fn press_look(down: bool, reduce_motion: bool) -> (f32, f32) {
+    let p = timing::PRESS;
+    match (down, reduce_motion) {
+        (false, _) => (1.0, 1.0),
+        (true, false) => (p.scale as f32, p.opacity as f32),
+        (true, true) => (1.0, p.opacity as f32),
+    }
+}
+
+/// Controls with press feedback: the media buttons, the tabs and the gear
+/// (not the progress bar, which seeks under the pointer).
+fn pressable(c: layout::Control) -> bool {
+    !matches!(c, layout::Control::Seek(_))
+}
+
+/// A glyph button (media control, tab, gear). The label sits in a container
+/// of its own that carries the press feedback (Scale about the label's
+/// centre, and Opacity), so the label's Opacity stays free for the tab
+/// highlight and the two never fight.
+struct Button {
+    root: ContainerVisual,
+    label: TextSurface,
+}
+
+impl Button {
+    fn new(c: &Compositor, parent: &ContainerVisual, label: TextSurface) -> Result<Button> {
+        let root = container(c, parent)?;
+        add(&root, label.visual())?;
+        Ok(Button { root, label })
+    }
+
+    /// The label's frame (in the parent); the press scales about its centre.
+    fn set_frame(&self, r: Rect) -> Result<()> {
+        self.root.SetCenterPoint(Vector3 { X: r.x + r.w / 2.0, Y: r.y + r.h / 2.0, Z: 0.0 })?;
+        self.label.set_frame(r)
+    }
+
+    /// Press down (`PRESS.down` ease) or spring back (`Spring::SNAPPY`; a
+    /// short ease under reduce motion).
+    fn press(&self, c: &Compositor, down: bool, reduce_motion: bool) -> Result<()> {
+        let (scale, opacity) = press_look(down, reduce_motion);
+        let channels = [("Scale.X", scale), ("Scale.Y", scale), ("Opacity", opacity)];
+        if down || reduce_motion {
+            for (p, to) in channels {
+                motion::stop(&self.root, p)?;
+                motion::ease(c, &self.root, p, to, timing::PRESS.down, 0.0, Some(motion::CONTENT_EASE))?;
+            }
+            return Ok(());
+        }
+        let anim = motion::natural_motion(c, Spring::SNAPPY)?;
+        for (p, to) in channels {
+            motion::spring_to(&self.root, p, to, &anim)?;
+        }
+        Ok(())
+    }
 }
 
 /// Spring a visual's offset (whole pixels at rest) — or jump.
@@ -611,8 +753,8 @@ struct ExpandedView {
     /// Tab row + pages.
     root: ContainerVisual,
     _tabbar: ContainerVisual,
-    tabs: [TextSurface; 3],
-    _gear: TextSurface,
+    tabs: [Button; 3],
+    gear: Button,
     media: ContainerVisual,
     art: Artwork,
     title: TextSurface,
@@ -621,9 +763,9 @@ struct ExpandedView {
     elapsed: TextSurface,
     remaining: TextSurface,
     progress: Progress,
-    prev: TextSurface,
-    toggle: TextSurface,
-    next: TextSurface,
+    prev: Button,
+    toggle: Button,
+    next: Button,
     lyric: CrossText,
     /// Page containers of the Shelf and Timer ([`crate::pages`] fills them).
     shelf: ContainerVisual,
@@ -698,16 +840,21 @@ impl Views {
         let expanded = {
             let root = container(c, content)?;
             let tabbar = container(c, &root)?;
+            let button = |symbol: &str, size: f32, tint: Rgba, parent: &ContainerVisual| -> Result<Button> {
+                let t = TextSurface::new(r, TextStyle::icon(size, tint))?;
+                t.set_text(&glyph_str(symbol))?;
+                Button::new(c, parent, t)
+            };
             let tabs = [
-                icon("music.note", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
-                icon("tray.full.fill", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
-                icon("timer", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
+                button("music.note", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
+                button("tray.full.fill", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
+                button("timer", TAB_GLYPH, WHITE(TAB_ON), &tabbar)?,
             ];
             for (n, t) in tabs.iter().enumerate() {
                 t.set_frame(layout::tab_rect(n))?;
-                t.visual().SetOpacity(if n == 0 { 1.0 } else { TAB_OFF / TAB_ON })?;
+                t.label.visual().SetOpacity(if n == 0 { 1.0 } else { TAB_OFF / TAB_ON })?;
             }
-            let gear = icon("gearshape.fill", TAB_GLYPH, WHITE(0.45), &tabbar)?;
+            let gear = button("gearshape.fill", TAB_GLYPH, WHITE(0.45), &tabbar)?;
             gear.set_frame(layout::gear_rect())?;
 
             let media_root = container(c, &root)?;
@@ -719,9 +866,9 @@ impl Views {
             let elapsed = text(ELAPSED, &media_root)?;
             let remaining = text(REMAINING, &media_root)?;
             let progress = Progress::new(c, &media_root)?;
-            let prev = icon("backward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
-            let toggle = icon("play.fill", BUTTON_BIG, WHITE(0.95), &media_root)?;
-            let next = icon("forward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
+            let prev = button("backward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
+            let toggle = button("play.fill", BUTTON_BIG, WHITE(0.95), &media_root)?;
+            let next = button("forward.fill", BUTTON_SMALL, WHITE(0.95), &media_root)?;
             let lyric = CrossText::new(r, &media_root, LYRIC)?;
 
             let page = || -> Result<ContainerVisual> {
@@ -736,7 +883,7 @@ impl Views {
                 root,
                 _tabbar: tabbar,
                 tabs,
-                _gear: gear,
+                gear,
                 media: media_root,
                 art,
                 title,
@@ -848,6 +995,10 @@ pub struct Island {
     shown_playing: Cell<Option<bool>>,
     /// Told when the mode or the expanded page changed ([`Island::on_mode_change`]).
     mode_listener: RefCell<Option<Box<dyn Fn()>>>,
+    /// Windows animation effects are off ([`crate::accessibility`]): springs
+    /// become cross-fades, no glint, no press scale. Re-read by
+    /// [`Island::refresh_material`].
+    reduce_motion: Cell<bool>,
 }
 
 impl Island {
@@ -859,7 +1010,11 @@ impl Island {
         glass.set_scale(k)?;
         let views = Views::build(&renderer, &glass)?;
         for (v, m) in views.roots() {
-            v.SetOpacity(if m == Mode::Idle { 1.0 } else { 0.0 })?;
+            let on = m == Mode::Idle;
+            v.SetOpacity(if on { 1.0 } else { 0.0 })?;
+            // Hidden content rests shrunk, ready to grow in (`content_move`).
+            let s = if on { 1.0 } else { timing::CONTENT.scale as f32 };
+            v.SetScale(Vector3 { X: s, Y: s, Z: 1.0 })?;
         }
         let island = Island {
             views,
@@ -877,6 +1032,7 @@ impl Island {
             suppress_gen: Cell::new(0),
             shown_playing: Cell::new(None),
             mode_listener: RefCell::new(None),
+            reduce_motion: Cell::new(!crate::accessibility::animations_enabled()),
         };
         island.layout_bubble_art()?;
         island.render_content()?;
@@ -1230,11 +1386,11 @@ impl Island {
         Ok(())
     }
 
-    /// Move to `mode`, springing the shape and cross-fading content
-    /// (macOS `apply`).
+    /// Move to `mode`, springing the shape and moving content out and in
+    /// (macOS `apply`). Under reduce motion the shape jumps and the content
+    /// cross-fades.
     pub fn apply(&self, mode: Mode, animate: bool) -> Result<()> {
         let prev = self.mode.replace(mode);
-        let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
         let size = self.size_for(mode)?;
         let place = self.placement(mode, size);
         let rect = place.island;
@@ -1242,12 +1398,16 @@ impl Island {
         let offset = Vector2 { X: snap(rect.x, k), Y: snap(rect.y, k) };
         let radius = layout::radius_for(mode, size);
         let sz = Vector2 { X: size.0, Y: size.1 };
-        let spring = animate.then(|| mode.spring());
+        let how = animate.then(|| how_to_move(mode.spring(), self.reduce_motion.get()));
+        let spring = match how {
+            Some(Motion::Spring(s)) => Some(s),
+            _ => None,
+        };
         match spring {
             Some(s) => self.glass.shape.set(sz, radius, offset, s)?,
             None => self.glass.shape.jump(sz, radius, offset)?,
         }
-        if expanding && animate && self.glass.rim_on() && self.cfg.borrow().glass.glint {
+        if glint_fires(prev, mode, spring.is_some()) && self.glass.rim_on() && self.cfg.borrow().glass.glint {
             self.glass.sweep(size.0, radius.min(size.1 / 2.0))?;
         }
         self.update_rim()?;
@@ -1257,14 +1417,28 @@ impl Island {
             Some(s) => Some(motion::natural_motion(c, s)?),
             None => None,
         };
-        // Content cross-fade. Incoming content waits for the shape to open.
         // Content already on screen (same mode, new size) springs to its new
         // rects with the shape; incoming content is placed at once (it is
-        // faded out until then).
+        // hidden until it moves in).
         self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate)?;
+        // Outgoing content fades and shrinks, incoming grows in once the
+        // shape has started to open, both about the island's centre. Within
+        // the same mode a running transition is left alone (a re-start would
+        // delay the incoming content again); a jump always settles it.
+        let transition = prev != mode || how.is_none();
+        let pages_origin = {
+            let r = layout::pages_rect(size, self.display.borrow().has_lyrics && self.page.get() == Page::Media);
+            (r.x, r.y)
+        };
         for (v, m) in self.views.roots() {
             let on = m == mode;
-            fade(c, v, if on { 1.0 } else { 0.0 }, if on { timing::CONTENT_IN } else { timing::CONTENT_OUT }, if on && animate { timing::CONTENT_IN_DELAY } else { 0.0 }, animate)?;
+            if on {
+                let origin = if m == Mode::Expanded { pages_origin } else { (0.0, 0.0) };
+                v.SetCenterPoint(content_center(size, origin))?;
+            }
+            if transition {
+                move_content(c, v, content_move(on, how))?;
+            }
         }
         self.update_eq()?;
         self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
@@ -1285,6 +1459,25 @@ impl Island {
         Ok(())
     }
 
+    /// Press feedback on `control` (held `down`, or released). Controls
+    /// without feedback (the progress bar) are ignored.
+    pub fn press(&self, control: layout::Control, down: bool) -> Result<()> {
+        use layout::Control;
+        if !pressable(control) {
+            return Ok(());
+        }
+        let e = &self.views.expanded;
+        let button = match control {
+            Control::Tab(p) => &e.tabs[p as usize],
+            Control::Gear => &e.gear,
+            Control::Prev => &e.prev,
+            Control::Toggle => &e.toggle,
+            Control::Next => &e.next,
+            Control::Seek(_) => return Ok(()),
+        };
+        button.press(self.compositor(), down, self.reduce_motion.get())
+    }
+
     /// After a DPI / display / work-area change: re-anchor the panel and, if
     /// that moved or resized it, lay everything out again at the new scale.
     pub fn relayout(&self) -> Result<()> {
@@ -1295,8 +1488,11 @@ impl Island {
         Ok(())
     }
 
-    /// Re-check whether blur is available (transparency / Energy Saver).
+    /// Re-check the system switches: whether blur is available
+    /// (transparency effects, Energy Saver) and whether animation effects
+    /// are on (reduce motion, used from the next transition on).
     pub fn refresh_material(&self) -> Result<()> {
+        self.reduce_motion.set(!crate::accessibility::animations_enabled());
         self.glass.set_translucent(compose::translucency_allowed())
     }
 
@@ -1363,7 +1559,7 @@ impl Island {
                 // unselected ones fade to TAB_OFF.
                 for (n, t) in e.tabs.iter().enumerate() {
                     let to = if n == page as usize { 1.0 } else { TAB_OFF / TAB_ON };
-                    fade(self.compositor(), t.visual(), to, timing::RIM_FADE, 0.0, animate)?;
+                    fade(self.compositor(), t.label.visual(), to, timing::RIM_FADE, 0.0, animate)?;
                 }
             }
             Mode::Activity => {
@@ -1462,7 +1658,7 @@ impl Island {
         e.elapsed.set_text(&layout::fmt_time(d.position))?;
         e.remaining.set_text(&format!("-{}", layout::fmt_time((d.duration - d.position).max(0.0))))?;
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
-            e.toggle.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
+            e.toggle.label.set_text(&glyph_str(if d.playing { "pause.fill" } else { "play.fill" }))?;
         }
         let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
         e.lyric.set_text(comp, d.lyric.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
@@ -1499,8 +1695,13 @@ impl Island {
             a.fill_brush.SetColor(color(tint))?;
             let level = level.clamp(0.0, 1.0);
             if a.level.replace(Some(level)) != Some(level) {
-                let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
-                motion::spring_to(&a.fill, "Scale.X", level, &anim)?;
+                if self.reduce_motion.get() {
+                    motion::rest(&a.fill, "Scale.X", level)?;
+                    a.fill.SetScale(Vector3 { X: level, Y: 1.0, Z: 1.0 })?;
+                } else {
+                    let anim = motion::natural_motion(self.compositor(), Spring::SNAPPY)?;
+                    motion::spring_to(&a.fill, "Scale.X", level, &anim)?;
+                }
             }
         }
         Ok(())
@@ -1537,8 +1738,72 @@ mod tests {
     }
 
     #[test]
-    fn timespan_from_seconds() {
-        assert_eq!(secs(0.28).Duration, 2_800_000);
-        assert_eq!(secs(-1.0).Duration, 0);
+    fn content_moves_like_ios_with_a_spring() {
+        let t = timing::CONTENT;
+        let how = Some(Motion::Spring(Spring::SNAPPY));
+        let out = content_move(false, how);
+        assert_eq!(out.opacity, Step { to: 0.0, duration: t.out_duration, delay: 0.0 });
+        assert_eq!(out.scale, Step { to: t.scale as f32, duration: t.out_duration, delay: 0.0 });
+        let inn = content_move(true, how);
+        assert_eq!(inn.opacity, Step { to: 1.0, duration: t.in_duration, delay: t.in_delay });
+        assert_eq!(inn.scale, Step { to: 1.0, duration: t.in_duration, delay: t.in_delay });
+    }
+
+    #[test]
+    fn reduce_motion_cross_fades_without_visible_scaling() {
+        let how = Some(how_to_move(Spring::BOUNCY, true));
+        let d = timing::REDUCED_FADE;
+        let inn = content_move(true, how);
+        // Full size at once (it is still invisible), then fade in.
+        assert_eq!(inn.scale, Step::now(1.0));
+        assert_eq!(inn.opacity, Step { to: 1.0, duration: d, delay: 0.0 });
+        let out = content_move(false, how);
+        assert_eq!(out.opacity, Step { to: 0.0, duration: d, delay: 0.0 });
+        // Shrunk only once faded out, ready to grow in next time.
+        assert_eq!(out.scale, Step { to: timing::CONTENT.scale as f32, duration: 0.0, delay: d });
+    }
+
+    #[test]
+    fn jumps_set_content_at_once() {
+        assert_eq!(content_move(true, None), ContentMove { opacity: Step::now(1.0), scale: Step::now(1.0) });
+        let off = content_move(false, None);
+        assert_eq!((off.opacity, off.scale), (Step::now(0.0), Step::now(timing::CONTENT.scale as f32)));
+    }
+
+    #[test]
+    fn content_scales_about_the_island_centre() {
+        let c = content_center((420.0, 216.0), (0.0, 0.0));
+        assert_eq!((c.X, c.Y), (210.0, 108.0));
+        let c = content_center((420.0, 216.0), (20.0, 8.0));
+        assert_eq!((c.X, c.Y), (190.0, 100.0));
+    }
+
+    #[test]
+    fn glint_on_expand_and_activity_pop_only_while_springing() {
+        assert!(glint_fires(Mode::Compact, Mode::Expanded, true));
+        assert!(glint_fires(Mode::Compact, Mode::Activity, true));
+        assert!(glint_fires(Mode::Expanded, Mode::Activity, true));
+        assert!(!glint_fires(Mode::Activity, Mode::Activity, true), "re-asserting an activity");
+        assert!(!glint_fires(Mode::Expanded, Mode::Expanded, true));
+        assert!(!glint_fires(Mode::Expanded, Mode::Compact, true));
+        assert!(!glint_fires(Mode::Compact, Mode::Expanded, false), "reduce motion / no animation");
+    }
+
+    #[test]
+    fn press_dims_and_shrinks_then_restores() {
+        let p = timing::PRESS;
+        assert_eq!(press_look(true, false), (p.scale as f32, p.opacity as f32));
+        assert_eq!(press_look(true, true), (1.0, p.opacity as f32), "no scaling under reduce motion");
+        assert_eq!(press_look(false, false), (1.0, 1.0));
+        assert_eq!(press_look(false, true), (1.0, 1.0));
+    }
+
+    #[test]
+    fn progress_bar_has_no_press_feedback() {
+        use layout::Control;
+        for c in [Control::Prev, Control::Toggle, Control::Next, Control::Gear, Control::Tab(Page::Shelf)] {
+            assert!(pressable(c));
+        }
+        assert!(!pressable(Control::Seek(0.5)));
     }
 }

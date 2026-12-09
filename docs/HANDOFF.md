@@ -118,6 +118,21 @@ Still to check by hand on Windows:
 7. Drag a file from Explorer onto the island → Shelf; drag it back out to the desktop.
 8. Unplug / plug the charger → charging activity; connect a Bluetooth headset → activity.
 
+## Windows corners — squircle tried, rounded rects kept (2026-12-09, motion/glass polish Task 8)
+
+The island on Windows keeps `CompositionRoundedRectangleGeometry` (circular corners) at rest as
+well as in motion. The polish plan allowed a continuous-corner (squircle) `CompositionPathGeometry`
+only at rest, swapped in when the spring settles (`CompositionScopedBatch::Completed`) and swapped
+back before the next spring, because only the rounded rect can be sprung. The interop works on
+paper: windows 0.62 has `IGeometrySource2DInterop` and `CompositionPath::Create(IGeometrySource2D)`,
+so a D2D path in an `#[implement]` object is buildable. But the swap would be visible. At the
+expanded radius (36 DIPs), an iOS-style continuous corner differs from the circular arc by about
+4 DIPs (6 px at 150 %). Each settle and each start of a morph would make the corners pop under the
+bright rim hairline. The same geometry is also shared by the clip, the drop-shadow caster, the rim
+and the glint, and the hit region is cut to the rounded rect. Squircle corners on Windows need a
+shape that can be animated: a path keyframe animation (which loses the spring and its velocity) or
+a geometry Composition can spring. Left as a follow-up.
+
 ## Next
 
 1. **Mac (tomorrow):** `git pull`, `cargo test --workspace`, then the macOS checklist above.

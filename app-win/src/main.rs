@@ -23,6 +23,8 @@
 use dyn_core as _;
 
 #[cfg(windows)]
+mod accessibility;
+#[cfg(windows)]
 mod compose;
 #[cfg(windows)]
 mod controller;
@@ -238,6 +240,8 @@ fn run() -> windows::core::Result<()> {
         }
     };
     island.panel().on_event(handler);
+    // Animation / transparency effects switched: `PanelEvent::Material`.
+    let a11y = accessibility::watch(island.panel().hwnd());
 
     let (clock, next_ms) = clock_now();
     if demo {
@@ -291,6 +295,7 @@ fn run() -> windows::core::Result<()> {
     settings::clear_listeners();
     ui::shutdown();
     window::clear_handler();
+    drop(a11y);
     debug_assert_eq!(Rc::strong_count(&island), 1);
     drop(island);
     window::shutdown_queue(queue);
