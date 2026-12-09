@@ -52,32 +52,9 @@ pub fn legs(kind: Transition, w: f32, h: f32) -> Option<(Leg, Leg)> {
     }
 }
 
-/// Rolling number legs for a text box `h` DIPs tall (`timing::ROLL`): the
-/// old value pushes out and the new one in, fading, both clipped to the box.
-/// `rising`: out to the top, in from below (the Slide direction); falling:
-/// out to the bottom, in from above.
-pub fn roll_legs(rising: bool, h: f32) -> (Leg, Leg) {
-    let d = if rising { h } else { -h };
-    let still = (0.0, 0.0);
-    (
-        Leg { opacity: (1.0, 0.0), curve: OpacityCurve::Eased, from: still, to: (0.0, -d) },
-        Leg { opacity: (0.0, 1.0), curve: OpacityCurve::Eased, from: (0.0, d), to: still },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn roll_pushes_up_when_rising_and_down_when_falling() {
-        let (out, inn) = roll_legs(true, 14.0);
-        assert_eq!((out.to, inn.from, inn.to), ((0.0, -14.0), (0.0, 14.0), (0.0, 0.0)));
-        let (out, inn) = roll_legs(false, 14.0);
-        assert_eq!((out.to, inn.from, inn.to), ((0.0, 14.0), (0.0, -14.0), (0.0, 0.0)));
-        assert_eq!((out.opacity, inn.opacity), ((1.0, 0.0), (0.0, 1.0)));
-        assert_eq!(out.from, (0.0, 0.0), "the old value starts where it rests");
-    }
 
     #[test]
     fn instant_does_not_animate() {

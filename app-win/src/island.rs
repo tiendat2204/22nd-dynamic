@@ -37,7 +37,7 @@
 //! Liveliness ([`crate::live`], [`crate::split::Cues`]): an arriving
 //! activity's icon bounces once (`timing::ATTENTION`, not under reduce
 //! motion), its level value rolls up
-//! or down with the change (`timing::ROLL`), and its bar springs
+//! or down with the change (per digit, [`crate::digits`]), and its bar springs
 //! (`Spring::SMOOTH`, no overshoot). The gear, the unselected tabs and the
 //! shelf's Clear pill rest dim and fade up while the pointer is near
 //! ([`crate::reveal`]). Windows High Contrast ([`crate::contrast`]) and
@@ -63,13 +63,14 @@ use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Glass};
 use crate::icons::glyph_str;
-use crate::live::{self, Roll};
+use crate::live;
 use crate::reveal::{self, Bands};
 use crate::layout::{self, media, snap, LyricPill, PageState, ProgressPlan, Rect, SizeInput, BUBBLE, TAB_ROW};
 pub use crate::layout::{Mode, Page};
 use crate::morph::{self, Change, CompactShows, Element, Places, Slot, Step};
 use crate::motion::{self, secs, Natural, Spring};
 use crate::placement;
+use crate::digits::{self, DigitRow};
 use crate::polish;
 use crate::split::{self, NeckExpr};
 use crate::render::{label, HAlign, ImageSurface, Overflow, Renderer, Rgba, TextStyle, TextSurface};
@@ -1073,21 +1074,6 @@ impl CrossText {
         self.push(c, text, (out, inn), secs)
     }
 
-    /// Roll to `text` (a number, [`transition::roll_legs`]): up when
-    /// `rising`, down otherwise, over `secs`.
-    fn roll(&self, c: &Compositor, text: &str, rising: bool, secs: f64) -> Result<()> {
-        if self.labels[self.front.get()].text() == text {
-            return Ok(());
-        }
-        self.push(c, text, transition::roll_legs(rising, self.size.get().1), secs)
-    }
-
-    /// Swap the current text in place, leaving any running transition to
-    /// finish (a coalesced roll).
-    fn retext(&self, text: &str) -> Result<()> {
-        self.labels[self.front.get()].set_content(text, self.style.get(), self.local())
-    }
-
     /// The incoming label gets `text`; both run their legs.
     fn push(&self, c: &Compositor, text: &str, (out, inn): (Leg, Leg), secs: f64) -> Result<()> {
         let front = self.front.get();
@@ -1486,7 +1472,8 @@ fn track_identity(d: &Display) -> String {
 
 struct IdleView {
     root: ContainerVisual,
-    clock: TextSurface,
+    /// The clock (and its battery / CPU text): changed digits roll.
+    clock: DigitRow,
 }
 
 /// The compact pill's own content; its artwork and text are shared with the
@@ -1494,7 +1481,8 @@ struct IdleView {
 struct CompactView {
     root: ContainerVisual,
     eq: Equalizer,
-    wing: TextSurface,
+    /// The timer countdown: changed digits roll.
+    wing: DigitRow,
 }
 
 struct ExpandedView {
@@ -1559,8 +1547,8 @@ struct ActivityView {
     icon_root: ContainerVisual,
     icon: TextSurface,
     text: TextSurface,
-    /// Mono level value after the bar; rolls on a change ([`live::roll`]).
-    value: CrossText,
+    /// Mono level value after the bar; changed digits roll.
+    value: DigitRow,
     track: ContainerVisual,
     track_clip: CompositionRoundedRectangleGeometry,
     /// Track background (Quaternary; brighter under High Contrast).
@@ -1573,8 +1561,6 @@ struct ActivityView {
     /// Kind of the activity on screen ([`live::kind`]); `None` while none
     /// shows. A kind change restarts the value (no roll across kinds).
     kind: RefCell<Option<String>>,
-    /// When the value last rolled (coalescing, `ROLL.coalesce`).
-    rolled: Cell<Option<Instant>>,
     /// What was last announced to screen readers ([`split::Spoken`]).
     spoken: RefCell<split::Spoken>,
     /// The notification banner (drawn instead of the parts above while the
@@ -1735,14 +1721,14 @@ impl Views {
 
         let idle = {
             let root = container(c, content)?;
-            let clock = text(IDLE_CLOCK, &root)?;
+            let clock = DigitRow::new(r, &root, IDLE_CLOCK)?;
             IdleView { root, clock }
         };
 
         let compact = {
             let root = container(c, content)?;
             let eq = Equalizer::new(c, &root)?;
-            let wing = text(COMPACT_WING, &root)?;
+            let wing = DigitRow::new(r, &root, COMPACT_WING)?;
             CompactView { root, eq, wing }
         };
 
@@ -1882,7 +1868,7 @@ impl Views {
                 motion::rest(&icon_root, p, 1.0)?;
             }
             let text_s = text(ACTIVITY_TEXT, &root)?;
-            let value = CrossText::new(r, &root, ACTIVITY_VALUE)?;
+            let value = DigitRow::new(r, &root, ACTIVITY_VALUE)?;
             let track = container(c, &root)?;
             // Resized (with fully round caps) by `layout_content`.
             let track_clip = round_clip(c, &track, (1.0, 1.0), 0.5)?;
@@ -1905,7 +1891,6 @@ impl Views {
                 fill_brush,
                 level: Cell::new(None),
                 kind: RefCell::new(None),
-                rolled: Cell::new(None),
                 spoken: RefCell::new(split::Spoken::default()),
                 banner,
             }
@@ -3068,7 +3053,7 @@ impl Island {
                 a.icon.set_frame(r.icon)?;
                 a.icon_root.SetCenterPoint(Vector3 { X: r.icon.x + r.icon.w / 2.0, Y: r.icon.y + r.icon.h / 2.0, Z: 0.0 })?;
                 a.text.set_frame(r.text)?;
-                a.value.set_frame(r.value, k, anim)?;
+                a.value.set_frame(r.value)?;
                 frame(&a.track, r.track, k, anim)?;
                 // Fully round caps.
                 set_round(&a.track_clip, (r.track.w, r.track.h), r.track.h / 2.0)?;
@@ -3369,7 +3354,11 @@ impl Island {
     fn render_content(&self) -> Result<()> {
         let v = &self.views;
         let comp = self.compositor();
-        v.idle.clock.set_text(&self.idle_text())?;
+        let springs = self.springs.get();
+        let idle_on = self.mode() == Mode::Idle && !self.suppressed.get();
+        let clock = self.idle_text();
+        let how = digits::change_for(&v.idle.clock.text(), &clock, idle_on, &springs, None);
+        v.idle.clock.set_text(comp, &clock, how)?;
         let compact_on = self.mode() == Mode::Compact;
         v.morph.text.set_text(comp, &self.compact_text(), self.text_transition(compact_on))?;
 
@@ -3380,7 +3369,10 @@ impl Island {
         c.eq.root.SetIsVisible(!timer_only)?;
         // The text decides the wing's visibility (a `TextSurface` shows
         // whenever it has text): empty unless the pill shows the timer.
-        c.wing.set_text(d.wing_text())?;
+        let wing = d.wing_text();
+        // The countdown rolls down.
+        let how = digits::change_for(&c.wing.text(), wing, compact_on, &springs, Some(dyn_style::roll::RollDir::Down));
+        c.wing.set_text(comp, wing, how)?;
         let m = &v.morph;
         if timer_only {
             // 12 pt, as on macOS (not the tile's placeholder size).
@@ -3496,7 +3488,7 @@ impl Island {
         };
         let banner = d.banner.as_ref().filter(|_| act.icon == crate::banner::ICON);
         a.banner.set_visible(banner.is_some())?;
-        for v in [a.icon_root.cast::<Visual>()?, a.text.visual().cast()?, a.value.root.cast()?] {
+        for v in [a.icon_root.cast::<Visual>()?, a.text.visual().cast()?, a.value.root().cast()?] {
             v.SetIsVisible(banner.is_none())?;
         }
         if let Some(b) = banner {
@@ -3539,22 +3531,18 @@ impl Island {
         match act.level.map(|l| l.clamp(0.0, 1.0)) {
             Some(level) => {
                 let text = tokens::level_value(level);
-                let since = a.rolled.get().map(|t| t.elapsed().as_secs_f64());
-                let roll = timing::ROLL.duration;
-                match live::roll(shown, level, since, self.reduce_motion.get()) {
-                    Roll::Jump => a.value.set_text(c, &text, None)?,
-                    Roll::InPlace => a.value.retext(&text)?,
-                    Roll::Fade => {
-                        a.rolled.set(Some(Instant::now()));
-                        a.value.set_text(c, &text, Some((Transition::Fade, roll)))?;
+                // Only the changed digits roll, up while the level rises
+                // (`DigitRow` coalesces a burst of ticks).
+                let how = match shown {
+                    None => digits::Change::Jump,
+                    Some(prev) => {
+                        let dir = if level >= prev { dyn_style::roll::RollDir::Up } else { dyn_style::roll::RollDir::Down };
+                        digits::change_for(&a.value.text(), &text, true, &self.springs.get(), Some(dir))
                     }
-                    r @ (Roll::Up | Roll::Down) => {
-                        a.rolled.set(Some(Instant::now()));
-                        a.value.roll(c, &text, r == Roll::Up, roll)?;
-                    }
-                }
+                };
+                a.value.set_text(c, &text, how)?;
             }
-            None => a.value.set_text(c, "", None)?,
+            None => a.value.set_text(c, "", digits::Change::Jump)?,
         }
         a.track.SetIsVisible(has_level)?;
         if let Some(level) = act.level {

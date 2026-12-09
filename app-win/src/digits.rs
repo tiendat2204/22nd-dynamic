@@ -16,7 +16,7 @@ use std::time::Instant;
 use dyn_style::roll::{self, RollDir, DIGIT_ROLL};
 use windows::core::{Interface, Result};
 use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
-use windows_numerics::Vector3;
+use windows_numerics::{Vector2, Vector3};
 
 use crate::layout::{snap, Rect};
 use crate::motion::{self, Spring};
@@ -101,6 +101,8 @@ const CHANNELS: [&str; 4] = ["Offset.Y", "Opacity", "Scale.X", "Scale.Y"];
 impl DigitRow {
     pub fn new(r: &Renderer, parent: &ContainerVisual, style: TextStyle) -> Result<DigitRow> {
         let root = r.compositor().CreateContainerVisual()?;
+        // Rolling glyphs leave through the box's edge, not over the pill.
+        root.SetClip(&r.compositor().CreateInsetClip()?)?;
         parent.Children()?.InsertAtTop(&root)?;
         Ok(DigitRow {
             root,
@@ -135,25 +137,11 @@ impl DigitRow {
     pub fn set_frame(&self, r: Rect) -> Result<()> {
         let k = self.renderer.scale();
         self.root.SetOffset(Vector3 { X: snap(r.x, k), Y: snap(r.y, k), Z: 0.0 })?;
+        self.root.SetSize(Vector2 { X: r.w + 2.0, Y: r.h })?;
         if self.frame.replace(r) != r {
             self.layout()?;
         }
         Ok(())
-    }
-
-    /// New style (colour, size): every glyph is redrawn.
-    pub fn set_style(&self, style: TextStyle) -> Result<()> {
-        if self.style.replace(style) == style {
-            return Ok(());
-        }
-        self.widths.borrow_mut().clear();
-        self.layout()
-    }
-
-    pub fn set_color(&self, color: crate::render::Rgba) -> Result<()> {
-        let mut s = self.style.get();
-        s.color = color;
-        self.set_style(s)
     }
 
     fn ensure(&self, n: usize) -> Result<()> {
