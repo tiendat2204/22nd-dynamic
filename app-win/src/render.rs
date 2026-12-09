@@ -881,6 +881,10 @@ impl TextSurface {
         self.0.sync()
     }
 
+    pub fn style(&self) -> TextStyle {
+        self.0.state.borrow().style
+    }
+
     pub fn set_style(&self, style: TextStyle) -> Result<()> {
         self.0.state.borrow_mut().style = style;
         self.0.sync()

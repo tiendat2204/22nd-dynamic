@@ -263,6 +263,10 @@ const GAP: f32 = 12.0;
 const RIGHT: f32 = 38.0;
 /// The press target around the × (bigger than its glyph).
 const CLOSE_HIT: f32 = 34.0;
+/// A one-time code adds a row with the "Copy code" button.
+pub const COPY_ROW: f32 = 30.0;
+/// The "Copy code" button's height.
+pub const COPY_H: f32 = 22.0;
 
 /// Body lines for a body `measured_w` wide in a `box_w` column: 1 or 2 (the
 /// second ends in an ellipsis when it still doesn't fit).
@@ -283,6 +287,9 @@ pub struct Layout {
     pub title: Rect,
     pub body: Rect,
     pub close: Rect,
+    /// The "Copy code" button (a banner with a one-time code), its width
+    /// fitted by [`Layout::with_copy`].
+    pub copy: Option<Rect>,
 }
 
 /// What a press on the banner hits.
@@ -292,6 +299,8 @@ pub enum Hit {
     Open,
     /// The ×: dismiss.
     Close,
+    /// "Copy code": the one-time code to the clipboard.
+    Copy,
 }
 
 impl Layout {
@@ -308,6 +317,19 @@ impl Layout {
             title: Rect::new(tx, 25.0, tw, 19.0),
             body: Rect::new(tx, 45.0, tw, BODY_LINE * f32::from(lines)),
             close: Rect::new(WIDTH - 32.0, (h - CLOSE_SIDE) / 2.0, CLOSE_SIDE, CLOSE_SIDE),
+            copy: None,
+        }
+    }
+
+    /// The same banner with a "Copy code" button `button_w` wide under the
+    /// text (the banner grows by [`COPY_ROW`]; icon and × stay where they were).
+    pub fn with_copy(self, button_w: f32) -> Layout {
+        let (w, h) = self.size;
+        let bw = button_w.clamp(60.0, self.body.w);
+        Layout {
+            size: (w, h + COPY_ROW),
+            copy: Some(Rect::new(self.body.x, h + (COPY_ROW - COPY_H) / 2.0 - 6.0, bw, COPY_H)),
+            ..self
         }
     }
 
@@ -321,6 +343,12 @@ impl Layout {
         let (x, y) = p;
         if x < 0.0 || y < 0.0 || x > self.size.0 || y > self.size.1 {
             return None;
+        }
+        if let Some(c) = self.copy {
+            // A little slack around the button.
+            if x >= c.x - 4.0 && x <= c.x + c.w + 4.0 && y >= c.y - 4.0 && y <= c.y + c.h + 4.0 {
+                return Some(Hit::Copy);
+            }
         }
         let (cx, cy) = (self.close.x + self.close.w / 2.0, self.close.y + self.close.h / 2.0);
         if (x - cx).abs() <= CLOSE_HIT / 2.0 && (y - cy).abs() <= CLOSE_HIT / 2.0 {
@@ -578,5 +606,22 @@ mod tests {
         assert_eq!(l.hit((200.0, 60.0)), Some(Hit::Open));
         assert_eq!(l.hit((-1.0, 10.0)), None);
         assert_eq!(l.hit((10.0, 80.0)), None);
+    }
+
+    #[test]
+    fn a_one_time_code_adds_the_copy_button() {
+        let plain = Layout::new(1);
+        let l = Layout::new(1).with_copy(96.0);
+        assert_eq!(l.size, (WIDTH, HEIGHT + COPY_ROW));
+        assert_eq!((l.icon, l.close, l.title), (plain.icon, plain.close, plain.title), "the rest stays");
+        let c = l.copy.unwrap();
+        assert_eq!((c.x, c.w, c.h), (plain.body.x, 96.0, COPY_H));
+        assert!(c.y >= plain.body.y + BODY_LINE && c.y + c.h <= l.size.1, "{c:?}");
+        assert_eq!(l.hit((c.x + 10.0, c.y + 10.0)), Some(Hit::Copy));
+        assert_eq!(l.hit((plain.close.x + 11.0, plain.close.y + 11.0)), Some(Hit::Close));
+        assert_eq!(l.hit((30.0, 20.0)), Some(Hit::Open));
+        assert_eq!(plain.copy, None);
+        // Never wider than the text column.
+        assert_eq!(Layout::new(2).with_copy(999.0).copy.unwrap().w, Layout::text_w());
     }
 }

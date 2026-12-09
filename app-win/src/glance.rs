@@ -67,6 +67,31 @@ pub const DOWNLOAD_TINT: (f64, f64, f64) = (0.04, 0.52, 1.0);
 /// Separates the name from the size in a download without a known total.
 const SEP: &str = " \u{00B7} ";
 
+/// The download pill's size: a little wider than the other activities, for
+/// the name next to the bar.
+pub const DOWNLOAD_SIZE: (f32, f32) = (340.0, 36.0);
+/// The value's box ("100%", "12.3 MB").
+const DOWNLOAD_VALUE_W: f32 = 58.0;
+
+/// Where the download pill's parts sit (island DIPs): icon, the name
+/// (left-aligned), the bar when the total is known, the value on the right.
+pub fn download_rects(size: (f32, f32), has_level: bool) -> crate::layout::ActivityRects {
+    use crate::layout::Rect;
+    let (w, h) = size;
+    let icon = Rect::new(12.0, (h - 18.0) / 2.0, 22.0, 18.0);
+    let value = Rect::new(w - 12.0 - DOWNLOAD_VALUE_W, (h - 16.0) / 2.0, DOWNLOAD_VALUE_W, 16.0);
+    let text_x = icon.right() + 10.0;
+    let end = value.x - 8.0;
+    let text_w = if has_level { ((end - text_x) * 0.55).floor() } else { end - text_x };
+    let track_x = text_x + text_w + 8.0;
+    crate::layout::ActivityRects {
+        icon,
+        text: Rect::new(text_x, (h - 16.0) / 2.0, text_w, 16.0),
+        track: Rect::new(track_x, (h - 5.0) / 2.0, (end - track_x).max(0.0), 5.0),
+        value,
+    }
+}
+
 /// "512 B", "38 KB", "12.3 MB", "1.24 GB".
 pub fn fmt_bytes(b: u64) -> String {
     const K: f64 = 1024.0;
@@ -271,6 +296,17 @@ mod tests {
         assert_eq!(download_parts(&a).0, "a · b.zip");
         assert!(download_activity(&dl("x", Some(1.0), 1, DownloadState::Done), Language::En).is_none());
         assert!(download_activity(&dl("x", None, 1, DownloadState::Cancelled), Language::En).is_none());
+    }
+
+    #[test]
+    fn download_rects_keep_name_bar_and_value_apart() {
+        let r = download_rects(DOWNLOAD_SIZE, true);
+        assert!(r.icon.right() < r.text.x && r.text.right() < r.track.x && r.track.right() < r.value.x);
+        assert!(r.track.w >= 80.0 && r.text.w >= 100.0, "{r:?}");
+        assert_eq!(r.value.right(), DOWNLOAD_SIZE.0 - 12.0);
+        // Without a total the name runs up to the value.
+        let r = download_rects(DOWNLOAD_SIZE, false);
+        assert!((r.text.right() - (r.value.x - 8.0)).abs() < 0.01);
     }
 
     #[test]

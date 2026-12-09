@@ -21,8 +21,9 @@
 //!    with one exception: the two alerts can coexist (a HUD pushed during
 //!    "Focus complete"), and then the newest is attached and the other is
 //!    the bubble (icon only, its text not shown) until one expires.
-//! 1b. **System notice** — output changed, mic muted, battery, network, a
-//!    finished download (`Kind::Notice`): under a HUD, over banners and media.
+//!    Just under them, a **system notice** — output changed, mic muted,
+//!    battery, network, a finished download (`Kind::Notice`) — over banners
+//!    and media, one at a time.
 //! 2. **Notification banner** — another app's notification: over media and
 //!    the timer, under a HUD (a HUD pushed during a banner takes the island
 //!    and the banner waits in the bubble until the HUD ends). The app sets
