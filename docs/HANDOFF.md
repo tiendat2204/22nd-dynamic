@@ -579,8 +579,9 @@ real machine.
   collapse) and while tucked.
 - **Liveliness** (M3 / W3). The activity icon bounces once per arrival (`ATTENTION`). The level
   number rolls up or down by direction (`ROLL`). The HUD fill glides with SMOOTH. macOS draws
-  speaker / brightness as `variableValue` SF Symbols. Mute reads "Muted"; volume 0 unmuted
-  reads "Volume 0%".
+  speaker / brightness as `variableValue` SF Symbols. The speaker is slashed only when muted
+  (both apps); mute reads "Volume muted", volume 0 unmuted "Volume 0%". A kind change (volume →
+  brightness) jumps the number in; only same-kind ticks roll (both apps).
 - **Hover reveal** (M3 / W3). The gear, the unselected tabs and the shelf AirDrop / Clear rest at
   Tertiary and fade to Primary over 0.15 s while the pointer is in their band (the tab row, plus
   the shelf header on the Shelf page). Fades are cancellable. Off under Increase / High Contrast.
@@ -592,6 +593,12 @@ real machine.
     and bubble are labelled, and HUD changes are announced (latest only).
   - Windows: a minimal UIA provider on `WM_GETOBJECT` (Group "DynamicIsland", name = what the
     island shows, LiveSetting Polite) with UIA notifications for HUD / activity changes.
+  - One wording set for both screen readers, `dyn_style::speech`: "Volume 62%", "Volume
+    muted", "Brightness 40%", "Charging, 85%", "AirPods, 80%", "WH-1000 disconnected",
+    "Midnight City, M83" (", paused"), "Focus timer 24:59"; island + bubble join as
+    "Volume 62%. Midnight City, M83". Display glyphs ("·", "✕") are never spoken.
+  - Level ticks of the attached HUD keep being announced (settled value on macOS, latest tick on
+    Windows) even when another activity arrives in the bubble meanwhile.
 - **Fixed on the way:** charging never drew an icon on macOS (`battery.75.bolt` is not an SF
   Symbol; now `battery.100.bolt`). In R: the expanded artist and source were exposed to
   VoiceOver as unlabelled "unknown" elements and blank labels were still read
@@ -628,7 +635,8 @@ real machine.
 | `split::metaball` / `ELEMENTS` | pill 10 + circle 6 + bridge 7 = 23 fixed elements, fill only; a broken neck is a point at the bubble's centre |
 | `look::Label::high_contrast()` | Primary 1.0, Secondary .78, Tertiary .58, Quaternary .34 (`alpha_for(hc)`) |
 | `look::HC` | rim × 1.6 (cap 1), stroke 1 pt at .4, glass alpha 1.0, glass dim ≥ .75 |
-| `timing::REVEAL` | idle Tertiary, shown Primary, fade 0.15 s |
+| `timing::REVEAL` | idle Tertiary, shown Primary, fade 0.15 s, slack 8 pt past the band |
+| `layout::BUBBLE_GLYPH_PT` | 14 (timer / activity symbol in the 30 pt bubble, both apps) |
 | `timing::ATTENTION` | scale 1.12, spring BOUNCY (none under Reduce Motion) |
 | `timing::ROLL` | 0.18 s push, at most one roll per 0.05 s |
 
@@ -641,9 +649,12 @@ real machine.
   right cap while the bubble travels. Windows: the bubble stays a separate visual; a black
   "bridge neck" ShapeVisual is driven by one `ExpressionAnimation` from the springing island and
   bubble (`neck_width` in expression form), plus a squash-stretch (`STRETCH` 0.12) while the neck
-  pinches. Merge fades the bubble after `MERGE_FADE_DELAY` 0.12 s.
+  pinches. Merge fades the bubble after `MERGE_FADE_DELAY` 0.12 s. The expressions are bound
+  only while a bubble is out, splitting or merging; a one-shot timer (`split::settle_secs`)
+  releases them once a merge has settled, so nothing is bound at rest without a bubble.
 - **Bubble fill.** macOS: the island's own glass material (notch: pure black, no rim, no shadow).
-  Windows: opaque black (was 0.92; no darker band over the neck).
+  Windows: opaque black (was 0.92; no darker band over the neck). Neither draws a bubble border
+  at normal contrast.
 - **High contrast rim.** macOS: rim × 1.6 plus a 1 pt white stroke at .4, and a bubble hairline
   at rest. Windows: the rim is replaced by a 1 DIP outline in the theme's system colour, solid
   fill, no shadow / tint / glint (Windows convention); the neck stays (opaque black).
@@ -652,6 +663,11 @@ real machine.
 - **Screen readers.** macOS: per-control VoiceOver labels and a slider. Windows: one UIA element
   (no fragment tree), UIA notifications (latest only) instead of a live region.
 - **Notch HUD (macOS):** the level value is not drawn (the wing has no room); unchanged.
+- **Timer ring.** Both centre the 128 pt ring in the page area that shows: Windows 14 / 14 in
+  the 156 page; macOS 12 / 12 in the 152 pt left after its 4 pt top pad (measured on screen:
+  12 px under the tab row, 12 px above the island's bottom edge). Moving macOS to 14 would
+  de-centre it, so it stays.
+- **Rim colour.** Both go white while the focus timer holds the compact pill over paused media.
 
 ### Dev aids (new)
 - `--demo-split` (both apps): demo media in compact; a charging bubble splits out and merges back
@@ -682,7 +698,8 @@ pointer, System Events label dump; no real media was playing at the time):
   Settings`, slider "Playback position" 84 ("1:24 of 4:03", min 0 max 243, AXIncrement /
   AXDecrement), `Clear shelf | AirDrop`, timer `Start timer | Reset timer | 5/15/25/50 minutes |
   Custom duration`, activity "Volume 62%; beside it: Now playing: Midnight City, M83", bubble
-  "Charging, 85%"; Not playing has no slider, transport or blank texts;
+  "Charging, 85%" (after the shared wording, the activity reads "Volume 69%. Midnight City, M83"
+  and the bubble "Midnight City, M83", dumped from the release build with `--demo-activity=roll`); Not playing has no slider, transport or blank texts;
 - hover reveal (tab row / shelf header bright, page body / outside dim), five ~100 ms flicks
   settle collapsed (120 ms recheck), idle CPU 0.0 %.
 
@@ -691,7 +708,8 @@ Still to check:
    beside the media for 2.2 s, then merge; a volume key during it → HUD attached, the artwork in
    the bubble, charging back afterwards if still alive.
 2. Real volume keys from idle: one bounce per press burst, none on held-key ticks; mute → "Muted"
-   and no bounce; brightness while the volume HUD shows → one bounce.
+   and no bounce ("Volume muted"); brightness while the volume HUD shows → one bounce, the
+   number jumps (no roll).
 3. Focus timer running with music: timer bubble; pause the music → the timer attaches and the
    artwork moves to the bubble.
 4. VoiceOver actually running: labels spoken by purpose, slider increment/decrement seeks ±10 s
@@ -726,7 +744,8 @@ Still to check:
 7. **Bubble edge cases:** hover to expand while the bubble is out → it merges away at once, nothing
    left over the expanded island, splits out again on collapse; tucked pill shows no bubble;
    privacy dots sit after the bubble; DPI change / monitor move keeps bubble, neck and island
-   aligned; idle CPU 0 % with the bubble out (DWM with bound expressions).
+   aligned; idle CPU 0 % with the bubble out (DWM with bound expressions); after a merge settles
+   the neck is unbound (no expression running at rest without a bubble).
 8. **Bounce and roll:** `--demo-activity` / one volume press from idle → icon pops 1.12 and
    settles; held key → no more bounces; brightness during the volume HUD → one bounce. Volume up
    rolls up (from below), down rolls down; held key → no stacking, ends on the right value, bar
@@ -742,7 +761,7 @@ Still to check:
     app and press volume keys: Narrator says "Volume 62%" (the element is created on the first
     announcement). Then: hover reads "Midnight City, M83" ("…, paused"; clock/status when idle);
     scan mode finds the Group; a held key speaks only the latest value; mute → "Volume muted",
-    0 unmuted → "Volume 0%"; charger → "Charging, 85%"; AirPods → "AirPods, 80%". Inspect /
+    0 unmuted → "Volume 0%" with the wave icon, not the slashed speaker; charger → "Charging, 85%"; AirPods → "AirPods, 80%". Inspect /
     Accessibility Insights: Name, ControlType Group, LiveSetting Polite, AutomationId
     DynamicIsland, Notification events (`22ndDynamic.Activity`), a Name property-changed event
     on a title change. Quit with Narrator running → no crash or hang.
@@ -751,8 +770,12 @@ Still to check:
 
 ### Deferred minors (round 3)
 - **Shared / both:**
-  - Spoken strings are English only (macOS labels and Windows UIA); move them to
+  - Spoken strings are English only; they are one table now (`dyn_style::speech`), to move to
     `dyn_settings::i18n` as shared `a11y.*` keys.
+  - The attention bounce delay differs: Windows `CONTENT.in_delay`, macOS `in_delay +
+    in_duration / 2` (same tokens, different formula).
+  - macOS dev hooks `--a11y-flip=secs` and `DYN_DEMO_TICK` are in release builds (harmless,
+    documented; could be gated behind `--demo`).
   - Bubble content swaps (media ↔ timer ↔ activity) are a hard cut, no cross-fade.
   - Idle Tertiary for revealed controls is < 3:1 over glass (accepted: secondary, hover reveals,
     off in HC).
@@ -782,8 +805,7 @@ Still to check:
   the merged bubble sits over the compact EQ bars for ~0.3 s while it fades; `STRETCH` /
   `MERGE_FADE_DELAY` live in app-win (move to `dyn_style::split` if macOS wants them).
 - **Windows a11y (W3):** `GetPatternProvider` returns S_OK without writing the out param (relies
-  on the caller nulling it); `update_accessible_name` holds the display borrow across the UIA
-  event.
+  on the caller nulling it).
 
 ## Verified on a real Mac (2026-12-09)
 
