@@ -751,26 +751,98 @@ struct Anchor {
     at: Instant,
 }
 
+/// Knob diameter while the bar is dragged (round 2 #6: knob only then).
+const KNOB: f32 = 12.0;
+
+/// Track rect (media-page DIPs) and cap radius, at rest or hovered.
+fn track_look(hover: bool) -> (Rect, f32) {
+    (layout::track_rect(hover), layout::track_radius(hover))
+}
+
+/// The knob, centred on the track at fraction `f` (clamped).
+fn knob_rect(f: f32) -> Rect {
+    let t = media::TRACK;
+    let (cx, cy) = (t.x + f.clamp(0.0, 1.0) * t.w, t.y + t.h / 2.0);
+    Rect::new(cx - KNOB / 2.0, cy - KNOB / 2.0, KNOB, KNOB)
+}
+
 struct Progress {
     track: ContainerVisual,
+    /// Rounded caps; follows the track height.
+    clip: CompositionRoundedRectangleGeometry,
     fill: SpriteVisual,
     fill_brush: CompositionColorBrush,
     anchor: RefCell<Option<Anchor>>,
     /// The fill animates (expanded and visible).
     armed: Cell<bool>,
+    /// Pointer over the bar or dragging it: the track is `TRACK_HOVER` tall.
+    hover: Cell<bool>,
+    /// Shown only while the bar is dragged.
+    knob: SpriteVisual,
+    /// Fraction under the pointer while dragging (the fill holds there).
+    scrub: Cell<Option<f32>>,
 }
 
 impl Progress {
     fn new(c: &Compositor, parent: &ContainerVisual) -> Result<Progress> {
         let track = container(c, parent)?;
-        let r = media::TRACK;
-        round_clip(c, &track, (r.w, r.h), layout::track_radius(false))?;
+        let (r, radius) = track_look(false);
+        let clip = round_clip(c, &track, (r.w, r.h), radius)?;
         let (bg, _) = solid(c, &track, label(Label::Quaternary))?;
         bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let (fill, fill_brush) = solid(c, &track, fill_tint(None, true))?;
         fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
-        Ok(Progress { track, fill, fill_brush, anchor: RefCell::new(None), armed: Cell::new(false) })
+        let (knob, _) = solid(c, parent, label(Label::Primary))?;
+        knob.SetSize(Vector2 { X: KNOB, Y: KNOB })?;
+        round_clip(c, &knob, (KNOB, KNOB), KNOB / 2.0)?;
+        knob.SetIsVisible(false)?;
+        Ok(Progress {
+            track,
+            clip,
+            fill,
+            fill_brush,
+            anchor: RefCell::new(None),
+            armed: Cell::new(false),
+            hover: Cell::new(false),
+            knob,
+            scrub: Cell::new(None),
+        })
+    }
+
+    /// Frame the track (and its caps) for the hover state: sprung with
+    /// `anim`, or at once.
+    fn place_track(&self, scale: f32, anim: Option<&Natural>) -> Result<()> {
+        let (r, radius) = track_look(self.hover.get());
+        frame(&self.track, r, scale, anim)?;
+        let h = snap(r.h, scale);
+        let radius = radius.min(h / 2.0);
+        match anim {
+            Some(a) => {
+                motion::spring_to(&self.clip, "Size.Y", h, a)?;
+                motion::spring_to(&self.clip, "CornerRadius.X", radius, a)?;
+                motion::spring_to(&self.clip, "CornerRadius.Y", radius, a)
+            }
+            None => {
+                motion::rest(&self.clip, "Size.Y", h)?;
+                motion::rest(&self.clip, "CornerRadius.X", radius)?;
+                motion::rest(&self.clip, "CornerRadius.Y", radius)?;
+                set_round(&self.clip, (snap(r.w, scale), h), radius)
+            }
+        }
+    }
+
+    /// Dragging at fraction `f` (knob shown, fill held there), or not.
+    fn set_scrub(&self, f: Option<f32>) -> Result<()> {
+        self.scrub.set(f);
+        self.knob.SetIsVisible(f.is_some())?;
+        if let Some(f) = f {
+            let k = knob_rect(f);
+            self.knob.SetOffset(Vector3 { X: k.x, Y: k.y, Z: 0.0 })?;
+            motion::stop(&self.fill, "Scale.X")?;
+            self.fill.SetScale(Vector3 { X: f.clamp(0.0, 1.0), Y: 1.0, Z: 1.0 })?;
+        }
+        Ok(())
     }
 
     /// New playback state from the display. Returns true if the animation
@@ -804,6 +876,10 @@ impl Progress {
     /// keyframe animation to 1.0 over the remaining time / rate, or a still
     /// fraction when paused.
     fn arm(&self, c: &Compositor) -> Result<()> {
+        if self.scrub.get().is_some() {
+            // The drag owns the fill; it re-arms on release.
+            return Ok(());
+        }
         let Some(a) = self.anchor.borrow().clone() else { return Ok(()) };
         let pos = layout::extrapolate(a.pos, a.rate, a.playing, a.at.elapsed().as_secs_f64(), a.duration);
         self.armed.set(true);
@@ -1598,6 +1674,11 @@ impl Island {
             progress.arm(c)?;
         } else {
             progress.disarm()?;
+            // Hidden: no drag, no hover; the track rests.
+            progress.set_scrub(None)?;
+            if progress.hover.replace(false) {
+                progress.place_track(k, None)?;
+            }
         }
 
         self.layout_bubble(mode, rect, anim.as_ref(), animate)?;
@@ -1663,6 +1744,51 @@ impl Island {
         self.views.expanded.title.set_scroll(on)
     }
 
+    /// Track fraction under `p` (island DIPs), clamped, while the expanded
+    /// Media page shows.
+    pub fn track_fraction(&self, p: (f32, f32)) -> Option<f32> {
+        if self.mode() != Mode::Expanded || self.page.get() != Page::Media {
+            return None;
+        }
+        let size = self.size_for(Mode::Expanded).ok()?;
+        let pages = layout::pages_rect(size, self.display.borrow().has_lyrics);
+        Some(layout::seek_fraction(p.0 - pages.x))
+    }
+
+    /// The pointer is over the progress bar (or not): the track springs to
+    /// `TRACK_HOVER` (`TRACK_REST`); instant under reduce motion. A drag
+    /// keeps it grown.
+    pub fn set_track_hover(&self, over: bool) -> Result<()> {
+        let p = &self.views.expanded.progress;
+        let shown = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
+        let on = (over && shown) || p.scrub.get().is_some();
+        if p.hover.replace(on) == on {
+            return Ok(());
+        }
+        let anim = if self.reduce_motion.get() {
+            None
+        } else {
+            Some(motion::natural_motion(self.compositor(), Spring::SNAPPY)?)
+        };
+        p.place_track(self.scale(), anim.as_ref())
+    }
+
+    /// Dragging the progress bar with the pointer at `p` (island DIPs), or
+    /// released (`None`): the knob shows only while dragging and the fill
+    /// follows it; on release the fill runs from playback again.
+    pub fn set_scrub(&self, p: Option<(f32, f32)>) -> Result<()> {
+        let f = p.and_then(|p| self.track_fraction(p));
+        let progress = &self.views.expanded.progress;
+        progress.set_scrub(f)?;
+        if f.is_some() {
+            self.set_track_hover(true)
+        } else if self.mode() == Mode::Expanded && self.page.get() == Page::Media {
+            progress.arm(self.compositor())
+        } else {
+            Ok(())
+        }
+    }
+
     // ------------------------------------------------------------ layout
 
     fn update_eq(&self) -> Result<()> {
@@ -1709,7 +1835,7 @@ impl Island {
                 e.artist.set_frame(media::ARTIST)?;
                 e.source.set_frame(media::SOURCE)?;
                 self.layout_times()?;
-                frame(&e.progress.track, media::TRACK, k, anim)?;
+                e.progress.place_track(k, anim)?;
                 e.prev.set_frame(media::PREV)?;
                 e.toggle.set_frame(media::TOGGLE)?;
                 e.next.set_frame(media::NEXT)?;
@@ -1897,6 +2023,27 @@ impl Island {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_grows_about_its_centre_on_hover() {
+        let (rest, r0) = track_look(false);
+        let (hover, r1) = track_look(true);
+        assert_eq!((rest.h, hover.h), (layout::TRACK_REST, layout::TRACK_HOVER));
+        assert_eq!((r0, r1), (rest.h / 2.0, hover.h / 2.0), "round caps");
+        assert_eq!((rest.x, rest.w), (hover.x, hover.w));
+        assert!((rest.y + rest.h / 2.0 - (hover.y + hover.h / 2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn knob_sits_on_the_track_at_the_fraction() {
+        let t = media::TRACK;
+        let k = knob_rect(0.5);
+        assert_eq!((k.w, k.h), (KNOB, KNOB));
+        assert!((k.x + KNOB / 2.0 - (t.x + t.w / 2.0)).abs() < 1e-4);
+        assert!((k.y + KNOB / 2.0 - (t.y + t.h / 2.0)).abs() < 1e-4);
+        assert_eq!(knob_rect(2.0), knob_rect(1.0), "clamped");
+        assert_eq!(knob_rect(-1.0).x, t.x - KNOB / 2.0);
+    }
 
     #[test]
     fn track_identity_ignores_position() {

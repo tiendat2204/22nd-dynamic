@@ -354,6 +354,9 @@ mod win {
             false
         }
         fn pointer_drag(&self, _p: Point) {}
+        /// The pointer moved over the island without a press (`Some`), or
+        /// left the hit window (`None`): hover feedback (progress track).
+        fn pointer_move(&self, _p: Option<Point>) {}
         fn pointer_up(&self, _p: Point) {}
         /// The press ended without a release on the island (capture lost).
         fn pointer_cancel(&self) {}
@@ -711,14 +714,18 @@ mod win {
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
                 enter(hwnd, sink);
+                let (on_island, p) = locate(x_of(lparam), y_of(lparam));
                 if INPUT.with(|i| i.borrow().captured) {
-                    sink.pointer_drag(locate(x_of(lparam), y_of(lparam)).1);
+                    sink.pointer_drag(p);
+                } else {
+                    sink.pointer_move(on_island.then_some(p));
                 }
             }
             WM_MOUSELEAVE => {
                 INPUT.with(|i| i.borrow_mut().tracking = false);
                 // While a control holds the pointer the release decides.
                 if !INPUT.with(|i| i.borrow().captured) {
+                    sink.pointer_move(None);
                     leave(hwnd, sink);
                 }
             }

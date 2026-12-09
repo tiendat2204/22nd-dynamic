@@ -472,9 +472,10 @@ impl InputSink for Pointer {
         let Some(c) = with_island(|i| i.control_at(p)).flatten() else { return false };
         STATE.with(|s| s.borrow_mut().pressed = Some(c));
         show_press(c, true);
-        // A press on the progress bar seeks at once (macOS).
+        // A press on the progress bar seeks at once (macOS) and shows the knob.
         if matches!(c, Control::Seek(_)) {
             Pointer::activate(c);
+            scrub(Some(p));
         }
         true
     }
@@ -483,8 +484,18 @@ impl InputSink for Pointer {
         // A held button lets go while the pointer is off it, and presses
         // again when it comes back.
         let Some(pressed) = STATE.with(|s| s.borrow().pressed) else { return };
+        if matches!(pressed, Control::Seek(_)) {
+            // The knob follows the pointer along the bar.
+            scrub(Some(p));
+            return;
+        }
         let under = with_island(|i| i.control_at(p)).flatten();
         show_press(pressed, holds_press(pressed, under));
+    }
+
+    fn pointer_move(&self, p: Option<Point>) {
+        let over = p.and_then(|p| with_island(|i| i.control_at(p)).flatten());
+        track_hover(matches!(over, Some(Control::Seek(_))));
     }
 
     fn pointer_up(&self, p: Point) {
@@ -492,9 +503,15 @@ impl InputSink for Pointer {
         show_press(pressed, false);
         let now = with_island(|i| i.control_at(p)).flatten();
         match (pressed, now) {
-            // Released somewhere else on the bar: seek there.
-            (Control::Seek(a), Some(Control::Seek(b))) if a != b => Pointer::activate(Control::Seek(b)),
-            (Control::Seek(_), _) => {}
+            // Dragged along the bar: seek where it was let go.
+            (Control::Seek(a), _) => {
+                let b = with_island(|i| i.track_fraction(p)).flatten();
+                scrub(None);
+                if let Some(b) = b.filter(|&b| b != a) {
+                    Pointer::activate(Control::Seek(b));
+                }
+                track_hover(matches!(now, Some(Control::Seek(_))));
+            }
             (c, Some(n)) if n == c => Pointer::activate(c),
             _ => {}
         }
@@ -503,8 +520,22 @@ impl InputSink for Pointer {
     fn pointer_cancel(&self) {
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
             show_press(pressed, false);
+            if matches!(pressed, Control::Seek(_)) {
+                scrub(None);
+                track_hover(false);
+            }
         }
     }
+}
+
+/// Progress-bar drag at `p` (knob + held fill), or its end.
+fn scrub(p: Option<Point>) {
+    log_err("scrub", with_island(|i| i.set_scrub(p)).unwrap_or(Ok(())));
+}
+
+/// The progress track grows while the pointer is over it.
+fn track_hover(over: bool) {
+    log_err("track hover", with_island(|i| i.set_track_hover(over)).unwrap_or(Ok(())));
 }
 
 /// The pointer keeps a press on `pressed` while it is over that control.
