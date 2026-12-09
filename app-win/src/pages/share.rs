@@ -78,6 +78,9 @@ pub fn share(hwnd: HWND, paths: &[PathBuf], title: &str) -> Result<()> {
     let token = manager.DataRequested(&TypedEventHandler::new(
         move |_: Ref<DataTransferManager>, args: Ref<DataRequestedEventArgs>| {
             let Some(args) = args.as_ref() else { return Ok(()) };
+            if cfg!(debug_assertions) {
+                eprintln!("22nd Dynamic: share: the sheet asked for the data");
+            }
             let fill = || -> Result<()> {
                 let data = args.Request()?.Data()?;
                 data.Properties()?.SetTitle(&title)?;
@@ -95,8 +98,12 @@ pub fn share(hwnd: HWND, paths: &[PathBuf], title: &str) -> Result<()> {
     // back, so take it again (the right click was ours, so Windows allows it).
     // SAFETY: as above.
     unsafe {
-        let _ = SetForegroundWindow(hwnd);
-        interop.ShowShareUIForWindow(hwnd)
+        let fg = SetForegroundWindow(hwnd).as_bool();
+        let r = interop.ShowShareUIForWindow(hwnd);
+        if cfg!(debug_assertions) {
+            eprintln!("22nd Dynamic: share: foreground {fg}, sheet {r:?}");
+        }
+        r
     }
 }
 

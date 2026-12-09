@@ -1546,6 +1546,11 @@ fn dev_action(name: &str) -> bool {
         log_err("peek", with_island(|i| i.peek(v == "on")).unwrap_or(Ok(())));
         return true;
     }
+    // `share:<path>`: the Share sheet for a file (as the shelf tile's menu does).
+    if let Some(p) = name.strip_prefix("share:") {
+        with_island(|i| i.pages().dev_share(PathBuf::from(p)));
+        return true;
+    }
     // `drag-zone:on|off`: grow the drop target as if a drag were nearing.
     if let Some(v) = name.strip_prefix("drag-zone:") {
         crate::input::set_drag_near(v == "on");

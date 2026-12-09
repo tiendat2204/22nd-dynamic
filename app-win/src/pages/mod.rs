@@ -349,6 +349,16 @@ impl Pages {
         Ok(())
     }
 
+    /// Dev (`share:<path>`): the Share sheet for `path`, as the tile menu's Share… does.
+    #[cfg(debug_assertions)]
+    pub fn dev_share(&self, path: PathBuf) {
+        let Some(a) = self.inner.attached.get() else { return };
+        let title = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        if let Err(e) = share::share(a.hwnd, &[path], &title) {
+            eprintln!("22nd Dynamic: share: {e}");
+        }
+    }
+
     /// Dev: `ms` from now, drag `path` onto the island through real OLE (see
     /// [`Inner::selftest`]), for `--selftest-drop=<file>`.
     #[cfg(debug_assertions)]
