@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped only for migrations that cannot be expressed with `#[serde(default)]`.
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 
 // ------------------------------------------------------------------ glass
 
@@ -36,7 +36,7 @@ impl GlassPreset {
     /// Darkening the preset starts from (the user can still change it).
     pub fn default_dim(self) -> f64 {
         match self {
-            Self::Liquid => 0.55,
+            Self::Liquid => 0.40,
             Self::Crystal => 0.20,
             Self::Frosted => 0.35,
             Self::Smoked => 0.82,
@@ -46,7 +46,7 @@ impl GlassPreset {
     /// sRGBA tint to give the glass material (`NSGlassEffectView.tintColor`).
     pub fn tint(self) -> (f64, f64, f64, f64) {
         match self {
-            Self::Liquid => (0.0, 0.0, 0.0, 0.82),
+            Self::Liquid => (0.0, 0.0, 0.0, 0.70),
             Self::Crystal => (0.08, 0.10, 0.14, 0.35),
             Self::Frosted => (0.92, 0.94, 0.98, 0.22),
             Self::Smoked => (0.04, 0.04, 0.05, 0.95),
@@ -74,7 +74,7 @@ impl Default for Glass {
             dim: GlassPreset::Liquid.default_dim(),
             rim_light: true,
             glint: true,
-            rim_intensity: 0.7,
+            rim_intensity: 0.6,
             shadow: true,
         }
     }
@@ -432,7 +432,10 @@ impl Config {
             Ok(v) => v,
             Err(_) => return Config::default(),
         };
+        // `clamp` overwrites `version`, so read the stored one from the raw JSON first.
+        let from_version = value.get("version").and_then(Value::as_u64).unwrap_or(1) as u32;
         let mut c: Config = lenient(&Config::default(), &value);
+        migrate(&mut c, from_version);
         c.clamp();
         c
     }
@@ -475,6 +478,19 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// Overlay `input` onto `default` one leaf at a time, keeping only the leaves
 /// that still produce a valid `T`. A bad field therefore costs only that field.
+/// Upgrade values saved by an older version. Only values still equal to the old
+/// defaults (serialised verbatim, so exact comparison is safe) are replaced.
+fn migrate(c: &mut Config, from_version: u32) {
+    if from_version < 2 {
+        if c.glass.preset == GlassPreset::Liquid && c.glass.dim == 0.55 {
+            c.glass.dim = GlassPreset::Liquid.default_dim();
+        }
+        if c.glass.rim_intensity == 0.7 {
+            c.glass.rim_intensity = Glass::default().rim_intensity;
+        }
+    }
+}
+
 fn lenient<T: Serialize + DeserializeOwned + Clone>(default: &T, input: &Value) -> T {
     let Ok(mut base) = serde_json::to_value(default) else {
         return default.clone();
@@ -661,6 +677,47 @@ mod tests {
         assert_eq!(Config::from_json("not json"), Config::default());
         assert_eq!(Config::from_json("[1,2]"), Config::default());
         assert_eq!(Config::from_json(""), Config::default());
+    }
+
+    #[test]
+    fn v1_defaults_migrate() {
+        let c = Config::from_json(r#"{"version":1,"glass":{"preset":"liquid","dim":0.55,"rim_intensity":0.7}}"#);
+        assert_eq!(c.glass.dim, 0.40);
+        assert_eq!(c.glass.rim_intensity, 0.6);
+        assert_eq!(c.version, 2);
+    }
+
+    #[test]
+    fn v1_hand_tuned_kept() {
+        let c = Config::from_json(r#"{"version":1,"glass":{"preset":"liquid","dim":0.3,"rim_intensity":0.9}}"#);
+        assert_eq!(c.glass.dim, 0.3);
+        assert_eq!(c.glass.rim_intensity, 0.9);
+    }
+
+    #[test]
+    fn v1_other_preset_dim_kept() {
+        let c = Config::from_json(r#"{"version":1,"glass":{"preset":"smoked","dim":0.82}}"#);
+        assert_eq!(c.glass.dim, 0.82);
+    }
+
+    #[test]
+    fn v2_not_remigrated() {
+        let c = Config::from_json(r#"{"version":2,"glass":{"dim":0.55}}"#);
+        assert_eq!(c.glass.dim, 0.55);
+    }
+
+    #[test]
+    fn missing_version_is_v1() {
+        let c = Config::from_json(r#"{"glass":{"dim":0.55}}"#);
+        assert_eq!(c.glass.dim, 0.40);
+    }
+
+    #[test]
+    fn liquid_windows_darkening_floor() {
+        let tint = GlassPreset::Liquid.tint().3 * 0.15;
+        let dim = GlassPreset::Liquid.default_dim();
+        let d = 1.0 - (1.0 - tint) * (1.0 - dim);
+        assert!(d >= 0.45, "darkening {d}");
     }
 
     #[test]

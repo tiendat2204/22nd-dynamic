@@ -4,11 +4,11 @@
 //! ## Preset tint on Windows
 //!
 //! On macOS the preset tint goes to `NSGlassEffectView.tintColor`, which the
-//! Liquid Glass material blends in softly — a black tint at α 0.82 still reads
+//! Liquid Glass material blends in softly — a black tint at α 0.70 still reads
 //! as glass — and the "Glass Opacity" dim (black at `dim`) sits on top. The
 //! Windows host backdrop brush is a plain blur with no material of its own, so
 //! a straight-alpha tint at the preset's α would add up with the dim to
-//! ≈ 92 % black for Liquid (1 − 0.18 × 0.45), far darker than macOS.
+//! ≈ 82 % black for Liquid (1 − 0.30 × 0.60), far darker than macOS.
 //!
 //! Mapping used here: the tint is laid over the blur at **α × [`TINT_ALPHA_SCALE`]**
 //! (0.15), then the dim at the setting's value. The dim then dominates like on
@@ -16,7 +16,7 @@
 //!
 //! | preset | macOS tint α | Windows tint α | dim | total darkening (black presets) |
 //! |---|---|---|---|---|
-//! | Liquid | 0.82 | 0.123 | 0.55 | ≈ 0.61 |
+//! | Liquid | 0.70 | 0.105 | 0.40 | ≈ 0.46 |
 //! | Crystal | 0.35 | 0.053 | 0.20 | ≈ 0.24 |
 //! | Frosted | 0.22 (white) | 0.033 (white) | 0.35 | — |
 //! | Smoked | 0.95 | 0.143 | 0.82 | ≈ 0.85 |
@@ -79,18 +79,18 @@ mod tests {
     fn default_is_liquid() {
         let g = glass();
         assert_eq!(g.tint.0, 0.0);
-        assert!((g.tint.3 - 0.82 * TINT_ALPHA_SCALE).abs() < 1e-6);
-        assert_eq!(g.dim, 0.55);
+        assert!((g.tint.3 - 0.70 * TINT_ALPHA_SCALE).abs() < 1e-6);
+        assert_eq!(g.dim, 0.40);
         assert!(g.rim_light);
         assert!(g.glint);
-        assert_eq!(g.rim_intensity, 0.7);
+        assert_eq!(g.rim_intensity, 0.6);
     }
 
     #[test]
     fn liquid_reads_like_the_macos_dim() {
-        // ≈ the 0.55 dim over the blur, not the 0.92 of tint 0.82 + dim 0.55.
+        // ≈ the 0.40 dim over the blur, not the ~0.82 of tint 0.70 + dim 0.40 at full alpha.
         let d = glass().darkening();
-        assert!((0.55..0.65).contains(&d), "darkening {d}");
+        assert!((0.45..0.50).contains(&d), "darkening {d}");
     }
 
     #[test]
