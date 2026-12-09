@@ -1,6 +1,7 @@
 //! "Web Browsing Mode" filter: hides short-form / social clips playing in a
 //! browser so the island only shows real listening sessions.
 
+use crate::browsers;
 use dyn_core::NowPlaying;
 
 /// Bundle-id prefixes of web browsers (and their beta/canary variants).
@@ -21,49 +22,10 @@ const BROWSER_PREFIXES: &[&str] = &[
     "net.imput.helium",
 ];
 
-/// Windows AppUserModelId prefixes (lowercase) of web browsers, as reported by
-/// the system media transport controls (`SourceAppUserModelId`). Compared
-/// against the AUMID's package/app part (before `!`, without `.exe`).
-const WINDOWS_BROWSER_PREFIXES: &[&str] = &[
-    "chrome", // Chrome, Chrome.Canary, ChromeBeta, chrome.exe
-    "chromium",
-    "msedge", // Edge, MSEdgeBeta, msedge.exe
-    "microsoft.microsoftedge",
-    "microsoftedge",
-    "308046b0af4a39cb", // Firefox (default install)
-    "firefox",
-    "brave", // Brave, BraveSoftware.Brave-Browser
-    "opera", // Opera, OperaGXStable
-    "vivaldi",
-    "thebrowsercompany.", // Arc, Dia
-    "coccoc",
-    "waterfox",
-    "librewolf",
-    "zen.",
-    "zenbrowser",
-];
-
-/// Windows AUMIDs that are exactly a (short) browser name. `browser` is Cốc
-/// Cốc's executable (`browser.exe`).
-const WINDOWS_BROWSER_EXACT: &[&str] = &["arc", "zen", "browser"];
-
-fn is_windows_browser(aumid: &str) -> bool {
-    let lower = aumid.to_ascii_lowercase();
-    // Installed web apps (PWAs: `Chrome._crx_<id>`, `MSEdge._crx_<id>`) are
-    // dedicated apps with their own window, not browser tabs.
-    if lower.contains("_crx_") {
-        return false;
-    }
-    let head = lower.split('!').next().unwrap_or_default();
-    // Some apps report an exe path instead of an AUMID: use the file name.
-    let head = head.rsplit(['\\', '/']).next().unwrap_or_default();
-    let head = head.strip_suffix(".exe").unwrap_or(head);
-    WINDOWS_BROWSER_EXACT.contains(&head) || WINDOWS_BROWSER_PREFIXES.iter().any(|p| head.starts_with(p))
-}
-
-/// True when `bundle_id` (macOS bundle id, or Windows AUMID) is a web browser.
+/// True when `bundle_id` (macOS bundle id, or Windows AUMID / exe path) is a
+/// web browser. The Windows part is the shared table in [`crate::browsers`].
 pub fn is_browser(bundle_id: &str) -> bool {
-    BROWSER_PREFIXES.iter().any(|p| bundle_id.starts_with(p)) || is_windows_browser(bundle_id)
+    BROWSER_PREFIXES.iter().any(|p| bundle_id.starts_with(p)) || browsers::is_windows_browser(bundle_id)
 }
 
 /// Whole words (case-insensitive) that identify short-form/social clips.

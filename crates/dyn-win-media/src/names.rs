@@ -3,32 +3,10 @@
 
 // Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/media.rs, modified 2026-12-08
 
+use dyn_media::browsers;
+
 /// `YouTube Music` PWA id as installed by Chrome / Edge (`<Browser>._crx_<id>`).
 const YT_MUSIC_PWA_ID: &str = "cinhimbnkkaeohfgghhklpknlkffjgod";
-
-const COC_COC: &str = "Cốc Cốc";
-
-/// AUMID head (lowercase, before `!`, no `.exe`) prefix -> display name.
-/// Longer / more specific prefixes first.
-const PREFIX_NAMES: &[(&str, &str)] = &[
-    ("chromium", "Chromium"),
-    ("chrome", "Chrome"),
-    ("msedge", "Edge"),
-    ("microsoft.microsoftedge", "Edge"),
-    ("microsoftedge", "Edge"),
-    ("308046b0af4a39cb", "Firefox"),
-    ("firefox", "Firefox"),
-    ("brave", "Brave"),
-    ("opera", "Opera"),
-    ("vivaldi", "Vivaldi"),
-    ("coccoc", COC_COC),
-    ("thebrowsercompany.dia", "Dia"),
-    ("thebrowsercompany.", "Arc"),
-    ("waterfox", "Waterfox"),
-    ("librewolf", "LibreWolf"),
-    ("zen.", "Zen"),
-    ("zenbrowser", "Zen"),
-];
 
 /// Case-insensitive substring -> display name, for dedicated players.
 const CONTAINS_NAMES: &[(&str, &str)] = &[
@@ -50,13 +28,6 @@ const CONTAINS_NAMES: &[(&str, &str)] = &[
     ("amazon music", "Amazon Music"),
 ];
 
-/// App part of an AUMID, lowercased: before `!`, without a trailing `.exe`.
-fn head_lower(aumid: &str) -> String {
-    let lower = aumid.to_lowercase();
-    let head = lower.split('!').next().unwrap_or_default();
-    head.strip_suffix(".exe").unwrap_or(head).to_owned()
-}
-
 /// Some apps report an exe path instead of an AUMID: keep only the file name
 /// (a directory like `...\Spotify\...` must not name the app).
 fn file_name_part(id: &str) -> &str {
@@ -67,17 +38,15 @@ fn file_name_part(id: &str) -> &str {
 pub fn app_name(aumid: &str) -> String {
     let aumid = file_name_part(aumid);
     let lower = aumid.to_lowercase();
-    let head = head_lower(aumid);
+    let head = browsers::windows_head(aumid);
 
     if lower.contains(YT_MUSIC_PWA_ID) || (lower.contains("youtube") && lower.contains("music")) {
         return "YouTube Music".into();
     }
-    // Short browser names must match the whole AUMID, never a substring.
-    match head.as_str() {
-        "browser" => return COC_COC.into(), // Cốc Cốc's executable is browser.exe
-        "arc" => return "Arc".into(),
-        "zen" => return "Zen".into(),
-        _ => {}
+    // Short browser names (exact rules) must match the whole AUMID, never a
+    // substring.
+    if let Some(b) = browsers::find_exact(&head) {
+        return b.name.into();
     }
     // Dedicated players first; browsers match on the AUMID head only so words
     // like "Knowledge" never read as "edge".
@@ -86,8 +55,8 @@ pub fn app_name(aumid: &str) -> String {
     if let Some((_, name)) = CONTAINS_NAMES.iter().find(|(k, _)| !is_pwa && lower.contains(k)) {
         return (*name).into();
     }
-    if let Some((_, name)) = PREFIX_NAMES.iter().find(|(p, _)| head.starts_with(p)) {
-        return (*name).into();
+    if let Some(b) = browsers::find_prefix(&head) {
+        return b.name.into();
     }
     if lower.contains("apple") && lower.contains("music") {
         return "Apple Music".into();
@@ -195,6 +164,22 @@ mod tests {
         assert_eq!(app_name("Zenith.Music"), "Music");
         assert_eq!(app_name("Knowledge.Player"), "Player");
         assert_eq!(app_name("Arcade.Jukebox"), "Jukebox");
+    }
+
+    #[test]
+    fn every_table_browser_is_detected_and_named() {
+        // The shared table is the single source of truth for both the browser
+        // filter (`dyn_media::is_browser`) and the display names (`app_name`).
+        for b in dyn_media::browsers::WINDOWS_BROWSERS {
+            let id = b.key();
+            assert!(dyn_media::is_browser(id), "{id} should be a browser");
+            assert!(is_browser_aumid(id), "{id} should be a browser aumid");
+            assert_eq!(app_name(id), b.name, "{id}");
+            // Same entry, as an exe path and in a different case.
+            let exe = format!(r"C:\Apps\{}.exe", id.to_uppercase());
+            assert!(dyn_media::is_browser(&exe), "{exe}");
+            assert_eq!(app_name(&exe), b.name, "{exe}");
+        }
     }
 
     #[test]
