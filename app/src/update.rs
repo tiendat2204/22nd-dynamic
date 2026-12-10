@@ -130,8 +130,16 @@ fn checked(result: Result<Checked, NetError>) {
     });
     if let Some(Outcome::Announce(r)) = outcome {
         let v = r.version.to_string();
+        eprintln!("22nd Dynamic: update {v} available");
         settings::update(|c| c.updates.announced = v);
         show_card(&r);
+        // End-to-end tests only (debug-assertion builds): press Update
+        // without a pointer (`DYN_UPDATE_AUTO_INSTALL`).
+        if cfg!(debug_assertions) && std::env::var_os("DYN_UPDATE_AUTO_INSTALL").is_some() {
+            island::dispatch_after(2.0, || {
+                action(INSTALL);
+            });
+        }
     }
     settings::refresh_studio();
 }
@@ -385,6 +393,7 @@ fn finish_fallback(key: &'static str, version: &str) {
 }
 
 fn fail(key: &'static str) {
+    eprintln!("22nd Dynamic: update failed ({key})");
     take_pill();
     STATE.with(|s| s.borrow_mut().updater.failed(key));
     show_failure(key);

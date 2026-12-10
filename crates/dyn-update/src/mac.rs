@@ -226,9 +226,13 @@ fi
 /// group so it outlives the app).
 pub fn spawn_relaunch(bundle: &Path, new: &Path) -> Result<(), InstallError> {
     use std::os::unix::process::CommandExt;
+    // End-to-end tests only (debug-assertion builds, `DYN_OPEN_DRY_RUN`):
+    // swap the bundles but do not open the new one.
+    let dry = cfg!(debug_assertions) && std::env::var_os("DYN_OPEN_DRY_RUN").is_some();
+    let script = if dry { RELAUNCH_SCRIPT.replace("/usr/bin/open \"$app\"", "true") } else { RELAUNCH_SCRIPT.to_string() };
     Command::new("/bin/sh")
         .arg("-c")
-        .arg(RELAUNCH_SCRIPT)
+        .arg(script)
         .arg("sh")
         .arg(std::process::id().to_string())
         .arg(bundle)
