@@ -643,6 +643,7 @@ define_class!(
             if let Some(a) = with(|i| i.card_action(true)).flatten() {
                 self.fire(&a);
             }
+            with(|i| i.close_card(None));
         }
         /// The alert card's ×.
         #[unsafe(method(actionCardClose:))]
@@ -650,6 +651,7 @@ define_class!(
             if let Some(a) = with(|i| i.card_action(false)).flatten() {
                 self.fire(&a);
             }
+            with(|i| i.close_card(None));
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
@@ -2936,6 +2938,18 @@ impl Island {
         v.close.setFrame(flip(r.close, h));
         v.close.setHidden(false);
         v.close.setAccessibilityLabel(Some(&NSString::from_str(&b.close_label)));
+    }
+
+    /// Take the alert card down now (its entry `id`, or whichever shows) and
+    /// let the island rest: a meeting card joined, dismissed or switched off.
+    pub fn close_card(&self, id: Option<u64>) {
+        let matches = self.alert.borrow().as_ref().is_some_and(|c| id.is_none_or(|id| c.act.id == id));
+        if matches {
+            self.drop_alert();
+            if self.mode() == Mode::Activity {
+                self.apply(self.resting_mode(), true);
+            }
+        }
     }
 
     /// The card's button was clicked: its action (primary or ×).

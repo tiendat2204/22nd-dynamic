@@ -89,6 +89,7 @@ fn take_down(pill: bool, card: bool) {
     });
     for id in ids {
         controller::remove_activity(id);
+        island::with(|i| i.close_card(Some(id)));
     }
 }
 

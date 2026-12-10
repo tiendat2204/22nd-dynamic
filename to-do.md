@@ -60,7 +60,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 
 ## 4. Next features (not started)
 
-- [ ] Calendar: next meeting with countdown + Join
+- [x] Calendar: next meeting with countdown + Join — built (branch `feat-calendar`), **hand check pending** (HANDOFF › Calendar); Windows needs a packaged build to read the calendar
 - [ ] Onboarding (explain each permission) + What's New after updates
 - [ ] Clipboard history (opt-in on macOS)
 - [ ] Screen-recording dot

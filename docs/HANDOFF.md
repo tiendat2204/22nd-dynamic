@@ -1004,6 +1004,64 @@ left the island stuck Expanded. Swapping tracking areas mid-expand swallowed the
 now re-checks the real pointer 120 ms after each swap (`recheck_hover_after_swap`,
 `missed_leave`). Windows has its own input path and was not affected by this code.
 
+## Calendar: next meeting, countdown, Join — 2026-12-10 (branch `feat-calendar`)
+
+System calendar stores only (owner ruling: no OAuth, no cloud sign-in). Off by default; turning it on asks for access.
+Gates: workspace clippy `-D warnings`, `cargo test --workspace`, `bash scripts/check-windows.sh` all clean.
+Run on this Mac only with a fake store (`--demo-calendar`); **the real EventKit path and the access prompt never ran**.
+
+What it does (both apps):
+- **Pill** from the lead time (Studio, default 10 min) until the meeting ends: calendar glyph in calendar red + "in 5 min" /
+  "now" / "ends in 12 min"; VoiceOver (macOS) says "Standup, in 5 min". `Kind::Meeting` ranks with paused media and downloads:
+  playing media keeps the island and the meeting is the bubble.
+- **Card** one minute before the start (until a minute in): Rex *blocked* status (attention blue, bounce), title,
+  "10:00 · in 1 min", **Join** (only when a link was found) and ×. macOS: the alert card with two buttons
+  (`island::CardButtons`, `dyn_style::calendar::card_rects`). Windows: a notification banner (badge = Segoe calendar glyph,
+  "Join" in the Copy-code button slot via `Banner::join`), shown even with banners off. The card comes once per meeting; ×
+  dismisses that meeting (pill too); swiping the pill away does the same; Join opens the link with the default handler.
+- Rules in `dyn_core::calendar`: skip all-day, declined, cancelled; 12 h horizon; an ongoing meeting holds until its end unless
+  the next starts within 5 min; one one-shot at `View::next_change` (lead start, minute ticks, card, start, end) — nothing
+  polls. Backends re-read on store change and every 30 min.
+- **Join link**: `dyn_core::meeting_link`, MeetingBar's provider catalogue (69 patterns: Zoom, Meet, Teams, Webex, Slack
+  huddle, FaceTime …) and ranking (conference field > URL > location > notes > stripped HTML notes; conferencing over
+  YouTube/Vimeo; longer URL wins), Outlook SafeLinks / Google redirect / Clari unwrapping.
+- **macOS**: `dyn_mac_system::CalendarWatch` (EventKit, `requestFullAccessToEventsWithCompletion`,
+  `EKEventStoreChangedNotification`). Without `NSCalendarsFullAccessUsageDescription` in the bundle (bare `cargo run`) it
+  reports "unavailable" instead of asking (the prompt would crash the process). `packaging/bundle.sh` adds the usage
+  string and signs with `packaging/entitlements.plist` (`com.apple.security.personal-information.calendars`).
+- **Windows**: `dyn_win_system::CalendarWatch` (`AppointmentManager::RequestStoreAsync(AllCalendarsReadOnly)`,
+  `StoreChanged`). Windows gives the store only to apps with package identity; this build is a plain exe, so it reports
+  `Unavailable` without asking and the Studio greys the switch out with "Not available in this build…". A packaged (MSIX)
+  build would take the same code path (needs the `appointments` capability in its manifest).
+- **Studio › System › Calendar**: Next meeting (switch), Show countdown (5/10/15/30 min before), Calendars (macOS pull-down
+  of check marks, empty = all; Windows: none until packaged), Status (off / waiting / denied / next meeting).
+- Dev: `--demo-calendar[=secs]` (macOS, default 75: pill, then the card 15 s later; fake store, no EventKit),
+  `--action=calendar-demo[:secs]` (Windows debug builds), `DYN_OPEN_DRY_RUN=1` logs Join instead of opening,
+  `DYN_STUDIO_SCROLL=<pt>` scrolls the Studio pane (macOS screenshots).
+
+### Hand-check — macOS (owner)
+1. `ARCH=native packaging/bundle.sh`, run the app, Studio › System › Calendar › Next meeting on → the system asks for
+   calendar access once (text: "Show a countdown to your next meeting…"); allow → Status shows the next meeting.
+2. A test event 3 min ahead with a Zoom/Meet link in Location or Notes → pill "in 3 min"; at T−1 the card bounces with Join;
+   Join opens Zoom/Meet; × removes card and pill. All-day / declined events never show.
+3. Music playing → the meeting is the bubble beside the artwork; the card still takes the island at T−1.
+4. Deny access (or later in System Settings) → Status says how to allow it. Calendars pull-down limits to the checked ones.
+5. Edit the event time in Calendar.app → the pill follows within a second (store-change notification).
+6. VoiceOver: the pill reads "<title>, in N min"; the card's Join and Dismiss are buttons.
+
+### Hand-check — Windows (owner)
+1. Studio › System › Calendar: switch greyed out, Status "Not available in this build…" (unpackaged exe).
+2. Debug build: `22nd-dynamic-win.exe --action=calendar-demo:75` → pill "in 2 min", then at T−1 the banner "CALENDAR · now",
+   title, "HH:MM · in 1 min", green Join (with `DYN_OPEN_DRY_RUN=1` the log shows the link) and ×.
+
+### Risks / open
+- EventKit and the appointment store were never exercised for real (owner's Mac in use; no Windows box).
+- The Windows card is a banner: a chat toast arriving meanwhile cuts it short (banner queue rules); any settings change
+  while banners are off clears it (`apply_settings` → `clear_banners`).
+- Automation (YouTube lyrics) under the hardened runtime may also need `com.apple.security.automation.apple-events` in
+  the new entitlements file — not added here (other lane's feature; owner decision).
+- Windows Narrator reads the pill's countdown only (the Windows `Activity` has no speech override).
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then
