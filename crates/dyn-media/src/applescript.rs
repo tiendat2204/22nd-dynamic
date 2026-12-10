@@ -1,10 +1,12 @@
 //! AppleScript fallback for Spotify and Music (used when the MediaRemote
 //! adapter is unavailable). Polls via `/usr/bin/osascript` only while one of
-//! the two apps is running.
+//! the two apps is running ([`next_poll`]: quick while a track plays and the
+//! island shows, backing off while paused or hidden; a player's own change
+//! notification re-reads at once).
 
 use dyn_core::{MediaCommand, NowPlaying, RepeatMode};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub const SPOTIFY: &str = "com.spotify.client";
 pub const MUSIC: &str = "com.apple.Music";
@@ -107,6 +109,45 @@ fn parse_repeat(s: &str) -> Option<RepeatMode> {
         "one" => Some(RepeatMode::One),
         _ => None,
     }
+}
+
+/// What the next read waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollState {
+    /// The app reports which players run (launch / quit notifications);
+    /// `false`: ask `pgrep` on each round, as before.
+    pub known: bool,
+    pub any_running: bool,
+    /// The last read found a track playing.
+    pub playing: bool,
+    /// The island is on screen.
+    pub visible: bool,
+    /// Reads in a row that found nothing playing (the back-off's step).
+    pub idle_reads: u32,
+}
+
+/// Unknown running set and no player found: look again this often.
+const PGREP_EVERY: Duration = Duration::from_secs(3);
+/// Playing with the island on screen (the times tick from the snapshot).
+const PLAYING_SHOWN: Duration = Duration::from_secs(1);
+/// Playing with the island hidden: only track changes matter.
+const PLAYING_HIDDEN: Duration = Duration::from_secs(5);
+/// Paused / stopped: the first wait, doubling up to the cap.
+const IDLE_FIRST: Duration = Duration::from_secs(2);
+const IDLE_CAP_SHOWN: Duration = Duration::from_secs(10);
+const IDLE_CAP_HIDDEN: Duration = Duration::from_secs(30);
+
+/// How long to wait before the next read; `None`: no player runs, wait for
+/// a launch (or a poke) with no timer at all.
+pub fn next_poll(s: PollState) -> Option<Duration> {
+    if !s.any_running {
+        return (!s.known).then_some(PGREP_EVERY);
+    }
+    if s.playing {
+        return Some(if s.visible { PLAYING_SHOWN } else { PLAYING_HIDDEN });
+    }
+    let cap = if s.visible { IDLE_CAP_SHOWN } else { IDLE_CAP_HIDDEN };
+    Some(IDLE_FIRST.saturating_mul(1u32 << s.idle_reads.min(5)).min(cap))
 }
 
 pub fn is_running(process_name: &str) -> bool {
@@ -224,6 +265,23 @@ mod tests {
             command_script("Music", MediaCommand::SetRepeat(RepeatMode::One)),
             "tell application \"Music\" to set song repeat to one"
         );
+    }
+
+    #[test]
+    fn polls_only_while_a_player_runs_and_backs_off_when_paused() {
+        let base = PollState { known: true, any_running: true, playing: true, visible: true, idle_reads: 0 };
+        assert_eq!(next_poll(base), Some(Duration::from_secs(1)));
+        assert_eq!(next_poll(PollState { visible: false, ..base }), Some(Duration::from_secs(5)));
+        // Nothing runs: no timer when launches are reported, pgrep's 3 s otherwise.
+        assert_eq!(next_poll(PollState { any_running: false, ..base }), None);
+        assert_eq!(next_poll(PollState { any_running: false, known: false, ..base }), Some(Duration::from_secs(3)));
+        // Paused: 2, 4, 8 s … capped (10 s shown, 30 s hidden).
+        let paused = PollState { playing: false, ..base };
+        let waits: Vec<u64> = (0..6).map(|n| next_poll(PollState { idle_reads: n, ..paused }).unwrap().as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 10, 10, 10]);
+        let hidden: Vec<u64> = (0..6).map(|n| next_poll(PollState { idle_reads: n, visible: false, ..paused }).unwrap().as_secs()).collect();
+        assert_eq!(hidden, [2, 4, 8, 16, 30, 30]);
+        assert_eq!(next_poll(PollState { idle_reads: 99, visible: false, ..paused }), Some(Duration::from_secs(30)));
     }
 
     #[test]

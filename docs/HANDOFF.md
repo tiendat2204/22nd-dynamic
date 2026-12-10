@@ -1883,7 +1883,83 @@ Hand checks (macOS):
 Not done on macOS (Windows has them): the alert card's trailing value slot (battery level, card time);
 action cards with the trailing capsule at 84 pt and × on hover only (meeting Join, port Open, update);
 the empty shelf without a header and its full-page drop zone; a "+N" shelf pill. VoiceOver reads each
-side but has no per-side press action.
+side but has no per-side press action. (All but the "+N" pill: done in the w3mac section below.)
+
+## Polish wave 2026-12-11 — w3mac
+
+macOS parity leftovers and idle cost. Type-checked only (`scripts/check-macos.sh`, clippy clean) with host
+tests (`cargo test -p twentysecond-dynamic`: `polish.rs` action / trailing-slot geometry; `cargo test -p dyn-media`:
+the fallback's poll policy); nothing here ran on a Mac.
+
+What landed:
+- **Alert card trailing slot** (`polish::{notice_trailing, alert_trailing, trailing_rect}`): battery low / full
+  show "15%" / "100%", the charger "65 W" in the trailing slot (tabular digits, secondary) instead of a
+  subtitle, the title then centred alone. Rex status cards, terminal notices and agent cards show the time they
+  came ("9:41"; `Activity::timed`) unless the slot holds Later / Mute.
+- **Action cards** (`polish::action_rects`): meeting Join, port Open, Update, What's New Open and the hot-process
+  Show are one 84 pt card with the action as a capsule at the trailing end (glyph + word: Join green with the
+  camera, Open on the attention blue with the arrow, Update on the download blue with its arrow); the card widens
+  for a long title (380–540 pt). The × sits on the tile's top-left corner, a dark disc, and fades in only while the
+  pointer is over the card (VoiceOver still finds it). The update card's separate Later button is gone: Later is
+  the ×.
+- **Empty Shelf**: no header (no glyph, count, AirDrop, Clear); the dashed zone fills the page 14 pt from every
+  edge, radius 24 (concentric). With files: header and zone as before.
+- **VoiceOver per side** (`pair_slots::PairAxView`): two invisible buttons over the pair's sides (floating: the
+  segment and the rest; notch: each half), labelled with each side's words; VO-Space on one does that side's
+  click (its own action, else its page, opened). The compact title is not read twice while paired.
+- **Pair motion**: a leading side changing hands with the compact content (timer tile → ring + line, media →
+  slot) cross-fades the compact island instead of popping; under a notch the art and equalizer glide (compact
+  spring) to the pair's positions and back instead of jumping ~4 pt.
+- **Perf #14 (`dyn-media` AppleScript fallback, only when the MediaRemote adapter fails):** no `pgrep` — the app
+  reports Spotify / Music launches and quits (NSWorkspace), nothing is read while neither runs (no timer at
+  all), 1 s while playing and the island shows, 5 s playing hidden, paused / stopped backs off 2 → 4 → 8 → 10 s
+  (30 s hidden). `com.spotify.client.PlaybackStateChanged` / `com.apple.Music.playerInfo` and our own commands
+  re-read at once and reset the back-off.
+- **Perf #17**: the hot-process sampler (and the AI quota feeder, the fallback's quick reads, the lyric timer)
+  also pause while the user's session is switched away (fast user switching), not only while displays sleep.
+- **Perf #19**: the minute clock (`Island::set_clock`) and the lyric line timer (`Island::set_lyric`) redraw only
+  their labels (no controller refresh, no full render); a resize happens only when the idle pill / lyric pill
+  width changes. While hidden (fullscreen, Hide island) nothing is drawn and the lyric timer does not run; the
+  show draws the latest minute / line.
+- **Perf #21**: the update tick is not armed at launch with automatic checks off; turning them on arms it for
+  the launch check's due time (or 30 min).
+
+Hand checks (macOS):
+1. **Cards with a value.** Unplug at low battery / let it reach 100 % / plug a USB-C charger: the card's title
+   alone, centred, "15%" / "100%" / "65 W" at the trailing end in tabular digits; VoiceOver reads "Charging, 65 W".
+   A Rex Done card (Remote Control off) and an agent's Done card show the time on the right; a Rex card with
+   Later / Mute shows the buttons, no time.
+2. **Action cards.** `--demo-calendar` (or a real meeting with a link), `--demo-port`, `--demo-update`:
+   84 pt tall, the capsule (glyph + word) at the right end, centred; no × until the pointer is over the card, then
+   a small dark × on the tile's top-left corner (fades in / out). Join / Open / Update act; the × dismisses
+   (Update's × = Later). A long update title widens the card (≤ 540) and the text stops before the capsule. A
+   meeting without a link: no capsule, × on hover only. VoiceOver: the × is reachable without hovering.
+3. **Empty Shelf.** Clear the shelf: no header row at all, the dashed zone fills the page with even margins and
+   rounder corners; dropping a file shows the header and the tile row; dragging over the empty page highlights
+   the zone.
+4. **VoiceOver on a pair.** Music + a running timer: VO moves over two buttons ("Song, Artist" / "Timer, 24:59");
+   VO-Space on the timer opens the Timer page, on the media side the Media page; a Rex / agent side runs its own
+   click (opens the pane). Floating and notch.
+5. **Pair motion.** Timer running alone (compact timer tile), then start music: the tile cross-fades into the
+   ring + line (no pop). Notch display, music playing, start a timer: the art glides to its wing slot with the
+   island's spring (no 4 pt jump); stop the timer: it glides back.
+6. **AppleScript fallback** (force it: move `Contents/Resources/media-helper` aside, or run without the helper):
+   with neither Spotify nor Music running, Activity Monitor shows no `pgrep` / `osascript` children and no
+   wake-ups from the app. Launch Spotify and play: the island shows it within a second; pause: the island follows
+   at once (its notification), then `osascript` runs at 2, 4, 8, 10 s gaps; quit Spotify: the island clears and
+   reads stop. Next / play-pause from the island update at once.
+7. **Hidden / asleep.** Music with lyrics, fullscreen a video with Studio’s fullscreen auto-hide on: no lyric timer or
+   clock redraws while hidden (Instruments optional); leave fullscreen: the current lyric line and the current
+   minute show immediately. Fast user switch to another account and back: the hot-process alert and quota
+   resume.
+8. **Clock tick.** Idle floating pill at 9:59 → 10:00: the digits roll and the pill widens once; at other
+   minutes it does not resize.
+9. **Update tick.** Studio › About › automatic checks off, relaunch: no 30 min wake-up from `update.rs`; turn it
+   on: a check runs within the launch delay (or the next 30 min).
+
+Not done: the "+N" shelf pill; a lyric line change still runs `render_compact_text` / the lyric area (labels),
+not a single text layer; the clock tick still fires once a minute while the displays sleep (it draws nothing
+new unless the island is shown).
 
 ## Polish wave 2026-12-11 — w3win
 

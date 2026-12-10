@@ -154,9 +154,45 @@ struct Shared {
     /// Last full snapshot (with artwork), for commands / activation.
     current: Mutex<Option<NowPlaying>>,
     helper: Option<Helper>,
+    /// What the AppleScript fallback's reads wait on (`applescript::next_poll`).
+    poll: Mutex<PollHints>,
+    poll_cv: Condvar,
+}
+
+/// The app's hints to the AppleScript fallback.
+#[derive(Debug, Default)]
+struct PollHints {
+    /// Bundle ids of the scriptable players running (the app's launch / quit
+    /// notifications); `None`: unknown, `pgrep` each round.
+    running: Option<Vec<String>>,
+    /// The island is off screen (fullscreen app, "Hide island", displays asleep).
+    hidden: bool,
+    /// Read again now (a player's change notification, a command, a launch).
+    poked: bool,
 }
 
 impl Shared {
+    /// Update the fallback's hints and wake its wait.
+    fn hint(&self, f: impl FnOnce(&mut PollHints)) {
+        let mut h = self.poll.lock().unwrap();
+        f(&mut h);
+        h.poked = true;
+        self.poll_cv.notify_all();
+    }
+
+    /// Sleeps until `d` passes (no timer with `None`), a poke, or shutdown.
+    /// Returns (shutdown, woken by a poke).
+    fn wait_poll(&self, d: Option<Duration>) -> (bool, bool) {
+        let g = self.poll.lock().unwrap();
+        let keep = |h: &mut PollHints| !h.poked && !self.stopped();
+        let mut g = match d {
+            Some(d) => self.poll_cv.wait_timeout_while(g, d, keep).unwrap().0,
+            None => self.poll_cv.wait_while(g, keep).unwrap(),
+        };
+        let poked = std::mem::take(&mut g.poked);
+        (self.stopped(), poked)
+    }
+
     fn stopped(&self) -> bool {
         *self.stop.lock().unwrap()
     }
@@ -224,6 +260,8 @@ impl MediaController {
             mode: Mutex::new(Mode::Starting),
             current: Mutex::new(None),
             helper: Helper::locate(dir),
+            poll: Mutex::new(PollHints::default()),
+            poll_cv: Condvar::new(),
         });
         let s = Arc::clone(&shared);
         thread::Builder::new()
@@ -272,12 +310,43 @@ impl MediaController {
     pub fn using_adapter(&self) -> bool {
         *self.shared.mode.lock().unwrap() == Mode::Adapter
     }
+
+    /// The bundle ids the AppleScript fallback can read (Spotify, Music):
+    /// the ones whose launch / quit the app reports.
+    pub fn scriptable_players() -> impl Iterator<Item = &'static str> {
+        applescript::PLAYERS.iter().map(|(_, bid, _)| *bid)
+    }
+
+    /// The scriptable players running now (bundle ids, from the app's
+    /// launch / quit notifications): the fallback then never runs `pgrep`,
+    /// and reads nothing while none runs.
+    pub fn set_players_running<S: AsRef<str>>(&self, bundle_ids: &[S]) {
+        let ids = bundle_ids.iter().map(|b| b.as_ref().to_owned()).collect();
+        self.shared.hint(|h| h.running = Some(ids));
+    }
+
+    /// The island is on screen or not: the fallback reads less often while hidden.
+    pub fn set_visible(&self, visible: bool) {
+        self.shared.hint(|h| h.hidden = !visible);
+    }
+
+    /// A player said its state changed (its distributed notification): the
+    /// fallback reads now. A no-op cost for the adapter.
+    pub fn poke(&self) {
+        self.shared.hint(|_| {});
+    }
 }
 
 impl Drop for MediaController {
     fn drop(&mut self) {
         *self.shared.stop.lock().unwrap() = true;
         self.shared.stop_cv.notify_all();
+        // Under the poll lock: the fallback is either waiting (woken) or
+        // about to check `stopped` (sees it).
+        {
+            let _g = self.shared.poll.lock().unwrap();
+            self.shared.poll_cv.notify_all();
+        }
         self.shared.kill_child();
     }
 }
@@ -381,16 +450,23 @@ fn run_adapter(s: &Arc<Shared>) -> bool {
 fn run_applescript(s: &Arc<Shared>) {
     let mut dedup = Deduper::new();
     let mut art_cache: HashMap<String, (Arc<Vec<u8>>, String)> = HashMap::new();
+    // Reads in a row with nothing playing (the back-off).
+    let mut idle_reads = 0u32;
     loop {
+        let (known, visible) = {
+            let mut h = s.poll.lock().unwrap();
+            h.poked = false;
+            (h.running.clone(), !h.hidden)
+        };
+        // Only a player that runs is asked (AppleScript would launch it);
+        // with the app's launch / quit reports, no `pgrep` at all.
         let running: Vec<_> = applescript::PLAYERS
             .iter()
-            .filter(|(proc_name, _, _)| applescript::is_running(proc_name))
+            .filter(|(proc_name, bid, _)| match &known {
+                Some(ids) => ids.iter().any(|b| b == bid),
+                None => applescript::is_running(proc_name),
+            })
             .collect();
-        let interval = if running.is_empty() {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(1)
-        };
         let replies: Vec<_> = running
             .iter()
             .filter_map(|(_, bid, app)| applescript::query(app, bid))
@@ -417,9 +493,29 @@ fn run_applescript(s: &Arc<Shared>) {
             }
             np
         });
+        let playing = np.as_ref().is_some_and(|n| n.is_playing);
+        if playing {
+            idle_reads = 0;
+        }
+        let wait = applescript::next_poll(applescript::PollState {
+            known: known.is_some(),
+            any_running: !running.is_empty(),
+            playing,
+            visible,
+            idle_reads,
+        });
+        if !playing {
+            idle_reads = idle_reads.saturating_add(1);
+        }
         s.publish(&mut dedup, np);
-        if s.wait(interval) {
+        let (stop, poked) = s.wait_poll(wait);
+        if stop {
             return;
+        }
+        if poked {
+            // Something changed (a player's notification, a command): quick
+            // reads again.
+            idle_reads = 0;
         }
     }
 }
@@ -450,6 +546,8 @@ fn run_job(shared: &Shared, job: Job) {
     match job.target {
         Some(app) => {
             let _ = applescript::osascript(&applescript::command_script(app, job.cmd), &[]);
+            // The fallback shows the result at once (no wait for its timer).
+            shared.hint(|_| {});
         }
         None => run_command(shared, job.cmd),
     }
@@ -472,6 +570,7 @@ fn run_command(shared: &Shared, cmd: MediaCommand) {
                 _ => return,
             };
             let _ = applescript::osascript(&applescript::command_script(app, cmd), &[]);
+            shared.hint(|_| {});
         }
     }
 }
