@@ -180,22 +180,56 @@ pub fn refresh_hosts() {
     });
 }
 
-/// The hosts for Studio's list: the last read, or (never read yet) one read
-/// now, bounded by the CLI's timeout. `None`: Rex did not answer.
+/// The hosts for Studio's list: the last read (`None`: Rex did not answer,
+/// or not read yet). Never blocks the main thread: a read starts off it,
+/// and Studio shows its answer the next time the page is built.
 pub fn hosts_for_studio() -> Option<Vec<String>> {
-    if let Some(h) = HOSTS.lock().ok().and_then(|g| g.clone()) {
-        refresh_hosts();
-        return Some(h);
-    }
-    let h = dyn_rex::list_hosts();
-    if let (Some(h), Ok(mut g)) = (&h, HOSTS.lock()) {
-        *g = Some(h.clone());
-    }
+    let h = HOSTS.lock().ok().and_then(|g| g.clone());
+    refresh_hosts();
     h
 }
 
 fn now() -> f64 {
     EPOCH.with(|e| e.elapsed().as_secs_f64())
+}
+
+thread_local! {
+    /// Bumped on every arm: an older elapsed one-shot drops.
+    static ELAPSED_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Side by side: a working side (agents at work, Rex running) shows the
+/// minutes since its run began (`3m`, `dyn_core::pair::started`), and one
+/// one-shot refreshes at the next minute change (no 1 Hz tick). `now` is
+/// the arbiter's clock. Called on every refresh; no working side disarms.
+pub fn fill_elapsed<T>(
+    pair: Option<&mut crate::pair_view::Pair>,
+    view: dyn_core::pair::View,
+    arbiter: &dyn_core::activity::Arbiter<T>,
+    now: f64,
+) {
+    let mut next: Option<f64> = None;
+    if let (Some(p), dyn_core::pair::View::Pair { leading, trailing }) = (pair, view) {
+        for (side, o) in [(&mut p.leading, leading), (&mut p.trailing, trailing)] {
+            if let Some(since) = dyn_core::pair::started(arbiter, &o) {
+                side.value = Some(dyn_core::pair::elapsed_value(now - since));
+                let at = dyn_core::pair::next_elapsed_change(since, now);
+                next = Some(next.map_or(at, |n: f64| n.min(at)));
+            }
+        }
+    }
+    let gen = ELAPSED_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    if let Some(at) = next {
+        // Just past the boundary, so the refresh reads the new minute.
+        island::dispatch_after((at - now).max(0.0) + 0.05, move || {
+            if ELAPSED_GEN.with(|g| g.get()) == gen {
+                controller::refresh();
+            }
+        });
+    }
 }
 
 /// Is an app with `bundle` running?
@@ -228,8 +262,14 @@ fn observe_rex_front() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
             .userInfo()
             .and_then(|info| unsafe { info.objectForKey(objc2_app_kit::NSWorkspaceApplicationKey) })
             .and_then(|a| a.downcast::<NSRunningApplication>().ok());
-        if app.and_then(|a| a.bundleIdentifier()).is_some_and(|b| b.to_string() == REX_BUNDLE) {
+        let rex = app.and_then(|a| a.bundleIdentifier()).is_some_and(|b| b.to_string() == REX_BUNDLE);
+        if rex {
             retract_viewed();
+        }
+        // Rex's Quick Terminal takes the focus as it drops, and hides when
+        // it loses it: look once it has settled.
+        if rex || QUICK_DOWN.with(|q| q.get()) {
+            island::dispatch_after(0.3, check_quick_terminal);
         }
     });
     unsafe { center.addObserverForName_object_queue_usingBlock(Some(objc2_app_kit::NSWorkspaceDidActivateApplicationNotification), None, None, &block) }
@@ -277,6 +317,8 @@ pub fn start(sink: EventSink) {
 
 /// Studio changed (and at launch): start / stop the watcher, keep the rules.
 pub fn on_settings(cfg: &settings::Config) {
+    // Scheduled cards are kept whatever the settings (read once).
+    schedule_init();
     let dv = &cfg.developer;
     let (start, stopped) = DEV.with(|d| {
         let mut d = d.borrow_mut();
@@ -317,6 +359,7 @@ pub fn on_settings(cfg: &settings::Config) {
     }
     if stopped {
         clear_rex();
+        set_quick(false);
     } else if !dv.rex_output && DEV.with(|d| d.borrow().peek.is_some()) {
         // Output off: the running card goes, the pill comes back.
         end_peek();
@@ -367,7 +410,52 @@ pub fn on_dev(ev: DevEvent) {
             remember_block(&n.session_id, &n.block_id, &n.label);
             on_notice(&n);
         }
+        // A script toggled it: look once its window has moved.
+        DevEvent::RexQuickTerminal => island::dispatch_after(0.4, check_quick_terminal),
     }
+}
+
+// ---------------------------------------------------------------- Rex Quick Terminal
+
+thread_local! {
+    /// Rex's Quick Terminal is down over the top edge: the island is tucked.
+    static QUICK_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A fullscreen app hides the island (the controller's last word).
+    static FULLSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The controller's fullscreen hide, ORed with the Quick Terminal's tuck.
+pub fn hide_for(fullscreen: bool) -> bool {
+    FULLSCREEN.with(|f| f.set(fullscreen));
+    fullscreen || QUICK_DOWN.with(|q| q.get())
+}
+
+/// Look at Rex's windows once (Rex or another app activated, a Rex toggle
+/// event): one floating window hanging from the top edge over a display's
+/// centre is the Quick Terminal (`dyn_core::rex::quick_terminal_down`) →
+/// tuck the island (the fullscreen hide path); gone → bring it back. One
+/// window-list read per event; nothing polls.
+fn check_quick_terminal() {
+    let pid = (rex_on() || QUICK_DOWN.with(|q| q.get()))
+        .then(|| NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(REX_BUNDLE)))
+        .and_then(|apps| apps.iter().next().map(|a| a.processIdentifier()));
+    let down = rex_on()
+        && pid.is_some_and(|pid| {
+            let wins: Vec<dyn_core::rex::RexWindow> = dyn_mac_system::windows_of(pid)
+                .into_iter()
+                .map(|(layer, x, y, w, h)| dyn_core::rex::RexWindow { x, y, w, h, floating: layer > 0, title: String::new() })
+                .collect();
+            dyn_mac_system::display_bounds().into_iter().any(|d| dyn_core::rex::quick_terminal_down(&wins, d))
+        });
+    set_quick(down);
+}
+
+fn set_quick(down: bool) {
+    if QUICK_DOWN.with(|q| q.replace(down)) == down {
+        return;
+    }
+    let hide = FULLSCREEN.with(|f| f.get()) || down;
+    island::with(|i| i.set_suppressed(hide)).unwrap_or(());
 }
 
 /// At most this many Rex blocks are remembered (then the map starts over).
@@ -1208,6 +1296,15 @@ fn open_file(f: &OpenFile) {
 pub fn demo(kind: &str) {
     let rex = CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() };
     match kind {
+        // Rex's Quick Terminal down / up: the island tucks and comes back.
+        "quick-down" | "quick-up" => set_quick(kind == "quick-down"),
+        // A scheduled card due now.
+        "schedule" => on_schedule(dyn_core::schedule::ScheduleOp::Add(dyn_core::schedule::Scheduled {
+            id: "demo".into(),
+            at: unix_now(),
+            text: "Stand-up in 5 minutes".into(),
+            title: String::new(),
+        })),
         "progress" => {
             let key = key_of("block:demo");
             let at = move |line: &str, done: u64| {
@@ -1259,6 +1356,86 @@ fn activate(bundle: &str) {
     if let Some(app) = apps.iter().next() {
         #[allow(deprecated)]
         app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    }
+}
+
+// ---------------------------------------------------------------- scheduled cards
+
+/// A scheduled card stays this long (hover holds it, like a notice).
+const SCHEDULE_SECS: f64 = 8.0;
+
+thread_local! {
+    /// `22nd-notify schedule`'s cards (`dyn_core::schedule`), read at launch.
+    static SCHED: RefCell<Option<dyn_core::schedule::Schedule>> = const { RefCell::new(None) };
+    /// Bumped on every arm: an older one-shot drops.
+    static SCHED_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Launch: read the list, show what came due while the app was closed (at
+/// most `LATE_MAX` late), arm for the next.
+fn schedule_init() {
+    if SCHED.with(|s| s.borrow().is_some()) {
+        return;
+    }
+    SCHED.with(|s| *s.borrow_mut() = Some(dyn_core::schedule::load()));
+    // Once the island is up (a card that came due while closed shows then).
+    let gen = SCHED_GEN.with(|g| g.get());
+    island::dispatch_after(3.0, move || {
+        if SCHED_GEN.with(|g| g.get()) == gen {
+            fire_schedule();
+        }
+    });
+}
+
+/// `22nd-notify schedule` added or cancelled a card (on the main queue).
+pub fn on_schedule(op: dyn_core::schedule::ScheduleOp) {
+    schedule_init();
+    let changed = SCHED.with(|s| s.borrow_mut().as_mut().is_some_and(|s| s.apply(op, unix_now()) == Ok(true)));
+    if changed {
+        save_schedule();
+    }
+    fire_schedule();
+}
+
+fn save_schedule() {
+    if let Some(s) = SCHED.with(|s| s.borrow().clone()) {
+        if let Err(e) = dyn_core::schedule::save(&s) {
+            eprintln!("22nd Dynamic: schedule: {e}");
+        }
+    }
+}
+
+/// Show what is due (one card), then arm one one-shot for the next.
+fn fire_schedule() {
+    let now = unix_now();
+    let (due, next) = SCHED.with(|s| match s.borrow_mut().as_mut() {
+        Some(s) => (s.take_due(now), s.next_at()),
+        None => (Vec::new(), None),
+    });
+    if !due.is_empty() {
+        save_schedule();
+        if let Some((title, text)) = dyn_core::schedule::card(&due, t("schedule.title")) {
+            let status = dyn_style::status::Status::Blocked;
+            let (r, g, b, _) = status.tint();
+            let a = Activity { icon: NOTICE_ICON.into(), text: title, tint: (r, g, b), status: Some(status), detail: Some(text), ..Default::default() };
+            controller::show_activity_keyed(Kind::Notice, 0, a, SCHEDULE_SECS);
+        }
+    }
+    let gen = SCHED_GEN.with(|g| {
+        g.set(g.get() + 1);
+        g.get()
+    });
+    if let Some(at) = next {
+        // A little past the second, so the card is due when it fires.
+        island::dispatch_after(dyn_core::schedule::wait_for(at, now) + 0.2, move || {
+            if SCHED_GEN.with(|g| g.get()) == gen {
+                fire_schedule();
+            }
+        });
     }
 }
 

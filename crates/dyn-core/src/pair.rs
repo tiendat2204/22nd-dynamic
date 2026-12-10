@@ -455,6 +455,30 @@ pub fn elapsed_value(secs: f64) -> String {
     }
 }
 
+/// When a working side's run began (clock seconds, the arbiter's
+/// [`crate::activity::Entry::since`]): agents at work, the
+/// longest-working session; Rex running, its pill's run. `None` for every
+/// other side (no elapsed minutes).
+pub fn started<T>(arbiter: &Arbiter<T>, o: &Occupant) -> Option<f64> {
+    match o.member {
+        Member::Agents => {
+            arbiter.entries().iter().filter(|e| e.kind == Kind::Agent).map(|e| e.since).min_by(f64::total_cmp)
+        }
+        Member::Activity(Kind::DevRunning, _) => match o.slot {
+            Slot::Activity(id) => arbiter.get(id).map(|e| e.since),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// When the elapsed minutes of a run that began at `since` next change
+/// ([`elapsed_value`]): arm one one-shot for it (no 1 Hz tick).
+pub fn next_elapsed_change(since: f64, now: f64) -> f64 {
+    let whole = ((now - since).max(0.0) / 60.0).floor();
+    since + (whole + 1.0) * 60.0
+}
+
 /// A fraction as `42%` (0–100).
 pub fn percent_value(f: f32) -> String {
     format!("{}%", (unit(f) * 100.0).round() as u32)
@@ -826,5 +850,39 @@ mod tests {
         let b = SlotContent::transient("battery.100.bolt", Some(percent_value(0.85)));
         assert_eq!(b.value.as_deref(), Some("85%"));
         assert!(!SlotContent::transient("airpods", None).wide());
+    }
+
+    #[test]
+    fn working_sides_count_from_the_start_of_the_run() {
+        let mut a = A::new();
+        let mut p = PairState::new();
+        a.set_media(Media::Playing);
+        a.push_keyed_for(Kind::Agent, 1, "a", 10.0, 600.0);
+        a.push_keyed_for(Kind::Agent, 2, "b", 40.0, 600.0);
+        // Session 1's next event: still the run from 10.
+        a.push_keyed_for(Kind::Agent, 1, "a2", 50.0, 600.0);
+        let v = p.update(&a);
+        let agents = v.at(Side::Trailing).expect("agents trail");
+        assert_eq!(agents.member, Member::Agents);
+        assert_eq!(started(&a, &agents), Some(10.0), "the longest-working session");
+        assert_eq!(started(&a, &MEDIA), None);
+        a.push(Kind::DevRunning, "1", 70.0);
+        let r = a.push(Kind::DevRunning, "2", 90.0);
+        let rex = occ(Member::Activity(Kind::DevRunning, 0), Slot::Activity(r.id));
+        assert_eq!(started(&a, &rex), Some(70.0));
+        let d = a.push(Kind::Download, "d", 95.0);
+        assert_eq!(started(&a, &occ(Member::Activity(Kind::Download, 0), Slot::Activity(d.id))), None, "not a working side");
+    }
+
+    #[test]
+    fn the_elapsed_minutes_change_on_their_own_minute() {
+        // Started at 10: "<1m" until 70, "1m" until 130 …
+        assert_eq!(next_elapsed_change(10.0, 10.0), 70.0);
+        assert_eq!(next_elapsed_change(10.0, 69.9), 70.0);
+        assert_eq!(next_elapsed_change(10.0, 70.0), 130.0);
+        assert_eq!(elapsed_value(129.9 - 10.0), "1m");
+        assert_eq!(elapsed_value(130.0 - 10.0), "2m");
+        // A clock before the start (rounding): the first change.
+        assert_eq!(next_elapsed_change(10.0, 5.0), 70.0);
     }
 }

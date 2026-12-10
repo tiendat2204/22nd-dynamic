@@ -128,6 +128,10 @@ pub enum DevEvent {
     PortClosed { block_id: String, port: u16 },
     /// A terminal's own notification (OSC 9 / 777) or bell in a Rex block.
     RexNotice(crate::rex::RexNotice),
+    /// This machine's Rex toggled its Quick Terminal for a script
+    /// (`rex do client.quick_terminal.toggle`): look at Rex's windows
+    /// ([`crate::rex::quick_terminal_down`]).
+    RexQuickTerminal,
 }
 
 // ---------------------------------------------------------------- names

@@ -120,6 +120,22 @@ pub fn is_fullscreen_app_active() -> bool {
     fullscreen_in(&windows(), &displays(), frontmost_pid())
 }
 
+/// The on-screen windows of `pid`, front to back: `(layer, x, y, w, h)` in
+/// global points with the origin at the top left (CoreGraphics). No
+/// permissions needed (no titles). Call per event, never on a timer.
+pub fn windows_of(pid: i32) -> Vec<(i64, f64, f64, f64, f64)> {
+    windows()
+        .into_iter()
+        .filter(|w| w.pid == pid && w.alpha > 0.0)
+        .map(|w| (w.layer, w.bounds.origin.x, w.bounds.origin.y, w.bounds.size.width, w.bounds.size.height))
+        .collect()
+}
+
+/// The active displays' bounds `(x, y, w, h)` in the same coordinates.
+pub fn display_bounds() -> Vec<(f64, f64, f64, f64)> {
+    displays().into_iter().map(|d| (d.origin.x, d.origin.y, d.size.width, d.size.height)).collect()
+}
+
 /// Same as [`is_fullscreen_app_active`] for an explicit process id.
 pub fn is_fullscreen_for_pid(pid: i32) -> bool {
     fullscreen_in(&windows(), &displays(), Some(pid))

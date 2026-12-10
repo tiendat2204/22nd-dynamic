@@ -59,6 +59,7 @@ pub fn apply(cfg: &crate::settings::Config) {
             dispatch2::DispatchQueue::main().exec_async(move || match i {
                 dyn_ipc::server::Incoming::Agent(ev) => on_event(ev),
                 dyn_ipc::server::Incoming::Command(c) => crate::dev::on_dev(dyn_core::dev::DevEvent::CommandDone(c)),
+                dyn_ipc::server::Incoming::Schedule(op) => crate::dev::on_schedule(op),
             });
         });
         let wait: dyn_ipc::server::WaitSecs = Arc::new(AtomicU64::new(secs));

@@ -1961,6 +1961,64 @@ Not done: the "+N" shelf pill; a lyric line change still runs `render_compact_te
 not a single text layer; the clock tick still fires once a minute while the displays sleep (it draws nothing
 new unless the island is shown).
 
+## Polish wave 2026-12-11 — rexnext
+
+Rex / agent features, shared logic in `dyn-core` (tested), both apps hooked; Windows live-checked with demo
+actions on a tagged instance (no real Rex here), macOS type-checked only.
+
+- **Elapsed minutes on working sides.** Arbiter entries carry their run's start (`Entry::since`): a re-push of
+  the same slot keeps it (an agent session's next hook event, an ask in between, Rex running's next count);
+  done / waiting ends the run. `pair::started` (agents: the longest-working session) and
+  `pair::next_elapsed_change`: side by side the agents / Rex-running side reads `<1m`, `1m`, `3m` …; one
+  one-shot at the next minute change refreshes (Windows `dev::arm_elapsed`, Mac `dev::fill_elapsed`), no 1 Hz.
+- **Scheduled cards (A6).** `22nd-notify schedule --at 15:30 [--title T] "text"`, `--in 10m` (`90s`, `2h`,
+  `1h30m`, `3:30pm`), `schedule list`, `schedule cancel <id>`. The bridge sends a `ScheduleOp` over the agents
+  pipe / socket (`Hello.schedule`); the island keeps `schedule.json` next to `config.json`, arms one one-shot
+  at the next card (at most an hour ahead, so sleep / clock changes catch up) and shows it as a notice card
+  (bell, "Reminder" or the title). A card that came due while the app was closed shows 3 s after the next
+  launch when ≤ 6 h late, else it is dropped. Adding / cancelling needs the listener (Agents or long-command
+  reports on), like `send`; `list` reads the file.
+- **Rex Quick Terminal (R7).** `dyn_core::rex::quick_terminal_down`: a Rex window that floats (Mac level > 0;
+  Windows topmost / tool window) or is titled "Quick Terminal", hangs from a display's top edge (menu-bar
+  slack), is < 90 % tall and spans the centre. Windows: checked on each foreground change while Rex is
+  watched (the existing hook) and when that window hides / is destroyed (a WinEvent hook scoped to Rex's
+  pid while it is down); macOS: once per app activation (Rex, or any app while tucked) via `CGWindowList`
+  (`dyn_mac_system::windows_of`). `rex do client.quick_terminal.toggle` from a script also arrives as
+  `client_performed` → `DevEvent::RexQuickTerminal` → one look 0.4 s later. The island tucks on the
+  fullscreen hide path and comes back after. No polling.
+- **`find_rex` (#16).** Cache of path + mtime + `rex version` line; a `rex` that is not Rex's is not asked
+  again until its file changes; `forget_rex()` after a failed spawn. Mac Studio's hosts list never blocks
+  the main thread any more (shows the last read, reads again off it).
+- **R11 resume count: skipped.** Rex exposes Program Resume *records* per terminal
+  (`terminal.program_resume_changed`, no commands) but no count of resumes, so "resumed ×n" has no source.
+- **Audit 2 fixes:** Rex cards draw Later / Mute when Remote Control is already known on (redraw after the
+  card's info is stored — #1); every command card is the alert card's width in every state (#12,
+  `dyn_style::dev::command_rects`); the `progress` demo card rests as the pill after 6 s like the real peek
+  (#13; the real path already did). Also fixed a crash: the peek's card read `DEV` inside its own borrow
+  (`peek_activity` → `lang()`), hit after 10 s of a single running command.
+
+Live (Windows, `DYN_INSTANCE=rexnext`, screenshots in the scratchpad `polish2/rexnext/`): timer + 2 agents →
+`<1m` then `1m` 60 s later, a re-push keeps `1m`; Rex running `<1m` → `1m`; schedule add / list / cancel /
+bad time (exit 2) / island closed (exit 1); a card at its time and one missed while closed shown at launch;
+`demo-command:quick-down` hides both windows, `:quick-up` brings them back; Later / Mute on the first and a
+repeated Rex card; done / failed / running cards one width; running card → pill by 8 s.
+
+Hand checks:
+
+1. **Mac + Windows, real Rex:** open the Quick Terminal with its hotkey → the island tucks; close it (hotkey or
+   click away) → it comes back. With "Close when focus is lost" off, click another app: the island stays
+   tucked until the Quick Terminal hides. `rex do client.quick_terminal.toggle` from a shell: the same.
+   A Rex window snapped to the top half must **not** tuck the island. Quick Terminal on another display:
+   note whether the island tucks anyway (it checks every display on Mac, the window's own on Windows).
+2. **Mac:** side by side, an agent session at work beside media: `3m` on its side, changing on the minute
+   (no 1 Hz: Activity Monitor idle wake-ups unchanged); Rex running the same.
+3. **Mac:** `22nd-notify schedule --in 1m "test"` → the card a minute later; `schedule list` / `cancel`;
+   quit before it is due, relaunch after → shown ~3 s after launch.
+4. **Mac:** Studio › Developer › Remote hosts on a fresh launch: the list may be empty the first time and filled
+   on the next open (the read is off the main thread now).
+5. **Windows, real Rex:** a real agent / command peek — the running card rests as the pill after 6 s; Later /
+   Mute on a real Rex done card (Remote Control on).
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

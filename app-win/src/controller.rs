@@ -586,6 +586,7 @@ fn apply_agents(cfg: &Config) {
         let handler: dyn_ipc::server::Handler = Arc::new(move |i| match i {
             dyn_ipc::server::Incoming::Agent(ev) => sink(Event::Agent(ev)),
             dyn_ipc::server::Incoming::Command(c) => sink(Event::Dev(dyn_core::dev::DevEvent::CommandDone(c))),
+            dyn_ipc::server::Incoming::Schedule(op) => ui::post_from_any(move || crate::dev::on_schedule(op)),
         });
         let wait: dyn_ipc::server::WaitSecs = Arc::new(std::sync::atomic::AtomicU64::new(secs));
         let started = dyn_ipc::Endpoint::default_for_user()
@@ -732,6 +733,8 @@ pub(crate) fn dev_page_tick() -> bool {
 /// Carry out what the system state asks for after an event or a setting.
 fn apply_system(r: Reaction) {
     if let Some(hide) = r.suppress {
+        // Also hidden while Rex's Quick Terminal is down over the top edge.
+        let hide = hide || crate::dev::quick_terminal_down();
         log_err("fullscreen", with_island(|i| i.set_suppressed(hide)).unwrap_or(Ok(())));
     }
     if r.rearm {
@@ -1924,6 +1927,7 @@ fn system_share(sys: &mut SystemState, now: f64, media: dyn_core::activity::Medi
     let expired = sys.expire(now);
     sys.set_sources(media, timer);
     sys.apply_to(d);
+    crate::dev::arm_elapsed(d.pair.as_ref().and_then(|p| p.since), now);
     expired
 }
 
