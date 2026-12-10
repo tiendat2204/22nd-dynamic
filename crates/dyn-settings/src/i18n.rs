@@ -803,6 +803,17 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("privacy.camera.one", "{app} is using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.many", "{app} are using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.unnamed", "Camera in use", "Camera đang được dùng", "摄像头正在使用"),
+    // ---- two activities at once (`dyn_core::pair`, `island.multi_activity`)
+    ("island.multi_activity", "Second activity", "Hoạt động thứ hai", "第二个活动"),
+    (
+        "island.multi_activity.desc",
+        "Side by side shows both in the island, each with its value. Bubble shows the second as an icon beside it.",
+        "Song song hiện cả hai trong đảo, mỗi bên kèm giá trị. Bong bóng hiện hoạt động thứ hai thành biểu tượng bên cạnh.",
+        "并排：两个活动都显示在灵动岛内，各带数值。气泡：第二个活动以图标显示在旁边。",
+    ),
+    ("island.multi_activity.pair", "Side by side", "Song song", "并排"),
+    ("island.multi_activity.bubble", "Bubble (iPhone 14–17 style)", "Bong bóng (kiểu iPhone 14–17)", "气泡（iPhone 14–17 样式）"),
+    ("island.pair.agents", "{n} agents working", "{n} tác tử đang làm việc", "{n} 个智能体正在工作"),
     // ---- What's New and the first-run setup (`dyn_onboard`)
     ("whatsnew.card.title", "Updated to {n}", "Đã cập nhật lên {n}", "已更新到 {n}"),
     ("whatsnew.card.subtitle", "What's new · Click to see", "Có gì mới · Nhấn để xem", "新功能 · 点击查看"),

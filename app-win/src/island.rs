@@ -265,6 +265,14 @@ impl Display {
         }
     }
 
+    /// The compact pill has something to show: a timer, or media with a
+    /// title or a lyric line. A session that is left with no title (a
+    /// stopped player) goes back to idle, not an empty pill with resting bars.
+    fn compact_has_content(&self) -> bool {
+        let text = |s: &str| !s.trim().is_empty();
+        self.timer.is_some() || (self.has_media && (text(&self.title) || self.lyric.as_deref().is_some_and(text)))
+    }
+
     /// The "Up Next" peek, while the compact pill shows the media.
     fn peek_on(&self) -> Option<&str> {
         self.peek.as_deref().filter(|_| self.has_media && !self.timer_compact())
@@ -326,7 +334,8 @@ const TRANSLATION: TextStyle = token(TextRole::Artist).align(HAlign::Center);
 /// The nudge's − / + and its readout: a compact stepper in the times style.
 const NUDGE_SIGN: TextStyle = token(TextRole::Times).align(HAlign::Center);
 const NUDGE_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Center);
-const ACTIVITY_TEXT: TextStyle = token(TextRole::Activity).align(HAlign::Right);
+/// A text-only pill's label leads after the icon (`layout::activity_rects`).
+const ACTIVITY_TEXT: TextStyle = token(TextRole::Activity).align(HAlign::Left);
 /// Mono level value ("62") after the activity level bar.
 const ACTIVITY_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Right);
 /// Media buttons: SF Symbol sizes 18 / 24 / 18 pt, Primary.
@@ -397,6 +406,16 @@ fn karaoke_fill(_accent: Option<(f64, f64, f64)>) -> Rgba {
 }
 
 /// Compact text alignment: a lyric pill follows the lyric setting, a title is left-aligned.
+/// The compact text's colour: dimmed to [`KARAOKE_BASE`] only while a
+/// karaoke fill runs over it, else the compact text's own.
+fn compact_base(fill_shown: bool) -> Rgba {
+    if fill_shown {
+        KARAOKE_BASE
+    } else {
+        COMPACT_TEXT.color
+    }
+}
+
 fn compact_align(lyric_pill: bool, align: dyn_settings::Align) -> HAlign {
     match (lyric_pill, align) {
         (false, _) | (true, dyn_settings::Align::Left) => HAlign::Left,
@@ -583,6 +602,15 @@ fn run_step(c: &Compositor, v: &Visual, props: &[&str], step: Step, set: impl Fn
     Ok(())
 }
 
+/// An incoming (`on`) content move held until `hold` seconds
+/// ([`morph::content_hold`]); an outgoing one leaves at once.
+fn held_move(m: ContentMove, on: bool, hold: f64) -> ContentMove {
+    if !on {
+        return m;
+    }
+    ContentMove { opacity: morph::held(m.opacity, hold), scale: morph::held(m.scale, hold) }
+}
+
 /// Move a mode's content root in or out ([`content_move`]).
 fn move_content(c: &Compositor, v: &impl Interface, m: ContentMove) -> Result<()> {
     let v: Visual = v.cast()?;
@@ -594,6 +622,13 @@ fn move_content(c: &Compositor, v: &impl Interface, m: ContentMove) -> Result<()
 /// `origin` inside the island).
 fn content_center(size: (f32, f32), origin: (f32, f32)) -> Vector3 {
     Vector3 { X: size.0 / 2.0 - origin.0, Y: size.1 / 2.0 - origin.1, Z: 0.0 }
+}
+
+/// The expanded content's scale point: the island's top centre, so content
+/// growing in (0.96 → 1) hangs from the top edge the shape opens from and
+/// is never cut at the bottom of a shape still growing.
+fn content_top(size: (f32, f32), origin: (f32, f32)) -> Vector3 {
+    Vector3 { X: size.0 / 2.0 - origin.0, Y: -origin.1, Z: 0.0 }
 }
 
 /// The glint sweeps when the island opens or an activity pops in, only
@@ -741,13 +776,27 @@ struct Button {
     /// The outgoing glyph of a replace ([`Button::replace`]).
     alt: Option<TextSurface>,
     frame: Cell<Rect>,
+    /// The "on" dot under a toggle's glyph ([`Button::set_on`]), made on
+    /// first use.
+    dot: RefCell<Option<SpriteVisual>>,
+}
+
+/// Diameter of a toggle's "on" dot, and its gap under the glyph box's
+/// bottom edge (inside the target).
+const STATE_DOT: f32 = 4.0;
+const STATE_DOT_INSET: f32 = 2.0;
+
+/// Where a toggle's "on" dot sits for a glyph button framed at `r`: centred
+/// under the glyph, inside the button's box.
+fn state_dot_rect(r: Rect) -> Rect {
+    Rect::new(r.x + (r.w - STATE_DOT) / 2.0, r.bottom() - STATE_DOT_INSET - STATE_DOT, STATE_DOT, STATE_DOT)
 }
 
 impl Button {
     fn new(c: &Compositor, parent: &ContainerVisual, label: TextSurface) -> Result<Button> {
         let root = container(c, parent)?;
         add(&root, label.visual())?;
-        Ok(Button { root, label, fx: None, alt: None, frame: Cell::new(Rect::default()) })
+        Ok(Button { root, label, fx: None, alt: None, frame: Cell::new(Rect::default()), dot: RefCell::new(None) })
     }
 
     /// A glyph button of `pt` points with the platter and glow press; with
@@ -776,6 +825,27 @@ impl Button {
             a.set_frame(r)?;
         }
         self.label.set_frame(r)
+    }
+
+    /// A toggle's state (shuffle, repeat): a small dot under the glyph
+    /// while `on` (Apple marks the active mode; the glyph's own tint alone
+    /// read as "always on"), faded over `RIM_FADE`.
+    pub(super) fn set_on(&self, c: &Compositor, on: bool) -> Result<()> {
+        let mut dot = self.dot.borrow_mut();
+        if dot.is_none() {
+            if !on {
+                return Ok(());
+            }
+            let (v, _) = solid(c, &self.root, label(Label::Primary))?;
+            round_clip(c, &v, (STATE_DOT, STATE_DOT), STATE_DOT / 2.0)?;
+            v.SetOpacity(0.0)?;
+            *dot = Some(v);
+        }
+        let Some(v) = dot.as_ref() else { return Ok(()) };
+        let r = state_dot_rect(self.frame.get());
+        v.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+        v.SetSize(Vector2 { X: r.w, Y: r.h })?;
+        fade(c, v, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0, true)
     }
 
     /// Press down (the glyph shrinks to `GLYPH_PRESS.scale` over its `down`
@@ -1008,6 +1078,15 @@ fn tab_track(c: &Compositor, parent: &ContainerVisual) -> Result<(SpriteVisual, 
 /// The track around `n` tabs.
 fn set_tab_track(track: &SpriteVisual, clip: &CompositionRoundedRectangleGeometry, n: usize) -> Result<()> {
     let r = layout::tab_track::rect(n);
+    track.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+    track.SetSize(Vector2 { X: r.w, Y: r.h })?;
+    set_round(clip, (r.w, r.h), layout::tab_track::RADIUS)
+}
+
+/// The trailing track around the pin, the output button (`output`) and
+/// the gear.
+fn set_chrome_track(track: &SpriteVisual, clip: &CompositionRoundedRectangleGeometry, output: bool) -> Result<()> {
+    let r = layout::tab_track::trailing(if output { 3 } else { 2 });
     track.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
     track.SetSize(Vector2 { X: r.w, Y: r.h })?;
     set_round(clip, (r.w, r.h), layout::tab_track::RADIUS)
@@ -1336,6 +1415,8 @@ impl CrossText {
 /// Animate a slot's opacity and offset along `leg` (ease-in-out). The
 /// outgoing slot starts from wherever it is (it may be mid-transition),
 /// except an opacity held until the end ([`OpacityCurve::AtEnd`], Wipe),
+/// and an opacity windowed to part of the time ([`OpacityCurve::Within`],
+/// Fade: out, then in),
 /// which shows the old text fully until the new one has moved in.
 fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool) -> Result<()> {
     let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
@@ -1345,11 +1426,30 @@ fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_cu
         ("Offset.Y", leg.from.1, leg.to.1),
     ] {
         let a = c.CreateScalarKeyFrameAnimation()?;
-        let held = prop == "Opacity" && leg.curve == OpacityCurve::AtEnd;
-        if held {
+        let curve = if prop == "Opacity" { leg.curve } else { OpacityCurve::Eased };
+        let window = match curve {
+            OpacityCurve::Within(s, e) if s > 0.0 || e < 1.0 => Some((s.clamp(0.0, 1.0), e.clamp(0.0, 1.0))),
+            _ => None,
+        };
+        if curve == OpacityCurve::AtEnd {
             a.InsertKeyFrame(0.0, from)?;
             a.InsertKeyFrame(0.99, from)?;
             a.InsertKeyFrameWithEasingFunction(1.0, to, &c.CreateLinearEasingFunction()?)?;
+        } else if let Some((start, end)) = window {
+            // Held, eased inside the window, then held at the end value.
+            let start_value = HSTRING::from("this.StartingValue");
+            let hold_until = if start > 0.0 { vec![0.0, start] } else { vec![0.0] };
+            for at in hold_until {
+                if from_current {
+                    a.InsertExpressionKeyFrame(at, &start_value)?;
+                } else {
+                    a.InsertKeyFrame(at, from)?;
+                }
+            }
+            a.InsertKeyFrameWithEasingFunction(end.max(start), to, &ease)?;
+            if end < 1.0 {
+                a.InsertKeyFrame(1.0, to)?;
+            }
         } else {
             if from_current {
                 a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
@@ -1424,7 +1524,8 @@ impl SharedMotion {
     /// stays expanded (page switch).
     /// Unshared content doesn't travel: the wrapper is set at once and the
     /// outgoing view fades out where it was ([`morph::stays`]).
-    fn place(&self, c: &Compositor, k: f32, t: &ShareTarget, change: Change, spring: Option<Spring>, expanded: bool) -> Result<Placed> {
+    #[allow(clippy::too_many_arguments)]
+    fn place(&self, c: &Compositor, k: f32, t: &ShareTarget, change: Change, spring: Option<Spring>, expanded: bool, hold: f64) -> Result<Placed> {
         let cfg = t.cfg as usize;
         let a = t.places.anchor[cfg];
         let anchor = (snap(a.0, k), snap(a.1, k));
@@ -1486,6 +1587,8 @@ impl SharedMotion {
                 _ => set_slot(&v, (0.0, 0.0), scales[i])?,
             }
             if let Some(step) = morph::fade(change, t.el, t.shared, was_on[i], t.on[i], lag, expanded) {
+                // Content that doesn't travel waits for the shape.
+                let step = if change == Change::Morph && !t.shared { morph::held(step, hold) } else { step };
                 run_step(c, &v, &["Opacity"], step, |v, o| v.SetOpacity(o))?;
             }
         }
@@ -1738,6 +1841,12 @@ struct ExpandedView {
     capsule: ContainerVisual,
     /// The recessed track and its clip (four or five tabs wide).
     track: (SpriteVisual, CompositionRoundedRectangleGeometry),
+    /// The same recessed track behind the trailing chrome (pin, output,
+    /// gear; `layout::tab_track::trailing`).
+    chrome_track: (SpriteVisual, CompositionRoundedRectangleGeometry),
+    /// The compact equalizer carried into the expanded view, trailing the
+    /// title (`media::EQ`).
+    eq: Equalizer,
     /// Media, Shelf, Timer, System, Dev (the last only while it shows).
     tabs: [Button; 5],
     /// The accent dot on the Dev tab while an agent waits.
@@ -2009,6 +2118,8 @@ impl Views {
             // Below the glyphs: the recessed track, and the raised capsule
             // placed on the selected tab by `layout_content`.
             let track = tab_track(c, &tabbar)?;
+            let chrome_track = tab_track(c, &tabbar)?;
+            set_chrome_track(&chrome_track.0, &chrome_track.1, false)?;
             let capsule = tab_capsule(c, &tabbar)?;
             let cap0 = layout::tab_track::capsule(0);
             capsule.SetOffset(Vector3 { X: cap0.x, Y: cap0.y, Z: 0.0 })?;
@@ -2055,6 +2166,8 @@ impl Views {
 
             let media_root = container(c, &root)?;
             media_root.SetOffset(Vector3 { X: 0.0, Y: TAB_ROW, Z: 0.0 })?;
+            let eq = Equalizer::new(c, &media_root)?;
+            eq.root.SetOffset(Vector3 { X: media::EQ.x, Y: media::EQ.y, Z: 0.0 })?;
             let artist = text(ARTIST, &media_root)?;
             let source = text(SOURCE, &media_root)?;
             let elapsed = text(ELAPSED, &media_root)?;
@@ -2098,6 +2211,8 @@ impl Views {
                 _tabbar: tabbar,
                 capsule,
                 track,
+                chrome_track,
+                eq,
                 tabs,
                 dev_badge,
                 dev_badge_brush,
@@ -2959,7 +3074,7 @@ impl Island {
         let d = self.display.borrow();
         if d.activity.is_some() {
             Mode::Activity
-        } else if d.has_media || d.timer.is_some() {
+        } else if d.compact_has_content() {
             Mode::Compact
         } else {
             Mode::Idle
@@ -3229,6 +3344,12 @@ impl Island {
         let from = self.shown_size.replace(size);
         // Width leads, height drips (shrinking: the height retracts first).
         let plan = spring.map(|s| polish::axis_plan(s, from, size, springs.elastic));
+        // Shape first, content last: incoming content that doesn't travel
+        // waits for the height (`morph::content_hold`).
+        let hold = match plan {
+            Some(p) if prev != mode => morph::content_hold(p.h, p.h_delay, from.1, size.1),
+            _ => 0.0,
+        };
         match plan {
             Some(p) => self.glass.shape.set(sz, radius, offset, p)?,
             None => self.glass.shape.jump(sz, radius, offset)?,
@@ -3257,7 +3378,7 @@ impl Island {
         // between Compact and Expanded (`crate::morph`).
         self.update_marquee()?;
         self.layout_content(mode, size, if prev == mode { anim.as_ref() } else { None }, animate, prev == Mode::Expanded)?;
-        self.layout_morph(morph::change(prev, mode, how), mode, spring)?;
+        self.layout_morph(morph::change(prev, mode, how), mode, spring, hold)?;
         self.sync_karaoke()?;
         // Outgoing content fades and shrinks, incoming grows in once the
         // shape has started to open, both about the island's centre. Within
@@ -3271,11 +3392,10 @@ impl Island {
         for (v, m) in self.views.roots() {
             let on = m == mode;
             if on {
-                let origin = if m == Mode::Expanded { pages_origin } else { (0.0, 0.0) };
-                v.SetCenterPoint(content_center(size, origin))?;
+                v.SetCenterPoint(if m == Mode::Expanded { content_top(size, pages_origin) } else { content_center(size, (0.0, 0.0)) })?;
             }
             if transition {
-                move_content(c, v, content_move(on, how))?;
+                move_content(c, v, held_move(content_move(on, how), on, hold))?;
             }
         }
         // The shared layer stays on screen across Compact <-> Expanded (its
@@ -3286,7 +3406,7 @@ impl Island {
             layer.SetCenterPoint(content_center(size, (0.0, 0.0)))?;
         }
         if layer_on != morph::slot_for(prev).is_some() || how.is_none() {
-            move_content(c, layer, content_move(layer_on, how))?;
+            move_content(c, layer, held_move(content_move(layer_on, how), layer_on, hold))?;
         }
         // A HUD / alert materializes out of the island (scale 0.6 → 1 on the
         // pop spring, opacity over its first 40 %).
@@ -3409,6 +3529,7 @@ impl Island {
         {
             let d = self.display.borrow();
             self.views.compact.eq.set_tint(eq_tint(d.accent, d.playing, on))?;
+            self.views.expanded.eq.set_tint(eq_tint(d.accent, d.playing, on))?;
             self.views.expanded.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, on)))?;
         }
         let track = color(rgb_a((1.0, 1.0, 1.0), Label::Quaternary.alpha_for(on) as f32));
@@ -3647,21 +3768,28 @@ impl Island {
         let d = self.display.borrow();
         let timer_only = d.timer_compact();
         // Energy Saver pauses the equalizer (a decorative loop).
-        let on = self.mode() == Mode::Compact && d.playing && d.has_media && !timer_only && self.springs.get().loops;
-        let eq = &self.views.compact.eq;
-        eq.set_style(self.compositor(), self.cfg.borrow().media.visualizer_style)?;
-        eq.set_running(self.compositor(), on)
+        let playing = d.playing && d.has_media && self.springs.get().loops;
+        let style = self.cfg.borrow().media.visualizer_style;
+        let c = self.compositor();
+        let compact = &self.views.compact.eq;
+        compact.set_style(c, style)?;
+        compact.set_running(c, self.mode() == Mode::Compact && playing && !timer_only)?;
+        // The expanded one trails the title while the media page shows.
+        let expanded = &self.views.expanded.eq;
+        expanded.set_style(c, style)?;
+        expanded.set_running(c, self.mode() == Mode::Expanded && self.page.get() == Page::Media && playing)
     }
 
     /// The compact equalizer moves and the island is on screen: a live
     /// visualizer style may listen to the output.
     pub fn eq_running(&self) -> bool {
-        self.views.compact.eq.running() && !self.suppressed.get()
+        (self.views.compact.eq.running() || self.views.expanded.eq.running()) && !self.suppressed.get()
     }
 
     /// A spectrum frame for the equalizer (`None`: silence, back to its loop).
     pub fn set_spectrum(&self, frame: Option<dyn_core::visualizer::Frame>) -> Result<()> {
-        self.views.compact.eq.set_live(self.compositor(), frame)
+        self.views.compact.eq.set_live(self.compositor(), frame)?;
+        self.views.expanded.eq.set_live(self.compositor(), frame)
     }
 
     /// Lay out `mode`'s content for an island of `size`: content rects
@@ -3763,7 +3891,8 @@ impl Island {
     /// run `change`: morph between the compact and expanded rects on
     /// `spring`, cross-fade in place under reduce motion, or place at once.
     /// Both views are laid out at their native size every time.
-    fn layout_morph(&self, change: Change, mode: Mode, spring: Option<Spring>) -> Result<()> {
+    /// Incoming views that don't travel wait `hold` seconds (`morph::held`).
+    fn layout_morph(&self, change: Change, mode: Mode, spring: Option<Spring>, hold: f64) -> Result<()> {
         let Some(cfg) = morph::slot_for(mode) else { return Ok(()) };
         if change == Change::Hold {
             return Ok(());
@@ -3785,16 +3914,15 @@ impl Island {
         let align = compact_align(pill.is_some(), self.cfg.borrow().lyrics.align);
         let mut style = COMPACT_TEXT.align(align);
         style.lines = compact.lines;
-        // A karaoke line waits dimmed for its fill.
-        if pill.is_some() && self.compact_karaoke() {
-            style.color = KARAOKE_BASE;
-        }
+        // A karaoke line waits dimmed for its fill (`sync_compact_fill`
+        // dims it only while a fill shows over it).
+        style.color = m.text.style.get().color;
         m.text.set_style(style)?;
         m.text.set_frame(morph::text_local(compact.text), k, resize.as_ref())?;
         self.sync_compact_fill()?;
         // Expanded views.
         m.art_expanded.set_box(Rect::new(0.0, 0.0, media::ART.w, media::ART.h), k, None)?;
-        m.title_expanded.set_frame(morph::text_local(media::TITLE))?;
+        m.title_expanded.set_frame(morph::text_local(media::title_with_eq()))?;
 
         let shows = self.compact_shows(compact.show_art);
         let target = |el: Element, places: Places| ShareTarget {
@@ -3806,7 +3934,7 @@ impl Island {
         };
         let expanded = mode == Mode::Expanded;
         let art = morph::art_places(&compact, pages);
-        let placed = m.art.place(c, k, &target(Element::Art, art), change, spring, expanded)?;
+        let placed = m.art.place(c, k, &target(Element::Art, art), change, spring, expanded, hold)?;
         // Both tiles keep the reference's corner-to-side ratio (they cover
         // the same rect), so the corner eases 7 -> 14 as the tile grows.
         let radii = [layout::COMPACT_ART_RADIUS, media::ART_RADIUS];
@@ -3823,7 +3951,7 @@ impl Island {
             }
         }
         let title = morph::title_places(&compact, pages, COMPACT_TEXT.size, TITLE.size);
-        m.title.place(c, k, &target(Element::Title, title), change, spring, expanded)?;
+        m.title.place(c, k, &target(Element::Title, title), change, spring, expanded, hold)?;
         Ok(())
     }
 
@@ -4015,10 +4143,14 @@ impl Island {
 
     fn render_artwork(&self) -> Result<()> {
         let bytes = self.artwork.borrow().clone();
-        let timer_only = self.display.borrow().timer_compact();
+        let (timer_only, has_media) = {
+            let d = self.display.borrow();
+            (d.timer_compact(), d.has_media)
+        };
         let v = &self.views;
         v.morph.art_compact.set_image(bytes.clone(), !timer_only)?;
-        v.morph.art_expanded.set_image(bytes.clone(), true)?;
+        // "Not Playing" shows the empty tile, never the last track's art.
+        v.morph.art_expanded.set_image(bytes.clone(), has_media)?;
         v.bubble.art.set_image(bytes, true)
     }
 
@@ -4082,7 +4214,17 @@ impl Island {
             Some(f) => self.renderer.measure(&f.text, &style)? <= frame.w + MEASURE_SLACK,
             None => false,
         };
-        self.views.morph.text_fill.show(fill.as_ref().filter(|_| fits), style, frame)
+        let shown = fill.as_ref().filter(|_| fits);
+        // The base line is dimmed only under a fill that shows: a long
+        // (scrolling) line or one with no word timing reads at full white.
+        let text = &self.views.morph.text;
+        let mut base = text.style.get();
+        let want = compact_base(shown.is_some());
+        if base.color != want {
+            base.color = want;
+            text.set_style(base)?;
+        }
+        self.views.morph.text_fill.show(shown, style, frame)
     }
 
     /// Push the display into the labels (each redraws only if it changed).
@@ -4102,6 +4244,7 @@ impl Island {
         let timer_only = d.timer_compact();
         let c = &v.compact;
         c.eq.root.SetIsVisible(!timer_only)?;
+        v.expanded.eq.root.SetIsVisible(d.has_media)?;
         // The text decides the wing's visibility (a `TextSurface` shows
         // whenever it has text): empty unless the pill shows the timer.
         let wing = d.wing_text();
@@ -4116,6 +4259,7 @@ impl Island {
             m.art_compact.set_glyph("music.note", label(Label::Tertiary), None)?;
         }
         c.eq.set_tint(eq_tint(d.accent, d.playing, self.high_contrast.get()))?;
+        v.expanded.eq.set_tint(eq_tint(d.accent, d.playing, self.high_contrast.get()))?;
         self.render_artwork()?;
 
         let e = &v.expanded;
@@ -4138,6 +4282,7 @@ impl Island {
         // button's place when that is hidden (`layout::pin_rect`).
         let output = extras::has_outputs(&d);
         e.pin.set_frame(layout::pin_rect(output))?;
+        set_chrome_track(&e.chrome_track.0, &e.chrome_track.1, output)?;
         let pc = layout::pin_capsule_rect(output);
         e.pin_capsule.SetOffset(Vector3 { X: pc.x, Y: pc.y, Z: 0.0 })?;
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
@@ -4244,8 +4389,16 @@ impl Island {
         let alert = polish::alert_for(&act.icon, &act.text).filter(|_| banner.is_none() && ask.is_none() && cmd.is_none());
         a.alert.root.SetIsVisible(alert.is_some())?;
         a.command.root.SetIsVisible(cmd.is_some())?;
-        for v in [a.icon_root.cast::<Visual>()?, a.text.visual().cast()?, a.value.root().cast()?] {
-            v.SetIsVisible(banner.is_none() && alert.is_none() && ask.is_none() && cmd.is_none())?;
+        let pill_parts = banner.is_none() && alert.is_none() && ask.is_none() && cmd.is_none();
+        for v in [a.icon_root.cast::<Visual>()?, a.value.root().cast()?] {
+            v.SetIsVisible(pill_parts)?;
+        }
+        // The label shows itself only with text (`TextSurface` hides an
+        // empty one); forcing it visible here would bring back the last
+        // drawn text under a level ("Caps Lock 40") when the empty text
+        // didn't redraw. Hidden under a card; set with its text below.
+        if !pill_parts {
+            a.text.visual().SetIsVisible(false)?;
         }
         if let Some(q) = ask {
             // A new request on the card: its buttons re-arm.
@@ -4345,8 +4498,7 @@ impl Island {
             a.value.set_frame(r.value)?;
             frame(&a.track, r.track, self.scale(), None)?;
             set_round(&a.track_clip, (r.track.w, r.track.h), r.track.h / 2.0)?;
-            let align = if download.is_some() { HAlign::Left } else { HAlign::Right };
-            a.text.set_style(a.text.style().align(align))?;
+            a.text.set_style(a.text.style().align(HAlign::Left))?;
             a.labeled.set(download);
         }
         let c = self.compositor();
@@ -4376,6 +4528,7 @@ impl Island {
             None if has_level => "",
             None => &act.text,
         })?;
+        a.text.visual().SetIsVisible(!a.text.text().is_empty())?;
         let shown = if arrived || new_kind { None } else { a.level.get() };
         match act.level.map(|l| l.clamp(0.0, 1.0)) {
             // The download's value: "45%" rolls like the level, a size jumps.
@@ -4614,6 +4767,23 @@ mod tests {
     }
 
     #[test]
+    fn incoming_content_waits_for_the_shape_outgoing_leaves_now() {
+        let how = Some(Motion::Spring(Spring::SMOOTH));
+        let inn = held_move(content_move(true, how), true, 0.25);
+        assert_eq!((inn.opacity.delay, inn.scale.delay), (0.25, 0.25));
+        let out = held_move(content_move(false, how), false, 0.25);
+        assert_eq!(out, content_move(false, how));
+        // A short hold never shortens the iOS in-delay.
+        assert_eq!(held_move(content_move(true, how), true, 0.0), content_move(true, how));
+    }
+
+    #[test]
+    fn expanded_content_grows_from_the_top_edge() {
+        let c = content_top((420.0, 216.0), (0.0, 4.0));
+        assert_eq!((c.X, c.Y), (210.0, -4.0));
+    }
+
+    #[test]
     fn content_scales_about_the_island_centre() {
         let c = content_center((420.0, 216.0), (0.0, 0.0));
         assert_eq!((c.X, c.Y), (210.0, 108.0));
@@ -4702,6 +4872,32 @@ mod tests {
         let tile = label(Label::Quaternary);
         assert!(contrast_tint(tile, true).3 > tile.3);
         assert_eq!(contrast_tint(tile, false), tile);
+    }
+
+    #[test]
+    fn toggle_dot_sits_under_the_glyph_inside_its_box() {
+        let r = media::SHUFFLE;
+        let d = state_dot_rect(r);
+        assert_eq!(d.x + d.w / 2.0, r.x + r.w / 2.0);
+        assert!(d.bottom() <= r.bottom() && d.y > r.y + r.h / 2.0 + media::MODE_GLYPH_PT / 2.0);
+    }
+
+    #[test]
+    fn untitled_media_rests_idle_not_as_an_empty_pill() {
+        let media = Display { has_media: true, title: "Midnight City".into(), ..Display::default() };
+        assert!(media.compact_has_content());
+        let untitled = Display { title: "  ".into(), ..media.clone() };
+        assert!(!untitled.compact_has_content());
+        let lyric = Display { lyric: Some("la".into()), ..untitled.clone() };
+        assert!(lyric.compact_has_content());
+        assert!(!Display::default().compact_has_content());
+    }
+
+    #[test]
+    fn compact_line_is_dim_only_under_a_fill() {
+        assert_eq!(compact_base(true), KARAOKE_BASE);
+        assert_eq!(compact_base(false), COMPACT_TEXT.color);
+        assert!(COMPACT_TEXT.color.3 > KARAOKE_BASE.3);
     }
 
     #[test]
