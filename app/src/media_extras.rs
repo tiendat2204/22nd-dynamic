@@ -434,7 +434,14 @@ impl MediaExtras {
 
     fn render_mix_row(&self, row: &MixRow, a: &MixerApp, level: f32, accent: Option<(f64, f64, f64)>) {
         let high = crate::accessibility::increase_contrast();
-        row.name.setStringValue(&NSString::from_str(&a.name));
+        // A level set but not applied (no audio-capture permission): the row
+        // shows what plays (100 %) and names the saved level; the sheet's note
+        // says what to allow.
+        let name = match pending_hint(a.pending) {
+            Some(hint) => format!("{} \u{00B7} {hint}", a.name),
+            None => a.name.clone(),
+        };
+        row.name.setStringValue(&NSString::from_str(&name));
         match self.icon_for(a) {
             Some(img) => {
                 row.icon.setImage(Some(&img));
@@ -463,7 +470,7 @@ impl MediaExtras {
         use crate::accessibility::set_label;
         set_label(&row.mute, crate::settings::t(if a.muted { "island.mixer.unmute" } else { "island.mixer.mute" }));
         row.root.setAccessibilityElement(true);
-        let title = crate::settings::t("island.mixer.volume").replace("{n}", &a.name);
+        let title = crate::settings::t("island.mixer.volume").replace("{n}", &name);
         row.root.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title}, {}%", dyn_core::mixer::percent(level)))));
     }
 
@@ -519,6 +526,17 @@ fn on_page_media(r: TokRect) -> CGRect {
 /// The output button shows while media plays and there is a device to list.
 fn has_outputs(d: &Display) -> bool {
     d.has_media && !d.outputs.is_empty()
+}
+
+/// "Saved 40%" / "Saved: muted" for a row whose level is not applied
+/// ([`MixerApp::pending`]).
+fn pending_hint(pending: Option<(f32, bool)>) -> Option<String> {
+    let (level, muted) = pending?;
+    Some(if muted {
+        crate::settings::t("island.mixer.saved_muted").to_owned()
+    } else {
+        crate::settings::t("island.mixer.saved").replace("{n}", &dyn_core::mixer::percent(level).to_string())
+    })
 }
 
 #[cfg(test)]

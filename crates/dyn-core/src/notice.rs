@@ -34,6 +34,10 @@ pub enum SysNotice {
     /// An AI usage window crossed a threshold or reset (`ai_quota.alerts`; gated where it is
     /// made, so every [`NoticeKinds`] passes it).
     Quota(crate::quota::QuotaNotice),
+    /// macOS per-app volume: an app whose saved level is muted (or at most
+    /// `mixer::QUIET_CUE_LEVEL`) started playing with that level applied
+    /// (`mixer::QuietCues`). Always shown while the mixer is on.
+    MixerQuiet { name: String, muted: bool },
 }
 
 /// Which alert groups are on (`system.notify_*`).
@@ -56,6 +60,8 @@ impl NoticeKinds {
             SysNotice::BatteryLow { .. } | SysNotice::BatteryFull | SysNotice::ChargingWatts(_) => self.battery,
             SysNotice::Network { .. } => self.network,
             SysNotice::Quota(_) => true,
+            // The mixer's own cue (the feature is on), not a system group.
+            SysNotice::MixerQuiet { .. } => true,
         }
     }
 }

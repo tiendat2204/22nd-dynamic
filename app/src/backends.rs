@@ -51,6 +51,9 @@ struct Backends {
     saved: Option<Vec<SavedLevel>>,
     /// Bumped per adjustment: only the latest pending write runs.
     saved_gen: u64,
+    /// Apps running turned down right now (`mixer::live_keys` of the last
+    /// `Event::Mixer`): their saved entries are never evicted.
+    live: std::collections::HashSet<String>,
 }
 
 thread_local! {
@@ -67,7 +70,7 @@ pub fn start(sink: EventSink) -> EventSink {
         eprintln!("22nd Dynamic: removed {orphans} leftover mixer taps");
     }
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None, quota: None, shown: (true, true), calendar: None, saved: None, saved_gen: 0 }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None, quota: None, shown: (true, true), calendar: None, saved: None, saved_gen: 0, live: Default::default() }));
     sink
 }
 
@@ -163,6 +166,15 @@ pub fn reset_mixer_levels() {
     crate::settings::update(|c| c.media.app_levels.clear());
 }
 
+/// The mixer's apps that run turned down right now (from `Event::Mixer`).
+pub fn mixer_live(keys: std::collections::HashSet<String>) {
+    B.with(|b| {
+        if let Some(b) = b.borrow_mut().as_mut() {
+            b.live = keys;
+        }
+    });
+}
+
 /// Write the pending saved levels to `media.app_levels` (no borrow held:
 /// `settings::update` calls [`apply`] back).
 fn commit_levels() {
@@ -179,15 +191,16 @@ fn remember_level(a: &MixerAction) {
         let mut b = b.borrow_mut();
         let b = b.as_mut()?;
         b.mixer.as_ref()?;
+        let live = &b.live;
         let saved = b.saved.get_or_insert_with(|| crate::settings::read(|c| c.media.app_levels.clone()));
         match a {
             MixerAction::Level { key, level } => {
                 let muted = mixer::saved_of(saved, key).1;
-                mixer::remember(saved, key, *level, muted);
+                mixer::remember(saved, key, *level, muted, |k| live.contains(k));
             }
             MixerAction::Mute { key, muted } => {
                 let level = mixer::saved_of(saved, key).0;
-                mixer::remember(saved, key, level, *muted);
+                mixer::remember(saved, key, level, *muted, |k| live.contains(k));
             }
         }
         b.saved_gen += 1;

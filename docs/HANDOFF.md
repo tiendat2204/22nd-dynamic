@@ -1243,6 +1243,23 @@ Dev: `--demo-mixer` (both apps) opens the picker on fake apps, no audio touched.
   the same first.
 - Windows: no persistence. Windows remembers each app's session volume itself; the field is unused there, and the
   feature stays on by default.
+- Review fixes:
+  - `normalize_saved` keeps only the newest `SAVED_MAX` entries before it cleans them, so a huge hand-edited list is
+    cheap to load.
+  - The LRU never evicts an app that runs turned down right now. `backends` keeps `mixer::live_keys` of the last
+    `Event::Mixer`. Past the cap, the oldest other entry goes; when every entry is live, the list stays over the cap.
+  - A row shows what plays. An adjusted app without a tap (permission missing) reads 100 % unmuted, and its wanted
+    level is in `MixerApp::pending`. The row then reads "Spotify · Saved 40%" (or "Saved: muted"), and the sheet keeps
+    its Allow note. A row never shows a mute that is not applied.
+  - Forgotten-mute cue: when an app whose saved level is muted or at most 10 % (`QUIET_CUE_LEVEL`) starts playing with
+    that level applied, the island shows a plain pill, for example "Spotify · Muted by Per-app volume".
+  - The pill shows once per launch of that app (`mixer::QuietCues`, keyed by pid), as `SysNotice::MixerQuiet`, and is
+    not gated by `system.notify_*`. An app adjusted this session gives no cue. Clicking the pill expands the island
+    onto the picker's Apps view (action `mixer-apps`).
+
+Hand check (macOS), cue: mute Music, quit, relaunch, play Music → the pill "Music · Muted by Per-app volume" shows
+once; click → Apps view. Pause and play again → no second pill; quit Music and relaunch it → the pill shows again.
+Without the permission: the row shows 100 % with "Saved: muted", and Music plays.
 
 Hand check (macOS): turn Spotify to 30 % and mute Music, wait 1 s → `config.json` has both under
 `media.app_levels`. Quit and relaunch with Spotify running → Spotify plays at 30 % at once, and is listed under APPS

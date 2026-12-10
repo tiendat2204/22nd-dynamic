@@ -218,6 +218,10 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ),
     ("island.mixer.volume", "{n} volume", "Âm lượng {n}", "{n} 音量"),
     ("island.mixer.mute", "Mute", "Tắt tiếng", "静音"),
+    ("island.mixer.saved", "Saved {n}%", "Đã lưu {n}%", "已保存 {n}%"),
+    ("island.mixer.saved_muted", "Saved: muted", "Đã lưu: tắt tiếng", "已保存：静音"),
+    ("island.mixer.cue.muted", "Muted by Per-app volume", "Đang tắt tiếng bởi Âm lượng từng ứng dụng", "已由“按应用调节音量”静音"),
+    ("island.mixer.cue.quiet", "Turned down by Per-app volume", "Đang giảm âm lượng bởi Âm lượng từng ứng dụng", "已由“按应用调节音量”调低"),
     ("island.mixer.unmute", "Unmute", "Bật tiếng", "取消静音"),
     // ---- system
     ("system.subtitle", "Activities, startup and language.", "Hoạt động, khởi động và ngôn ngữ.", "活动、启动与语言。"),

@@ -332,6 +332,7 @@ fn handle(ev: Event) {
             crate::settings::refresh_studio();
         }
         Event::Mixer(m) => {
+            crate::backends::mixer_live(dyn_core::mixer::live_keys(&m));
             STATE.with(|s| s.borrow_mut().mixer = Some(m));
             refresh();
         }
@@ -639,6 +640,23 @@ fn on_notice(n: &dyn_core::notice::SysNotice) {
     let card = crate::polish::notice_card(n);
     let text = |t: &crate::polish::Text| crate::polish::text_of(t, |k| crate::settings::t(k).to_owned());
     let (r, g, b, _) = card.status.tint();
+    // The mixer's forgotten-mute cue is low priority: a plain pill
+    // ("Spotify · Muted by Per-app volume", no card); a click opens the Apps view.
+    if matches!(n, dyn_core::notice::SysNotice::MixerQuiet { .. }) {
+        let detail = card.subtitle.as_ref().map(text).unwrap_or_default();
+        show_activity_for(
+            Kind::Notification,
+            Activity {
+                icon: card.icon.into(),
+                text: format!("{} \u{00B7} {detail}", text(&card.title)),
+                tint: (r, g, b),
+                click: Some("mixer-apps".into()),
+                ..Default::default()
+            },
+            dyn_style::alert::DWELL,
+        );
+        return;
+    }
     show_activity_for(
         Kind::Notification,
         Activity {
@@ -1211,6 +1229,8 @@ pub fn action(name: &str) {
         // The island's mode, page or visibility changed: sample CPU / RAM only while shown.
         "sampling" => return update_load_sampling(),
         "picker" => return island::with(|i| i.toggle_picker()).unwrap_or(()),
+        // The mixer's cue was clicked: the picker's Apps view.
+        "mixer-apps" => return island::with(|i| i.show_mixer_apps()).unwrap_or(()),
         "reveal-download" => return reveal_download(),
         "shuffle" | "repeat" => return play_mode(name == "shuffle"),
         "lyrics-earlier" => return nudge_lyrics(Some(-crate::settings::config::Lyrics::NUDGE_STEP_S)),

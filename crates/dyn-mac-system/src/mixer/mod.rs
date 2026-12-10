@@ -20,7 +20,8 @@ pub mod tap;
 
 use crate::audio::{default_output, get, get_string};
 use crate::ffi::*;
-use dyn_core::mixer::{self, Levels, MixerApp, MixerState, Recency, SavedLevel};
+use dyn_core::mixer::{self, Levels, MixerApp, MixerState, QuietCues, Recency, SavedLevel};
+use dyn_core::notice::SysNotice;
 use dyn_core::{Event, EventSink};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
@@ -168,6 +169,10 @@ struct Mixer {
     /// Cached audio-capture permission ([`Mixer::granted`]) and when it was read.
     permission: Option<bool>,
     permission_read: Option<Instant>,
+    /// Apps whose level came from the saved list and was not changed this
+    /// session (the forgotten-mute cue, [`QuietCues`]).
+    from_saved: HashSet<String>,
+    cues: QuietCues,
 }
 
 /// What becomes of a live tap when the apps, levels or output change.
@@ -227,6 +232,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink, saved: Vec<SavedLeve
     let mut watched: HashSet<AudioObjectID> = HashSet::new();
     let mut levels = Levels::default();
     levels.merge_saved(&saved);
+    let from_saved = saved.iter().map(|s| s.key.clone()).filter(|k| levels.adjusted(k)).collect();
     let mut m = Mixer {
         sink,
         levels,
@@ -239,6 +245,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink, saved: Vec<SavedLeve
         start: Instant::now(),
         permission: None,
         permission_read: None,
+        from_saved,
+        cues: QuietCues::default(),
     };
     let _ = tx.send(Cmd::Refresh);
     while let Ok(cmd) = rx.recv() {
@@ -277,9 +285,16 @@ impl Mixer {
                 Cmd::Stop => return true,
                 Cmd::Refresh => refresh = true,
                 Cmd::Device => device = true,
-                Cmd::Level(key, level) => m.levels.set_level(&key, level),
-                Cmd::Mute(key, muted) => m.levels.set_muted(&key, muted),
+                Cmd::Level(key, level) => {
+                    m.from_saved.remove(&key);
+                    m.levels.set_level(&key, level);
+                }
+                Cmd::Mute(key, muted) => {
+                    m.from_saved.remove(&key);
+                    m.levels.set_muted(&key, muted);
+                }
                 Cmd::Reset => {
+                    m.from_saved.clear();
                     m.levels.clear();
                     m.blocked = false;
                 }
@@ -403,7 +418,9 @@ impl Mixer {
     }
 
     /// The rows: apps playing, heard this session, or adjusted (saved levels
-    /// included: they stay listed while they run, silent or not).
+    /// included: they stay listed while they run, silent or not). A row shows
+    /// what sounds: an adjusted app without a tap (no permission) reads 100 %
+    /// with its wanted level as `pending`. Then the forgotten-mute cue.
     fn emit(&mut self) {
         for a in self.apps.iter().filter(|a| a.playing) {
             self.heard.insert(a.key.clone());
@@ -412,22 +429,29 @@ impl Mixer {
             .apps
             .iter()
             .filter(|a| mixer::listed(a.playing, self.heard.contains(&a.key), self.levels.adjusted(&a.key)))
-            .map(|a| MixerApp {
-                key: a.key.clone(),
-                name: a.name.clone(),
-                pid: a.pid,
-                path: None,
-                level: 1.0,
-                muted: false,
-                playing: a.playing,
+            .map(|a| {
+                let (level, muted) = self.levels.get(&a.key);
+                let applied = !mixer::needs_tap(level, muted) || self.taps.contains_key(&a.key);
+                let (level, muted, pending) = if applied { (level, muted, None) } else { (1.0, false, Some((level, muted))) };
+                MixerApp { key: a.key.clone(), name: a.name.clone(), pid: a.pid, path: None, level, muted, playing: a.playing, pending }
             })
             .collect();
-        self.levels.apply(&mut rows);
+        let cues: Vec<SysNotice> = rows
+            .iter()
+            .filter(|r| {
+                let saved = r.pending.is_none() && self.from_saved.contains(&r.key);
+                self.cues.due(&r.key, r.pid, r.playing, saved, r.level, r.muted)
+            })
+            .map(|r| SysNotice::MixerQuiet { name: r.name.clone(), muted: r.muted })
+            .collect();
         self.recency.order(&mut rows, self.start.elapsed().as_millis() as u64);
         let state = MixerState { apps: rows, blocked: self.blocked };
         if self.last.as_ref() != Some(&state) {
             self.last = Some(state.clone());
             (self.sink)(Event::Mixer(state));
+        }
+        for n in cues {
+            (self.sink)(Event::Notice(n));
         }
     }
 }

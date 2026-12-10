@@ -195,6 +195,12 @@ pub fn notice_activity(n: &SysNotice, lang: Language) -> Activity {
             };
             (c.icon, format!("{}{SEP}{}", c.title, c.subtitle), tint)
         }
+        // macOS only (Windows keeps per-app volume itself); worded the same.
+        SysNotice::MixerQuiet { name, muted } => (
+            if *muted { "speaker.slash.fill" } else { "speaker.wave.1.fill" },
+            format!("{name}{SEP}{}", t(if *muted { "island.mixer.cue.muted" } else { "island.mixer.cue.quiet" })),
+            BLUE,
+        ),
     };
     Activity { icon: icon.into(), text, level: None, tint, id: 0 }
 }

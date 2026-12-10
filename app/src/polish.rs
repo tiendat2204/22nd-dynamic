@@ -279,6 +279,13 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
             let c = dyn_style::quota::card(q, crate::settings::language(), crate::controller::unix_now());
             NoticeCard { icon: c.icon, status: c.status, title: Literal(c.title), subtitle: Some(Literal(c.subtitle)) }
         }
+        // Shown as a plain pill, not a card (`controller::on_notice`).
+        SysNotice::MixerQuiet { name, muted } => NoticeCard {
+            icon: if *muted { "speaker.slash.fill" } else { "speaker.wave.1.fill" },
+            status: Status::Done,
+            title: Literal(name.clone()),
+            subtitle: Some(Key(if *muted { "island.mixer.cue.muted" } else { "island.mixer.cue.quiet" })),
+        },
     }
 }
 
@@ -484,6 +491,8 @@ mod tests {
             SysNotice::BatteryFull,
             SysNotice::ChargingWatts(30),
             SysNotice::Network { online: false },
+            SysNotice::MixerQuiet { name: "Spotify".into(), muted: true },
+            SysNotice::MixerQuiet { name: "Spotify".into(), muted: false },
         ] {
             let c = notice_card(&n);
             for t in [Some(c.title), c.subtitle].into_iter().flatten() {

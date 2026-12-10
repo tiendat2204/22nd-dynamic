@@ -9,7 +9,7 @@
 //! roll-up are ported from Atoll's `PerAppVolumeManager.swift`
 //! (Ebullioscopic/Atoll, GPL-3.0).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +31,11 @@ pub struct MixerApp {
     pub muted: bool,
     /// Sending audio right now.
     pub playing: bool,
+    /// macOS: the level / mute the user set that does not sound yet (no tap:
+    /// the audio-capture permission is missing). `level` / `muted` then say
+    /// what plays (100 %, unmuted) and the row shows this as a hint; never a
+    /// mute that is not applied. `None` on Windows.
+    pub pending: Option<(f32, bool)>,
 }
 
 /// Everything the mixer reports.
@@ -275,23 +280,69 @@ pub fn saved_of(saved: &[SavedLevel], key: &str) -> (f32, bool) {
 /// Note an adjustment in the saved list: `key` moves to the end (most recent),
 /// is removed when back at 100 % unmuted, and the oldest entries go past
 /// [`SAVED_MAX`].
-pub fn remember(saved: &mut Vec<SavedLevel>, key: &str, level: f32, muted: bool) {
+///
+/// `live`: apps that run turned down right now ([`live_keys`]). Their entries
+/// are never evicted (a relaunch would bring the app back at 100 % without a
+/// word); past the cap the oldest other entry goes, and when every entry is
+/// live the list stays over the cap until one is not.
+pub fn remember(saved: &mut Vec<SavedLevel>, key: &str, level: f32, muted: bool, live: impl Fn(&str) -> bool) {
     saved.retain(|s| s.key != key);
     let level = clamp_level(level);
     if !key.is_empty() && needs_tap(level, muted) {
         saved.push(SavedLevel { key: key.to_owned(), level, muted });
     }
-    let over = saved.len().saturating_sub(SAVED_MAX);
-    saved.drain(..over);
+    while saved.len() > SAVED_MAX {
+        let Some(i) = saved.iter().position(|s| s.key != key && !live(&s.key)) else { break };
+        saved.remove(i);
+    }
+}
+
+/// The apps that run turned down or muted right now, applied or pending:
+/// their saved entries must not be evicted ([`remember`]).
+pub fn live_keys(state: &MixerState) -> HashSet<String> {
+    state.apps.iter().filter(|a| needs_tap(a.level, a.muted) || a.pending.is_some()).map(|a| a.key.clone()).collect()
 }
 
 /// Clean a list read from disk: drop empty keys and entries at 100 %
 /// unmuted, clamp levels (NaN = full), keep the last of duplicate keys, cap at
 /// [`SAVED_MAX`] (the newest stay).
 pub fn normalize_saved(saved: &mut Vec<SavedLevel>) {
-    let raw = std::mem::take(saved);
+    // Only the newest can stay: a hand-edited huge list costs O(cap²), not O(n²).
+    let over = saved.len().saturating_sub(SAVED_MAX);
+    let raw: Vec<SavedLevel> = saved.drain(..).skip(over).collect();
     for s in raw {
-        remember(saved, &s.key, s.level, s.muted);
+        remember(saved, &s.key, s.level, s.muted, |_| false);
+    }
+}
+
+/// At or below this level a saved app counts as "quiet" for the cue
+/// ([`QuietCues`]).
+pub const QUIET_CUE_LEVEL: f32 = 0.10;
+
+/// Whether a level is muted or at most [`QUIET_CUE_LEVEL`].
+pub fn quiet(level: f32, muted: bool) -> bool {
+    muted || clamp_level(level) <= QUIET_CUE_LEVEL + 1e-4
+}
+
+/// macOS: the forgotten-mute cue. When an app whose muted / quiet level came
+/// back from the saved list starts playing with that level applied, the
+/// island says so once per launch of that app (its pid), since the rows are
+/// only seen in the picker's Apps view.
+#[derive(Debug, Default, Clone)]
+pub struct QuietCues {
+    /// App key → the pid it was announced for.
+    announced: HashMap<String, u32>,
+}
+
+impl QuietCues {
+    /// True when the cue is due now. `from_saved`: its level is the saved one
+    /// (not set by the user this session) and applied (a tap is live).
+    pub fn due(&mut self, key: &str, pid: u32, playing: bool, from_saved: bool, level: f32, muted: bool) -> bool {
+        if !playing || !from_saved || !quiet(level, muted) || self.announced.get(key) == Some(&pid) {
+            return false;
+        }
+        self.announced.insert(key.to_owned(), pid);
+        true
     }
 }
 
@@ -342,6 +393,7 @@ pub fn demo() -> MixerState {
         level,
         muted,
         playing,
+        pending: None,
     };
     MixerState {
         apps: vec![
@@ -365,7 +417,7 @@ mod tests {
     use super::*;
 
     fn app(key: &str, name: &str, playing: bool) -> MixerApp {
-        MixerApp { key: key.into(), name: name.into(), pid: 1, path: None, level: 1.0, muted: false, playing }
+        MixerApp { key: key.into(), name: name.into(), pid: 1, path: None, level: 1.0, muted: false, playing, pending: None }
     }
 
     #[test]
@@ -473,15 +525,15 @@ mod tests {
     #[test]
     fn remember_moves_to_most_recent_and_forgets_full_volume() {
         let mut s = saved(&[("a", 0.5, false), ("b", 1.0, true)]);
-        remember(&mut s, "a", 0.3, false);
+        remember(&mut s, "a", 0.3, false, |_| false);
         assert_eq!(s, saved(&[("b", 1.0, true), ("a", 0.3, false)]));
         // Back at 100 % unmuted: removed.
-        remember(&mut s, "b", 1.0, false);
+        remember(&mut s, "b", 1.0, false, |_| false);
         assert_eq!(keys(&s), ["a"]);
         // An untouched app set to 100 % is not added.
-        remember(&mut s, "c", 1.0, false);
+        remember(&mut s, "c", 1.0, false, |_| false);
         assert_eq!(keys(&s), ["a"]);
-        remember(&mut s, "", 0.2, false);
+        remember(&mut s, "", 0.2, false, |_| false);
         assert_eq!(keys(&s), ["a"]);
         assert_eq!(saved_of(&s, "a"), (0.3, false));
         assert_eq!(saved_of(&s, "zz"), (1.0, false));
@@ -491,16 +543,67 @@ mod tests {
     fn remember_caps_at_fifty_dropping_the_least_recent() {
         let mut s = Vec::new();
         for i in 0..SAVED_MAX {
-            remember(&mut s, &format!("app{i}"), 0.5, false);
+            remember(&mut s, &format!("app{i}"), 0.5, false, |_| false);
         }
         // Touch the oldest: it becomes the newest, so app1 is now the oldest.
-        remember(&mut s, "app0", 0.4, false);
-        remember(&mut s, "new", 0.2, true);
+        remember(&mut s, "app0", 0.4, false, |_| false);
+        remember(&mut s, "new", 0.2, true, |_| false);
         assert_eq!(s.len(), SAVED_MAX);
         assert_eq!(s[0].key, "app2");
         assert!(s.iter().any(|e| e.key == "app0"));
         assert!(!s.iter().any(|e| e.key == "app1"));
         assert_eq!(s.last().map(|e| e.key.as_str()), Some("new"));
+    }
+
+    #[test]
+    fn eviction_spares_apps_turned_down_right_now() {
+        let mut s = Vec::new();
+        for i in 0..SAVED_MAX {
+            remember(&mut s, &format!("app{i}"), 0.5, false, |_| false);
+        }
+        // app0 and app1 (the oldest) are muted live: app2 goes instead.
+        let live = |k: &str| k == "app0" || k == "app1";
+        remember(&mut s, "new", 0.3, false, live);
+        assert_eq!(s.len(), SAVED_MAX);
+        assert_eq!(keys(&s)[..2], ["app0", "app1"]);
+        assert!(!s.iter().any(|e| e.key == "app2"));
+        // Every entry live: the list grows past the cap rather than drop one.
+        remember(&mut s, "more", 0.3, false, |_| true);
+        assert_eq!(s.len(), SAVED_MAX + 1);
+        // Once they are not live, the next adjustment trims back to the cap.
+        remember(&mut s, "more", 0.2, false, |_| false);
+        assert_eq!(s.len(), SAVED_MAX);
+    }
+
+    #[test]
+    fn live_keys_are_turned_down_or_pending_rows() {
+        let mut st = MixerState { apps: vec![app("a", "A", true), app("b", "B", false), app("c", "C", false)], blocked: true };
+        st.apps[0].level = 0.4;
+        st.apps[1].pending = Some((1.0, true));
+        let k = live_keys(&st);
+        assert!(k.contains("a") && k.contains("b") && !k.contains("c"));
+    }
+
+    #[test]
+    fn quiet_cue_once_per_app_launch() {
+        let mut c = QuietCues::default();
+        assert!(quiet(0.1, false) && quiet(0.8, true) && !quiet(0.11, false));
+        // Not playing yet, not from the saved list, or not quiet: nothing.
+        assert!(!c.due("s", 10, false, true, 1.0, true));
+        assert!(!c.due("s", 10, true, false, 1.0, true));
+        assert!(!c.due("s", 10, true, true, 0.4, false));
+        assert!(c.due("s", 10, true, true, 0.05, false));
+        assert!(!c.due("s", 10, true, true, 0.05, false), "once per launch");
+        assert!(c.due("s", 11, true, true, 1.0, true), "relaunched: again");
+        assert!(c.due("t", 12, true, true, 0.0, false));
+    }
+
+    #[test]
+    fn normalize_handles_a_huge_list() {
+        let mut big: Vec<SavedLevel> = (0..200_000).map(|i| SavedLevel { key: format!("k{i}"), level: 0.3, muted: false }).collect();
+        normalize_saved(&mut big);
+        assert_eq!(big.len(), SAVED_MAX);
+        assert_eq!(big.last().map(|e| e.key.as_str()), Some("k199999"));
     }
 
     #[test]

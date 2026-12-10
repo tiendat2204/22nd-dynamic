@@ -2433,6 +2433,18 @@ impl Island {
         }
     }
 
+    /// Expand on the media page with the picker open on its Apps list (the
+    /// mixer's forgotten-mute cue was clicked).
+    pub fn show_mixer_apps(&self) {
+        if self.mode() != Mode::Expanded {
+            self.apply(Mode::Expanded, true);
+        }
+        if !self.extras.is_open() {
+            self.toggle_picker();
+        }
+        self.set_picker_view(tok_layout::PickerView::Apps);
+    }
+
     /// Show the picker's Outputs or Apps list (a caption was clicked); the
     /// island follows the Apps list's height.
     pub fn set_picker_view(&self, view: tok_layout::PickerView) {

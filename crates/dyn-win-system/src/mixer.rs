@@ -414,6 +414,7 @@ fn scan(b: &mut Bound, tx: &Sender<Cmd>, names: &mut HashMap<String, String>) ->
                 }
             }
             None => apps.push(MixerApp {
+                pending: None,
                 key: t.key.clone(),
                 name: names.get(&t.key).cloned().unwrap_or_else(|| mixer::fallback_name(&t.key)),
                 pid: t.pid,
