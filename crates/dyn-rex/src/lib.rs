@@ -19,7 +19,12 @@
 //!
 //! Nothing polls. While Rex is not running ([`Watcher::set_rex_running`],
 //! driven by the app's launch / quit notifications) the thread sleeps on a
-//! condition variable; while connected it blocks on the stream. With
+//! condition variable; while connected it blocks on the stream. On Windows,
+//! where there is no launch notification, the local watcher first checks that
+//! the server's named pipe (`\\.\pipe\rex-<user SID>`) exists, which spawns
+//! nothing; only then does it run the CLI. The check backs off 5 s -> 60 s and
+//! runs again at once on [`Watcher::reconnect_now`]. [`find_rex`] is cached
+//! (path + modification time), so `rex version` runs once per install. With
 //! `event_scope` `all` the server sends every `block_event`, and
 //! `process_changed` "is sent when the terminal's foreground process
 //! changes" (Rex API docs), so foregrounds are never re-read.
@@ -45,6 +50,10 @@ pub mod output;
 /// [`RECONNECT_MAX`] while connections keep failing.
 pub const RECONNECT: Duration = Duration::from_secs(3);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// Windows: the local server's pipe is looked for this often while it is
+/// missing, doubling up to [`SERVER_PROBE_MAX`].
+pub const SERVER_PROBE: Duration = Duration::from_secs(5);
+pub const SERVER_PROBE_MAX: Duration = Duration::from_secs(60);
 /// A connection that lasted this long resets the back-off.
 const HEALTHY: Duration = Duration::from_secs(60);
 /// Re-read a session once its view changes stop for this long ...
@@ -161,12 +170,41 @@ fn is_rex_cli(p: &Path) -> bool {
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("rex "))
 }
 
-/// The `rex` CLI, if Rex is installed.
+/// The `rex` CLI, if Rex is installed. The answer is cached: while the file
+/// found last is still there with the same modification time, it is
+/// returned without running `rex version` again.
 pub fn find_rex() -> Option<PathBuf> {
-    if let Some(p) = bundled().filter(|p| p.is_file()) {
-        return Some(p);
+    static FOUND: Mutex<Option<(PathBuf, Option<std::time::SystemTime>)>> = Mutex::new(None);
+    let mtime = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.modified().ok());
+    if let Some((p, t)) = FOUND.lock().ok().and_then(|g| g.clone()) {
+        if mtime(&p) == Some(t) {
+            return Some(p);
+        }
     }
-    other_candidates().into_iter().find(|p| p.is_file() && is_rex_cli(p))
+    let found = bundled().filter(|p| p.is_file()).or_else(|| other_candidates().into_iter().find(|p| p.is_file() && is_rex_cli(p)));
+    if let Ok(mut g) = FOUND.lock() {
+        *g = found.as_ref().and_then(|p| mtime(p).map(|t| (p.clone(), t)));
+    }
+    found
+}
+
+/// The pipe a local Rex server listens on, among the names in `\\.\pipe\`
+/// (`rex-<user SID>`, e.g. `rex-S-1-5-21-…-1001`).
+pub fn is_server_pipe(name: &str) -> bool {
+    name.len() > 6 && name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("rex-S-")) && name[6..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether this machine's Rex server is up, without running anything:
+/// `Some` on Windows (its named pipe exists), `None` where that cannot be
+/// told this way (the caller just tries the CLI).
+pub fn local_server_up() -> Option<bool> {
+    if !cfg!(windows) {
+        return None;
+    }
+    // Listing the pipe namespace opens no pipe (a client open would be a
+    // connection the server sees).
+    let dir = std::fs::read_dir(r"\\.\pipe\").ok()?;
+    Some(dir.flatten().any(|e| e.file_name().to_str().is_some_and(is_server_pipe)))
 }
 
 fn command(bin: &Path, args: &[String]) -> Command {
@@ -452,7 +490,17 @@ fn spawn_watcher(sink: EventSink, find: Finder, server: Option<String>) -> Watch
 
 fn supervise(sh: &Shared, sink: &EventSink, find: &Finder) {
     let mut backoff = RECONNECT;
+    let mut probe = SERVER_PROBE;
     while sh.wait_for_rex() {
+        // No server here (Windows can tell without a process): look again later.
+        if sh.server.is_none() && local_server_up() == Some(false) {
+            if !sh.pause(probe) {
+                break;
+            }
+            probe = if sh.take_nudge() { SERVER_PROBE } else { (probe * 2).min(SERVER_PROBE_MAX) };
+            continue;
+        }
+        probe = SERVER_PROBE;
         let Some(bin) = find() else {
             if !sh.pause(RECONNECT_MAX) {
                 break;
@@ -988,6 +1036,37 @@ mod tests {
 
     /// A fake `rex` (a shell script) that serves a snapshot and a short event
     /// stream: the watcher waits for Rex, connects, reports, and kills its child on stop.
+    #[test]
+    fn server_pipe_names() {
+        assert!(is_server_pipe("rex-S-1-5-21-3290641562-1889610063-1180222940-1001"));
+        assert!(is_server_pipe("REX-S-1-5-18"));
+        assert!(!is_server_pipe("rex-"));
+        assert!(!is_server_pipe("rex-S-"));
+        assert!(!is_server_pipe("rex-S-1-5-21-x"));
+        assert!(!is_server_pipe("rexx-S-1-5"));
+        assert!(!is_server_pipe("mojo.1234.rex-S-1"));
+    }
+
+    /// Windows: the pipe listing works (no Rex server is assumed either way).
+    #[cfg(windows)]
+    #[test]
+    fn local_server_check_runs_without_a_process() {
+        let t = Instant::now();
+        assert!(local_server_up().is_some());
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// The found CLI is cached: a second search reuses it while the file is unchanged.
+    #[test]
+    fn find_rex_is_cached() {
+        let first = find_rex();
+        let t = Instant::now();
+        assert_eq!(find_rex(), first);
+        if first.is_some() {
+            assert!(t.elapsed() < Duration::from_millis(50), "re-ran `rex version`: {:?}", t.elapsed());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(clippy::format_in_format_args)]
