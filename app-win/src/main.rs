@@ -191,17 +191,18 @@ fn demo_display(position: f64) -> island::Display {
         accent: Some((0.98, 0.45, 0.62)),
         shuffle: Some(true),
         repeat: Some(dyn_core::RepeatMode::One),
-        // `--demo-mixer`: an output to pick and fake apps in the mixer.
+        // `--demo-mixer` / `--demo-output`: outputs to pick and fake apps in the mixer.
         outputs: if demo_mixer() { dyn_core::mixer::demo_outputs() } else { Vec::new() },
         mixer: demo_mixer().then(dyn_core::mixer::demo),
         ..Default::default()
     }
 }
 
-/// `--demo-mixer`: the demo content carries fake mixer apps.
+/// `--demo-mixer` / `--demo-output`: the demo content carries fake outputs
+/// and mixer apps.
 #[cfg(windows)]
 fn demo_mixer() -> bool {
-    std::env::args().any(|a| a == "--demo-mixer")
+    std::env::args().any(|a| a == "--demo-mixer" || a == "--demo-output")
 }
 
 /// `--demo-lyrics`: placeholder word-timed lines (3.2 s each, four words

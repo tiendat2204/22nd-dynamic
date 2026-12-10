@@ -406,10 +406,27 @@ pub fn demo() -> MixerState {
     }
 }
 
-/// The output listed beside [`demo`] (the picker needs one to open).
+/// The outputs listed beside [`demo`] (the picker needs one to open), for
+/// the `--demo-mixer` / `--demo-output` screenshots: AirPods (the default),
+/// the built-in speakers, two displays and an AirPlay speaker. Made-up
+/// names; nothing is read from or sent to the audio system.
 #[doc(hidden)]
 pub fn demo_outputs() -> Vec<crate::OutputRow> {
-    vec![crate::OutputRow { id: 1, name: "Speakers".into(), symbol: "hifispeaker.fill", selected: true }]
+    use crate::{AudioDevice, AudioDeviceKind as K, AudioState};
+    let dev = |id, name: &str, kind| AudioDevice { id, name: name.into(), kind };
+    AudioState {
+        default_output: Some(1),
+        outputs: vec![
+            dev(1, "AirPods Pro", K::Bluetooth),
+            dev(2, "Mac mini Speakers", K::BuiltInSpeaker),
+            dev(3, "LG HDR 4K", K::Display),
+            dev(4, "DELL U2723QE", K::Display),
+            dev(5, "Living Room", K::AirPlay),
+        ],
+        volume: 0.62,
+        muted: false,
+    }
+    .picker_rows()
 }
 
 #[cfg(test)]

@@ -44,6 +44,10 @@ define_class!(
             // `--demo-mixer`: the demo with an output and fake mixer apps; the
             // picker opens on its Apps view (no audio is touched).
             let demo_mixer = args.iter().any(|a| a == "--demo-mixer");
+            // `--demo-output`: the same demo with the picker open on its
+            // Output view (fake devices; the real output is never touched).
+            let demo_output = args.iter().any(|a| a == "--demo-output");
+            let demo_picker = demo_mixer || demo_output;
             // `--demo-calendar[=secs]`: the meeting pill / card from a fake store (no EventKit).
             let demo_calendar = args.iter().find_map(|a| a.strip_prefix("--demo-calendar")).map(|r| r.strip_prefix('=').and_then(|s| s.parse::<i64>().ok()).unwrap_or(75));
             // `--demo-agent` / `--demo-command`: an AI agent's ask card / a
@@ -67,7 +71,7 @@ define_class!(
             });
             let demo = demo_update.is_some()
                 || demo_split
-                || demo_mixer
+                || demo_picker
                 || demo_calendar.is_some()
                 || demo_agent
                 || demo_command
@@ -185,8 +189,8 @@ define_class!(
                         has_translation: settings::read(|c| c.lyrics.show_translation),
                         clock: clock_string(),
                         accent: Some((0.98, 0.45, 0.62)),
-                        outputs: if demo_mixer { dyn_core::mixer::demo_outputs() } else { Vec::new() },
-                        mixer: demo_mixer.then(dyn_core::mixer::demo),
+                        outputs: if demo_picker { dyn_core::mixer::demo_outputs() } else { Vec::new() },
+                        mixer: demo_picker.then(dyn_core::mixer::demo),
                         ..Default::default()
                     });
                 });
@@ -253,15 +257,17 @@ define_class!(
                     None => settings::open_studio(mtm),
                 }
             }
-            if args.iter().any(|a| a == "--expanded") || demo_mixer {
+            if args.iter().any(|a| a == "--expanded") || demo_picker {
                 let i = island.clone();
                 island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));
             }
-            if demo_mixer {
-                island::dispatch_after(1.4, || {
+            if demo_picker {
+                island::dispatch_after(1.4, move || {
                     island::with(|i| {
                         i.toggle_picker();
-                        i.set_picker_view(dyn_style::layout::PickerView::Apps);
+                        if demo_mixer {
+                            i.set_picker_view(dyn_style::layout::PickerView::Apps);
+                        }
                     });
                 });
             }
