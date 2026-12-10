@@ -218,6 +218,10 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1   # → dist\
 **Cross-checks** (no linking): `scripts/check-windows.sh` type-checks and lints the Windows crates from macOS or
 Linux; `scripts/check-macos.sh` does the same for macOS. Both use zig as the C compiler.
 
+**App icon**: the source is the hand-written `packaging/icon/AppIcon.svg`. After editing it, run
+`packaging/icon/build.sh` on a Mac to regenerate `packaging/icon/AppIcon-1024.png`, `packaging/AppIcon.icns` and
+`app-win/res/app.ico`.
+
 A `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the DMG and the zip,
 with SHA-256 checksums, into one GitHub Release.
 
