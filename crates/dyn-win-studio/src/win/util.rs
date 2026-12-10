@@ -45,6 +45,9 @@ pub mod pal {
     pub const NAV_SELECTED: COLORREF = rgb(0x26, 0x26, 0x26);
     pub const NAV_TEXT: COLORREF = rgb(0xFF, 0xFF, 0xFF);
     pub const NAV_TEXT_DIM: COLORREF = rgb(0xB8, 0xB8, 0xB8);
+    /// The search field's box on the glass strip, and its edge.
+    pub const SEARCH_BG: COLORREF = rgb(0x2D, 0x2D, 0x2D);
+    pub const SEARCH_EDGE: COLORREF = rgb(0x45, 0x45, 0x45);
 }
 
 // ------------------------------------------------------------------ fonts
@@ -59,6 +62,8 @@ pub struct Fonts {
     /// Grayscale-antialiased fonts for the glass sidebar (ClearType is wrong on glass).
     pub nav: HFONT,
     pub nav_small: HFONT,
+    /// Glyphs (the setup's feature list): Segoe Fluent Icons, else Segoe MDL2 Assets.
+    pub icon: HFONT,
 }
 
 fn face_available(face: &str) -> bool {
@@ -81,6 +86,13 @@ pub fn text_face() -> &'static str {
     use std::sync::OnceLock;
     static FACE: OnceLock<&'static str> = OnceLock::new();
     FACE.get_or_init(|| if face_available("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" })
+}
+
+/// "Segoe Fluent Icons" on Windows 11, "Segoe MDL2 Assets" on Windows 10 (same code points).
+pub fn icon_face() -> &'static str {
+    use std::sync::OnceLock;
+    static FACE: OnceLock<&'static str> = OnceLock::new();
+    FACE.get_or_init(|| if face_available("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
 }
 
 /// "Segoe UI Variable Display" for big text.
@@ -125,6 +137,7 @@ impl Fonts {
             hero: make_font(display, 24, w(600), dpi, CLEARTYPE_QUALITY),
             nav: make_font(text, 14, w(400), dpi, ANTIALIASED_QUALITY),
             nav_small: make_font(text, 12, w(400), dpi, ANTIALIASED_QUALITY),
+            icon: make_font(icon_face(), 20, w(400), dpi, ANTIALIASED_QUALITY),
         }
     }
 
@@ -146,13 +159,17 @@ impl Fonts {
         unsafe {
             let hdc = CreateCompatibleDC(None);
             let old = SelectObject(hdc, font.into());
-            let mut buf: Vec<u16> = text.encode_utf16().collect();
+            // NUL-terminated, then passed without it: an empty text must still hand
+            // DrawTextW a real buffer (an empty Vec's pointer is dangling, and user32
+            // reads it: the About page crashed while the update line was still "").
+            let mut buf: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let n = buf.len() - 1;
             let mut rc = RECT { left: 0, top: 0, right: wrap_w.unwrap_or(0), bottom: 0 };
             let flags = match wrap_w {
                 Some(_) => DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT,
                 None => DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_LEFT,
             };
-            DrawTextW(hdc, &mut buf, &mut rc, flags);
+            DrawTextW(hdc, &mut buf[..n], &mut rc, flags);
             SelectObject(hdc, old);
             let _ = DeleteDC(hdc);
             (rc.right - rc.left, rc.bottom - rc.top)
@@ -162,7 +179,7 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.body, self.semibold, self.small, self.header, self.hero, self.nav, self.nav_small] {
+        for f in [self.body, self.semibold, self.small, self.header, self.hero, self.nav, self.nav_small, self.icon] {
             unsafe {
                 let _ = DeleteObject(f.into());
             }

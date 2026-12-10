@@ -21,16 +21,17 @@ pub use flow::{Flow, Layout, Permission, Platform, Step};
 pub use launch::Plan;
 pub use notes::Notes;
 
-/// The island card: how long it stays (seconds).
-pub const CARD_SECS: f64 = 3.5;
+/// The island card: how long it stays (seconds; the pointer over it holds it).
+/// Long enough to read and reach its See capsule: Studio › About is the only way back.
+pub const CARD_SECS: f64 = 8.0;
 /// The card's glyph (SF Symbol name; the Windows app maps it to its icon font).
 pub const CARD_GLYPH: &str = "sparkle";
 
 /// The island card's title and subtitle in `lang` ("Updated to 0.3.3",
-/// "What's new · Click to see").
+/// "What's new in this version"); the card's action is its See capsule / button.
 pub fn card_texts(lang: dyn_settings::Language, version: &str) -> (String, String) {
     let t = |k: &'static str| dyn_settings::i18n::t_in(lang, k);
-    (t("whatsnew.card.title").replace("{n}", version), t("whatsnew.card.subtitle").to_string())
+    (t("whatsnew.card.title").replace("{n}", version), t("whatsnew.card.body").to_string())
 }
 
 /// What's New's body: the cached notes for `version` as "• item" lines, or
@@ -52,6 +53,8 @@ mod tests {
         let (title, sub) = card_texts(Language::En, "0.3.3");
         assert_eq!(title, "Updated to 0.3.3");
         assert!(sub.contains("What's new"), "{sub}");
+        assert!(!sub.contains("Click"), "the capsule is the action, not the body text");
+        assert!((6.0..=10.0).contains(&CARD_SECS), "long enough to reach the capsule");
         for lang in Language::ALL {
             let (t, s) = card_texts(lang, "1.2.3");
             assert!(t.contains("1.2.3") && !s.is_empty());

@@ -79,6 +79,11 @@ pub fn load() -> Config {
     config
 }
 
+/// Where the settings are saved (`None` before [`load`], and in tests).
+pub(crate) fn config_path() -> Option<PathBuf> {
+    STATE.with(|s| s.borrow().path.clone())
+}
+
 /// A copy of the current settings.
 pub fn current() -> Config {
     STATE.with(|s| s.borrow().config.clone())

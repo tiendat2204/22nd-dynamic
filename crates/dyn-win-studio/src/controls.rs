@@ -6,7 +6,7 @@
 //! (`ControlFillColorDefault` / `Secondary` / `Tertiary`, `ControlStrokeColorDefault`),
 //! `0xAARRGGBB` for GDI+; text is `0xRRGGBB`.
 
-use crate::switch::{accent_fill, Interaction};
+use crate::switch::{accent_fill, on_accent_ink, Interaction};
 
 /// Corner radius of buttons and drop-down boxes (`ControlCornerRadius`), DIPs.
 pub const CORNER: f32 = 4.0;
@@ -43,6 +43,44 @@ pub fn button_colors(enabled: bool, state: Interaction) -> ButtonColors {
         Interaction::Rest => ButtonColors { fill: opaque(0x37_37_37), stroke: opaque(0x45_45_45), text: 0xF4_F4_F4 },
         Interaction::Hover => ButtonColors { fill: opaque(0x3C_3C_3C), stroke: opaque(0x48_48_48), text: 0xF4_F4_F4 },
         Interaction::Pressed => ButtonColors { fill: opaque(0x0032_3232), stroke: opaque(0x3D_3D_3D), text: 0xC5_C5_C5 },
+    }
+}
+
+/// `a` moved `t` of the way to `b` (both `0xRRGGBB`).
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |shift: u32| {
+        let (x, y) = (((a >> shift) & 0xFF) as f32, ((b >> shift) & 0xFF) as f32);
+        ((x + (y - x) * t).round() as u32).min(255) << shift
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// The primary (accent) button, as Windows 11 draws an accent button in dark mode:
+/// the light accent fill (`accent_fill`), lighter under the pointer, darker pressed,
+/// the text black or white for contrast. Disabled: a standard disabled button.
+pub fn primary_colors(enabled: bool, state: Interaction, accent: u32) -> ButtonColors {
+    if !enabled {
+        return button_colors(false, state);
+    }
+    let base = accent_fill(accent);
+    let fill = match state {
+        Interaction::Rest => base,
+        Interaction::Hover => mix(base, 0xFF_FF_FF, 0.10),
+        Interaction::Pressed => mix(base, 0x00_00_00, 0.20),
+    };
+    ButtonColors { fill: opaque(fill), stroke: opaque(fill), text: on_accent_ink(fill) }
+}
+
+/// A text button (the setup's Skip): no box at rest, a faint one under the pointer.
+pub fn subtle_colors(enabled: bool, state: Interaction) -> ButtonColors {
+    const CARD: u32 = 0x2B_2B_2B;
+    if !enabled {
+        return ButtonColors { fill: opaque(CARD), stroke: opaque(CARD), text: 0x6A_6A_6A };
+    }
+    match state {
+        Interaction::Rest => ButtonColors { fill: opaque(CARD), stroke: opaque(CARD), text: 0xC8_C8_C8 },
+        Interaction::Hover => ButtonColors { fill: opaque(0x33_33_33), stroke: opaque(0x33_33_33), text: 0xF4_F4_F4 },
+        Interaction::Pressed => ButtonColors { fill: opaque(0x30_30_30), stroke: opaque(0x30_30_30), text: 0xB0_B0_B0 },
     }
 }
 
@@ -127,4 +165,28 @@ mod tests {
         let (_, off, ..) = slider_colors(false, 0x00_78_D4);
         assert_ne!(off & 0xFF_FFFF, accent_fill(0x00_78_D4));
     }
+
+    #[test]
+    fn the_primary_button_is_the_accent_with_readable_text() {
+        let blue = 0x00_78_D4;
+        let rest = primary_colors(true, Interaction::Rest, blue);
+        assert_eq!(rest.fill & 0xFF_FFFF, accent_fill(blue));
+        assert_eq!(rest.text, on_accent_ink(accent_fill(blue)));
+        assert_eq!(rest.text, 0x00_00_00, "dark text on the light accent fill");
+        let hover = primary_colors(true, Interaction::Hover, blue);
+        let pressed = primary_colors(true, Interaction::Pressed, blue);
+        let lum = |c: u32| ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
+        assert!(lum(hover.fill) > lum(rest.fill) && lum(pressed.fill) < lum(rest.fill));
+        assert_eq!(primary_colors(false, Interaction::Rest, blue), button_colors(false, Interaction::Rest));
+    }
+
+    #[test]
+    fn the_text_button_shows_a_box_only_under_the_pointer() {
+        let rest = subtle_colors(true, Interaction::Rest);
+        assert_eq!(rest.fill, rest.stroke);
+        assert_eq!(rest.fill & 0xFF_FFFF, 0x2B_2B_2B, "the card shows through");
+        assert_ne!(subtle_colors(true, Interaction::Hover).fill, rest.fill);
+        assert_eq!(mix(0x00_00_00, 0xFF_FF_FF, 0.5), 0x80_80_80);
+    }
+
 }

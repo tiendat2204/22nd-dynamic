@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! main window (WS_OVERLAPPEDWINDOW, dark title bar, Mica; left strip = glass)
-//! ├─ nav     owner-drawn LISTBOX on the glass strip (Glass … About)
+//! ├─ search  EDIT above the list (typing lists matching rows instead of the sections)
+//! ├─ nav     owner-drawn LISTBOX on the glass strip (Glass … About, or search results)
 //! └─ pane    custom scrolling window, opaque dark
 //!    ├─ cards / separators / glass preview painted by the pane (GDI+, double-buffered)
 //!    └─ one native child control per element: STATIC labels, switches (native check
@@ -19,9 +20,11 @@
 
 mod controls;
 mod edit;
+mod find;
 mod gfx;
 mod keys;
 mod pane;
+mod port;
 mod preview;
 mod swatch;
 mod toggle;
@@ -46,6 +49,10 @@ pub(crate) struct Studio {
     pub host: RefCell<Rc<StudioHost>>,
     pub hwnd: Cell<HWND>,
     pub nav: Cell<HWND>,
+    /// The search field above `nav`.
+    pub search: Cell<HWND>,
+    /// What the search field holds and finds.
+    pub find: RefCell<find::Find>,
     pub pane: Cell<HWND>,
     pub section: Cell<Section>,
     pub lang: Cell<Language>,
@@ -72,6 +79,8 @@ impl Studio {
             host: RefCell::new(host),
             hwnd: Cell::new(HWND::default()),
             nav: Cell::new(HWND::default()),
+            search: Cell::new(HWND::default()),
+            find: RefCell::new(find::Find::default()),
             pane: Cell::new(HWND::default()),
             section: Cell::new(section),
             lang: Cell::new(cfg.system.language),
@@ -101,11 +110,17 @@ impl Drop for Studio {
 pub(crate) struct Brushes {
     pub pane: HBRUSH,
     pub card: HBRUSH,
+    /// The search field's box.
+    pub search: HBRUSH,
 }
 
 impl Brushes {
     fn new() -> Brushes {
-        Brushes { pane: util::solid_brush(util::pal::PANE_BG), card: util::solid_brush(util::pal::CARD) }
+        Brushes {
+            pane: util::solid_brush(util::pal::PANE_BG),
+            card: util::solid_brush(util::pal::CARD),
+            search: util::solid_brush(util::pal::SEARCH_BG),
+        }
     }
 }
 
@@ -114,6 +129,7 @@ impl Drop for Brushes {
         unsafe {
             let _ = DeleteObject(self.pane.into());
             let _ = DeleteObject(self.card.into());
+            let _ = DeleteObject(self.search.into());
         }
     }
 }

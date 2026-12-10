@@ -24,6 +24,7 @@ use dyn_onboard::{launch as rules, notes, Notes};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadOnly};
+use objc2_app_kit::{NSAccessibility, NSImage, NSImageSymbolConfiguration, NSImageView};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont,
     NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold, NSPopUpButton, NSTextField, NSView, NSVisualEffectBlendingMode,
@@ -406,6 +407,48 @@ fn button(mtm: MainThreadMarker, title: &str, action: Sel, tag: isize) -> Retain
     b
 }
 
+/// The Welcome step's feature list: an SF Symbol in the accent before each line.
+fn feature_row(col: &mut Column, mtm: MainThreadMarker, symbol: &str, title: &str, desc: &str) {
+    const GLYPH: CGFloat = 28.0;
+    let indent = GLYPH + 14.0;
+    let text_w = WIN_W - 2.0 * MARGIN - indent;
+    let top = col.add(&label(mtm, title, 13.0, unsafe { NSFontWeightSemibold }, &NSColor::labelColor(), None), MARGIN + indent, text_w, 2.0);
+    col.add(&label(mtm, desc, 12.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor(), Some(text_w)), MARGIN + indent, text_w, 0.0);
+    let block = col.top - top;
+    col.top += 16.0;
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), None);
+    if let Some(image) = image {
+        let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(20.0, unsafe { NSFontWeightRegular });
+        let image = image.imageWithSymbolConfiguration(&config).unwrap_or(image);
+        let view = NSImageView::imageViewWithImage(&image, mtm);
+        view.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        view.setFrame(NSRect::new(NSPoint::new(MARGIN, col.y(top + (block - GLYPH) / 2.0, GLYPH)), NSSize::new(GLYPH, GLYPH)));
+        col.view.addSubview(&view);
+    }
+}
+
+/// The setup's step dots, centred in the bottom bar: this step in the accent.
+/// VoiceOver reads them as "Step 2 of 4".
+fn step_dots(col: &Column, mtm: MainThreadMarker, step: usize, steps: usize, spoken: &str) {
+    const D: CGFloat = 7.0;
+    const GAP: CGFloat = 9.0;
+    let total = steps as CGFloat * D + (steps.max(1) - 1) as CGFloat * GAP;
+    let bar = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(((WIN_W - total) / 2.0).round(), 22.0 + 7.0), NSSize::new(total, D)));
+    for i in 0..steps {
+        let dot = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(i as CGFloat * (D + GAP), 0.0), NSSize::new(D, D)));
+        dot.setWantsLayer(true);
+        if let Some(layer) = dot.layer() {
+            let color = if i == step { NSColor::controlAccentColor() } else { NSColor::tertiaryLabelColor() };
+            layer.setBackgroundColor(Some(&color.CGColor()));
+            layer.setCornerRadius(D / 2.0);
+        }
+        bar.addSubview(&dot);
+    }
+    bar.setAccessibilityElement(true);
+    bar.setAccessibilityLabel(Some(&NSString::from_str(spoken)));
+    col.view.addSubview(&bar);
+}
+
 /// A row: title and explanation on the left, `control` on the right.
 fn row(col: &mut Column, mtm: MainThreadMarker, title: &str, desc: &str, control: Option<&NSView>) {
     let text_w = WIN_W - 2.0 * MARGIN - CONTROL_W - 12.0;
@@ -469,17 +512,17 @@ fn render() {
         Mode::Setup => {
             let fl = FLOW.with(|f| *f.borrow());
             let s = fl.step();
-            col.add(&label(mtm, t(s.progress_key()), 11.0, unsafe { NSFontWeightSemibold }, &NSColor::secondaryLabelColor(), None), MARGIN, width, 4.0);
+            col.top += 10.0;
             col.add(&label(mtm, t(s.title_key()), 26.0, unsafe { NSFontWeightBold }, &NSColor::labelColor(), None), MARGIN, width, 6.0);
             col.add(&label(mtm, t(s.body_key()), 13.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor(), Some(width)), MARGIN, width, 22.0);
             match s {
                 Step::Welcome => {
-                    for (k, d) in [
-                        ("onboard.feature.media", "onboard.feature.media.desc"),
-                        ("onboard.feature.system", "onboard.feature.system.desc"),
-                        ("onboard.feature.alerts", "onboard.feature.alerts.desc"),
+                    for (symbol, k, d) in [
+                        ("music.note", "onboard.feature.media", "onboard.feature.media.desc"),
+                        ("speaker.wave.2.fill", "onboard.feature.system", "onboard.feature.system.desc"),
+                        ("bell.badge.fill", "onboard.feature.alerts", "onboard.feature.alerts.desc"),
                     ] {
-                        row(&mut col, mtm, t(k), t(d), None);
+                        feature_row(&mut col, mtm, symbol, t(k), t(d));
                     }
                 }
                 Step::Permissions => {
@@ -505,6 +548,8 @@ fn render() {
             let skip = (s != Step::Done).then(|| (t("onboard.skip.row"), sel!(onboardSkip:)));
             let back = fl.can_back().then(|| (t("onboard.back"), sel!(onboardBack:)));
             footer(&col, mtm, skip, back, Some((t(s.next_key()), sel!(onboardNext:))));
+            let index = Step::ALL.iter().position(|x| *x == s).unwrap_or(0);
+            step_dots(&col, mtm, index, Step::ALL.len(), t(s.progress_key()));
         }
     }
     window.setContentView(Some(&col.view));

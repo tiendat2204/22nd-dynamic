@@ -1333,7 +1333,7 @@ pub fn default_path() -> Option<PathBuf> {
 
 /// Upgrade values saved by an older version. Only values still equal to the old
 /// defaults (serialised verbatim, so exact comparison is safe) are replaced.
-fn migrate(c: &mut Config, from_version: u32) {
+pub(crate) fn migrate(c: &mut Config, from_version: u32) {
     if from_version < 2 {
         if c.glass.preset == GlassPreset::Liquid && c.glass.dim == 0.55 {
             c.glass.dim = GlassPreset::Liquid.default_dim();
@@ -1346,7 +1346,7 @@ fn migrate(c: &mut Config, from_version: u32) {
 
 /// Overlay `input` onto `default` one leaf at a time, keeping only the leaves
 /// that still produce a valid `T`. A bad field therefore costs only that field.
-fn lenient<T: Serialize + DeserializeOwned + Clone>(default: &T, input: &Value) -> T {
+pub(crate) fn lenient<T: Serialize + DeserializeOwned + Clone>(default: &T, input: &Value) -> T {
     let Ok(mut base) = serde_json::to_value(default) else {
         return default.clone();
     };

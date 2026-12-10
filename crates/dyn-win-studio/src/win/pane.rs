@@ -9,7 +9,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_RIGHT};
+use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_OWNERDRAW, SS_RIGHT};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
@@ -33,6 +33,11 @@ const TOP: i32 = 20;
 const PREVIEW_H: i32 = 150;
 const TBM_GETPOS: u32 = 0x0400;
 
+/// A search hit's row is ringed for a moment: held, then a short fade.
+const FLASH_TIMER: usize = 0x464C; // "FL"
+/// (ring opacity, how long it stays, ms) per step.
+const FLASH_STEPS: [(u8, u32); 4] = [(255, 1100), (170, 90), (100, 90), (45, 90)];
+
 // ------------------------------------------------------------------ state
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,13 +59,29 @@ pub enum CtlKind {
     Edit,
     /// The shortcut field (`edit::Kind::Hotkey`).
     Hotkey,
+    /// A row's glyph (the setup's feature list).
+    Icon,
+    /// The setup's step dots: an owner-drawn static named "Step 2 of 4" (what a
+    /// screen reader says), painted by the pane.
+    Dots,
 }
 
 impl CtlKind {
     fn on_card(self) -> bool {
         matches!(
             self,
-            Self::Title | Self::Desc | Self::Value | Self::Toggle | Self::Slider | Self::Combo | Self::Swatch | Self::Button | Self::Edit | Self::Hotkey
+            Self::Title
+                | Self::Desc
+                | Self::Value
+                | Self::Toggle
+                | Self::Slider
+                | Self::Combo
+                | Self::Swatch
+                | Self::Button
+                | Self::Edit
+                | Self::Hotkey
+                | Self::Icon
+                | Self::Dots
         )
     }
 
@@ -91,6 +112,18 @@ pub struct RowUi {
     pub desc_text: RefCell<String>,
     /// The row's label area (content coordinates): a click there toggles a switch row.
     pub label: Cell<RectI>,
+    /// The whole row across its card (content coordinates).
+    pub rect: Cell<RectI>,
+    /// The glyph before the title, if the row has one.
+    pub icon: Option<usize>,
+}
+
+/// The setup's bottom bar: its buttons (indices into `PaneUi::ctls`).
+pub struct FooterUi {
+    pub next: usize,
+    pub back: Option<usize>,
+    pub skip: Option<usize>,
+    pub dots: usize,
 }
 
 pub struct HeroUi {
@@ -116,6 +149,10 @@ pub struct PaneUi {
     pub hero_icon: Option<RectI>,
     pub scroll: i32,
     pub content_h: i32,
+    /// The row a search hit rings (index into `rows`) and the ring's step in [`FLASH_STEPS`].
+    pub flash: Option<(usize, usize)>,
+    /// The setup's bottom bar.
+    pub footer: Option<FooterUi>,
 }
 
 fn hinstance() -> HINSTANCE {
@@ -193,6 +230,8 @@ pub fn build(s: &Studio) {
         ui.headings.clear();
         ui.header = None;
         ui.hero = None;
+        ui.flash = None;
+        ui.footer = None;
         ui.ctls.drain(..).map(|c| c.hwnd).collect()
     };
     send(pane, WM_SETREDRAW, 0, 0);
@@ -234,6 +273,7 @@ pub fn build(s: &Studio) {
     for (gi, group) in page.groups.iter().enumerate() {
         headings.push(group.heading.map(|h| add(make_static(pane, h, fonts.semibold, SS_LEFT.0 | SS_ENDELLIPSIS.0), CtlKind::Heading)));
         for (ri, row) in group.rows.iter().enumerate() {
+            let icon = row.icon.map(|g| add(make_static(pane, &g.to_string(), fonts.icon, SS_CENTER.0), CtlKind::Icon));
             let title = add(make_static(pane, row.title, fonts.body, SS_LEFT.0 | SS_ENDELLIPSIS.0), CtlKind::Title);
             let mut desc_text = String::new();
             let desc = match &row.desc {
@@ -313,9 +353,34 @@ pub fn build(s: &Studio) {
                     (Some(add(h, CtlKind::Hotkey)), None)
                 }
             };
-            rows.push(RowUi { group: gi, row: ri, title, desc, value, control, desc_text: RefCell::new(desc_text), label: Cell::new(RectI::default()) });
+            rows.push(RowUi {
+                group: gi,
+                row: ri,
+                title,
+                desc,
+                value,
+                control,
+                desc_text: RefCell::new(desc_text),
+                label: Cell::new(RectI::default()),
+                rect: Cell::new(RectI::default()),
+                icon,
+            });
         }
     }
+    // The setup's bar: Skip (text), Back, and Continue in the accent (the default button).
+    let footer = page.footer.as_ref().map(|f| {
+        let mut button = |label: &str, style: u32, paint: fn(HWND)| {
+            let b = make(pane, w!("BUTTON"), label, style | WS_TABSTOP.0, fonts.body);
+            dark(b, w!("DarkMode_Explorer"));
+            paint(b);
+            add(b, CtlKind::Button)
+        };
+        let skip = f.skip.map(|(label, _)| button(label, BS_PUSHBUTTON as u32, controls::subtle_button));
+        let back = f.back.map(|(label, _)| button(label, BS_PUSHBUTTON as u32, controls::button));
+        let next = button(f.next.0, BS_DEFPUSHBUTTON as u32, controls::primary_button);
+        let dots = add(make(pane, w!("STATIC"), f.progress, SS_OWNERDRAW.0, fonts.small), CtlKind::Dots);
+        FooterUi { next, back, skip, dots }
+    });
 
     {
         let mut ui = s.ui.borrow_mut();
@@ -325,6 +390,7 @@ pub fn build(s: &Studio) {
         ui.headings = headings;
         ui.header = header;
         ui.hero = hero;
+        ui.footer = footer;
     }
     send(pane, WM_SETREDRAW, 1, 0);
 }
@@ -378,6 +444,11 @@ fn layout_once(s: &Studio) {
     let switch = Geometry::new(dpi);
 
     type RowIdx = (usize, usize, usize, Option<usize>, Option<usize>, Option<usize>);
+    type FooterIdx = (usize, Option<usize>, Option<usize>, usize);
+    let (icons, footer_ui): (Vec<Option<usize>>, Option<FooterIdx>) = {
+        let ui = s.ui.borrow();
+        (ui.rows.iter().map(|r| r.icon).collect(), ui.footer.as_ref().map(|f| (f.next, f.back, f.skip, f.dots)))
+    };
     let (ui_rows, header, headings, hero, n_ctls): (Vec<RowIdx>, _, Vec<Option<usize>>, _, usize) = {
         let ui = s.ui.borrow();
         (
@@ -390,6 +461,7 @@ fn layout_once(s: &Studio) {
     };
     let mut rcs: Vec<RectI> = vec![RectI::default(); n_ctls];
     let mut labels: Vec<RectI> = vec![RectI::default(); ui_rows.len()];
+    let mut row_rects: Vec<RectI> = vec![RectI::default(); ui_rows.len()];
     let mut cards: Vec<RectI> = Vec::new();
     let mut seps: Vec<RectI> = Vec::new();
     let mut fields: Vec<(RectI, usize)> = Vec::new();
@@ -486,10 +558,13 @@ fn layout_once(s: &Studio) {
                     (layout::fit_cluster((fonts.measure(fonts.body, label, None).0 + q(36)).max(q(84)), budget, dpi), q(32), 0, 0)
                 }
             };
-            let text_w = layout::text_width(card_w, dpi, cw);
+            // A glyph takes a column before the text.
+            let icon_w = if icons[ui_i].is_some() { q(36) } else { 0 };
+            let text_w = layout::text_width(card_w, dpi, cw) - icon_w;
             let title_h = lh_body;
-            // Up to three wrapped lines: the text column can be as narrow as 220 DIP.
-            let desc_h = desc_text.as_deref().map_or(0, |t| fonts.measure(fonts.small, t, Some(text_w)).1.clamp(lh_small, lh_small * 3));
+            // As many wrapped lines as the text needs (What's New lists every item; a long
+            // description is never cut).
+            let desc_h = desc_text.as_deref().map_or(0, |t| fonts.measure(fonts.small, t, Some(text_w)).1.max(lh_small));
             let row_h = if desc.is_some() {
                 (title_h + q(2) + desc_h + 2 * q(14)).max(q(64))
             } else {
@@ -503,9 +578,14 @@ fn layout_once(s: &Studio) {
             let block_h = title_h + if desc.is_some() { q(2) + desc_h } else { 0 };
             let ty = row_top + (row_h - block_h) / 2;
             labels[ui_i] = RectI::new(card_x, row_top, pad + text_w, row_h);
-            rcs[title] = RectI::new(card_x + pad, ty, text_w, title_h);
+            row_rects[ui_i] = RectI::new(card_x, row_top, card_w, row_h);
+            if let Some(i) = icons[ui_i] {
+                let ih = fonts.line_height(fonts.icon);
+                rcs[i] = RectI::new(card_x + pad, row_top + (row_h - ih) / 2, q(24), ih);
+            }
+            rcs[title] = RectI::new(card_x + pad + icon_w, ty, text_w, title_h);
             if let Some(d) = desc {
-                rcs[d] = RectI::new(card_x + pad, ty + title_h + q(2), text_w, desc_h);
+                rcs[d] = RectI::new(card_x + pad + icon_w, ty + title_h + q(2), text_w, desc_h);
             }
             let right = card_x + card_w - pad;
             if let Some(c) = control {
@@ -535,6 +615,34 @@ fn layout_once(s: &Studio) {
         cards.push(RectI::new(card_x, card_top, card_w, y - card_top));
         y += gap_cards;
     }
+    // The setup's bar: Skip at the left, the step dots, Back and Continue at the right.
+    if let (Some(f), Some((next, back, skip, dots))) = (page.footer.as_ref(), footer_ui) {
+        let bar_h = q(64);
+        cards.push(RectI::new(card_x, y, card_w, bar_h));
+        let (bh, by) = (q(32), y + (bar_h - q(32)) / 2);
+        let width = |label: &str, min: i32| (fonts.measure(fonts.body, label, None).0 + q(40)).max(min);
+        let mut right = card_x + card_w - pad;
+        let w = width(f.next.0, q(120));
+        rcs[next] = RectI::new(right - w, by, w, bh);
+        right -= w + q(8);
+        if let (Some(b), Some((label, _))) = (back, f.back) {
+            let w = width(label, q(88));
+            rcs[b] = RectI::new(right - w, by, w, bh);
+            right -= w + q(8);
+        }
+        let mut left = card_x + pad;
+        if let (Some(k), Some((label, _))) = (skip, f.skip) {
+            let w = fonts.measure(fonts.body, label, None).0 + q(24);
+            rcs[k] = RectI::new(left - q(8), by, w, bh);
+            left += w;
+        }
+        let (d, gap) = (q(8), q(10));
+        let n = f.steps as i32;
+        let total = n * d + (n - 1).max(0) * gap;
+        let x = left + ((right - left) - total).max(0) / 2;
+        rcs[dots] = RectI::new(x, y + (bar_h - d) / 2, total, d);
+        y += bar_h + gap_cards;
+    }
     let content_h = y + q(8);
 
     let old_scroll = {
@@ -542,8 +650,9 @@ fn layout_once(s: &Studio) {
         for (c, rc) in ui.ctls.iter().zip(&rcs) {
             c.rc.set(*rc);
         }
-        for (r, l) in ui.rows.iter().zip(&labels) {
+        for ((r, l), rr) in ui.rows.iter().zip(&labels).zip(&row_rects) {
             r.label.set(*l);
+            r.rect.set(*rr);
         }
         ui.cards = cards;
         ui.seps = seps;
@@ -685,6 +794,7 @@ pub fn sync(s: &Studio) {
     };
     // Where focus went if the control that had it just switched itself off.
     let mut refocus: Option<HWND> = None;
+    let mut relayout = false;
     if let Some(page) = page {
         let ui = s.ui.borrow();
         for ru in &ui.rows {
@@ -767,10 +877,22 @@ pub fn sync(s: &Studio) {
                     unsafe {
                         let _ = SetWindowTextW(ui.ctls[di].hwnd, PCWSTR(t.as_ptr()));
                     }
+                    // A line more or fewer: the rows below move (once, on the change).
+                    let rc = ui.ctls[di].rc.get();
+                    if rc.w > 0 {
+                        let fonts = s.fonts.borrow();
+                        let lh = fonts.line_height(fonts.small);
+                        if fonts.measure(fonts.small, &text, Some(rc.w)).1.max(lh) != rc.h {
+                            relayout = true;
+                        }
+                    }
                     *ru.desc_text.borrow_mut() = text;
                 }
             }
         }
+    }
+    if relayout {
+        layout(s);
     }
     if let Some(h) = refocus {
         ensure_visible(s, h);
@@ -817,6 +939,24 @@ fn on_command(s: &Rc<Studio>, ctl: HWND, code: u32) {
     if s.syncing.get() {
         return;
     }
+    // The setup's bar sends its actions to the host.
+    let footer_action = {
+        let ui = s.ui.borrow();
+        let hit = |i: Option<usize>| i.is_some_and(|i| ui.ctls[i].hwnd == ctl);
+        match (ui.footer.as_ref(), ui.page.as_ref().and_then(|p| p.footer.as_ref())) {
+            (Some(fu), Some(f)) if hit(Some(fu.next)) => Some(f.next.1),
+            (Some(fu), Some(f)) if hit(fu.back) => f.back.map(|a| a.1),
+            (Some(fu), Some(f)) if hit(fu.skip) => f.skip.map(|a| a.1),
+            _ => None,
+        }
+    };
+    if let Some(action) = footer_action {
+        if code == BN_CLICKED {
+            let host = s.host.borrow().clone();
+            (host.action)(action);
+        }
+        return;
+    }
     let found = {
         let ui = s.ui.borrow();
         ui.rows.iter().find(|r| r.control.is_some_and(|i| ui.ctls[i].hwnd == ctl)).map(|r| (r.group, r.row)).zip(ui.page.clone())
@@ -841,6 +981,8 @@ fn on_command(s: &Rc<Studio>, ctl: HWND, code: u32) {
             let host = s.host.borrow().clone();
             (host.action)(if checked { on } else { off });
         }
+        Control::Action { action, .. } if code == BN_CLICKED && *action == model::EXPORT_ACTION => super::port::export(s),
+        Control::Action { action, .. } if code == BN_CLICKED && *action == model::IMPORT_ACTION => super::port::import(s),
         Control::Action { action, .. } if code == BN_CLICKED => {
             let host = s.host.borrow().clone();
             (host.action)(action);
@@ -1044,6 +1186,20 @@ fn paint_scene(s: &Studio, hdc: HDC, clip: &RECT) {
         g.fill_rect((r.x + 1) as f32, r.y as f32, (r.w - 2) as f32, r.h as f32, border);
     }
     let visible = |r: RectI| r.bottom() > clip.top && r.y < clip.bottom && r.right() > clip.left && r.x < clip.right;
+
+    // The search hit's ring, in the accent, just inside the row's edges (the row's
+    // labels and controls sit further in).
+    if let Some((i, step)) = ui.flash {
+        if let (Some(row), Some(&(alpha, _))) = (ui.rows.get(i), FLASH_STEPS.get(step)) {
+            let r = row.rect.get().offset(0, -scroll);
+            if visible(r) {
+                let a = super::util::accent();
+                let color = (u32::from(alpha) << 24) | (a & 0x00FF_FFFF);
+                let inset = q(2);
+                g.stroke_round_rect(r.x as f32 + inset, r.y as f32 + inset, r.w as f32 - 2.0 * inset, r.h as f32 - 2.0 * inset, q(6), q(2), color);
+            }
+        }
+    }
     // Text boxes (Windows 11 style): a hairline box, the bottom edge brighter;
     // the focused one gets the accent underline.
     let focus = unsafe { GetFocus() };
@@ -1100,6 +1256,10 @@ fn text_colors(s: &Studio, ctl: HWND) -> Option<(windows::Win32::Foundation::COL
     let color = match c.kind {
         CtlKind::Header | CtlKind::HeroName | CtlKind::Heading => pal::TEXT,
         CtlKind::Subtitle | CtlKind::HeroLine | CtlKind::Desc => pal::TEXT_SECONDARY,
+        CtlKind::Icon => {
+            let a = crate::switch::accent_fill(super::util::accent());
+            super::util::rgb((a >> 16) as u8, (a >> 8) as u8, a as u8)
+        }
         CtlKind::Title => {
             if enabled {
                 pal::TEXT
@@ -1197,6 +1357,15 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             on_slider(&s, HWND(lparam.0 as *mut c_void));
             LRESULT(0)
         }
+        WM_DRAWITEM => {
+            let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            draw_dots(&s, dis);
+            LRESULT(1)
+        }
+        WM_TIMER if wparam.0 == FLASH_TIMER => {
+            flash_step(&s);
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
@@ -1226,6 +1395,104 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(if on_card { s.brushes.card.0 } else { s.brushes.pane.0 } as isize)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Bring row `(group, row)` into view and ring it for a moment (a search hit).
+pub fn flash_row(s: &Studio, key: (usize, usize)) {
+    let pane = s.pane.get();
+    let Some((i, rect)) = ({
+        let ui = s.ui.borrow();
+        ui.rows.iter().position(|r| (r.group, r.row) == key).map(|i| (i, ui.rows[i].rect.get()))
+    }) else {
+        return;
+    };
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(pane, &mut client);
+    }
+    let scroll = s.ui.borrow().scroll;
+    let margin = p(s, 24);
+    if rect.y - scroll < margin || rect.bottom() - scroll > client.bottom - margin {
+        // A third of the way down: the row's card heading stays in sight.
+        scroll_to(s, rect.y - client.bottom / 3);
+    }
+    let old = s.ui.borrow_mut().flash.replace((i, 0));
+    invalidate_flash(s, old);
+    invalidate_flash(s, Some((i, 0)));
+    unsafe {
+        SetTimer(Some(pane), FLASH_TIMER, FLASH_STEPS[0].1, None);
+    }
+}
+
+/// The ring's next step (fainter), or gone after the last.
+fn flash_step(s: &Studio) {
+    let pane = s.pane.get();
+    let cur = s.ui.borrow().flash;
+    let next = cur.map(|(i, step)| (i, step + 1)).filter(|(_, step)| *step < FLASH_STEPS.len());
+    s.ui.borrow_mut().flash = next;
+    invalidate_flash(s, cur);
+    unsafe {
+        match next {
+            Some((_, step)) => {
+                SetTimer(Some(pane), FLASH_TIMER, FLASH_STEPS[step].1, None);
+            }
+            None => {
+                let _ = KillTimer(Some(pane), FLASH_TIMER);
+            }
+        }
+    }
+}
+
+/// Repaint the ring's row (its card background and edges; the row's controls stay).
+fn invalidate_flash(s: &Studio, flash: Option<(usize, usize)>) {
+    let Some((i, _)) = flash else { return };
+    let ui = s.ui.borrow();
+    let Some(row) = ui.rows.get(i) else { return };
+    let r = row.rect.get().offset(0, -ui.scroll).to_rect();
+    unsafe {
+        let _ = InvalidateRect(Some(s.pane.get()), Some(&r), true);
+    }
+}
+
+/// The setup's step dots (their static's `WM_DRAWITEM`): this step in the accent,
+/// the others grey, on the card.
+fn draw_dots(s: &Studio, dis: &DRAWITEMSTRUCT) {
+    let Some((step, n)) = s.ui.try_borrow().ok().and_then(|ui| {
+        let f = ui.footer.as_ref()?;
+        let p = ui.page.as_ref()?.footer.as_ref()?;
+        (ui.ctls[f.dots].hwnd == dis.hwndItem).then_some((p.step, p.steps))
+    }) else {
+        return;
+    };
+    let rc = dis.rcItem;
+    unsafe {
+        FillRect(dis.hDC, &rc, s.brushes.card);
+    }
+    let Some(g) = Gfx::new(dis.hDC) else { return };
+    let (w, d) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+    let gap = if n > 1 { (w - n as f32 * d) / (n - 1) as f32 } else { 0.0 };
+    let accent = 0xFF00_0000 | crate::switch::accent_fill(super::util::accent());
+    for i in 0..n {
+        let x = rc.left as f32 + i as f32 * (d + gap);
+        g.fill_ellipse(x, rc.top as f32, d, d, if i == step { accent } else { argb(255, 0x5A, 0x5A, 0x5A) });
+    }
+}
+
+/// Put the keyboard on the setup's Continue (its primary button). `false`: no such page.
+pub fn focus_primary(s: &Studio) -> bool {
+    let next = {
+        let ui = s.ui.borrow();
+        ui.footer.as_ref().map(|f| ui.ctls[f.next].hwnd)
+    };
+    match next {
+        Some(h) => {
+            unsafe {
+                let _ = SetFocus(Some(h));
+            }
+            true
+        }
+        None => false,
     }
 }
 

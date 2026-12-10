@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use dyn_onboard::flow::{self, Layout, Permission, Platform, Step};
 use dyn_settings::config::{Config, Language, MotionStyle};
 
-use super::{calendar_status, choice, group, live_status, notification_access, text, toggle, tr, Control, Desc, Group, Row};
+use super::{calendar_status, choice, group, live_status, notification_access, text, toggle, tr, Control, Desc, Footer, Group, Row};
 
 thread_local! {
     /// The setup's step (UI thread).
@@ -88,9 +88,12 @@ fn calendar_line(c: &Config, lang: Language) -> String {
     format!("{}\n{}", tr(lang, Permission::Calendar.why_key()), calendar_status(c, lang))
 }
 
-/// The Welcome page: the step's title, its explanation, its rows, then the
-/// way on (Continue / Back / Skip setup).
-pub(super) fn welcome(lang: Language) -> (&'static str, &'static str, Vec<Group>) {
+/// Segoe Fluent Icons glyphs of the Welcome step's feature list: music, volume, bell.
+pub const FEATURE_GLYPHS: [char; 3] = ['\u{EC4F}', '\u{E767}', '\u{EA8F}'];
+
+/// The Welcome page: the step's title, its explanation, its rows, and the
+/// bottom bar (step dots; Skip; Back and the accent Continue / Done).
+pub(super) fn welcome(lang: Language) -> (&'static str, &'static str, Vec<Group>, Footer) {
     let t = |key: &'static str| tr(lang, key);
     let step = onboarding_step();
     let mut groups = Vec::new();
@@ -98,9 +101,9 @@ pub(super) fn welcome(lang: Language) -> (&'static str, &'static str, Vec<Group>
         Step::Welcome => groups.push(group(
             None,
             vec![
-                Row::new(t("onboard.feature.media"), text(t("onboard.feature.media.desc")), Control::None),
-                Row::new(t("onboard.feature.system"), text(t("onboard.feature.system.desc")), Control::None),
-                Row::new(t("onboard.feature.alerts"), text(t("onboard.feature.alerts.desc")), Control::None),
+                Row::new(t("onboard.feature.media"), text(t("onboard.feature.media.desc")), Control::None).icon(FEATURE_GLYPHS[0]),
+                Row::new(t("onboard.feature.system"), text(t("onboard.feature.system.desc")), Control::None).icon(FEATURE_GLYPHS[1]),
+                Row::new(t("onboard.feature.alerts"), text(t("onboard.feature.alerts.desc")), Control::None).icon(FEATURE_GLYPHS[2]),
             ],
         )),
         Step::Permissions => {
@@ -139,15 +142,15 @@ pub(super) fn welcome(lang: Language) -> (&'static str, &'static str, Vec<Group>
         )),
         Step::Done => {}
     }
-    let mut nav = vec![Row::new(t(step.progress_key()), Desc::None, Control::Action { label: t(step.next_key()), action: "onboard-next" })];
-    if step != Step::Welcome {
-        nav.push(Row::new(t("onboard.back.row"), Desc::None, Control::Action { label: t("onboard.back"), action: "onboard-back" }));
-    }
-    if step != Step::Done {
-        nav.push(Row::new(t("onboard.skip.row"), text(t("onboard.skip.desc")), Control::Action { label: t("onboard.skip"), action: "onboard-skip" }));
-    }
-    groups.push(group(None, nav));
-    (t(step.title_key()), t(step.body_key()), groups)
+    let footer = Footer {
+        step: Step::ALL.iter().position(|s| *s == step).unwrap_or(0),
+        steps: Step::ALL.len(),
+        progress: t(step.progress_key()),
+        next: (t(step.next_key()), "onboard-next"),
+        back: (step != Step::Welcome).then(|| (t("onboard.back"), "onboard-back")),
+        skip: (step != Step::Done).then(|| (t("onboard.skip.row"), "onboard-skip")),
+    };
+    (t(step.title_key()), t(step.body_key()), groups, footer)
 }
 
 #[cfg(test)]
@@ -161,14 +164,12 @@ mod tests {
     }
 
     fn actions(p: &Page) -> Vec<&'static str> {
-        p.groups
-            .iter()
-            .flat_map(|g| g.rows.iter())
-            .filter_map(|r| match r.control {
-                Control::Action { action, .. } => Some(action),
-                _ => None,
-            })
-            .collect()
+        let rows = p.groups.iter().flat_map(|g| g.rows.iter()).filter_map(|r| match r.control {
+            Control::Action { action, .. } => Some(action),
+            _ => None,
+        });
+        let footer = p.footer.iter().flat_map(|f| [Some(f.next), f.back, f.skip]).flatten().map(|(_, a)| a);
+        rows.chain(footer).collect()
     }
 
     #[test]
@@ -186,7 +187,14 @@ mod tests {
             assert!(a.contains(&"onboard-next"));
             assert_eq!(a.contains(&"onboard-back"), step != Step::Welcome, "{step:?}");
             assert_eq!(a.contains(&"onboard-skip"), step != Step::Done, "{step:?}");
+            let f = page(Section::Welcome, Language::En).footer.expect("the setup has a bottom bar");
+            assert_eq!((f.step, f.steps), (Step::ALL.iter().position(|s| *s == step).unwrap(), 4));
+            assert_eq!(f.progress, tr(Language::En, step.progress_key()));
         }
+        set_onboarding_step(Step::Welcome);
+        let p = page(Section::Welcome, Language::En);
+        assert!(p.groups[0].rows.iter().all(|r| r.icon.is_some()), "the feature list has glyphs");
+        assert!(page(Section::Glass, Language::En).footer.is_none());
         set_onboarding_step(Step::Permissions);
         let p = page(Section::Welcome, Language::En);
         assert!(actions(&p).starts_with(&["onboard-grant:notifications", "onboard-grant:calendar"]));
