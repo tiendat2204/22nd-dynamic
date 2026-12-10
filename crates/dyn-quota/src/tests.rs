@@ -108,6 +108,22 @@ fn set_mtime(path: &std::path::Path, unix: i64) {
     std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
 }
 
+/// A folder's modified time (Windows opens a folder only with backup semantics,
+/// and needs write-attributes access to set its time).
+fn set_dir_mtime(dir: &std::path::Path, unix: i64) {
+    let t = std::time::UNIX_EPOCH + Duration::from_secs(unix as u64);
+    #[cfg(windows)]
+    let f = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::File::options().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)
+    };
+    #[cfg(not(windows))]
+    let f = std::fs::File::open(dir);
+    f.unwrap().set_modified(t).unwrap();
+}
+
 fn write(path: &std::path::Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -350,8 +366,7 @@ fn claude_logs_are_read_incrementally_and_stale_projects_skipped() {
     let old = r.dir.path().join("claude/projects/old/s.jsonl");
     write(&old, &format!("{}\n", line(r.unix - 172_800, "o", 7)));
     set_mtime(&old, r.unix - 172_800);
-    let t = std::time::UNIX_EPOCH + Duration::from_secs((r.unix - 172_800) as u64);
-    std::fs::File::open(old.parent().unwrap()).unwrap().set_modified(t).unwrap();
+    set_dir_mtime(old.parent().unwrap(), r.unix - 172_800);
     let mut logs = scan::ClaudeLogs::default();
     let claude = r.dir.path().join("claude");
     assert_eq!(logs.estimate(&claude, r.unix).windows[0].tokens, Some(100));

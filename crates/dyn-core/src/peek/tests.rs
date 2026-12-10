@@ -363,10 +363,12 @@ fn implausible_paths_are_not_locations() {
 
 #[test]
 fn pwd_from_osc7_and_plain_paths() {
-    assert_eq!(pwd_dir("file://Mac.local/Users/a/my%20proj", "Mac"), Some(PathBuf::from("/Users/a/my proj")));
-    assert_eq!(pwd_dir("file:///Users/a/x", ""), Some(PathBuf::from("/Users/a/x")));
-    assert_eq!(pwd_dir("file://localhost/tmp", "Mac"), Some(PathBuf::from("/tmp")));
-    assert_eq!(pwd_dir("/Users/a/x", "Mac"), Some(PathBuf::from("/Users/a/x")));
+    // A POSIX path is this Mac's directory; on Windows one without a drive is not absolute.
+    let posix = |p: &str| cfg!(unix).then(|| PathBuf::from(p));
+    assert_eq!(pwd_dir("file://Mac.local/Users/a/my%20proj", "Mac"), posix("/Users/a/my proj"));
+    assert_eq!(pwd_dir("file:///Users/a/x", ""), posix("/Users/a/x"));
+    assert_eq!(pwd_dir("file://localhost/tmp", "Mac"), posix("/tmp"));
+    assert_eq!(pwd_dir("/Users/a/x", "Mac"), posix("/Users/a/x"));
     // Another machine's directory (a remote Rex host), a relative one, bad escapes.
     assert_eq!(pwd_dir("file://buildbox/home/a", "Mac"), None);
     assert_eq!(pwd_dir("file://buildbox/home/a", ""), None);
@@ -378,6 +380,10 @@ fn pwd_from_osc7_and_plain_paths() {
     assert_eq!(url_path("/C:/Users/a/my proj"), "C:/Users/a/my proj");
     assert_eq!(url_path("/Users/a"), "/Users/a");
     assert_eq!(url_path("/C:"), "/C:");
+    if cfg!(windows) {
+        assert_eq!(pwd_dir("file:///C:/Users/a/my%20proj", ""), Some(PathBuf::from("C:/Users/a/my proj")));
+        assert_eq!(pwd_dir(r"C:\Users\a", "PC"), Some(PathBuf::from(r"C:\Users\a")));
+    }
 }
 
 #[cfg(unix)]

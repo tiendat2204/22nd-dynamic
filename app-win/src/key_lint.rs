@@ -20,8 +20,10 @@ fn every_used_key_exists() {
     ];
     let mut checked = 0;
     for src in sources {
-        // File names ("shelf.json") share a prefix with the `shelf.*` keys.
-        for lit in key_literals(src).into_iter().filter(|l| !l.ends_with(".json")) {
+        // File names ("shelf.json") share a prefix with the `shelf.*` keys, and the
+        // debug actions' fake window hint and app id (`controller::dev_action`) with the `dev.*` ones.
+        let not_keys = ["dev.otp", "dev.fake"];
+        for lit in key_literals(src).into_iter().filter(|l| !l.ends_with(".json") && !not_keys.contains(l)) {
             assert!(has_key(lit), "i18n key {lit:?} used but not defined");
             checked += 1;
         }
