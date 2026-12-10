@@ -109,8 +109,9 @@ pub enum RexMsg {
     ViewChanged { session_id: String },
     /// The session list changed (created / relabelled / moved).
     SessionsChanged,
-    /// A client changed (it may show another session now): re-read the
-    /// clients. Joins / leaves are not reported: every CLI call is one.
+    /// A client changed or attached to / left a session (a window shows
+    /// another session now): re-read the clients. Server-wide joins / leaves
+    /// are not reported: every CLI call is one.
     ClientsChanged,
 }
 
@@ -163,6 +164,8 @@ pub fn parse_event_line(line: &str) -> Option<RexMsg> {
         "session_destroyed" => return Some(RexMsg::SessionGone { session_id }),
         "session_view_changed" | "window_closed" => return Some(RexMsg::ViewChanged { session_id }),
         "session_label_changed" => return Some(RexMsg::SessionsChanged),
+        // A client (a Rex window) attached to / left this session: what is on screen changed.
+        "client_connected" | "client_disconnected" => return Some(RexMsg::ClientsChanged),
         _ => return None,
     }
     let block_id = s(ep, "block_id");
@@ -782,6 +785,8 @@ mod tests {
         assert_eq!(parse_clients(clients), ["session:a", "session:b"]);
         assert_eq!(parse_event_line(r#"{"type":"client_changed","payload":{"client_id":"c1"}}"#), Some(RexMsg::ClientsChanged));
         assert_eq!(parse_event_line(r#"{"type":"client_joined","payload":{"client_id":"c1"}}"#), None);
+        let attached = format!(r#"{{"type":"session_event","payload":{{"session_id":"{S}","event":{{"type":"client_connected","payload":{{"client_id":"c1"}}}}}}}}"#);
+        assert_eq!(parse_event_line(&attached), Some(RexMsg::ClientsChanged));
     }
 
     #[test]

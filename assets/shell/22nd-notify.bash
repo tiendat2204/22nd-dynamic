@@ -37,6 +37,8 @@ if command -v 22nd-notify >/dev/null 2>&1 && [[ -z ${__dyn_notify_loaded-} ]]; t
     precmd_functions+=(__dyn_notify_bp_precmd)
   else
     __dyn_notify_armed=1
+    # Called as `__dyn_notify_debug "$_"`: the call's last argument is the
+    # user's `$_`, so `$_` is unchanged after the trap (`mkdir x && cd $_`).
     __dyn_notify_debug() {
       local status=$?
       if [[ -n ${__dyn_notify_armed-} && -z ${COMP_LINE-} ]]; then
@@ -56,16 +58,18 @@ if command -v 22nd-notify >/dev/null 2>&1 && [[ -z ${__dyn_notify_loaded-} ]]; t
     }
     # Keep a DEBUG trap set before us: ours runs first, then it (with $? intact).
     # (Read through a file: bash 3.2 shows no traps inside $(…).)
-    __dyn_notify_tmp=${TMPDIR:-/tmp}/.22nd-notify.$$
-    trap -p DEBUG >"$__dyn_notify_tmp" 2>/dev/null
-    eval "__dyn_notify_a=($(<"$__dyn_notify_tmp"))"
-    rm -f "$__dyn_notify_tmp"
-    __dyn_notify_prev=${__dyn_notify_a[2]-}
+    __dyn_notify_prev=
+    if __dyn_notify_tmp=$(mktemp "${TMPDIR:-/tmp}/22nd-notify.XXXXXX" 2>/dev/null); then
+      trap -p DEBUG >"$__dyn_notify_tmp" 2>/dev/null
+      eval "__dyn_notify_a=($(<"$__dyn_notify_tmp"))"
+      rm -f "$__dyn_notify_tmp"
+      __dyn_notify_prev=${__dyn_notify_a[2]-}
+    fi
     unset __dyn_notify_tmp __dyn_notify_a
     if [[ -n $__dyn_notify_prev ]]; then
-      trap "__dyn_notify_debug; $__dyn_notify_prev" DEBUG
+      trap "__dyn_notify_debug \"\$_\"; $__dyn_notify_prev" DEBUG
     else
-      trap '__dyn_notify_debug' DEBUG
+      trap '__dyn_notify_debug "$_"' DEBUG
     fi
     PROMPT_COMMAND="__dyn_notify_code=\$?; __dyn_notify_ret${PROMPT_COMMAND:+; $PROMPT_COMMAND}; __dyn_notify_prompt"
   fi

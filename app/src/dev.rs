@@ -323,8 +323,9 @@ fn activate(bundle: &str) {
 pub fn action(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix(FOCUS_PREFIX) {
         if let Some((session, block)) = rest.split_once(' ') {
-            // The one call that changes anything in Rex, on the user's click.
-            dyn_rex::focus(session, block);
+            // The one call that changes anything in Rex, on the user's click
+            // (with the CLI the watcher already found: no search here).
+            DEV.with(|d| d.borrow().watcher.as_ref().map(|w| w.focus(session, block)));
         }
         activate(REX_BUNDLE);
         return true;

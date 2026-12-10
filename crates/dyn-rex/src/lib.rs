@@ -5,7 +5,7 @@
 //! `rex events --json --all` stream for pushes, and a handful of read-only
 //! `rex api call` requests for snapshots ([`Call`]: the complete list).
 //! Every invocation passes `--autostart=false`, so the island never starts a
-//! Rex server. The one call that changes anything in Rex is [`focus`], and
+//! Rex server. The one call that changes anything in Rex is [`Watcher::focus`], and
 //! only for the user's click on a Rex card.
 //!
 //! Nothing polls. While Rex is not running ([`Watcher::set_rex_running`],
@@ -166,11 +166,10 @@ fn call(bin: &Path, c: &Call) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The user clicked a Rex card: focus that block (detached; the result is
-/// not awaited). Returns whether the command started.
-pub fn focus(session: &str, block: &str) -> bool {
-    let (Some(bin), Some(args)) = (find_rex(), focus_args(session, block)) else { return false };
-    match command(&bin, &args).stdout(Stdio::null()).spawn() {
+/// Run `rex focus` with `bin` (detached; the result is not awaited).
+fn focus_with(bin: &Path, session: &str, block: &str) -> bool {
+    let Some(args) = focus_args(session, block) else { return false };
+    match command(bin, &args).stdout(Stdio::null()).spawn() {
         Ok(mut child) => {
             // Reap it off the caller's thread.
             thread::spawn(move || {
@@ -230,6 +229,9 @@ struct Shared {
     ctl: Mutex<Ctl>,
     cv: Condvar,
     child: Mutex<Option<Child>>,
+    /// The CLI the watcher found (so a click never searches, or runs
+    /// `rex version`, on the caller's thread).
+    bin: Mutex<Option<PathBuf>>,
 }
 
 impl Shared {
@@ -277,6 +279,14 @@ impl Watcher {
         }
     }
 
+    /// The user clicked a Rex card: focus that block with the CLI the
+    /// watcher found. Returns whether the command started (false before
+    /// the watcher has connected once).
+    pub fn focus(&self, session: &str, block: &str) -> bool {
+        let bin = self.shared.bin.lock().ok().and_then(|b| b.clone());
+        bin.is_some_and(|b| focus_with(&b, session, block))
+    }
+
     /// Stop: the `rex events` child is killed before this returns.
     pub fn stop(&self) {
         if let Ok(mut c) = self.shared.ctl.lock() {
@@ -304,7 +314,7 @@ pub type Finder = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
 /// [`start`] with another way to find the CLI.
 pub fn start_with(sink: EventSink, find: Finder) -> Watcher {
-    let shared = Arc::new(Shared { ctl: Mutex::new(Ctl::default()), cv: Condvar::new(), child: Mutex::new(None) });
+    let shared = Arc::new(Shared { ctl: Mutex::new(Ctl::default()), cv: Condvar::new(), child: Mutex::new(None), bin: Mutex::new(None) });
     let sh = shared.clone();
     let spawned = thread::Builder::new().name("rex-watch".into()).spawn(move || supervise(&sh, &sink, &find));
     if spawned.is_err() {
@@ -324,6 +334,9 @@ fn supervise(sh: &Shared, sink: &EventSink, find: &Finder) {
             }
             continue;
         };
+        if let Ok(mut b) = sh.bin.lock() {
+            *b = Some(bin.clone());
+        }
         let began = Instant::now();
         connect(sh, sink, &bin);
         sh.kill_child();
@@ -461,7 +474,10 @@ fn connect(sh: &Shared, sink: &EventSink, bin: &Path) {
             dirty_since = None;
             for d in std::mem::take(&mut dirty) {
                 match d {
-                    Dirty::Sessions => refresh_sessions(bin, &mut board),
+                    Dirty::Sessions => {
+                        refresh_sessions(bin, &mut board);
+                        refresh_clients(bin, &mut board);
+                    }
                     Dirty::Session(s) => refresh_session(bin, &mut board, &s),
                     Dirty::Clients => refresh_clients(bin, &mut board),
                 }
