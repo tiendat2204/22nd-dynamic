@@ -190,7 +190,8 @@ pub fn running_card<'a>(command: &str, label: &str, peek: Option<&str>, progress
     };
     Card {
         status,
-        icon: RUNNING_ICON,
+        // The outline glyph: the filled one reads as a heavy tile at card size.
+        icon: FINISHED_ICON,
         title,
         subtitle,
         line: peek.map_or(state, str::to_string),
@@ -466,7 +467,7 @@ mod tests {
     fn running_cards() {
         let p = Progress { fraction: 410.0 / 432.0, label: "410/432".into() };
         let c = running_card("cargo", "api", Some("Compiling dyn-core v0.2.0"), Some(&p), en);
-        assert_eq!((c.status, c.icon, c.title.as_str()), (Status::Working, RUNNING_ICON, "cargo"));
+        assert_eq!((c.status, c.icon, c.title.as_str()), (Status::Working, FINISHED_ICON, "cargo"));
         assert_eq!((c.line.as_str(), c.trailing.as_str(), c.mono_line), ("Compiling dyn-core v0.2.0", "410/432", true));
         assert_eq!(c.subtitle, "Working · api · 410/432 · Compiling dyn-core v0.2.0");
         assert!((c.progress.unwrap() - p.fraction).abs() < 1e-6);
