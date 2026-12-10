@@ -803,6 +803,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("privacy.camera.one", "{app} is using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.many", "{app} are using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.unnamed", "Camera in use", "Camera đang được dùng", "摄像头正在使用"),
+    // ---- Studio › About: what the app itself uses (sampled only while the page shows)
+    ("about.resources", "This app uses", "Ứng dụng đang dùng", "本应用占用"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

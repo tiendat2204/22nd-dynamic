@@ -110,6 +110,40 @@ pub fn live_status() -> LiveStatus {
     LIVE.with(|l| l.borrow().clone())
 }
 
+/// What the app itself uses (About › "This app uses"): sampled once a second, and only
+/// while the About page shows (the window samples, nothing runs otherwise).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Resources {
+    /// Percent of the whole machine (all cores); `None` until a second sample.
+    pub cpu: Option<f64>,
+    /// Working set, bytes.
+    pub ram: u64,
+}
+
+thread_local! {
+    static RESOURCES: std::cell::Cell<Option<Resources>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn set_resources(r: Option<Resources>) {
+    RESOURCES.with(|c| c.set(r));
+}
+
+pub fn resources() -> Option<Resources> {
+    RESOURCES.with(|c| c.get())
+}
+
+/// "CPU 0.4% · RAM 38 MB" ("CPU —" before the second sample; "—" before any).
+pub fn resources_line(r: Option<Resources>) -> String {
+    let Some(r) = r else { return "\u{2014}".to_string() };
+    let cpu = match r.cpu {
+        None => "\u{2014}".to_string(),
+        Some(c) if c < 10.0 => format!("{:.1}%", c.max(0.0)),
+        Some(c) => format!("{:.0}%", c.min(100.0)),
+    };
+    let mb = (r.ram as f64 / (1024.0 * 1024.0)).round();
+    format!("CPU {cpu} \u{00B7} RAM {mb:.0} MB")
+}
+
 /// The shortcut field's error (an i18n key), shown in its row until fixed.
 pub fn set_hotkey_error(key: Option<&'static str>) {
     HOTKEY_ERROR.with(|e| e.set(key));
@@ -1033,7 +1067,9 @@ fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
             Row::new(t("update.auto"), text(t("update.auto.desc")), Control::Toggle { get: |c| c.updates.auto_check, set: |c, v| c.updates.auto_check = v }),
         ],
     );
-    (Some(hero), vec![updates, credits])
+    // What the app itself costs, sampled only while this page shows.
+    let usage = group(None, vec![Row::new(t("about.resources"), Desc::Live(|_, _| resources_line(resources())), Control::None)]);
+    (Some(hero), vec![usage, updates, credits])
 }
 
 #[cfg(test)]
@@ -1055,6 +1091,17 @@ mod tests {
 
     fn en(section: Section) -> Page {
         page(section, Language::En)
+    }
+
+    #[test]
+    fn the_resources_line_reads_cpu_and_ram() {
+        assert_eq!(resources_line(None), "\u{2014}");
+        assert_eq!(resources_line(Some(Resources { cpu: None, ram: 38 * 1024 * 1024 })), "CPU \u{2014} \u{00B7} RAM 38 MB");
+        assert_eq!(resources_line(Some(Resources { cpu: Some(0.04), ram: 40_000_000 })), "CPU 0.0% \u{00B7} RAM 38 MB");
+        assert_eq!(resources_line(Some(Resources { cpu: Some(12.6), ram: 0 })), "CPU 13% \u{00B7} RAM 0 MB");
+        let about = en(Section::About);
+        let row = find(&about, "This app uses");
+        assert!(matches!(row.desc, Desc::Live(_)));
     }
 
     #[test]
@@ -1107,8 +1154,9 @@ mod tests {
         assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 11, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
-        // licence, copyright, third-party notices.
-        assert_eq!(shape(Section::About), [4, 4]);
+        // licence, copyright, third-party notices. Windows adds "This app uses" (its own CPU
+        // and RAM) above them.
+        assert_eq!(shape(Section::About), [1, 4, 4]);
         assert_eq!(shape(Section::Agents), [4, 4]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);

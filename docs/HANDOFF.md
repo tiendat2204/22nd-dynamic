@@ -1469,6 +1469,38 @@ lines); check the pipe refuses another user (`\\.\pipe\22nd-dynamic-<user>`).
 - Whether Claude Code shows its terminal prompt while the hook waits (or only after) was not tested
   live (no real Claude Code was run against the bridge, by instruction).
 
+## Polish wave 2026-12-11 — pages
+
+Windows, checked live on a tagged instance (screenshots in the session scratchpad, `polish2/pages/`):
+
+- **Shelf:** no "Shelf" title (the tab says it): tray glyph + "8 items", Clear on hover. The empty shelf
+  has no header at all; the dashed zone fills the page (radius 24, concentric with the island). Tiles the
+  row's edge cuts fade to 30 %, and a "+N" pill counts the tiles past the trailing edge (click: scroll on).
+- **Timer:** semibold tabular digits; the ring at rest is grey (orange only once a run started); while a run
+  counts down the chips fade out and the status / digits / reset column springs down to centre on the ring
+  (back on pause). With media playing, a collapsed running timer shows in the split bubble (it always did
+  in a real session; the audit's `59b` came from the `--demo` path, which skips the arbiter).
+- **Output picker:** device names drop the endpoint wrapper ("Speakers (Wuzhi Audio)" → "Wuzhi Audio",
+  "MSI MP251L E2 (NVIDIA High Definition Audio)" → "MSI MP251L E2", `(R)` / `(TM)` dropped; display only,
+  `dyn_win_system::classify::output_display_name`). The current output's well takes the app accent when the
+  system accent is a grey (the owner's machine: `#4C4A48`). Mixer rows: the app icon in the same round well,
+  names from FileDescription, else ProductName when the description is just the exe name.
+- **Studio:** push buttons, drop-down boxes and sliders are painted as Windows 11 controls (rounded r 4,
+  chevron, accent slider with the thumb dot), staying native for keyboard / accessibility
+  (`win/controls.rs`); a grey system accent gives way to the app accent on switches and sliders. About gains
+  "This app uses: CPU x% · RAM y MB", sampled once a second only while About shows in a visible, restored
+  window.
+- System page: measured even (22 pt sides, 22 pt under the last bar), so no change.
+
+macOS hand check (shared `dyn-style`, type-checked only):
+
+- Output picker: "Sound Settings…" now starts on the device names' column (not the well column), and the
+  Outputs view is 6 pt taller under the footer. Check it clears the bottom-left corner and the rows still fit.
+
+For the Mac lane (not edited here): `app/src/widgets/shelf.rs` still has the "Shelf" title over the count
+(check Clear on an empty shelf and the cut trailing tile too); `app/src/widgets/timer.rs` still draws the
+digits `NSFontWeightLight` (check the idle ring colour and the chips during a run).
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

@@ -37,6 +37,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod controls;
 mod field;
 mod layout;
 mod model;

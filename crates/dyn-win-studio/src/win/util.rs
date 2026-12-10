@@ -170,6 +170,33 @@ impl Drop for Fonts {
     }
 }
 
+// ------------------------------------------------------------------ accent
+
+thread_local! {
+    /// The app's own accent (`config.accent`), `0xRRGGBB`; `None` for album art.
+    static APP_ACCENT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record the app's accent (on every settings sync).
+pub fn set_app_accent(rgb: Option<u32>) {
+    APP_ACCENT.with(|a| a.set(rgb));
+}
+
+pub fn app_accent() -> Option<u32> {
+    APP_ACCENT.with(|a| a.get())
+}
+
+/// The accent the switches and sliders paint with, `0xRRGGBB`: the system's, or the app's
+/// when the system's is a grey (`switch::effective_accent`).
+pub fn accent() -> u32 {
+    let (mut c, mut opaque) = (0u32, windows::core::BOOL(0));
+    let system = match unsafe { windows::Win32::Graphics::Dwm::DwmGetColorizationColor(&mut c, &mut opaque) } {
+        Ok(()) => crate::switch::from_colorization(c),
+        Err(_) => crate::switch::FALLBACK_ACCENT,
+    };
+    crate::switch::effective_accent(system, APP_ACCENT.with(|a| a.get()))
+}
+
 /// Solid brush for a COLORREF; the caller deletes it.
 pub fn solid_brush(c: COLORREF) -> HBRUSH {
     unsafe { CreateSolidBrush(c) }
