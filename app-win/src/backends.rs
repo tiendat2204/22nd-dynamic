@@ -80,6 +80,11 @@ pub fn apply(cfg: &Config) {
     });
 }
 
+/// The mixer runs (on and started): the picker gets its Apps view.
+pub fn mixer_on() -> bool {
+    B.with(|b| b.borrow().as_ref().is_some_and(|b| b.mixer.is_some()))
+}
+
 /// `--action=` names the backends handle; `true` when `name` was one of them:
 /// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
 /// `weather-refresh`.

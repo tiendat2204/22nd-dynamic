@@ -1111,6 +1111,24 @@ polling); output change rebuilds every tap. Teardown: turning it off, quit (`app
 a refused tap shows "Allow 22nd Dynamic in Privacy & Security › Screen & System Audio Recording" in the sheet.
 `packaging/bundle.sh`: `NSAudioCaptureUsageDescription` + `packaging/entitlements.plist` (audio-input).
 
+Review fixes (macOS):
+- The 14.2+ calls (`AudioHardwareCreateProcessTap` / `DestroyProcessTap`) and `CATapDescription` are resolved at
+  run time (dlsym / `AnyClass::get`), so the app still launches on 14.0 / 14.1 (`nm -m` shows no strong 14.2+
+  symbol).
+- The IO proc reads the aggregate's stream formats when the tap is made (`tap::plan`): it plays only the tap's
+  stream (the last input stream; a headset mic of the output device comes first and is never routed to the
+  speakers) onto the output's first two channels, interleaved or not; anything but Float32 → no tap.
+- No tap is built until the audio-capture permission is granted (a tap without it delivers silence while it mutes
+  the app); the sheet shows the Allow hint for adjusted apps meanwhile, and the taps come after the grant.
+- A new tap ramps from 100 % to its level over the first buffer; before it is destroyed it ramps back to 100 %
+  (~40 ms). There can still be a short gap or doubling while the app's own path takes over from the tap.
+- Helpers outside the app's bundle-id space (Safari's WebContent) roll up through the responsible PID (private
+  `responsibility_get_pid_responsible_for_pid`, dlsym; skipped when missing).
+- `kAudioTapPropertyDescription` ownership is not documented (the UID is +1): read as +0 and retained, so at worst
+  one object leaks per tap found at launch, never an over-release.
+- SIGKILL and `abort` skip the panic hook and `applicationWillTerminate`: then only the taps being private (they
+  die with the process) and the launch cleanup protect the apps — that is what hand check 4 (`kill -9`) verifies.
+
 Windows (`dyn_win_system::AudioMixer`): its own COM thread only while on; default output's
 `IAudioSessionManager2` sessions grouped by executable (name = session display name → FileDescription → exe),
 `ISimpleAudioVolume` level / mute on every session of the app, `IAudioSessionNotification` +

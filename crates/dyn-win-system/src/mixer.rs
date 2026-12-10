@@ -7,8 +7,8 @@
 //! mixer is on: `IAudioSessionNotification` (a session was created),
 //! `IAudioSessionEvents` (volume, mute, state, disconnect) and
 //! `IMMNotificationClient` (the default output changed: rebind) only post a
-//! message; the thread re-reads the sessions and emits when the list changed
-//! (`dyn_core::mixer::diff`). Written from Microsoft's Core Audio docs; the
+//! message; the thread re-reads the sessions and emits when the list or its
+//! order changed (`dyn_core::mixer::diff`). Written from Microsoft's Core Audio docs; the
 //! session-per-process grouping follows deej (omriharel/deej, MIT,
 //! `pkg/deej/session_finder_windows.go`).
 
@@ -41,6 +41,8 @@ const MIXER_EVENT_CONTEXT: GUID = GUID::from_u128(0x2b6f_0f4e_88a1_4d6c_9e57_61c
 enum Cmd {
     /// Something about the sessions changed: re-read them.
     Refresh,
+    /// A session's display name changed: re-read the names too.
+    Renamed,
     /// The default output changed: bind to the new one.
     Rebind,
     Level(String, f32),
@@ -92,7 +94,7 @@ struct SessionEvents {
 
 impl IAudioSessionEvents_Impl for SessionEvents_Impl {
     fn OnDisplayNameChanged(&self, _name: &PCWSTR, _ctx: *const GUID) -> windows::core::Result<()> {
-        let _ = self.tx.send(Cmd::Refresh);
+        let _ = self.tx.send(Cmd::Renamed);
         Ok(())
     }
 
@@ -217,6 +219,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
     let mut names: HashMap<String, String> = HashMap::new();
     let mut last: Option<Vec<MixerApp>> = None;
     let mut bound = bind(&enumerator, &tx);
+    // Changes sent before their app's sessions were read: (level, mute) by key.
+    let mut queued: HashMap<String, (Option<f32>, Option<bool>)> = HashMap::new();
     let _ = tx.send(Cmd::Refresh);
     'run: while let Ok(cmd) = rx.recv() {
         let mut refresh = false;
@@ -226,19 +230,27 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
             match c {
                 Cmd::Stop => break 'run,
                 Cmd::Refresh => refresh = true,
+                Cmd::Renamed => {
+                    names.clear();
+                    refresh = true;
+                }
                 Cmd::Rebind => {
                     drop(bound.take());
                     bound = bind(&enumerator, &tx);
                     refresh = true;
                 }
-                Cmd::Level(key, level) => for_app(&bound, &key, |v| {
-                    // SAFETY: a live session volume.
-                    let _ = unsafe { v.SetMasterVolume(level, &MIXER_EVENT_CONTEXT) };
-                }),
-                Cmd::Mute(key, muted) => for_app(&bound, &key, |v| {
-                    // SAFETY: a live session volume.
-                    let _ = unsafe { v.SetMute(muted, &MIXER_EVENT_CONTEXT) };
-                }),
+                // Before the app's sessions are read (the first scan, a
+                // rebind), the change waits for them.
+                Cmd::Level(key, level) => {
+                    if !set_level(&bound, &key, level) {
+                        queued.entry(key).or_default().0 = Some(level);
+                    }
+                }
+                Cmd::Mute(key, muted) => {
+                    if !set_muted(&bound, &key, muted) {
+                        queued.entry(key).or_default().1 = Some(muted);
+                    }
+                }
             }
             next = rx.try_recv().ok();
         }
@@ -249,8 +261,29 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
             Some(b) => scan(b, &tx, &mut names),
             None => Vec::new(),
         };
+        // Queued changes whose app now has sessions.
+        queued.retain(|key, (level, muted)| {
+            let mut applied = false;
+            if let Some(l) = *level {
+                applied |= set_level(&bound, key, l);
+            }
+            if let Some(m) = *muted {
+                applied |= set_muted(&bound, key, m);
+            }
+            if applied {
+                if let Some(a) = apps.iter_mut().find(|a| &a.key == key) {
+                    a.level = level.unwrap_or(a.level);
+                    a.muted = muted.unwrap_or(a.muted);
+                }
+            }
+            !applied
+        });
         recency.order(&mut apps, start.elapsed().as_millis() as u64);
-        if last.as_ref() != Some(&apps) {
+        // Emit on any add / remove / change (`diff`) or a new order.
+        let changed = last.as_ref().is_none_or(|l| {
+            !mixer::diff(l, &apps).is_empty() || l.iter().map(|a| &a.key).ne(apps.iter().map(|a| &a.key))
+        });
+        if changed {
             last = Some(apps.clone());
             sink(Event::Mixer(MixerState { apps, blocked: false }));
         }
@@ -274,11 +307,29 @@ fn bind(enumerator: &IMMDeviceEnumerator, tx: &Sender<Cmd>) -> Option<Bound> {
     }
 }
 
-fn for_app(bound: &Option<Bound>, key: &str, mut f: impl FnMut(&ISimpleAudioVolume)) {
-    let Some(b) = bound else { return };
+/// Run `f` on every session of app `key`; whether there was one.
+fn for_app(bound: &Option<Bound>, key: &str, mut f: impl FnMut(&ISimpleAudioVolume)) -> bool {
+    let Some(b) = bound else { return false };
+    let mut any = false;
     for t in b.sessions.values().filter(|t| t.key == key) {
         f(&t.volume);
+        any = true;
     }
+    any
+}
+
+fn set_level(bound: &Option<Bound>, key: &str, level: f32) -> bool {
+    for_app(bound, key, |v| {
+        // SAFETY: a live session volume.
+        let _ = unsafe { v.SetMasterVolume(level, &MIXER_EVENT_CONTEXT) };
+    })
+}
+
+fn set_muted(bound: &Option<Bound>, key: &str, muted: bool) -> bool {
+    for_app(bound, key, |v| {
+        // SAFETY: a live session volume.
+        let _ = unsafe { v.SetMute(muted, &MIXER_EVENT_CONTEXT) };
+    })
 }
 
 /// Re-read the sessions (tracking new ones, dropping gone ones) and group
@@ -308,22 +359,33 @@ fn scan(b: &mut Bound, tx: &Sender<Cmd>, names: &mut HashMap<String, String>) ->
             let system = c2.IsSystemSoundsSession().0 == 0;
             let path = (!system && pid != 0 && pid != own).then(|| exe_path(pid)).flatten();
             let key = path.as_deref().map(exe_key).unwrap_or_default();
-            if !key.is_empty() && !names.contains_key(&key) {
-                let display = take_string(c2.GetDisplayName()).filter(|n| !n.trim().is_empty() && !n.starts_with('@'));
-                let name = display
-                    .or_else(|| path.as_deref().and_then(file_description))
-                    .unwrap_or_else(|| mixer::fallback_name(&key));
-                names.insert(key.clone(), name);
-            }
             b.sessions.insert(id, Tracked { control: c2, volume, events, key, pid, path });
         }
     }
     b.sessions.retain(|id, _| seen.contains(id));
-    let mut apps: Vec<MixerApp> = Vec::new();
-    for t in b.sessions.values() {
-        if t.key.is_empty() {
-            continue;
+    // Sessions in a fixed order (by instance id), so the session that speaks
+    // for an app is the same on every scan.
+    let mut sessions: Vec<(&String, &Tracked)> = b.sessions.iter().filter(|(_, t)| !t.key.is_empty()).collect();
+    sessions.sort_by(|a, b| a.0.cmp(b.0));
+    // Names (cleared on a display-name change): the first named session's
+    // display name, else the executable's description, else its file name.
+    for (_, t) in &sessions {
+        if !names.contains_key(&t.key) {
+            // SAFETY: a read on a live session.
+            let display = unsafe { take_string(t.control.GetDisplayName()) }.filter(|n| !n.trim().is_empty() && !n.starts_with('@'));
+            if let Some(n) = display {
+                names.insert(t.key.clone(), n);
+            }
         }
+    }
+    for (_, t) in &sessions {
+        if !names.contains_key(&t.key) {
+            let name = t.path.as_deref().and_then(file_description).unwrap_or_else(|| mixer::fallback_name(&t.key));
+            names.insert(t.key.clone(), name);
+        }
+    }
+    let mut apps: Vec<MixerApp> = Vec::new();
+    for (_, t) in sessions {
         // SAFETY: reads on a live session.
         let (state, level, muted) = unsafe {
             (
@@ -337,7 +399,7 @@ fn scan(b: &mut Bound, tx: &Sender<Cmd>, names: &mut HashMap<String, String>) ->
         }
         let playing = state == AudioSessionStateActive;
         match apps.iter_mut().find(|a| a.key == t.key) {
-            // The playing session speaks for the app.
+            // The first playing session (in id order) speaks for the app.
             Some(a) => {
                 if playing && !a.playing {
                     (a.level, a.muted, a.playing) = (level, muted, true);

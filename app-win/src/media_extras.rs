@@ -78,8 +78,9 @@ pub(super) struct MediaExtras {
     /// First row shown (the list scrolls with the wheel).
     first: Cell<usize>,
     view: Cell<PickerView>,
-    /// A slider being dragged: (app index, level); the row holds it.
-    drag: Cell<Option<(usize, f32)>>,
+    /// A slider being dragged: (app key, level); the row holds it (by key:
+    /// the list may reorder mid-drag).
+    drag: RefCell<Option<(String, f32)>>,
     /// App icons by executable path (`None`: the shell has none).
     icons: RefCell<HashMap<String, Option<Rc<[u8]>>>>,
 }
@@ -158,7 +159,7 @@ impl MediaExtras {
             open: Cell::new(false),
             first: Cell::new(0),
             view: Cell::new(PickerView::Outputs),
-            drag: Cell::new(None),
+            drag: RefCell::new(None),
             icons: RefCell::new(HashMap::new()),
         })
     }
@@ -187,13 +188,13 @@ impl MediaExtras {
         (self.open.get() && self.view(d) == PickerView::Apps).then_some(m.apps.len())
     }
 
-    /// A slider drag at `level` of app `i`, or its end (`None`).
-    pub(super) fn set_drag(&self, drag: Option<(usize, f32)>) {
-        self.drag.set(drag);
+    /// A slider drag at `level` of app `key`, or its end (`None`).
+    pub(super) fn set_drag(&self, drag: Option<(String, f32)>) {
+        *self.drag.borrow_mut() = drag;
     }
 
-    pub(super) fn drag(&self) -> Option<(usize, f32)> {
-        self.drag.get()
+    pub(super) fn drag(&self) -> Option<(String, f32)> {
+        self.drag.borrow().clone()
     }
 
     /// Rows listed in the current view.
@@ -301,8 +302,8 @@ impl MediaExtras {
             let app = apps.get(i).filter(|_| i < shown.end);
             row.root.SetIsVisible(app.is_some())?;
             let Some(a) = app else { continue };
-            let level = match self.drag.get() {
-                Some((at, l)) if at == i => l,
+            let level = match &*self.drag.borrow() {
+                Some((key, l)) if *key == a.key => *l,
                 _ => a.level,
             };
             self.render_mix_row(row, a, level, d.accent, hc)?;
@@ -348,7 +349,7 @@ impl MediaExtras {
         }
         let root = &self.sheet.root;
         // The sheet and the media page cross-fade like two pages.
-        self.drag.set(None);
+        *self.drag.borrow_mut() = None;
         if open {
             self.first.set(0);
             root.SetIsVisible(true)?;

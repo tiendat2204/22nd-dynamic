@@ -79,8 +79,9 @@ pub(super) struct MediaExtras {
     /// Device ids of the shown slots (what a row click selects).
     slot_ids: RefCell<Vec<u32>>,
     view: Cell<PickerView>,
-    /// A slider being dragged: (app index, level); the row holds it.
-    drag: Cell<Option<(usize, f32)>>,
+    /// A slider being dragged: (app key, level); the row holds it (by key:
+    /// the list may reorder mid-drag).
+    drag: RefCell<Option<(String, f32)>>,
     /// App icons by key (`None`: none found, the row shows a glyph).
     icons: RefCell<HashMap<String, Option<Retained<NSImage>>>>,
 }
@@ -208,7 +209,7 @@ impl MediaExtras {
             first: Cell::new(0),
             slot_ids: RefCell::new(Vec::new()),
             view: Cell::new(PickerView::Outputs),
-            drag: Cell::new(None),
+            drag: RefCell::new(None),
             icons: RefCell::new(HashMap::new()),
         }
     }
@@ -228,7 +229,7 @@ impl MediaExtras {
             return false;
         }
         self.first.set(0);
-        self.drag.set(None);
+        *self.drag.borrow_mut() = None;
         true
     }
 
@@ -246,31 +247,31 @@ impl MediaExtras {
         }
     }
 
-    pub(super) fn set_drag(&self, drag: Option<(usize, f32)>) {
-        self.drag.set(drag);
+    pub(super) fn set_drag(&self, drag: Option<(String, f32)>) {
+        *self.drag.borrow_mut() = drag;
     }
 
-    pub(super) fn drag(&self) -> Option<(usize, f32)> {
-        self.drag.get()
+    pub(super) fn drag(&self) -> Option<(String, f32)> {
+        self.drag.borrow().clone()
     }
 
     /// The slider under a mouse event at `window_point` (pages-rect
     /// coordinates from the sheet): on a press, the row's grab rect must
-    /// contain it; while dragging (`row` = the held app) any height does.
-    /// Returns (app index, track fraction).
-    pub(super) fn slider_at(&self, window_point: NSPoint, page_h: f32, row: Option<usize>) -> Option<(usize, f32)> {
+    /// contain it; while dragging (`held`) any row and height does.
+    /// Returns (app index, or `None` while held; track fraction).
+    pub(super) fn slider_at(&self, window_point: NSPoint, page_h: f32, held: bool) -> Option<(Option<usize>, f32)> {
         let s = picker::sheet(page_h);
         let p = self.sheet.convertPoint_fromView(window_point, None);
         let local = (p.x as f32 + s.x, s.y + s.h - p.y as f32);
         let parts = |slot: usize| mixer::row_parts(picker::row(slot));
-        if let Some(i) = row {
-            return Some((i, mixer::fraction_at(&parts(0), local.0)));
+        if held {
+            return Some((None, mixer::fraction_at(&parts(0), local.0)));
         }
         let first = self.first.get();
         (0..SLOTS).find_map(|slot| {
             let g = mixer::grab(&parts(slot));
             let hit = local.0 >= g.x && local.0 < g.right() && local.1 >= g.y && local.1 < g.bottom();
-            hit.then(|| (first + slot, mixer::fraction_at(&parts(slot), local.0)))
+            hit.then(|| (Some(first + slot), mixer::fraction_at(&parts(slot), local.0)))
         })
     }
 
@@ -414,8 +415,8 @@ impl MediaExtras {
             let app = apps.get(i).filter(|_| i < shown.end);
             row.root.setHidden(app.is_none());
             let Some(a) = app else { continue };
-            let level = match self.drag.get() {
-                Some((at, l)) if at == i => l,
+            let level = match &*self.drag.borrow() {
+                Some((key, l)) if *key == a.key => *l,
                 _ => a.level,
             };
             self.render_mix_row(row, a, level, d.accent);
@@ -478,7 +479,7 @@ impl MediaExtras {
         if self.open.replace(open) == open {
             return false;
         }
-        self.drag.set(None);
+        *self.drag.borrow_mut() = None;
         if open {
             self.first.set(0);
             self.sheet.setHidden(false);

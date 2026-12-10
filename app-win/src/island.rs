@@ -2688,14 +2688,14 @@ impl Island {
         layout::mixer::fraction_at(&parts, p.0 - pages.x)
     }
 
-    /// A mixer slider held at `level` for app `i` (`None`: let go).
-    pub fn set_mixer_drag(&self, drag: Option<(usize, f32)>) -> Result<()> {
+    /// A mixer slider held at `level` for app `key` (`None`: let go).
+    pub fn set_mixer_drag(&self, drag: Option<(String, f32)>) -> Result<()> {
         self.views.extras.set_drag(drag);
         self.render_content()
     }
 
-    /// The held mixer slider: (app index, level).
-    pub fn mixer_drag(&self) -> Option<(usize, f32)> {
+    /// The held mixer slider: (app key, level).
+    pub fn mixer_drag(&self) -> Option<(String, f32)> {
         self.views.extras.drag()
     }
 

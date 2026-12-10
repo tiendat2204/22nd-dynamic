@@ -802,12 +802,16 @@ impl Pointer {
                 }
             }
             Control::PickerView(view) => log_err("picker", with_island(|i| i.set_picker_view(view)).unwrap_or(Ok(()))),
-            Control::MixerLevel(i, f) => mixer_level(i, dyn_core::mixer::level_from_fraction(f), true),
+            Control::MixerLevel(i, f) => {
+                if let Some(key) = mixer_key(i) {
+                    mixer_level(key, dyn_core::mixer::level_from_fraction(f), true);
+                }
+            }
             Control::MixerMute(i) => {
                 let app = with_island(|isl| isl.display_snapshot().mixer.and_then(|m| m.apps.get(i).cloned())).flatten();
                 if let Some(a) = app {
                     let muted = !a.muted;
-                    update_mixer_app(i, |a| a.muted = muted);
+                    update_mixer_app(&a.key, |a| a.muted = muted);
                     action(&dyn_core::mixer::MixerAction::Mute { key: a.key, muted }.encode());
                 }
             }
@@ -917,7 +921,9 @@ impl InputSink for Pointer {
         }
         // A mixer slider follows the pointer at once (the app's volume too).
         if let Control::MixerLevel(i, f) = c {
-            mixer_level(i, dyn_core::mixer::level_from_fraction(f), false);
+            if let Some(key) = mixer_key(i) {
+                mixer_level(key, dyn_core::mixer::level_from_fraction(f), false);
+            }
         }
         true
     }
@@ -931,9 +937,12 @@ impl InputSink for Pointer {
             scrub(p);
             return;
         }
-        if let Control::MixerLevel(i, _) = pressed {
-            let f = with_island(|isl| isl.mixer_fraction(p)).unwrap_or(0.0);
-            mixer_level(i, dyn_core::mixer::level_from_fraction(f), false);
+        if let Control::MixerLevel(..) = pressed {
+            // The held app (by key: the list may reorder mid-drag).
+            if let Some((key, _)) = with_island(|isl| isl.mixer_drag()).flatten() {
+                let f = with_island(|isl| isl.mixer_fraction(p)).unwrap_or(0.0);
+                mixer_level(key, dyn_core::mixer::level_from_fraction(f), false);
+            }
             return;
         }
         let under = with_island(|i| i.control_at(p)).flatten();
@@ -973,7 +982,10 @@ impl InputSink for Pointer {
             // Let go anywhere: the level where the pointer is (x only).
             (Control::MixerLevel(i, _), _) => {
                 let f = with_island(|isl| isl.mixer_fraction(p)).unwrap_or(0.0);
-                Pointer::activate(Control::MixerLevel(i, f));
+                let key = with_island(|isl| isl.mixer_drag()).flatten().map(|(k, _)| k).or_else(|| mixer_key(i));
+                if let Some(key) = key {
+                    mixer_level(key, dyn_core::mixer::level_from_fraction(f), true);
+                }
             }
             (Control::MixerMute(i), Some(Control::MixerMute(j))) if i == j => Pointer::activate(pressed),
             (c, Some(n)) if n == c => Pointer::activate(c),
@@ -1015,32 +1027,36 @@ impl InputSink for Pointer {
     }
 }
 
-/// Mixer slider of app `i` at `level`: sent to the app's sessions now;
+/// The key of shown mixer app `i`.
+fn mixer_key(i: usize) -> Option<String> {
+    with_island(|isl| isl.display_snapshot().mixer.and_then(|m| m.apps.get(i).map(|a| a.key.clone()))).flatten()
+}
+
+/// Mixer slider of app `key` at `level`: sent to the app's sessions now;
 /// `done` (released) drops the drag hold and keeps the level on the row
 /// until the sessions report it.
-fn mixer_level(i: usize, level: f32, done: bool) {
-    let Some(app) = with_island(|isl| isl.display_snapshot().mixer.and_then(|m| m.apps.get(i).cloned())).flatten() else { return };
+fn mixer_level(key: String, level: f32, done: bool) {
     let r = with_island(|isl| {
         if done {
             isl.set_mixer_drag(None)
-        } else if isl.mixer_drag() != Some((i, level)) {
-            isl.set_mixer_drag(Some((i, level)))
+        } else if isl.mixer_drag() != Some((key.clone(), level)) {
+            isl.set_mixer_drag(Some((key.clone(), level)))
         } else {
             Ok(())
         }
     });
     log_err("mixer", r.unwrap_or(Ok(())));
     if done {
-        update_mixer_app(i, |a| a.level = level);
+        update_mixer_app(&key, |a| a.level = level);
     }
-    action(&dyn_core::mixer::MixerAction::Level { key: app.key, level }.encode());
+    action(&dyn_core::mixer::MixerAction::Level { key, level }.encode());
 }
 
-/// Change app `i` of the shown mixer (and the controller's copy) at once,
+/// Change app `key` of the shown mixer (and the controller's copy) at once,
 /// before its sessions report the change.
-fn update_mixer_app(i: usize, f: impl Fn(&mut dyn_core::mixer::MixerApp)) {
+fn update_mixer_app(key: &str, f: impl Fn(&mut dyn_core::mixer::MixerApp)) {
     STATE.with(|s| {
-        if let Some(a) = s.borrow_mut().mixer.as_mut().and_then(|m| m.apps.get_mut(i)) {
+        if let Some(a) = s.borrow_mut().mixer.as_mut().and_then(|m| m.apps.iter_mut().find(|a| a.key == key)) {
             f(a);
         }
     });
@@ -1448,7 +1464,7 @@ pub fn refresh() {
         d.accent = named.or(accent);
         d.has_lyrics = has_lyrics;
         d.outputs = output_rows();
-        d.mixer = settings::read(|c| c.media.per_app_volume).then(|| STATE.with(|s| s.borrow().mixer.clone()).unwrap_or_default());
+        d.mixer = crate::backends::mixer_on().then(|| STATE.with(|s| s.borrow().mixer.clone()).unwrap_or_default());
         d.lyric = lyric;
         d.lyric_next = lyric_next;
         d.lyric_prev = if has_lyrics { lyric_prev } else { None };

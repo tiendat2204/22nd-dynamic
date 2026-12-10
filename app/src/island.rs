@@ -2370,30 +2370,37 @@ impl Island {
     /// Mute toggle of the mixer row in visible `slot`: flips the app at once
     /// and returns the action to send.
     pub fn mixer_mute(&self, slot: usize) -> Option<String> {
-        let (i, key, muted) = {
+        let (key, muted) = {
             let d = self.display.borrow();
-            let (i, a) = self.extras.app_at(&d, slot)?;
-            (i, a.key.clone(), !a.muted)
+            let (_, a) = self.extras.app_at(&d, slot)?;
+            (a.key.clone(), !a.muted)
         };
-        self.update_mixer_app(i, |a| a.muted = muted);
+        self.update_mixer_app(&key, |a| a.muted = muted);
         Some(dyn_core::mixer::MixerAction::Mute { key, muted }.encode())
     }
 
     /// Press (`down`) or drag on a mixer slider: the row holds the level under
     /// the pointer and the app follows at once. Whether the event was taken.
     fn mixer_from_event(&self, e: &NSEvent, down: bool) -> bool {
-        let held = self.extras.drag().map(|(i, _)| i);
+        let held = self.extras.drag().map(|(key, _)| key);
         if !down && held.is_none() {
             return false;
         }
         if self.mode() != Mode::Expanded || self.page.get() != Page::Media || !self.extras.is_open() {
             return false;
         }
-        let Some((i, f)) = self.extras.slider_at(e.locationInWindow(), self.media_page_h(), held) else { return false };
+        let Some((i, f)) = self.extras.slider_at(e.locationInWindow(), self.media_page_h(), held.is_some()) else { return false };
         let level = dyn_core::mixer::level_from_fraction(f);
-        let Some(key) = self.display.borrow().mixer.as_ref().and_then(|m| m.apps.get(i)).map(|a| a.key.clone()) else { return false };
-        if self.extras.drag() != Some((i, level)) {
-            self.extras.set_drag(Some((i, level)));
+        let key = match (held, i) {
+            (Some(key), _) => key,
+            (None, Some(i)) => match self.display.borrow().mixer.as_ref().and_then(|m| m.apps.get(i)) {
+                Some(a) => a.key.clone(),
+                None => return false,
+            },
+            (None, None) => return false,
+        };
+        if self.extras.drag() != Some((key.clone(), level)) {
+            self.extras.set_drag(Some((key.clone(), level)));
             self.render_content();
             self.host.fire(&dyn_core::mixer::MixerAction::Level { key, level }.encode());
         }
@@ -2403,13 +2410,13 @@ impl Island {
     /// The slider was let go: the row keeps the level until the mixer
     /// reports it.
     fn commit_mixer(&self) {
-        let Some((i, level)) = self.extras.drag() else { return };
+        let Some((key, level)) = self.extras.drag() else { return };
         self.extras.set_drag(None);
-        self.update_mixer_app(i, |a| a.level = level);
+        self.update_mixer_app(&key, |a| a.level = level);
     }
 
-    fn update_mixer_app(&self, i: usize, f: impl Fn(&mut dyn_core::mixer::MixerApp)) {
-        if let Some(a) = self.display.borrow_mut().mixer.as_mut().and_then(|m| m.apps.get_mut(i)) {
+    fn update_mixer_app(&self, key: &str, f: impl Fn(&mut dyn_core::mixer::MixerApp)) {
+        if let Some(a) = self.display.borrow_mut().mixer.as_mut().and_then(|m| m.apps.iter_mut().find(|a| a.key == key)) {
             f(a);
         }
         self.render_content();

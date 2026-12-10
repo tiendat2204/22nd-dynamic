@@ -25,6 +25,7 @@ use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tap::{Tap, TapError};
@@ -156,22 +157,26 @@ struct Mixer {
     start: Instant,
 }
 
-/// Listener client data: the thread's sender (leaked, as `worker::ListenerCtx`).
-struct Ctx {
-    tx: Sender<Cmd>,
-}
+/// Where the listeners post: the running mixer thread's sender (`None`
+/// between runs). A static instead of client data, so nothing is leaked per
+/// start and a late callback after the listeners are removed finds `None`.
+static LISTENER: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 
-extern "C" fn on_change(_id: AudioObjectID, n: u32, addrs: *const PropertyAddress, client: *mut c_void) -> OSStatus {
-    // SAFETY: `client` is the leaked `Ctx`; `addrs` holds `n` addresses.
-    let (ctx, addrs) = unsafe { (&*(client as *const Ctx), std::slice::from_raw_parts(addrs, n as usize)) };
+extern "C" fn on_change(_id: AudioObjectID, n: u32, addrs: *const PropertyAddress, _client: *mut c_void) -> OSStatus {
+    // SAFETY: Core Audio passes `n` addresses.
+    let addrs = unsafe { std::slice::from_raw_parts(addrs, n as usize) };
     let device = addrs.iter().any(|a| a.selector == kAudioHardwarePropertyDefaultOutputDevice);
-    let _ = ctx.tx.send(if device { Cmd::Device } else { Cmd::Refresh });
+    if let Ok(tx) = LISTENER.lock() {
+        if let Some(tx) = tx.as_ref() {
+            let _ = tx.send(if device { Cmd::Device } else { Cmd::Refresh });
+        }
+    }
     0
 }
 
 fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
-    let ctx: &'static Ctx = Box::leak(Box::new(Ctx { tx: tx.clone() }));
-    let client = (ctx as *const Ctx).cast_mut().cast::<c_void>();
+    *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+    let client = std::ptr::null_mut::<c_void>();
     let system = [
         PropertyAddress::new(PROCESS_LIST, SCOPE_GLOBAL),
         PropertyAddress::new(kAudioHardwarePropertyDefaultOutputDevice, SCOPE_GLOBAL),
@@ -180,7 +185,6 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
         // SAFETY: a valid address; `ctx` is never freed.
         unsafe { AudioObjectAddPropertyListener(kAudioObjectSystemObject, a, on_change, client) };
     }
-    let running = PropertyAddress::new(PROCESS_RUNNING_OUTPUT, SCOPE_GLOBAL);
     let mut watched: HashSet<AudioObjectID> = HashSet::new();
     let mut m = Mixer {
         sink,
@@ -189,25 +193,51 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
         taps: HashMap::new(),
         apps: Vec::new(),
         heard: HashSet::new(),
-        blocked: permission::status() == Some(false),
+        blocked: false,
         last: None,
         start: Instant::now(),
     };
     let _ = tx.send(Cmd::Refresh);
-    'run: while let Ok(cmd) = rx.recv() {
+    while let Ok(cmd) = rx.recv() {
+        // NSWorkspace / CATapDescription objects made here are released
+        // every turn (this thread has no run loop draining a pool).
+        let stop = objc2::rc::autoreleasepool(|_| m.turn(cmd, &rx, &mut watched, client));
+        if stop {
+            break;
+        }
+    }
+    m.taps.clear();
+    for o in watched {
+        // SAFETY: same proc / client as the registration; fails harmlessly for gone objects.
+        unsafe { AudioObjectRemovePropertyListener(o, &RUNNING, on_change, client) };
+    }
+    for a in &system {
+        // SAFETY: see above.
+        unsafe { AudioObjectRemovePropertyListener(kAudioObjectSystemObject, a, on_change, client) };
+    }
+    *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// A process's "running output" flips when it starts / stops playing.
+const RUNNING: PropertyAddress = PropertyAddress::new(PROCESS_RUNNING_OUTPUT, SCOPE_GLOBAL);
+
+impl Mixer {
+    /// One command (and any queued behind it); true on `Stop`.
+    fn turn(&mut self, cmd: Cmd, rx: &Receiver<Cmd>, watched: &mut HashSet<AudioObjectID>, client: *mut c_void) -> bool {
+        let m = self;
         let mut next = Some(cmd);
         let (mut refresh, mut device) = (false, false);
         // Coalesce a burst (a slider drag, a browser starting helpers).
         while let Some(c) = next {
             match c {
-                Cmd::Stop => break 'run,
+                Cmd::Stop => return true,
                 Cmd::Refresh => refresh = true,
                 Cmd::Device => device = true,
                 Cmd::Level(key, level) => m.levels.set_level(&key, level),
                 Cmd::Mute(key, muted) => m.levels.set_muted(&key, muted),
+                // Granted: the adjusted apps get their taps now (`sync_taps`).
                 Cmd::Permission(granted) => {
-                    m.blocked = !granted;
-                    // Granted after a refused tap: try again.
+                    m.blocked = !granted && m.apps.iter().any(|a| m.levels.adjusted(&a.key));
                     refresh |= granted;
                 }
             }
@@ -223,29 +253,19 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
             let now: HashSet<AudioObjectID> = m.apps.iter().flat_map(|a| a.objects.iter().copied()).collect();
             for &o in watched.difference(&now) {
                 // SAFETY: same proc / client as the registration; fails harmlessly for gone objects.
-                unsafe { AudioObjectRemovePropertyListener(o, &running, on_change, client) };
+                unsafe { AudioObjectRemovePropertyListener(o, &RUNNING, on_change, client) };
             }
-            for &o in now.difference(&watched) {
+            for &o in now.difference(watched) {
                 // SAFETY: as above.
-                unsafe { AudioObjectAddPropertyListener(o, &running, on_change, client) };
+                unsafe { AudioObjectAddPropertyListener(o, &RUNNING, on_change, client) };
             }
-            watched = now;
+            *watched = now;
         }
         m.sync_taps();
         m.emit();
+        false
     }
-    m.taps.clear();
-    for o in watched {
-        // SAFETY: see above.
-        unsafe { AudioObjectRemovePropertyListener(o, &running, on_change, client) };
-    }
-    for a in &system {
-        // SAFETY: see above.
-        unsafe { AudioObjectRemovePropertyListener(kAudioObjectSystemObject, a, on_change, client) };
-    }
-}
 
-impl Mixer {
     /// Bring the live taps in line with the levels and the apps: drop the
     /// unwanted / stale ones, make the missing ones, set every gain.
     fn sync_taps(&mut self) {
@@ -254,6 +274,14 @@ impl Mixer {
             self.taps.clear();
             return;
         };
+        // Without the audio-capture permission a tap delivers silence while it
+        // mutes the app: build none until it is granted (the sheet says so).
+        let granted = permission::status() == Some(true);
+        if !granted {
+            self.taps.clear();
+            self.blocked = self.apps.iter().any(|a| self.levels.adjusted(&a.key));
+            return;
+        }
         let apps = &self.apps;
         let levels = &self.levels;
         self.taps.retain(|key, t| {
@@ -324,6 +352,7 @@ fn read_apps() -> Vec<AudioApp> {
             running.insert(id.to_string(), (name, app.processIdentifier().max(0) as u32));
         }
     }
+    let by_pid: HashMap<u32, String> = running.iter().map(|(id, (_, pid))| (*pid, id.clone())).collect();
     let own = std::process::id();
     let mut by_key: HashMap<String, AudioApp> = HashMap::new();
     for obj in tap::object_list(kAudioObjectSystemObject, PROCESS_LIST) {
@@ -334,7 +363,14 @@ fn read_apps() -> Vec<AudioApp> {
         let Some(raw) = get_string(obj, PropertyAddress::new(PROCESS_BUNDLE_ID, SCOPE_GLOBAL)).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let key = mixer::canonical_bundle_id(&raw, |id| running.contains_key(id));
+        let mut key = mixer::canonical_bundle_id(&raw, |id| running.contains_key(id));
+        // Helpers outside the app's id space (Safari's `com.apple.WebKit.WebContent`)
+        // belong to the app responsible for them.
+        if !running.contains_key(&key) {
+            if let Some(owner) = responsible_pid(pid).filter(|&r| r != pid).and_then(|r| by_pid.get(&r)) {
+                key = owner.clone();
+            }
+        }
         let playing = get::<u32>(obj, PropertyAddress::new(PROCESS_RUNNING_OUTPUT, SCOPE_GLOBAL)).unwrap_or(0) != 0;
         let entry = by_key.entry(key.clone()).or_insert_with(|| {
             let (name, app_pid) = running.get(&key).cloned().unwrap_or_default();
@@ -354,4 +390,26 @@ fn read_apps() -> Vec<AudioApp> {
         a.objects.sort_unstable();
     }
     apps
+}
+
+/// The app responsible for `pid` (a helper's host app), from the private
+/// `responsibility_get_pid_responsible_for_pid` (looked up at run time; `None`
+/// where it is missing).
+fn responsible_pid(pid: u32) -> Option<u32> {
+    use std::sync::OnceLock;
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    }
+    type Responsible = unsafe extern "C" fn(i32) -> i32;
+    static FN: OnceLock<usize> = OnceLock::new();
+    let f = *FN.get_or_init(|| {
+        // SAFETY: dlsym on `RTLD_DEFAULT` (libSystem is loaded); null when missing.
+        unsafe { dlsym(-2isize as *mut c_void, c"responsibility_get_pid_responsible_for_pid".as_ptr()) as usize }
+    });
+    if f == 0 || pid == 0 {
+        return None;
+    }
+    // SAFETY: a non-null symbol of this signature (pid_t → pid_t).
+    let r = unsafe { std::mem::transmute::<usize, Responsible>(f)(pid as i32) };
+    (r > 0).then_some(r as u32)
 }

@@ -937,6 +937,19 @@ mod tests {
     }
 
     #[test]
+    fn per_app_volume_uses_the_windows_wording() {
+        let p = en(Section::Media);
+        let row = find(&p, "Per-app volume");
+        // `media.per_app_volume.desc.win` (picked at compile time, `i18n::PLATFORM_SUFFIX`):
+        // no macOS permission talk on Windows.
+        if cfg!(windows) {
+            assert!(matches!(row.desc, Desc::Text(d) if d.contains("Windows volume mixer")), "the Windows wording");
+        } else {
+            assert!(matches!(row.desc, Desc::Text(d) if d.contains("macOS")));
+        }
+    }
+
+    #[test]
     fn toggles_write_both_ways() {
         let mut n = 0;
         for p in all_pages(Language::En) {
