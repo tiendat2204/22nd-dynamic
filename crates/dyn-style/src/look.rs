@@ -362,6 +362,29 @@ pub fn toggle_tint(accent: Option<(f64, f64, f64)>, on: bool) -> (f64, f64, f64,
     }
 }
 
+/// Per-app mixer slider fill (Control Center's volume slider): neutral white,
+/// never the accent; muted, it drops to Tertiary so the kept level still
+/// reads. Both apps.
+pub fn mixer_fill(muted: bool) -> (f64, f64, f64, f64) {
+    white(if muted { Label::Tertiary } else { Label::Primary })
+}
+
+/// Share of the track's alpha left while the app is muted.
+pub const MIXER_MUTED_TRACK: f64 = 0.6;
+
+/// Per-app mixer slider track: the translucent Quaternary track, dimmed while
+/// the app is muted.
+pub fn mixer_track(muted: bool) -> (f64, f64, f64, f64) {
+    let (r, g, b, a) = white(Label::Quaternary);
+    (r, g, b, if muted { a * MIXER_MUTED_TRACK } else { a })
+}
+
+/// Per-app mixer speaker glyph: Primary, Secondary while muted (the slashed
+/// glyph says it; the accent is not a mute colour).
+pub fn mixer_speaker(muted: bool) -> (f64, f64, f64, f64) {
+    white(if muted { Label::Secondary } else { Label::Primary })
+}
+
 /// Output picker sheet over the media page (which fades out under it): a
 /// raised dark card, black under High Contrast.
 pub fn picker_sheet(high_contrast: bool) -> (f64, f64, f64, f64) {
@@ -501,6 +524,16 @@ mod tests {
         let (r, g, b) = accent_on_dark((0.2, 0.4, 0.9));
         assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), true), (r, g, b, 1.0));
         assert_eq!(picker_sheet(true).3, 1.0);
+    }
+
+    #[test]
+    fn mixer_slider_is_neutral_and_mute_dims_it() {
+        assert_eq!(mixer_fill(false), white(Label::Primary));
+        assert_eq!(mixer_fill(true), white(Label::Tertiary));
+        assert!(mixer_track(true).3 < mixer_track(false).3);
+        assert_eq!(mixer_track(false), white(Label::Quaternary));
+        assert_eq!(mixer_speaker(true), white(Label::Secondary));
+        assert_eq!(mixer_speaker(false), white(Label::Primary));
     }
 
     fn close(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {

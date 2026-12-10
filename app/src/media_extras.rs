@@ -361,7 +361,7 @@ impl MediaExtras {
             self.output.setImage(Some(&img));
         }
         if self.open.get() {
-            self.output.setContentTintColor(Some(&on(true)));
+            self.output.setContentTintColor(Some(&ramp(Label::Primary)));
         }
 
         let view = self.view(d);
@@ -421,7 +421,7 @@ impl MediaExtras {
                 Some((key, l)) if *key == a.key => *l,
                 _ => a.level,
             };
-            self.render_mix_row(row, a, level, d.accent);
+            self.render_mix_row(row, a, level);
         }
         let note = match (&d.mixer, view) {
             (Some(MixerState { blocked: true, .. }), PickerView::Apps) => Some("island.mixer.blocked"),
@@ -434,7 +434,7 @@ impl MediaExtras {
         }
     }
 
-    fn render_mix_row(&self, row: &MixRow, a: &MixerApp, level: f32, accent: Option<(f64, f64, f64)>) {
+    fn render_mix_row(&self, row: &MixRow, a: &MixerApp, level: f32) {
         let high = crate::accessibility::increase_contrast();
         // A level set but not applied (no audio-capture permission): the row
         // shows what plays (100 %) and names the saved level; the sheet's note
@@ -458,17 +458,18 @@ impl MediaExtras {
         // No implicit animation: the fill follows the pointer exactly.
         objc2_quartz_core::CATransaction::begin();
         objc2_quartz_core::CATransaction::setDisableActions(true);
-        layer(&row.track).setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
+        // Control Center's slider: a neutral fill on the translucent track;
+        // muted dims both.
+        layer(&row.track).setBackgroundColor(Some(&rgba(contrast_rgba(look::mixer_track(a.muted), high)).CGColor()));
         row.fill.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(t.width * CGFloat::from(dyn_core::mixer::clamp_level(level)), t.height)));
-        let fill = if a.muted { contrast_rgba((1.0, 1.0, 1.0, Label::Tertiary.alpha()), high) } else { contrast_rgba(look::progress_fill(accent, true), high) };
-        row.fill.setBackgroundColor(Some(&rgba(fill).CGColor()));
+        row.fill.setBackgroundColor(Some(&rgba(contrast_rgba(look::mixer_fill(a.muted), high)).CGColor()));
         objc2_quartz_core::CATransaction::commit();
         let symbol_name = if a.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" };
         if let Some(img) = symbol(symbol_name, ROW_PT) {
             row.mute.setImage(Some(&img));
         }
-        let mute_tint = if a.muted { tint(look::toggle_tint(accent, true)) } else { ramp(Label::Secondary) };
-        row.mute.setContentTintColor(Some(&mute_tint));
+        row.mute.setContentTintColor(Some(&rgba(contrast_rgba(look::mixer_speaker(a.muted), high))));
+        row.name.setTextColor(Some(&ramp(if a.muted { Label::Secondary } else { Label::Primary })));
         use crate::accessibility::set_label;
         set_label(&row.mute, crate::settings::t(if a.muted { "island.mixer.unmute" } else { "island.mixer.mute" }));
         row.root.setAccessibilityElement(true);
@@ -476,7 +477,8 @@ impl MediaExtras {
         row.root.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title}, {}%", dyn_core::mixer::percent(level)))));
     }
 
-    /// The output glyph's tint while the picker is closed (the gear's).
+    /// The output glyph's tint while the picker is closed (the gear's); open,
+    /// it is at full strength (as the pin while pinned), never the accent.
     pub(super) fn style_output(&self, alpha: f64) {
         if !self.open.get() {
             self.output.setContentTintColor(Some(&color(1.0, 1.0, 1.0, alpha)));

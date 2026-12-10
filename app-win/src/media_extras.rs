@@ -260,7 +260,9 @@ impl MediaExtras {
         self.output.root.SetIsVisible(outputs)?;
         let current = d.outputs.iter().find(|o| o.selected).map_or("hifispeaker.fill", |o| o.symbol);
         self.output.label.set_text(&glyph_str(current))?;
-        self.output.label.set_color(if self.open.get() { tint(true) } else { contrast_tint(label(Label::Primary), hc) })?;
+        // The header glyph keeps its colour while the picker is open (the
+        // sheet says it is; the accent marks state, not "open").
+        self.output.label.set_color(contrast_tint(label(Label::Primary), hc))?;
 
         let sheet = &self.sheet;
         sheet.brush.SetColor(color(rgba(look::picker_sheet(hc))))?;
@@ -305,7 +307,7 @@ impl MediaExtras {
                 Some((key, l)) if *key == a.key => *l,
                 _ => a.level,
             };
-            self.render_mix_row(row, a, level, d.accent, hc)?;
+            self.render_mix_row(row, a, level, hc)?;
         }
         let note = match (&d.mixer, view) {
             (Some(MixerState { blocked: true, .. }), PickerView::Apps) => Some("island.mixer.blocked"),
@@ -320,7 +322,7 @@ impl MediaExtras {
         Ok(())
     }
 
-    fn render_mix_row(&self, row: &MixRow, a: &MixerApp, level: f32, accent: Option<(f64, f64, f64)>, hc: bool) -> Result<()> {
+    fn render_mix_row(&self, row: &MixRow, a: &MixerApp, level: f32, hc: bool) -> Result<()> {
         row.name.set_text(&a.name)?;
         let png = a.path.as_ref().and_then(|p| {
             self.icons
@@ -332,11 +334,13 @@ impl MediaExtras {
         let shown = row.icon.set(png)?;
         row.fallback.visual().SetIsVisible(!shown)?;
         row.fill.SetScale(Vector3 { X: dyn_core::mixer::clamp_level(level), Y: 1.0, Z: 1.0 })?;
-        row.fill_brush.SetColor(color(if a.muted { contrast_tint(label(Label::Tertiary), hc) } else { fill_tint(accent, true, hc) }))?;
-        row.track_brush.SetColor(color(contrast_tint(label(Label::Quaternary), hc)))?;
+        // Control Center's slider: a neutral fill on the translucent track;
+        // muted dims both.
+        row.fill_brush.SetColor(color(contrast_tint(rgba(look::mixer_fill(a.muted)), hc)))?;
+        row.track_brush.SetColor(color(contrast_tint(rgba(look::mixer_track(a.muted)), hc)))?;
         let symbol = if a.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" };
         row.mute.label.set_text(&glyph_str(symbol))?;
-        row.mute.label.set_color(if a.muted { contrast_tint(rgba(look::toggle_tint(accent, true)), hc) } else { contrast_tint(label(Label::Secondary), hc) })?;
+        row.mute.label.set_color(contrast_tint(rgba(look::mixer_speaker(a.muted)), hc))?;
         Ok(())
     }
 
