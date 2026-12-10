@@ -21,6 +21,7 @@ pub mod mixer;
 pub mod meeting_link;
 pub mod notice;
 pub mod paths;
+pub mod peek;
 pub mod quota;
 pub mod rex;
 pub mod rex_hosts;
