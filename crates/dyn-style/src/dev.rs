@@ -15,8 +15,17 @@
 //! a small leading status glyph, the command in the monospaced face, the
 //! duration as a trailing tabular value, the state and where it ran
 //! ("Failed · exit 101 · Terminal") below, and the card only as wide as that.
+//!
+//! Output from Rex (`dyn_core::peek`): a command running in a Rex block
+//! for a while gets the running card ([`running_card`], laid out by
+//! [`live_rects`] at a fixed width so updates never resize it): the
+//! command, the progress counter as the trailing value and a thin bar when
+//! the output shows one, and the last output line below in the monospaced
+//! face. A failed command's card shows its first error there instead
+//! ([`with_error`]).
 
 use dyn_core::dev::{format_duration, CommandEvent, CommandSource, Units};
+use dyn_core::peek::{FirstError, Progress};
 use dyn_core::rex::{RexState, StatusChange};
 
 use crate::look::{white, Label};
@@ -28,6 +37,8 @@ pub const RUNNING_ICON: &str = "terminal.fill";
 pub const FINISHED_ICON: &str = "terminal";
 /// The glyph hinting that a click jumps to the command's Rex block.
 pub const FOCUS_HINT_ICON: &str = "arrow.up.forward";
+/// The glyph hinting that a click opens the file the error names.
+pub const OPEN_HINT_ICON: &str = "doc.text";
 
 /// The running pill's tint: neutral, as Rex draws working.
 pub fn running_tint() -> (f64, f64, f64) {
@@ -69,6 +80,11 @@ pub struct Card {
     /// The compact card's trailing value: the duration ("1m 23s"); empty
     /// when unknown.
     pub trailing: String,
+    /// `line` is program output (the last line, the first error): the
+    /// monospaced face.
+    pub mono_line: bool,
+    /// Progress shown as a thin bar (0..=1); `None`: no bar.
+    pub progress: Option<f32>,
 }
 
 fn units<'a>(t: &impl Fn(&'static str) -> &'a str) -> Units<'a> {
@@ -150,7 +166,49 @@ pub fn command_card<'a>(ev: &CommandEvent, t: impl Fn(&'static str) -> &'a str) 
         n if n.is_empty() => t(COMMAND_KEY).to_string(),
         n => n,
     };
-    Card { status, icon, title, subtitle: full.join(DOT), line: line.join(DOT), trailing }
+    Card { status, icon, title, subtitle: full.join(DOT), line: line.join(DOT), trailing, mono_line: false, progress: None }
+}
+
+/// The running card of a command in a Rex block: the command (`command`,
+/// the program's name), the output's progress as the trailing value and
+/// the bar, and its last line (`peek`); without output, "Working · api".
+pub fn running_card<'a>(command: &str, label: &str, peek: Option<&str>, progress: Option<&Progress>, t: impl Fn(&'static str) -> &'a str) -> Card {
+    let status = Status::Working;
+    let title = match command.trim() {
+        "" => t(COMMAND_KEY).to_string(),
+        c => dyn_core::dev::ellipsize(c, dyn_core::dev::NAME_MAX),
+    };
+    let state: Vec<&str> = [Some(t(status.key())), Some(label).filter(|l| !l.is_empty())].into_iter().flatten().collect();
+    let state = state.join(DOT);
+    let peek = peek.map(str::trim).filter(|p| !p.is_empty());
+    let trailing = progress.map(|p| p.label.clone()).unwrap_or_default();
+    let subtitle = match (peek, trailing.is_empty()) {
+        (Some(p), true) => format!("{state}{DOT}{p}"),
+        (Some(p), false) => format!("{state}{DOT}{trailing}{DOT}{p}"),
+        (None, false) => format!("{state}{DOT}{trailing}"),
+        (None, true) => state.clone(),
+    };
+    Card {
+        status,
+        icon: RUNNING_ICON,
+        title,
+        subtitle,
+        line: peek.map_or(state, str::to_string),
+        trailing,
+        mono_line: peek.is_some(),
+        progress: progress.map(|p| p.fraction.clamp(0.0, 1.0)),
+    }
+}
+
+/// A failed command's card with its first error as the second line (the
+/// state stays in what VoiceOver reads, and in the glyph).
+pub fn with_error(mut card: Card, e: &FirstError) -> Card {
+    if card.status == Status::Error && !e.message.is_empty() {
+        card.subtitle = format!("{}{DOT}{}", card.subtitle, e.message);
+        card.line = e.message.clone();
+        card.mono_line = true;
+    }
+    card
 }
 
 /// A Rex block's status card (`None` for a change that ends the card).
@@ -168,7 +226,7 @@ pub fn rex_card<'a>(ch: &StatusChange, t: impl Fn(&'static str) -> &'a str) -> O
         sub.push(said.clone());
     }
     let subtitle = sub.join(DOT);
-    Some(Card { status, icon: status.symbol(), title, line: subtitle.clone(), subtitle, trailing: String::new() })
+    Some(Card { status, icon: status.symbol(), title, line: subtitle.clone(), subtitle, trailing: String::new(), mono_line: false, progress: None })
 }
 
 /// The compact long-command card: a Live Activity's leading and trailing
@@ -206,9 +264,21 @@ pub mod layout {
     /// The "jump to the Rex block" hint glyph and its box.
     pub const HINT_PT: f32 = 10.0;
     pub const HINT: f32 = 12.0;
+    /// Program output on the second row (monospaced, a little smaller).
+    pub const MONO_LINE_PT: f32 = 11.5;
+    /// The running card with a progress bar: a little taller, the bar
+    /// under the second row.
+    pub const H_BAR: f32 = 66.0;
+    pub const BAR_H: f32 = 3.0;
+    /// Bar track / fill alpha of the primary label colour (neutral, as
+    /// working is).
+    pub const BAR_TRACK_ALPHA: f64 = 0.16;
+    pub const BAR_FILL_ALPHA: f64 = 0.7;
     /// Rows: (top, height).
     const TITLE: (f32, f32) = (11.0, 20.0);
     const LINE: (f32, f32) = (32.0, 17.0);
+    /// Second row to the bar.
+    const BAR_GAP: f32 = 4.0;
 
     /// Where the compact card's parts sit.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,6 +291,8 @@ pub mod layout {
         pub line: Rect,
         /// The jump hint at the end of the second row.
         pub hint: Option<Rect>,
+        /// The progress bar's track under the second row (running card).
+        pub bar: Option<Rect>,
     }
 
     /// Lay the card out for the measured widths of its texts: as wide as the
@@ -244,11 +316,40 @@ pub mod layout {
             trailing: Rect::new(right - trailing_w, TITLE.0 + 1.0, trailing_w, TITLE.1),
             line: Rect::new(x, LINE.0, (right - x - hint_w - gap(hint_w)).max(0.0), LINE.1),
             hint: hint.then(|| Rect::new(right - HINT, LINE.0 + (LINE.1 - HINT) / 2.0, HINT, HINT)),
+            bar: None,
         }
+    }
+
+    /// The running card: [`MAX_W`] wide whatever it says (its texts change
+    /// in place, so it never resizes). With `bar` it is [`H_BAR`] tall,
+    /// the bar under the second row, the glyph centred on the taller cap.
+    pub fn live_rects(title_w: f32, trailing_w: f32, hint: bool, bar: bool) -> CommandRects {
+        let mut r = command_rects(title_w, trailing_w, MAX_W, hint);
+        r.size.0 = MAX_W;
+        if !bar {
+            return r;
+        }
+        let h = H_BAR;
+        let inset = (h - DISC) / 2.0;
+        // The glyph moves right with the taller cap; the text column with it.
+        let dx = inset - (H - DISC) / 2.0;
+        // The extra height is the bar's: the rows keep their places, the
+        // block (title to bar) is then centred.
+        let dy = 0.0;
+        let mv = |q: Rect, grow: f32| Rect::new(q.x + dx, q.y + dy, q.w + grow, q.h);
+        r.size.1 = h;
+        r.disc = Rect::new(inset, inset, DISC, DISC);
+        r.title = mv(r.title, -dx);
+        r.line = mv(r.line, -dx);
+        r.trailing = Rect::new(r.trailing.x, r.trailing.y + dy, r.trailing.w, r.trailing.h);
+        r.hint = r.hint.map(|q| Rect::new(q.x, q.y + dy, q.w, q.h));
+        let right = MAX_W - TRAIL;
+        r.bar = Some(Rect::new(r.line.x, r.line.bottom() + BAR_GAP, (right - r.line.x).max(0.0), BAR_H));
+        r
     }
 }
 
-pub use layout::{command_rects, CommandRects};
+pub use layout::{command_rects, live_rects, CommandRects};
 
 #[cfg(test)]
 mod tests {
@@ -359,6 +460,61 @@ mod tests {
                 assert!(((x - cx).max(0.0).powi(2) + (y - cy).powi(2)).sqrt() < rad, "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn running_cards() {
+        let p = Progress { fraction: 410.0 / 432.0, label: "410/432".into() };
+        let c = running_card("cargo", "api", Some("Compiling dyn-core v0.2.0"), Some(&p), en);
+        assert_eq!((c.status, c.icon, c.title.as_str()), (Status::Working, RUNNING_ICON, "cargo"));
+        assert_eq!((c.line.as_str(), c.trailing.as_str(), c.mono_line), ("Compiling dyn-core v0.2.0", "410/432", true));
+        assert_eq!(c.subtitle, "Working · api · 410/432 · Compiling dyn-core v0.2.0");
+        assert!((c.progress.unwrap() - p.fraction).abs() < 1e-6);
+        // Nothing read yet: the state and the block, no bar, nothing made up.
+        let c = running_card("cargo", "api", None, None, en);
+        assert_eq!((c.line.as_str(), c.trailing.as_str(), c.mono_line, c.progress), ("Working · api", "", false, None));
+        assert_eq!(running_card("", "", Some("  "), None, en).title, "Command");
+        assert_eq!(running_card("make", "", None, None, |k| t_in(Language::Vi, k)).line, "Đang chạy");
+    }
+
+    #[test]
+    fn failure_with_its_first_error() {
+        let e = FirstError { message: "error[E0308]: mismatched types".into(), location: None };
+        let failed = command_card(&ev("cargo build", Some(101), Some(42_000), true), en);
+        let c = with_error(failed, &e);
+        assert_eq!((c.line.as_str(), c.mono_line), ("error[E0308]: mismatched types", true));
+        assert_eq!(c.subtitle, "Failed · exit 101 · 42s · api · error[E0308]: mismatched types");
+        assert_eq!(c.trailing, "42s");
+        // Only a failure takes it.
+        let ok = command_card(&ev("cargo build", Some(0), Some(42_000), true), en);
+        assert_eq!(with_error(ok.clone(), &e), ok);
+    }
+
+    #[test]
+    fn running_card_layout() {
+        use layout::*;
+        // Fixed width whatever the texts; the second row fills it.
+        let a = live_rects(40.0, 0.0, true, false);
+        let b = live_rects(200.0, 60.0, true, false);
+        assert_eq!((a.size, b.size), ((MAX_W, H), (MAX_W, H)));
+        assert_eq!(a.line, b.line);
+        assert_eq!((a.bar, a.hint.unwrap().right()), (None, MAX_W - TRAIL));
+        // With a bar: taller, the bar under the line, inside the capsule.
+        let r = live_rects(80.0, 50.0, true, true);
+        assert_eq!(r.size, (MAX_W, H_BAR));
+        let bar = r.bar.unwrap();
+        assert_eq!((bar.x, bar.right(), bar.h), (r.line.x, MAX_W - TRAIL, BAR_H));
+        assert!(bar.y >= r.line.bottom() && bar.bottom() < H_BAR);
+        assert_eq!((r.disc.y + DISC / 2.0, r.disc.x + DISC / 2.0), (H_BAR / 2.0, H_BAR / 2.0));
+        assert!(r.title.x >= r.disc.right());
+        let rad = H_BAR / 2.0;
+        for (x, y) in [(bar.x, bar.bottom()), (bar.right(), bar.bottom()), (r.trailing.right(), r.trailing.y)] {
+            let cx = if x < rad { rad } else { MAX_W - rad };
+            assert!(((x - cx).abs().powi(2) * f32::from(u8::from(x < rad || x > MAX_W - rad)) + (y - rad).powi(2)).sqrt() < rad, "({x}, {y})");
+        }
+        // The text block stays centred on the glyph.
+        let mid = (r.title.y + bar.bottom()) / 2.0;
+        assert!((mid - H_BAR / 2.0).abs() <= 2.0, "{mid}");
     }
 
     #[test]

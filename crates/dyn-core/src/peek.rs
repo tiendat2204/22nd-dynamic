@@ -280,10 +280,13 @@ fn hit(message: &str, location: Option<Location>) -> Option<FirstError> {
 const LOOKAHEAD: usize = 12;
 const TEST_LOOKAHEAD: usize = 40;
 
+/// One tool's error form, tried at a line (it may look further down).
+type Matcher = fn(&[String], usize) -> Option<FirstError>;
+
 /// The first meaningful error in the tail of a failed command's output.
 pub fn first_error(tail: &str, partial: bool) -> Option<FirstError> {
     let lines = tail_lines(tail, partial);
-    let matchers: [fn(&[String], usize) -> Option<FirstError>; 10] =
+    let matchers: [Matcher; 10] =
         [rust_error, rust_panic, typescript, eslint_stylish, c_like, go_error, js_test, pytest, python_traceback, go_test];
     for i in 0..lines.len() {
         if let Some(e) = matchers.iter().find_map(|m| m(&lines, i)) {
