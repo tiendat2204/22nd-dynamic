@@ -1238,3 +1238,51 @@ Dev: `--demo-mixer` (both apps) opens the picker on fake apps, no audio touched.
 - No crossfade on macOS output change (FineTune's `CrossfadeOrchestrator`): taps are torn down and rebuilt.
 - Pre-existing (not this lane): `--demo` with `island.keep_expanded = true` panics at launch in `render_content`
   (`layer(&e.toggle)` on a view that has no layer yet).
+
+## AI quota ring + reset countdown (Claude Code / Codex) — 2026-12-10, branch `feat-quota`
+
+Off by default (Studio › System › AI usage). Sources ported from CodexBar, codex-island and ccusage (all MIT;
+rows in `docs/research/copied-sources.md`).
+
+### What changed
+- `dyn_core::quota` (pure, tested): types (`Provider`, `WindowKind`, `QuotaReading`), RFC 3339 parsing, Claude
+  credentials (`claudeAiOauth.accessToken`, JSON or `security -w` hex; `ClaudeToken`'s `Debug` is redacted),
+  the usage endpoint's answer (`five_hour`, `seven_day` / `seven_day_oauth_apps`), Claude log usage entries and
+  ccusage's 5-hour blocks (local estimate), Codex `token_count.rate_limits` lines, thresholds / levels and
+  `QuotaAlerts` (crossing and reset alerts, first reading = baseline). `Event::Quota`, `SysNotice::Quota`.
+- `dyn_style::quota` (pure, tested): Apple system colours by level (green / orange ≥ warning / red ≥ critical),
+  countdown text ("resets in 1h 12m", en/vi/zh), the idle ring (hidden below 50 %, percent from the warning
+  threshold), the System page rows ("Claude · 5h — 82% · resets in 1h 12m"), alert cards, Studio status lines.
+  `sysmon::Row.tint` / `Metric::Quota` / `PageState.quota_rows` (the System page grows a row per window, max 4).
+- `crates/dyn-quota` (new): the feeder thread (`QuotaService`, `Poller`). Claude account: `GET
+  https://api.anthropic.com/api/oauth/usage` (`anthropic-beta: oauth-2025-04-20`, no redirects) every 5 min,
+  backoff to 30 min, `Retry-After` honoured, token re-read after 401/403, kept in memory only, never logged.
+  Token: macOS `/usr/bin/security find-generic-password -s "Claude Code-credentials" -w`, then
+  `<claude>/.credentials.json` (Windows / Linux). Local estimate from `<claude>/projects/**/*.jsonl` when there
+  is no token, the account switch is off, or the endpoint fails. Codex: newest `<codex>/sessions/**/*.jsonl`
+  every 90 s, re-read only when it changed, reset windows dropped. Pauses while the island is hidden
+  (fullscreen / "Hide island") and, on macOS, while the displays sleep. Paths honour `CLAUDE_CONFIG_DIR` /
+  `CODEX_HOME`; every source is injectable (tests use temp folders, a fake token store and a fake HTTP client).
+- macOS: idle ring (`ring::ProgressRing`, arc springs on the render server) after the clock on the floating
+  pill, beside the cup in the notch's left wing; System page rows; alert card via the notice path; Studio card
+  (on, Claude, Use Claude sign-in, Codex, alerts, warning / critical, a status row per provider).
+- Windows (type-checked only): text glance in the idle status ("◕ 86%"), System page rows, alert card
+  (`polish::alert_for` arms for the three quota icons, Segoe glyphs in `icons.rs`), Studio group (same rows).
+- Dev aid: `--demo --demo-no-media --demo-quota` (macOS) shows the idle ring at 86 %.
+  Safe local run: `HOME=<scratch> CLAUDE_CONFIG_DIR=<scratch>/.claude CODEX_HOME=<scratch>/.codex` with a
+  scratch `config.json` that has `"ai_quota":{"enabled":true,"claude_account":false}` (the Keychain is never read).
+
+### Hand-check — AI quota (owner)
+- [ ] Studio › System › AI usage: turn on with "Use Claude sign-in" on. Expect no Keychain prompt (the read goes
+      through `security`); if macOS asks, note which app it names. Within a few seconds the Claude row shows
+      "5-hour N% · resets in … · Weekly N%". Compare with Claude Code's `/usage`.
+- [ ] If the Claude row says "No usage found." or shows "estimate": run with `DYN_DEBUG=1` and read the
+      `[quota]` line (status only, never the token). A 403 may mean the endpoint wants a Claude-like User-Agent
+      (ours is `22nd-Dynamic-quota/0.1`, `crates/dyn-quota/src/sources.rs`).
+- [ ] With Codex used recently: the Codex row and the System page rows match Codex's `/status`.
+- [ ] Idle pill: the ring appears from 50 %, the percent from 80 % (orange) and 95 % (red); the arc springs when
+      it moves. On a notch Mac it sits in the left wing.
+- [ ] System page: one row per window; long Vietnamese names ("CLAUDE · 5 GIỜ") fit the 100 pt label column.
+- [ ] Alert card when crossing 80 % / 95 % and when a window resets (each once).
+- [ ] Hide the island (status menu): no `[quota]` lines while hidden; show it: one poll at once.
+- [ ] Windows: Studio group, "◕ 86%" in the idle status, System page rows, alert card; `%USERPROFILE%\.claude\.credentials.json` is read.

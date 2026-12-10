@@ -67,6 +67,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] AI-agent status (Claude Code / Codex), notify CLI for scripts
 - [x] Per-app volume mixer, both platforms (output picker › Apps; macOS 14.4+ process taps, Windows audio sessions); hand check pending — see HANDOFF "Per-app volume mixer"
 - [ ] Focus/DND, call activity, multi-display follow
+- [x] AI quota ring + reset countdown (Claude Code / Codex; Studio › System › AI usage, off by default) — built on `feat-quota`, hand check pending (HANDOFF › AI quota)
 - [ ] Lua `init.lua` config/scripting (Rex-style): keys, actions, event hooks
 - [ ] Ideas list: `docs/research/2026-12-10-other-islands.md`, `docs/research/2026-12-10-apple-island-motion.md`
 
