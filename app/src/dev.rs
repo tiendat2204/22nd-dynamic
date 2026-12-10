@@ -306,6 +306,31 @@ fn show_command(ev: &CommandEvent) {
     );
 }
 
+/// `--demo-command`: a long build finished in Rex (the card, without a shell).
+pub fn demo() {
+    let ev = CommandEvent {
+        name: "cargo build".into(),
+        exit: Some(0),
+        duration_ms: Some(214_000),
+        source: CommandSource::Shell { term: "rex".into(), bundle: String::new(), rex_block: String::new() },
+    };
+    let card = dyn_style::dev::command_card(&ev, t);
+    let (r, g, b, _) = card.status.tint();
+    controller::show_activity_keyed(
+        Kind::DevStatus,
+        key_of(&ev.name),
+        Activity {
+            icon: card.icon.into(),
+            text: card.title,
+            tint: (r, g, b),
+            status: Some(card.status),
+            detail: Some(card.subtitle),
+            ..Default::default()
+        },
+        600.0,
+    );
+}
+
 /// A bundle id we activate on click (reverse-DNS characters only).
 fn valid_bundle(b: &str) -> bool {
     !b.is_empty() && b.len() <= 200 && b.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))

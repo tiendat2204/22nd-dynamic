@@ -202,6 +202,25 @@ pub fn sweep() {
     }
 }
 
+/// `--demo-agent`: Claude asks to run a multi-line command (the ask card).
+/// Built locally: no listener, nothing waits for the answer.
+pub fn demo() {
+    let msg = AgentMsg {
+        source: dyn_core::agent::Source::Claude,
+        session: "demo".into(),
+        phase: dyn_core::agent::Phase::Ask,
+        project: "website".into(),
+        tool: "Bash".into(),
+        detail: "pnpm install\npnpm build && pnpm test --run".into(),
+        can_always: true,
+        always_rule: "Bash(pnpm build:*)".into(),
+        ask_id: 1,
+        ..Default::default()
+    };
+    let key = dyn_core::agent::session_key(msg.source, &msg.session);
+    crate::controller::show_agent(Kind::AgentAsk, key, activity(Kind::AgentAsk, key, &msg), 600.0);
+}
+
 /// The bridge binary installed next to the app (`Contents/MacOS/22nd-notify`).
 pub fn bridge_path() -> Option<PathBuf> {
     let p = std::env::current_exe().ok()?.parent()?.join("22nd-notify");

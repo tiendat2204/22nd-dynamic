@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSControlStateValueOff,
     NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
@@ -46,7 +46,16 @@ define_class!(
             let demo_mixer = args.iter().any(|a| a == "--demo-mixer");
             // `--demo-calendar[=secs]`: the meeting pill / card from a fake store (no EventKit).
             let demo_calendar = args.iter().find_map(|a| a.strip_prefix("--demo-calendar")).map(|r| r.strip_prefix('=').and_then(|s| s.parse::<i64>().ok()).unwrap_or(75));
-            let demo = demo_split || demo_mixer || demo_calendar.is_some() || args.iter().any(|a| a == "--demo");
+            // `--demo-agent` / `--demo-command`: an AI agent's ask card / a
+            // long command's "finished" card, built locally (no listener, no shell).
+            let demo_agent = args.iter().any(|a| a == "--demo-agent");
+            let demo_command = args.iter().any(|a| a == "--demo-command");
+            let demo = demo_split
+                || demo_mixer
+                || demo_calendar.is_some()
+                || demo_agent
+                || demo_command
+                || args.iter().any(|a| a == "--demo");
 
             // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
             if let Some(kind) = widgets::Preview::from_args(&args) {
@@ -113,30 +122,46 @@ define_class!(
                 let idle_glance = crate::glance::IdleGlance { quota, ..Default::default() };
                 island.set_display(Display { clock: clock_string(), idle_glance, ..Default::default() });
             }
-            if let Some(secs) = demo_calendar {
+            if demo_agent || demo_command {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                island::dispatch_after(0.5, move || {
+                    if demo_agent {
+                        crate::agents::demo();
+                    } else {
+                        crate::dev::demo();
+                    }
+                });
+            } else if let Some(secs) = demo_calendar {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
                 island::dispatch_after(0.5, move || crate::meeting::demo(secs));
             } else if demo {
-                let show = move || island::with(|i| i.set_display(Display {
-                    title: "Midnight City".into(),
-                    artist: "M83".into(),
-                    source: "Spotify".into(),
-                    playing: true,
-                    has_media: true,
-                    position: 84.0,
-                    duration: 243.0,
-                    lyric: Some("We're in the city, it's the dark city".into()),
-                    has_lyrics: true,
-                    track_offset: settings::read(|c| c.lyrics.track_offset("M83", "Midnight City")),
-                    // With "Show translation" on, the demo line is bilingual.
-                    translation: settings::read(|c| c.lyrics.show_translation).then(|| "我们在城市里，这是黑暗之城".into()),
-                    has_translation: settings::read(|c| c.lyrics.show_translation),
-                    clock: clock_string(),
-                    accent: Some((0.98, 0.45, 0.62)),
-                    outputs: if demo_mixer { dyn_core::mixer::demo_outputs() } else { Vec::new() },
-                    mixer: demo_mixer.then(dyn_core::mixer::demo),
-                    ..Default::default()
-                }));
+                // A made-up track with bundled abstract artwork (no real artist).
+                let show = move || island::with(|i| {
+                    i.set_artwork(demo_artwork().as_deref());
+                    i.set_display(Display {
+                        title: "Afterglow".into(),
+                        artist: "Neon Atlas".into(),
+                        source: "Music".into(),
+                        playing: true,
+                        has_media: true,
+                        position: 84.0,
+                        duration: 243.0,
+                        lyric: Some("Chasing the light across the skyline".into()),
+                        lyric_prev: Some("Streetlights fade to violet".into()),
+                        lyric_after: Some("Holding on until the morning".into()),
+                        lyric_idx: Some(4),
+                        has_lyrics: true,
+                        track_offset: settings::read(|c| c.lyrics.track_offset("Neon Atlas", "Afterglow")),
+                        // With "Show translation" on, the demo line is bilingual.
+                        translation: settings::read(|c| c.lyrics.show_translation).then(|| "追逐着天际线上的光".into()),
+                        has_translation: settings::read(|c| c.lyrics.show_translation),
+                        clock: clock_string(),
+                        accent: Some((0.98, 0.45, 0.62)),
+                        outputs: if demo_mixer { dyn_core::mixer::demo_outputs() } else { Vec::new() },
+                        mixer: demo_mixer.then(dyn_core::mixer::demo),
+                        ..Default::default()
+                    });
+                });
                 match no_media {
                     None => {
                         show();
@@ -365,6 +390,12 @@ fn demo_split_step(tick: f64, n: u64) {
         });
         demo_split_step(tick, n + 1);
     });
+}
+
+/// The demo track's artwork: an abstract gradient bundled with the app.
+fn demo_artwork() -> Option<Retained<NSImage>> {
+    let data = objc2_foundation::NSData::with_bytes(include_bytes!("../../assets/demo/artwork.jpg"));
+    NSImage::initWithData(NSImage::alloc(), &data)
 }
 
 fn clock_string() -> String {
