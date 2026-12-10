@@ -338,6 +338,13 @@ impl Pages {
         self.inner.engine.borrow().compact_text(Instant::now())
     }
 
+    /// The paired island's timer ring: (remaining s, total s, running) while active.
+    pub fn timer_ring(&self) -> Option<(f64, f64, bool)> {
+        let e = self.inner.engine.borrow();
+        let (t, now) = (e.timer(), Instant::now());
+        t.is_active().then(|| (t.remaining(now).as_secs_f64(), t.duration().as_secs_f64(), t.is_running()))
+    }
+
     /// Use `path` as the shelf file (`None`: keep the shelf in memory only).
     /// Dev flags and tests; the app uses the default location.
     #[cfg(debug_assertions)]

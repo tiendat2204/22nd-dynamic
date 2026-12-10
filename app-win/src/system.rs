@@ -31,12 +31,12 @@ use dyn_core::{
 use dyn_core::download::{DownloadEvent, DownloadState};
 use dyn_settings::config::Notifications;
 use dyn_settings::i18n::t_in;
-use dyn_settings::{Config, Language};
+use dyn_settings::{Config, Language, MultiActivity};
 use dyn_style::sysmon;
 
 use crate::banner::{self, Change, Queue};
 
-use crate::island::{Activity, Display};
+use crate::island::{Activity, Display, PairSlot};
 use crate::split::{self, Split};
 
 /// Seconds since 1970 (the AI quota countdowns).
@@ -111,6 +111,9 @@ pub struct Settings {
     pub agent_timeout_s: u32,
     /// `agents.brand_logos`: the tools' marks (else plain glyphs).
     pub brand_logos: bool,
+    /// `island.multi_activity`: a second activity side by side in the
+    /// island (`dyn_core::pair`) or in the split bubble.
+    pub multi_activity: MultiActivity,
 }
 
 impl Settings {
@@ -158,6 +161,7 @@ impl Settings {
             approvals: c.agents.approvals,
             agent_timeout_s: c.agents.timeout_s,
             brand_logos: c.agents.brand_logos,
+            multi_activity: c.island.multi_activity,
         }
     }
 }
@@ -242,6 +246,12 @@ pub struct SystemState {
     agents: dyn_core::agent::AgentBoard,
     /// The ask cards' content, by arbiter entry id (pruned as entries go).
     asks: Vec<crate::island::AgentAskView>,
+    /// Side by side: who holds which side (sticky, `dyn_core::pair`).
+    pair: dyn_core::pair::PairState,
+    /// The focus timer for the paired ring: (remaining s, total s, running).
+    timer_ring: Option<(f64, f64, bool)>,
+    /// When each paired member came on (clock seconds): elapsed minutes.
+    since: Vec<(dyn_core::pair::Member, f64)>,
 }
 
 impl SystemState {
@@ -829,6 +839,12 @@ impl SystemState {
         self.arbiter.set_timer(timer);
     }
 
+    /// The focus timer's (remaining s, total s, running) while it is active:
+    /// the paired island's ring and digits. Set before [`SystemState::apply_to`].
+    pub fn set_timer_ring(&mut self, ring: Option<(f64, f64, bool)>) {
+        self.timer_ring = ring;
+    }
+
     /// Id of the latest push that was an arrival (ticks keep it): the island
     /// bounces / announces the activity with this id once.
     pub fn arrival(&self) -> Option<u64> {
@@ -867,11 +883,17 @@ impl SystemState {
     }
 
     /// Write this module's share of the island content into `d`.
-    pub fn apply_to(&self, d: &mut Display) {
-        let s = self.split();
-        d.activity = s.activity;
-        d.timer_attached = s.timer_attached;
-        d.bubble = s.bubble;
+    pub fn apply_to(&mut self, d: &mut Display) {
+        match self.settings.multi_activity {
+            MultiActivity::Bubble => {
+                let s = self.split();
+                d.activity = s.activity;
+                d.timer_attached = s.timer_attached;
+                d.bubble = s.bubble;
+                d.pair = None;
+            }
+            MultiActivity::Pair => self.apply_pair(d),
+        }
         d.arrival = self.arrival;
         d.banner = self.banner().cloned();
         d.agent_ask = self.agent_ask().cloned();
@@ -879,6 +901,96 @@ impl SystemState {
         d.privacy = self.privacy_dots();
         d.monitor = self.monitor();
         d.quota_rows = self.quota_rows(unix_now());
+    }
+
+    /// Side by side (`dyn_core::pair`): the leading side is what the island
+    /// shows today for one activity (its activity, or media / the timer over
+    /// the compact pill), the trailing side a [`PairSlot`]; a whole-island
+    /// kind takes the island alone (the pair waits on its sides). Never a
+    /// bubble.
+    fn apply_pair(&mut self, d: &mut Display) {
+        use dyn_core::pair::{Member, Side, View};
+        let view = self.pair.update(&self.arbiter);
+        self.track_since();
+        d.bubble = None;
+        d.activity = None;
+        d.timer_attached = false;
+        d.pair = None;
+        match view {
+            View::Empty => {}
+            View::Takeover(id) => d.activity = self.entry_activity(id),
+            _ => {
+                if let Some(o) = view.at(Side::Leading) {
+                    d.activity = self.occupant_activity(&o);
+                    d.timer_attached = o.member == Member::Timer && self.arbiter.media() != Media::None;
+                }
+                d.pair = view.at(Side::Trailing).map(|o| self.pair_slot(&o));
+            }
+        }
+    }
+
+    fn entry_activity(&self, id: u64) -> Option<Activity> {
+        self.arbiter.get(id).map(|e| Activity { id: e.id, ..e.payload.clone() })
+    }
+
+    /// The activity behind an occupant (none for media and the timer); folded
+    /// agent sessions say how many (`×2`).
+    fn occupant_activity(&self, o: &dyn_core::pair::Occupant) -> Option<Activity> {
+        let dyn_core::activity::Slot::Activity(id) = o.slot else { return None };
+        let mut a = self.entry_activity(id)?;
+        if o.count > 1 {
+            a.text = format!("{} \u{d7}{}", a.text, o.count);
+        }
+        Some(a)
+    }
+
+    /// Remember when each member on a side came on; forget the others.
+    fn track_since(&mut self) {
+        let (lead, trail) = self.pair.sides();
+        let now = self.now;
+        self.since.retain(|(m, _)| Some(*m) == lead || Some(*m) == trail);
+        for m in [lead, trail].into_iter().flatten() {
+            if !self.since.iter().any(|(x, _)| *x == m) {
+                self.since.push((m, now));
+            }
+        }
+    }
+
+    /// What the trailing side shows for `o`.
+    fn pair_slot(&self, o: &dyn_core::pair::Occupant) -> PairSlot {
+        use dyn_core::pair::{self as pr, Member, SlotContent};
+        let since = self.since.iter().find(|(m, _)| *m == o.member).map(|(_, t)| *t);
+        let elapsed = since.map(|t| (self.now - t).max(0.0));
+        let activity = self.occupant_activity(&dyn_core::pair::Occupant { count: 1, ..*o });
+        let (icon, tint) = activity.as_ref().map_or((String::new(), (1.0, 1.0, 1.0)), |a| (a.icon.clone(), a.tint));
+        let level = activity.as_ref().and_then(|a| a.level);
+        let mut slot = PairSlot { member: o.member, content: SlotContent::glyph(""), icon, tint, ring_secs: None, since: None, activity };
+        match o.member {
+            Member::Media => slot.content = SlotContent::media(self.arbiter.media() == Media::Playing),
+            Member::Timer => {
+                let (left, total, running) = self.timer_ring.unwrap_or((0.0, 0.0, false));
+                slot.content = SlotContent::timer(left, total, running);
+                slot.icon = "timer".into();
+                slot.tint = dyn_style::look::SYSTEM_ORANGE;
+                slot.ring_secs = running.then_some(left);
+            }
+            Member::Agents => {
+                slot.content = SlotContent::working(pr::DEV_SYMBOL, elapsed, o.count);
+                slot.since = since;
+            }
+            Member::Activity(Kind::Download, _) => slot.content = SlotContent::download(level),
+            Member::Activity(Kind::Meeting, _) => {
+                let text = slot.activity.as_ref().map_or("", |a| a.text.as_str());
+                slot.content = SlotContent::meeting(meeting_countdown(text));
+            }
+            Member::Activity(Kind::DevRunning, _) => {
+                slot.content = SlotContent::working(pr::DEV_SYMBOL, elapsed, 1);
+                slot.since = since;
+            }
+            Member::Activity(Kind::Charging, _) => slot.content = SlotContent::transient("", level.map(pr::percent_value)),
+            Member::Activity(..) => {}
+        }
+        slot
     }
 
     /// The AI quota readings shown (Claude first).
@@ -919,6 +1031,13 @@ impl SystemState {
 }
 
 // ---------------------------------------------------------------- activity builders
+
+/// The meeting pill's countdown from its words ("in 5 min", "ends in 10
+/// min", "now"): the minutes are the only number in them.
+fn meeting_countdown(words: &str) -> dyn_core::calendar::Countdown {
+    let digits: String = words.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+    digits.parse().map_or(dyn_core::calendar::Countdown::Now, dyn_core::calendar::Countdown::In)
+}
 
 /// Truncate to `max` characters, ending in an ellipsis.
 pub fn short(s: &str, max: usize) -> String {
@@ -1190,6 +1309,11 @@ mod tests {
         SystemState::new(Settings::default())
     }
 
+    /// The split bubble for the second activity (`island.multi_activity`).
+    fn bubble() -> SystemState {
+        with(|c| c.multi_activity = MultiActivity::Bubble)
+    }
+
     fn with(f: impl FnOnce(&mut Settings)) -> SystemState {
         let mut s = Settings::default();
         f(&mut s);
@@ -1454,7 +1578,10 @@ mod tests {
 
     #[test]
     fn a_banner_takes_the_island_over_media_for_its_duration() {
-        let mut s = with(|c| c.notification_ms = 4000);
+        let mut s = with(|c| {
+            c.notification_ms = 4000;
+            c.multi_activity = MultiActivity::Bubble;
+        });
         s.set_sources(Media::Playing, false);
         let r = s.at(1.0).handle(&note("Messenger", "An"));
         assert!(r.refresh && r.rearm);
@@ -1517,7 +1644,7 @@ mod tests {
 
     #[test]
     fn a_hud_covers_the_banner_which_comes_back() {
-        let mut s = state();
+        let mut s = bubble();
         s.at(0.0).handle(&note("Zalo", "A"));
         s.at(0.5).handle(&hud(0.5));
         let mut d = Display::default();
@@ -1572,7 +1699,7 @@ mod tests {
 
     #[test]
     fn charging_with_music_playing_goes_to_the_bubble() {
-        let mut s = state();
+        let mut s = bubble();
         s.set_sources(Media::Playing, false);
         s.handle(&on_battery(85));
         s.at(0.0).handle(&plugged(85));
@@ -1600,7 +1727,7 @@ mod tests {
 
     #[test]
     fn paused_media_with_a_timer_attaches_the_timer() {
-        let mut s = state();
+        let mut s = bubble();
         let mut d = Display::default();
         s.set_sources(Media::Paused, true);
         s.apply_to(&mut d);
@@ -1610,6 +1737,145 @@ mod tests {
         s.apply_to(&mut d);
         assert!(!d.timer_attached);
         assert_eq!(d.bubble, Some(Bubble::Timer));
+    }
+
+    // ---- side by side (`island.multi_activity = pair`)
+
+    #[test]
+    fn side_by_side_is_the_default_and_never_splits_a_bubble() {
+        let mut s = state();
+        assert_eq!(s.settings().multi_activity, MultiActivity::Pair);
+        s.set_sources(Media::Playing, false);
+        s.handle(&on_battery(85));
+        s.at(0.0).handle(&plugged(85));
+        let mut d = Display::default();
+        s.apply_to(&mut d);
+        assert!(d.activity.is_none(), "media keeps the leading side (the compact pill)");
+        assert_eq!(d.bubble, None);
+        let p = d.pair.expect("charging borrows the trailing side");
+        assert!(p.activity.as_ref().is_some_and(|a| a.text == "85%"));
+        assert_eq!(p.content.value.as_deref(), Some("85%"));
+    }
+
+    #[test]
+    fn media_and_timer_pair_on_sticky_sides() {
+        let mut s = state();
+        let mut d = Display::default();
+        s.set_sources(Media::Playing, false);
+        s.apply_to(&mut d);
+        assert!(d.pair.is_none() && d.activity.is_none());
+        // The timer arrives: trailing, ring + digits, ticking once a second.
+        s.set_sources(Media::Playing, true);
+        s.set_timer_ring(Some((724.0, 1500.0, true)));
+        s.apply_to(&mut d);
+        let p = d.pair.clone().expect("paired");
+        assert_eq!(p.member, dyn_core::pair::Member::Timer);
+        assert_eq!(p.content.value.as_deref(), Some("12:04"));
+        assert!(p.content.needs_1hz() && p.content.wide());
+        assert_eq!(p.ring_secs, Some(724.0));
+        assert!(!d.timer_attached, "media leads: the pill shows the media");
+        // Paused media ranks under the timer: the sides stay put.
+        s.set_sources(Media::Paused, true);
+        s.set_timer_ring(Some((700.0, 1500.0, false)));
+        s.apply_to(&mut d);
+        let p = d.pair.clone().unwrap();
+        assert_eq!(p.member, dyn_core::pair::Member::Timer);
+        assert!(!p.content.needs_1hz() && p.ring_secs.is_none(), "a paused timer is still");
+        // The media ends: the timer is the single compact.
+        s.set_sources(Media::None, true);
+        s.apply_to(&mut d);
+        assert!(d.pair.is_none() && d.activity.is_none());
+    }
+
+    #[test]
+    fn timer_first_keeps_leading_and_shows_over_the_media() {
+        let mut s = state();
+        let mut d = Display::default();
+        s.set_sources(Media::None, true);
+        s.set_timer_ring(Some((60.0, 300.0, true)));
+        s.apply_to(&mut d);
+        s.set_sources(Media::Playing, true);
+        s.apply_to(&mut d);
+        assert!(d.timer_attached, "the timer leads: the pill shows the countdown");
+        let p = d.pair.unwrap();
+        assert_eq!(p.member, dyn_core::pair::Member::Media);
+        assert!(p.content.eq && p.content.wide());
+    }
+
+    #[test]
+    fn a_hud_takes_the_whole_island_and_the_pair_returns_on_its_sides() {
+        let mut s = state();
+        let mut d = Display::default();
+        s.set_sources(Media::Playing, false);
+        s.apply_to(&mut d);
+        let r = s.at(0.0).handle(&Event::Download(dyn_core::download::DownloadEvent {
+            name: "a.zip".into(),
+            progress: Some(0.42),
+            bytes: 1,
+            state: DownloadState::Progress,
+        }));
+        assert!(r.refresh);
+        s.apply_to(&mut d);
+        let p = d.pair.clone().expect("the download pairs beside the media");
+        assert_eq!(p.content.value.as_deref(), Some("42%"));
+        s.at(0.5).handle(&hud(0.5));
+        s.apply_to(&mut d);
+        assert!(d.pair.is_none() && d.bubble.is_none(), "the HUD alone");
+        assert!(d.activity.as_ref().is_some_and(|a| a.icon.starts_with("speaker")));
+        assert!(s.expire(0.5 + HUD_SECS));
+        s.apply_to(&mut d);
+        assert!(d.activity.is_none(), "media back on the leading side");
+        assert_eq!(d.pair.map(|p| p.content.value), Some(Some("42%".into())), "the download back on the trailing side");
+    }
+
+    #[test]
+    fn agent_sessions_fold_into_one_slot() {
+        use dyn_core::agent::{AgentMsg, Phase, Source};
+        let mut s = state();
+        let mut d = Display::default();
+        let msg = |p: &str| AgentMsg { source: Source::Claude, phase: Phase::Working, project: p.into(), ..Default::default() };
+        for (i, p) in ["a", "b"].into_iter().enumerate() {
+            let a = agent_activity(Kind::Agent, &msg(p), Language::En, true);
+            s.at(i as f64).push_keyed_for(Kind::Agent, 10 + i as u64, a, 600.0);
+        }
+        s.apply_to(&mut d);
+        assert!(d.pair.is_none());
+        assert!(d.activity.as_ref().is_some_and(|a| a.text.ends_with("\u{d7}2")), "{:?}", d.activity);
+        // Media plays: it pairs, the sessions' slot trails with its count.
+        s.set_sources(Media::Playing, false);
+        s.at(130.0).apply_to(&mut d);
+        let p = d.pair.expect("paired");
+        assert_eq!(p.member, dyn_core::pair::Member::Media, "the sessions were first: they lead");
+        assert!(d.activity.as_ref().is_some_and(|a| a.text.ends_with("\u{d7}2")));
+    }
+
+    #[test]
+    fn agents_beside_media_trail_with_their_count_and_minutes() {
+        use dyn_core::agent::{AgentMsg, Phase, Source};
+        let mut s = state();
+        let mut d = Display::default();
+        s.set_sources(Media::Playing, false);
+        s.at(0.0).apply_to(&mut d);
+        for (i, p) in ["a", "b"].into_iter().enumerate() {
+            let msg = AgentMsg { source: Source::Claude, phase: Phase::Working, project: p.into(), ..Default::default() };
+            s.at(1.0).push_keyed_for(Kind::Agent, 10 + i as u64, agent_activity(Kind::Agent, &msg, Language::En, true), 600.0);
+        }
+        s.at(1.0).apply_to(&mut d);
+        assert!(d.activity.is_none(), "media keeps leading");
+        let p = d.pair.clone().expect("paired");
+        assert_eq!(p.member, dyn_core::pair::Member::Agents);
+        assert_eq!((p.content.badge, p.content.value.as_deref()), (Some(2), Some("<1m")));
+        assert_eq!(p.since, Some(1.0), "the minutes follow the clock from here");
+        s.at(131.0).apply_to(&mut d);
+        assert_eq!(d.pair.unwrap().content.value.as_deref(), Some("2m"));
+    }
+
+    #[test]
+    fn meeting_words_give_the_minutes() {
+        use dyn_core::calendar::Countdown;
+        assert_eq!(meeting_countdown("in 5 min"), Countdown::In(5));
+        assert_eq!(meeting_countdown("ends in 12 min"), Countdown::In(12));
+        assert_eq!(meeting_countdown("now"), Countdown::Now);
     }
 
     // ---- power

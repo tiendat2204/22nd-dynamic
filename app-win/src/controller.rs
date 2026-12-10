@@ -1035,21 +1035,14 @@ fn on_pages_event(e: PagesEvent) {
 /// timer that starts or ends changes what the arbiter attaches / splits off
 /// (timer vs media): a full refresh then.
 fn push_timer() {
-    let started_or_ended = with_island(|i| i.display_snapshot().timer.is_some() != i.pages().timer_compact_text().is_some());
-    if started_or_ended == Some(true) {
-        refresh();
-        return;
+    // Its labels only (the compact wing, a paired timer's digits), unless the
+    // timer started, ended, paused or resumed: that is a refresh.
+    let r = with_island(|i| i.set_timer(i.pages().timer_compact_text(), i.pages().timer_ring()));
+    match r {
+        Some(Ok(true)) | None => {}
+        Some(Ok(false)) => refresh(),
+        Some(Err(e)) => log_err("timer", Err(e)),
     }
-    let r = with_island(|i| {
-        let text = i.pages().timer_compact_text();
-        let mut d = i.display_snapshot();
-        if d.timer == text {
-            return Ok(());
-        }
-        d.timer = text;
-        i.set_display(d)
-    });
-    log_err("timer", r.unwrap_or(Ok(())));
 }
 
 // ---------------------------------------------------------------- pointer
@@ -1130,7 +1123,16 @@ impl InputSink for Pointer {
         if banner_shown() || STATE.with(|s| s.borrow().sys.download_done_shown().is_some()) {
             return;
         }
-        let r = with_island(|i| if i.mode() != Mode::Expanded { i.apply(Mode::Expanded, true) } else { Ok(()) });
+        let r = with_island(|i| -> windows::core::Result<()> {
+            if i.mode() == Mode::Expanded {
+                return Ok(());
+            }
+            // Side by side: the page of the side under the pointer.
+            if let Some(page) = i.pair_page_under_pointer() {
+                i.set_page(page)?;
+            }
+            i.apply(Mode::Expanded, true)
+        });
         log_err("expand", r.unwrap_or(Ok(())));
     }
 
@@ -1146,8 +1148,17 @@ impl InputSink for Pointer {
         if open_download_done() {
             return;
         }
+        // Side by side: the trailing side's own click (a Rex pill focuses
+        // its block, an agent its pane); media / the timer open their page.
+        if let Some(slot) = with_island(|i| i.pair_under_press()).flatten() {
+            if slot.activity.as_ref().is_some_and(|a| crate::dev::click(a.id)) {
+                return;
+            }
+            self.expand();
+            return;
+        }
         // A developer card / pill: focus its Rex block (`crate::dev`).
-        if let Some(id) = with_island(|i| i.display_snapshot().activity.map(|a| a.id)).flatten() {
+        if let Some(id) = with_island(|i| i.activity_id()).flatten() {
             if crate::dev::click(id) {
                 return;
             }
@@ -1205,6 +1216,8 @@ impl InputSink for Pointer {
     }
 
     fn pointer_down(&self, p: Point) -> bool {
+        // Side by side, a click acts on the side it went down on.
+        with_island(|i| i.note_press(p));
         // The ask card's buttons answer on release over the same button of
         // the same request — and only a press that began once the card was
         // armed (`ARM_SECS` after its request came on it).
@@ -1795,94 +1808,97 @@ fn schedule_lyrics() {
 
 // ---------------------------------------------------------------- render
 
-/// Push current state into the island.
+/// Push current state into the island: the display is edited in place
+/// (strings re-use their buffers), never copied whole.
 pub fn refresh() {
-    let (now, lyric, accent, has_lyrics, position, lyric_next, started, (translation, has_translation)) = STATE.with(|s| {
-        let s = s.borrow();
-        let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
-        let pos = s.clock.position(Instant::now());
-        let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
-        // The translation row stays for the whole track once any line has one.
-        let bilingual = has && settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
-        let tr = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
-        (s.now.clone(), s.lyric.clone(), s.accent, has, pos, next, s.started, tr)
-    });
-    let (lyric_prev, lyric_after, lyric_idx, karaoke) = STATE.with(|s| {
-        let s = s.borrow();
-        (s.lyric_prev.clone(), s.lyric_after.clone(), s.lyric_idx, s.karaoke.clone())
-    });
     let named = settings::read(|c| c.accent.rgb());
+    // Built before the display is borrowed (they read the controller only).
+    let outputs = output_rows();
+    let mixer_on = crate::backends::mixer_on();
     // Due activities are dropped first (see `system_share`): re-arm if any went.
     let mut expired = false;
     let r = with_island(|i| {
-        let mut d: Display = i.display_snapshot();
-        d.timer = i.pages().timer_compact_text();
-        if !started {
-            // Demo: the content is the demo's; only our own activity comes and goes.
+        let timer = i.pages().timer_compact_text();
+        let ring = i.pages().timer_ring();
+        i.update_display(|d| {
+            d.timer = timer;
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
-                expired = s.sys.expire(now_s());
-                let ours = s.sys.activity();
-                let shown = d.activity.as_ref().map(|a| a.id);
-                match ours {
-                    Some(a) => {
-                        s.demo_activity = Some(a.id);
-                        d.arrival = s.sys.arrival();
-                        d.activity = Some(a);
+                let s = &mut *s;
+                if !s.started {
+                    // Demo: the content is the demo's; only our own activity comes and goes.
+                    expired = s.sys.expire(now_s());
+                    let ours = s.sys.activity();
+                    let shown = d.activity.as_ref().map(|a| a.id);
+                    match ours {
+                        Some(a) => {
+                            s.demo_activity = Some(a.id);
+                            d.arrival = s.sys.arrival();
+                            d.activity = Some(a);
+                        }
+                        None if shown.is_some() && shown == s.demo_activity.take() => d.activity = None,
+                        None => {}
                     }
-                    None if shown.is_some() && shown == s.demo_activity.take() => d.activity = None,
-                    None => {}
+                    return;
+                }
+                let now = s.now.as_ref();
+                let media = crate::split::media_of(now.is_some(), now.is_some_and(|n| n.is_playing));
+                s.sys.set_timer_ring(ring);
+                expired = system_share(&mut s.sys, now_s(), media, d.timer.is_some(), d);
+                let now = s.now.as_ref();
+                let has_lyrics = now.is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
+                // A named accent wins; "Album art" uses the artwork tint.
+                d.accent = named.or(s.accent);
+                d.has_lyrics = has_lyrics;
+                d.outputs = outputs;
+                d.volume = s.sys.audio().map(|a| (a.volume, a.muted));
+                d.mixer = mixer_on.then(|| s.mixer.clone().unwrap_or_default());
+                d.lyric.clone_from(&s.lyric);
+                if s.lyric.is_some() {
+                    d.lyric_next.clone_from(&s.lyric_next);
+                } else {
+                    d.lyric_next.clear();
+                }
+                let keep = |v: &Option<String>| if has_lyrics { v.clone() } else { None };
+                d.lyric_prev = keep(&s.lyric_prev);
+                d.lyric_after = keep(&s.lyric_after);
+                d.lyric_idx = s.lyric_idx.filter(|_| has_lyrics);
+                d.karaoke = s.karaoke.clone().filter(|_| has_lyrics);
+                // The translation row stays for the whole track once any line has one.
+                d.has_translation =
+                    has_lyrics && settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
+                d.translation = s.lyric.as_ref().and(s.translation.clone());
+                d.track_offset = now.map_or(0.0, |n| settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
+                d.peek.clone_from(&s.peek);
+                d.banner_copied = d.banner.as_ref().is_some_and(|b| s.copied == Some(b.id));
+                match now {
+                    Some(n) => {
+                        d.has_media = true;
+                        d.title.clone_from(&n.title);
+                        d.artist.clone_from(&n.artist);
+                        d.source = dyn_win_media::app_name(&n.bundle_id);
+                        d.playing = n.is_playing;
+                        d.position = s.clock.position(Instant::now());
+                        d.duration = n.duration;
+                        d.rate = n.playback_rate;
+                        d.shuffle = n.shuffle;
+                        d.repeat = n.repeat;
+                    }
+                    None => {
+                        d.has_media = false;
+                        d.playing = false;
+                        d.title.clear();
+                        d.artist.clear();
+                        d.source.clear();
+                        d.position = 0.0;
+                        d.duration = 0.0;
+                        d.rate = 0.0;
+                        d.shuffle = None;
+                        d.repeat = None;
+                    }
                 }
             });
-            return i.set_display(d);
-        }
-        let media = crate::split::media_of(now.is_some(), now.as_ref().is_some_and(|n| n.is_playing));
-        let timer = d.timer.is_some();
-        expired = STATE.with(|s| system_share(&mut s.borrow_mut().sys, now_s(), media, timer, &mut d));
-        // A named accent wins; "Album art" uses the artwork tint.
-        d.accent = named.or(accent);
-        d.has_lyrics = has_lyrics;
-        d.outputs = output_rows();
-        d.volume = STATE.with(|s| s.borrow().sys.audio().map(|a| (a.volume, a.muted)));
-        d.mixer = crate::backends::mixer_on().then(|| STATE.with(|s| s.borrow().mixer.clone()).unwrap_or_default());
-        d.lyric = lyric;
-        d.lyric_next = lyric_next;
-        d.lyric_prev = if has_lyrics { lyric_prev } else { None };
-        d.lyric_after = if has_lyrics { lyric_after } else { None };
-        d.lyric_idx = if has_lyrics { lyric_idx } else { None };
-        d.karaoke = if has_lyrics { karaoke } else { None };
-        d.translation = translation;
-        d.has_translation = has_translation;
-        d.track_offset = now.as_ref().map_or(0.0, |n| settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));
-        d.peek = STATE.with(|s| s.borrow().peek.clone());
-        d.banner_copied = d.banner.as_ref().is_some_and(|b| STATE.with(|s| s.borrow().copied) == Some(b.id));
-        match &now {
-            Some(n) => {
-                d.has_media = true;
-                d.title = n.title.clone();
-                d.artist = n.artist.clone();
-                d.source = dyn_win_media::app_name(&n.bundle_id);
-                d.playing = n.is_playing;
-                d.position = position;
-                d.duration = n.duration;
-                d.rate = n.playback_rate;
-                d.shuffle = n.shuffle;
-                d.repeat = n.repeat;
-            }
-            None => {
-                d.has_media = false;
-                d.playing = false;
-                d.title.clear();
-                d.artist.clear();
-                d.source.clear();
-                d.position = 0.0;
-                d.duration = 0.0;
-                d.rate = 0.0;
-                d.shuffle = None;
-                d.repeat = None;
-            }
-        }
-        i.set_display(d)
+        })
     });
     log_err("refresh", r.unwrap_or(Ok(())));
     if expired {
@@ -1890,6 +1906,14 @@ pub fn refresh() {
     }
     sync_progress_tick();
     sync_load_sampling();
+}
+
+/// The media page's once-a-second label tick: the position only (the bar
+/// runs on the compositor), not a whole refresh.
+fn tick_progress() {
+    let position = STATE.with(|s| s.borrow().clock.position(Instant::now()));
+    log_err("progress", with_island(|i| i.set_position(position)).unwrap_or(Ok(())));
+    sync_progress_tick();
 }
 
 /// The pushed activities' share of `d` at `now` (activity clock): drop what
@@ -1938,7 +1962,7 @@ fn sync_progress_tick() {
         (n.is_some_and(|n| n.is_playing), n.map_or(1.0, |n| n.playback_rate), s.clock.position(Instant::now()))
     });
     TICK_T.with(|t| match progress_tick_delay(visible, playing, rate, pos) {
-        Some(secs) => t.schedule(secs, refresh),
+        Some(secs) => t.schedule(secs, tick_progress),
         None => t.cancel(),
     });
 }
@@ -2176,6 +2200,30 @@ fn dev_action(name: &str) -> bool {
     }
     if let Some(v) = name.strip_prefix("demo-download") {
         demo_download(v == ":bytes", 0);
+        return true;
+    }
+    // `timer-demo:<minutes>:<skip seconds>`: start a focus timer run now (`--timer-demo`).
+    if let Some((m, sk)) = name.strip_prefix("timer-demo:").and_then(|v| v.split_once(':')) {
+        if let (Ok(m), Ok(sk)) = (m.parse(), sk.parse()) {
+            log_err("timer demo", with_island(|i| i.pages().demo_timer(m, Duration::from_secs(sk))).unwrap_or(Ok(())));
+        }
+        return true;
+    }
+    // `demo-agents:<n>`: n agent sessions at work (no hook, no pipe), for 10 min.
+    if let Some(n) = name.strip_prefix("demo-agents:").and_then(|v| v.parse::<u64>().ok()) {
+        use dyn_core::agent::{AgentMsg, Phase, Source};
+        let lang = settings::language();
+        let r = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let mut r = system::Reaction::default();
+            for i in 0..n.min(4) {
+                let msg = AgentMsg { source: Source::Claude, phase: Phase::Working, project: format!("demo-{}", i + 1), ..Default::default() };
+                let a = system::agent_activity(Kind::Agent, &msg, lang, true);
+                r = r.or(s.sys.at(now_s()).push_keyed_for(Kind::Agent, 0xA6E0 + i, a, 600.0).0);
+            }
+            r
+        });
+        apply_system(r);
         return true;
     }
     if let Some(ev) = name.strip_prefix("notice:").and_then(dev_notice) {
