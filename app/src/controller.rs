@@ -73,6 +73,10 @@ struct State {
     /// CPU/RAM sampling currently requested from the system monitor.
     load_on: bool,
     audio: Option<AudioState>,
+    /// Last battery (percent) of each connected Bluetooth audio device, by
+    /// name: the output picker's type line ("Bluetooth · 82%"). Read when it
+    /// connects (or at launch), not live.
+    bt_battery: std::collections::HashMap<String, u8>,
     /// Which activities show, attached and in the bubble (`dyn_core::activity`).
     arbiter: Arbiter<Activity>,
     /// An arrival the island has not finished showing (see `consume`).
@@ -291,7 +295,8 @@ fn handle(ev: Event) {
                 let mut s = s.borrow_mut();
                 let was = s.audio.as_ref().is_some_and(|a| a.default_is_bluetooth());
                 let now = a.default_is_bluetooth();
-                let rows = s.audio.as_ref().map(|a| a.picker_rows()) != Some(a.picker_rows());
+                // The picker lists the devices and slides the volume.
+                let rows = s.audio.as_ref().map(|a| (a.picker_rows(), a.volume, a.muted)) != Some((a.picker_rows(), a.volume, a.muted));
                 s.audio = Some(a);
                 (was != now, rows)
             });
@@ -299,7 +304,8 @@ fn handle(ev: Event) {
             if bt_changed {
                 schedule_lyrics();
             }
-            // The output picker lists the devices: follow adds / removes / the default.
+            // The output picker lists the devices: follow adds / removes / the
+            // default, and its slider the volume.
             if rows_changed {
                 refresh();
             }
@@ -929,7 +935,19 @@ fn on_power(p: PowerState) {
 }
 
 fn on_bluetooth(b: BluetoothEvent) {
-    if !crate::settings::read(|c| c.system.bluetooth_activity) {
+    // The output picker's type line shows the battery, whatever announces it.
+    let name = b.name.trim().to_owned();
+    let changed = STATE.with(|s| {
+        let map = &mut s.borrow_mut().bt_battery;
+        match (b.connected, b.battery) {
+            (true, Some(pct)) => map.insert(name, pct) != Some(pct),
+            _ => map.remove(&name).is_some(),
+        }
+    });
+    if changed {
+        refresh();
+    }
+    if !b.announce || !crate::settings::read(|c| c.system.bluetooth_activity) {
         return;
     }
     let text = match (b.connected, b.battery) {
@@ -1091,7 +1109,8 @@ fn refresh_island() {
                 .filter(|p| p.has_battery)
                 .map(|p| dyn_style::sysmon::Battery { percent: p.percent, charging: p.charging }),
         };
-        let outputs = s.audio.as_ref().map(|a| a.picker_rows()).unwrap_or_default();
+        let outputs = s.audio.as_ref().map(|a| a.picker_rows_with(|n| s.bt_battery.get(n).copied())).unwrap_or_default();
+        let volume = s.audio.as_ref().map(|a| (a.volume, a.muted));
         // The translation row stays for the whole track once any line has one.
         let bilingual = has && crate::settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some()));
         translation = (s.lyric.as_ref().and(s.translation.clone()), bilingual);
@@ -1100,9 +1119,9 @@ fn refresh_island() {
         } else {
             (None, None, None, None)
         };
-        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs), monitor)
+        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs, volume), monitor)
     });
-    let (lyric_next, outputs) = lyric_next;
+    let (lyric_next, outputs, volume) = lyric_next;
     let peek = STATE.with(|s| s.borrow().peek.clone());
     let quota = quota_now();
     let quota_th = crate::settings::read(|c| c.ai_quota.thresholds());
@@ -1129,6 +1148,7 @@ fn refresh_island() {
         d.monitor = monitor;
         d.quota_rows = quota_rows;
         d.outputs = outputs;
+        d.volume = volume;
         d.mixer = crate::backends::mixer_on().then(|| STATE.with(|s| s.borrow().mixer.clone()).unwrap_or_default());
         (d.translation, d.has_translation) = translation;
         (d.lyric_prev, d.lyric_after, d.lyric_idx, d.karaoke) = area;
@@ -1331,6 +1351,14 @@ pub fn action(name: &str) {
         set_default_output(id);
         return;
     }
+    if let Some(v) = name.strip_prefix("output-volume:").and_then(|v| v.parse::<f32>().ok()) {
+        set_output_volume(v);
+        return;
+    }
+    if name == "sound-settings" {
+        open_sound_settings();
+        return;
+    }
     if let Some(secs) = name.strip_prefix("seek:").and_then(|v| v.parse::<f64>().ok()) {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -1407,6 +1435,42 @@ fn play_mode(shuffle: bool) {
     });
     if sent.is_some() {
         refresh();
+    }
+}
+
+/// The output picker's volume slider: set the default output's volume (no
+/// HUD: the slider shows it). Only with the system monitor running (never in
+/// a demo); `DYN_OUTPUT_DRY_RUN` set: only log it.
+fn set_output_volume(v: f32) {
+    let v = v.clamp(0.0, 1.0);
+    if std::env::var_os("DYN_OUTPUT_DRY_RUN").is_some() {
+        eprintln!("22nd Dynamic: output picker (dry run): would set the volume to {v:.2}");
+        return;
+    }
+    if STATE.with(|s| s.borrow().system.is_none()) {
+        return;
+    }
+    let muted = STATE.with(|s| s.borrow().audio.as_ref().is_some_and(|a| a.muted));
+    match dyn_mac_system::set_volume(v) {
+        Ok(()) => STATE.with(|s| {
+            if let Some(a) = s.borrow_mut().audio.as_mut() {
+                // `set_volume` unmutes only when raising.
+                a.muted = muted && v <= a.volume;
+                a.volume = v;
+            }
+        }),
+        Err(e) => eprintln!("22nd Dynamic: output volume: {e:?}"),
+    }
+}
+
+/// The picker's "Sound Settings…" row: System Settings › Sound.
+fn open_sound_settings() {
+    island::with(|i| i.close_picker());
+    for url in ["x-apple.systempreferences:com.apple.Sound-Settings.extension", "x-apple.systempreferences:com.apple.preference.sound"] {
+        let Some(u) = objc2_foundation::NSURL::URLWithString(&objc2_foundation::NSString::from_str(url)) else { continue };
+        if objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&u) {
+            return;
+        }
     }
 }
 

@@ -1,13 +1,16 @@
 //! The expanded media page's optional controls (as on Windows): shuffle /
 //! repeat beside the transport (shown only when the player supports them),
 //! the audio output button in the tab row and the output picker it opens — a
-//! sheet over the media page listing the output devices (glyph, name,
-//! checkmark on the default; a click sets the default output). With the
-//! per-app mixer on (`media.per_app_volume`, macOS 14.4+) the sheet's title
-//! row has two captions, Output and Apps; the Apps view lists one row per
-//! app (its icon, name, a level slider drawn like the progress bar, a mute
-//! toggle). The slider is dragged through the island's mouse events
-//! ([`MediaExtras::slider_at`]).
+//! sheet over the media page laid out like Control Center's Sound module:
+//! the output volume slider, one row per device (a round icon well, filled
+//! with the system accent on the current output; the name over a type line
+//! such as "Bluetooth · 82%"; a click sets the default output) and a
+//! "Sound Settings…" row. With the per-app mixer on (`media.per_app_volume`,
+//! macOS 14.4+) the sheet's header is a two-segment control, Output and
+//! Apps; the Apps view lists one row per app in the same grid (its icon in
+//! the well, name, a level slider, a mute toggle). The sliders are dragged
+//! through the island's mouse events ([`MediaExtras::slider_at`]); the row
+//! under the pointer gets a soft highlight ([`MediaExtras::hover_at`]).
 //!
 //! A child of [`crate::island`], so it builds from the island's own view
 //! helpers. The island hooks it in at its build, layout, render, page / mode
@@ -20,7 +23,7 @@ use dyn_style::layout::{mixer, output_rect, picker, PickerView, Rect as TokRect,
 use dyn_style::look;
 use std::collections::HashMap;
 
-/// Row slots built once: enough for the tallest media page.
+/// Row slots built once: enough for the tallest list.
 const SLOTS: usize = 8;
 
 const MODE_PT: CGFloat = tok_layout::media::MODE_GLYPH_PT as CGFloat;
@@ -41,11 +44,75 @@ fn tint((r, g, b, a): (f64, f64, f64, f64)) -> Retained<NSColor> {
     color(r, g, b, a)
 }
 
+fn contains(r: TokRect, p: (f32, f32)) -> bool {
+    p.0 >= r.x && p.0 < r.right() && p.1 >= r.y && p.1 < r.bottom()
+}
+
+/// A layer-backed view with continuous rounded corners.
+fn rounded(mtm: MainThreadMarker, radius: f32) -> Retained<NSView> {
+    let v = layer_view(mtm, NSRect::ZERO);
+    let l = layer(&v);
+    l.setCornerRadius(CGFloat::from(radius));
+    l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    v
+}
+
+/// A borderless, title-less button over its whole parent, sending `action`.
+fn hit_button(mtm: MainThreadMarker, host: &HostView, action: Sel, tag: isize) -> Retained<NSButton> {
+    // SAFETY: `host` lives as long as the panel and implements `action`.
+    let hit = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(host), Some(action), mtm) };
+    hit.setBordered(false);
+    hit.setTransparent(true);
+    hit.setTag(tag);
+    hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    hit
+}
+
+/// A slider: the progress bar's track and its fill.
+struct Slider {
+    track: Retained<NSView>,
+    fill: Retained<CALayer>,
+}
+
+impl Slider {
+    fn build(mtm: MainThreadMarker, parent: &NSView) -> Slider {
+        let track = layer_view(mtm, NSRect::ZERO);
+        layer(&track).setMasksToBounds(true);
+        let fill = CALayer::new();
+        fill.setAnchorPoint(CGPoint::ZERO);
+        fill.setPosition(CGPoint::ZERO);
+        layer(&track).addSublayer(&fill);
+        crate::accessibility::set_decorative(&track);
+        parent.addSubview(&track);
+        Slider { track, fill }
+    }
+
+    /// Frame (the hovered or resting track), level and tones, without
+    /// implicit animation: the fill follows the pointer exactly.
+    fn show(&self, frame: CGRect, level: f32, muted: bool, high: bool) {
+        objc2_quartz_core::CATransaction::begin();
+        objc2_quartz_core::CATransaction::setDisableActions(true);
+        self.track.setFrame(frame);
+        let l = layer(&self.track);
+        l.setCornerRadius(frame.size.height / 2.0);
+        // Control Center's slider: a neutral fill on the translucent track;
+        // muted dims both.
+        l.setBackgroundColor(Some(&rgba(contrast_rgba(look::mixer_track(muted), high)).CGColor()));
+        let w = frame.size.width * CGFloat::from(dyn_core::mixer::clamp_level(level));
+        self.fill.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(w, frame.size.height)));
+        self.fill.setBackgroundColor(Some(&rgba(contrast_rgba(look::mixer_fill(muted), high)).CGColor()));
+        objc2_quartz_core::CATransaction::commit();
+    }
+}
+
+/// One device row of the Outputs view.
 struct Row {
     root: Retained<NSView>,
+    well: Retained<NSView>,
     icon: Retained<NSImageView>,
     name: Retained<NSTextField>,
-    check: Retained<NSImageView>,
+    detail: Retained<NSTextField>,
+    hit: Retained<NSButton>,
 }
 
 /// One row of the Apps view.
@@ -53,9 +120,36 @@ struct MixRow {
     root: Retained<NSView>,
     icon: Retained<NSImageView>,
     name: Retained<NSTextField>,
-    track: Retained<NSView>,
-    fill: Retained<CALayer>,
+    slider: Slider,
     mute: Retained<NSButton>,
+}
+
+/// The Outputs view's volume row: speaker glyph, slider, level readout.
+struct Volume {
+    root: Retained<NSView>,
+    glyph: Retained<NSImageView>,
+    slider: Slider,
+    value: Retained<NSTextField>,
+}
+
+/// What the pointer is over in the open picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hover {
+    /// A device row (visible slot).
+    Row(usize),
+    /// A mixer row's slider (visible slot).
+    Mix(usize),
+    Volume,
+    Footer,
+}
+
+/// A slider under the pointer ([`MediaExtras::slider_at`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SliderHit {
+    /// The output volume, at this fraction.
+    Volume(f32),
+    /// App `Some(index)` (a press) or the held one (`None`), at this fraction.
+    App(Option<usize>, f32),
 }
 
 pub(super) struct MediaExtras {
@@ -68,6 +162,12 @@ pub(super) struct MediaExtras {
     content: Retained<NSView>,
     caption: Retained<NSTextField>,
     rows: Vec<Row>,
+    volume: Volume,
+    /// The hairline over the footer, and the "Sound Settings…" row.
+    divider: Retained<NSView>,
+    footer: Retained<NSView>,
+    footer_label: Retained<NSTextField>,
+    footer_hit: Retained<NSButton>,
     /// While the mixer is on, the caption's place holds a two-segment
     /// control (as the tab row): the recessed track, the raised segment of
     /// the shown view, and the "Output" / "Apps" labels; the hits above
@@ -88,6 +188,9 @@ pub(super) struct MediaExtras {
     /// A slider being dragged: (app key, level); the row holds it (by key:
     /// the list may reorder mid-drag).
     drag: RefCell<Option<(String, f32)>>,
+    /// The output volume slider being dragged, at this level.
+    volume_drag: Cell<Option<f32>>,
+    hover: Cell<Option<Hover>>,
     /// App icons by key (`None`: none found, the row shows a glyph).
     icons: RefCell<HashMap<String, Option<Retained<NSImage>>>>,
 }
@@ -123,35 +226,58 @@ impl MediaExtras {
         sheet.setHidden(true);
         let caption = role_label(mtm, TextRole::Source);
         sheet.addSubview(&caption);
+
+        let volume = {
+            let root = layer_view(mtm, NSRect::ZERO);
+            let glyph = NSImageView::new(mtm);
+            glyph.setImageScaling(NSImageScaling::ScaleNone);
+            crate::accessibility::set_decorative(&glyph);
+            root.addSubview(&glyph);
+            let slider = Slider::build(mtm, &root);
+            // Rex's touch: the level in monospaced digits, muted.
+            let value = mono_label(mtm, CGFloat::from(picker::DETAIL_PT), Label::Secondary.alpha());
+            value.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+            crate::accessibility::set_decorative(&value);
+            root.addSubview(&value);
+            root.setHidden(true);
+            sheet.addSubview(&root);
+            Volume { root, glyph, slider, value }
+        };
+
         let mut rows = Vec::with_capacity(SLOTS);
         for slot in 0..SLOTS {
-            let row = layer_view(mtm, NSRect::ZERO);
-            {
-                let l = layer(&row);
-                l.setCornerRadius(CGFloat::from(picker::ROW_RADIUS));
-                l.setCornerCurve(unsafe { kCACornerCurveContinuous });
-            }
+            let row = rounded(mtm, picker::ROW_RADIUS);
+            let well = rounded(mtm, picker::WELL / 2.0);
             let icon = NSImageView::new(mtm);
             icon.setImageScaling(NSImageScaling::ScaleNone);
-            let name = label(mtm, 13.0, unsafe { NSFontWeightRegular }, Label::Primary.alpha());
-            let check = NSImageView::new(mtm);
-            check.setImageScaling(NSImageScaling::ScaleNone);
-            for v in [&*icon as &NSView, &name, &check] {
+            well.addSubview(&icon);
+            let name = label(mtm, CGFloat::from(picker::NAME_PT), unsafe { NSFontWeightRegular }, Label::Primary.alpha());
+            let detail = label(mtm, CGFloat::from(picker::DETAIL_PT), unsafe { NSFontWeightRegular }, Label::Secondary.alpha());
+            for v in [&*well as &NSView, &name, &detail] {
                 crate::accessibility::set_decorative(v);
                 row.addSubview(v);
             }
             // The whole row is one borderless, title-less button.
-            // SAFETY: `host` lives as long as the panel and implements `actionDevice:`.
-            let hit = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(host), Some(sel!(actionDevice:)), mtm) };
-            hit.setBordered(false);
-            hit.setTransparent(true);
-            hit.setTag(slot as isize);
-            hit.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+            let hit = hit_button(mtm, host, sel!(actionDevice:), slot as isize);
             row.addSubview(&hit);
             row.setHidden(true);
             sheet.addSubview(&row);
-            rows.push(Row { root: row, icon, name, check });
+            rows.push(Row { root: row, well, icon, name, detail, hit });
         }
+
+        let divider = layer_view(mtm, NSRect::ZERO);
+        crate::accessibility::set_decorative(&divider);
+        divider.setHidden(true);
+        sheet.addSubview(&divider);
+        let footer = rounded(mtm, picker::ROW_RADIUS);
+        let footer_label = label(mtm, CGFloat::from(picker::NAME_PT), unsafe { NSFontWeightRegular }, Label::Secondary.alpha());
+        crate::accessibility::set_decorative(&footer_label);
+        footer.addSubview(&footer_label);
+        let footer_hit = hit_button(mtm, host, sel!(actionSoundSettings:), 0);
+        footer.addSubview(&footer_hit);
+        footer.setHidden(true);
+        sheet.addSubview(&footer);
+
         let segments = layer_view(mtm, NSRect::ZERO);
         let segment = layer_view(mtm, NSRect::ZERO);
         for (v, white, r) in [
@@ -176,11 +302,8 @@ impl MediaExtras {
         });
         // Segment hits: 0 = Output, 1 = Apps (above the labels).
         let view_hits = [0isize, 1].map(|tag| {
-            // SAFETY: `host` lives as long as the panel and implements `actionPickerView:`.
-            let hit = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(host), Some(sel!(actionPickerView:)), mtm) };
-            hit.setBordered(false);
-            hit.setTransparent(true);
-            hit.setTag(tag);
+            let hit = hit_button(mtm, host, sel!(actionPickerView:), tag);
+            hit.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
             hit.setHidden(true);
             sheet.addSubview(&hit);
             hit
@@ -191,28 +314,19 @@ impl MediaExtras {
             root.setHidden(true);
             let icon = NSImageView::new(mtm);
             icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            let name = label(mtm, 13.0, unsafe { NSFontWeightRegular }, Label::Primary.alpha());
-            let track = layer_view(mtm, NSRect::ZERO);
-            {
-                let l = layer(&track);
-                l.setCornerRadius(CGFloat::from(tok_layout::track_radius(false)));
-                l.setMasksToBounds(true);
-            }
-            let fill = CALayer::new();
-            fill.setAnchorPoint(CGPoint::ZERO);
-            fill.setPosition(CGPoint::ZERO);
-            layer(&track).addSublayer(&fill);
-            for v in [&*icon as &NSView, &name, &track] {
+            let name = label(mtm, CGFloat::from(picker::NAME_PT), unsafe { NSFontWeightRegular }, Label::Primary.alpha());
+            for v in [&*icon as &NSView, &name] {
                 crate::accessibility::set_decorative(v);
                 root.addSubview(v);
             }
+            let slider = Slider::build(mtm, &root);
             let mute = symbol_button(mtm, "speaker.wave.2.fill", ROW_PT, host, sel!(actionMixerMute:));
             mute.setTag(slot as isize);
             root.addSubview(&mute);
             sheet.addSubview(&root);
-            mix.push(MixRow { root, icon, name, track, fill, mute });
+            mix.push(MixRow { root, icon, name, slider, mute });
         }
-        let note = label(mtm, 13.0, unsafe { NSFontWeightRegular }, Label::Secondary.alpha());
+        let note = label(mtm, CGFloat::from(picker::NAME_PT), unsafe { NSFontWeightRegular }, Label::Secondary.alpha());
         note.setHidden(true);
         sheet.addSubview(&note);
         root.addSubview(&sheet);
@@ -224,6 +338,11 @@ impl MediaExtras {
             content: objc2::Message::retain(content),
             caption,
             rows,
+            volume,
+            divider,
+            footer,
+            footer_label,
+            footer_hit,
             segments,
             segment,
             segment_labels,
@@ -235,6 +354,8 @@ impl MediaExtras {
             slot_ids: RefCell::new(Vec::new()),
             view: Cell::new(PickerView::Outputs),
             drag: RefCell::new(None),
+            volume_drag: Cell::new(None),
+            hover: Cell::new(None),
             icons: RefCell::new(HashMap::new()),
         }
     }
@@ -254,13 +375,15 @@ impl MediaExtras {
             return false;
         }
         self.first.set(0);
+        self.hover.set(None);
         *self.drag.borrow_mut() = None;
+        self.volume_drag.set(None);
         true
     }
 
-    /// Rows of the open sheet's list (`PageState::picker`): the page fits it.
-    pub(super) fn picker_rows(&self, d: &Display) -> Option<usize> {
-        self.open.get().then(|| self.rows(d))
+    /// The open sheet's view and rows (`PageState::picker`): the page fits it.
+    pub(super) fn picker_rows(&self, d: &Display) -> Option<(PickerView, usize)> {
+        self.open.get().then(|| (self.view(d), self.rows(d)))
     }
 
     /// Rows listed in the current view.
@@ -279,24 +402,70 @@ impl MediaExtras {
         self.drag.borrow().clone()
     }
 
-    /// The slider under a mouse event at `window_point` (pages-rect
-    /// coordinates from the sheet): on a press, the row's grab rect must
-    /// contain it; while dragging (`held`) any row and height does.
-    /// Returns (app index, or `None` while held; track fraction).
-    pub(super) fn slider_at(&self, window_point: NSPoint, page_h: f32, held: bool) -> Option<(Option<usize>, f32)> {
+    pub(super) fn set_volume_drag(&self, level: Option<f32>) {
+        self.volume_drag.set(level);
+    }
+
+    pub(super) fn volume_drag(&self) -> Option<f32> {
+        self.volume_drag.get()
+    }
+
+    /// A mouse event at `window_point` in pages-rect coordinates.
+    fn local(&self, window_point: NSPoint, page_h: f32) -> (f32, f32) {
         let s = picker::sheet(page_h);
         let p = self.sheet.convertPoint_fromView(window_point, None);
-        let local = (p.x as f32 + s.x, s.y + s.h - p.y as f32);
-        let parts = |slot: usize| mixer::row_parts(picker::row(slot));
-        if held {
-            return Some((None, mixer::fraction_at(&parts(0), local.0)));
+        (p.x as f32 + s.x, s.y + s.h - p.y as f32)
+    }
+
+    /// The slider under a mouse event at `window_point`: on a press, a
+    /// slider's grab rect must contain it (the volume slider in the Outputs
+    /// view, an app's in the Apps view); while dragging (`held`: `true` the
+    /// volume, `false` an app) any height does.
+    pub(super) fn slider_at(&self, window_point: NSPoint, d: &Display, page_h: f32, held: Option<bool>) -> Option<SliderHit> {
+        let local = self.local(window_point, page_h);
+        let volume = picker::volume_parts().track;
+        let parts = |slot: usize| mixer::row_parts(mixer::row(slot));
+        match held {
+            Some(true) => return Some(SliderHit::Volume(picker::slider_fraction(volume, local.0))),
+            Some(false) => return Some(SliderHit::App(None, mixer::fraction_at(&parts(0), local.0))),
+            None => {}
+        }
+        if self.view(d) == PickerView::Outputs {
+            return contains(picker::slider_grab(volume), local).then(|| SliderHit::Volume(picker::slider_fraction(volume, local.0)));
         }
         let first = self.first.get();
         (0..SLOTS).find_map(|slot| {
-            let g = mixer::grab(&parts(slot));
-            let hit = local.0 >= g.x && local.0 < g.right() && local.1 >= g.y && local.1 < g.bottom();
-            hit.then(|| (Some(first + slot), mixer::fraction_at(&parts(slot), local.0)))
+            contains(mixer::grab(&parts(slot)), local).then(|| SliderHit::App(Some(first + slot), mixer::fraction_at(&parts(slot), local.0)))
         })
+    }
+
+    /// The pointer moved to `window_point` (`None`: it left the island):
+    /// the row (or slider) under it gets its hover look. Whether that
+    /// changed.
+    pub(super) fn hover_at(&self, window_point: Option<NSPoint>, d: &Display, page_h: f32) -> bool {
+        let next = window_point.filter(|_| self.open.get()).and_then(|wp| {
+            let local = self.local(wp, page_h);
+            let view = self.view(d);
+            let shown = picker::visible(view, self.rows(d), self.first.get(), page_h);
+            match view {
+                PickerView::Outputs => {
+                    if contains(picker::slider_grab(picker::volume_parts().track), local) {
+                        return Some(Hover::Volume);
+                    }
+                    if picker::footer(view, shown.len()).is_some_and(|f| contains(f, local)) {
+                        return Some(Hover::Footer);
+                    }
+                    (0..shown.len()).find(|&slot| contains(picker::row(view, slot), local)).map(Hover::Row)
+                }
+                PickerView::Apps => (0..shown.len()).find(|&slot| contains(mixer::grab(&mixer::row_parts(mixer::row(slot))), local)).map(Hover::Mix),
+            }
+        });
+        self.hover.replace(next) != next
+    }
+
+    /// `--demo-output=hover`: the second device row as under the pointer.
+    pub(super) fn demo_hover(&self) {
+        self.hover.set(Some(Hover::Row(1)));
     }
 
     /// The icon of app `a`, cached by key: its running process's, else the
@@ -329,18 +498,23 @@ impl MediaExtras {
         self.open.get()
     }
 
-    /// Frames for a media page `page_h` tall.
+    /// Frames for a media page `page_h` tall (the footer follows the list
+    /// in [`MediaExtras::render`]).
     pub(super) fn layout(&self, page_h: f32) {
         let s = picker::sheet(page_h);
         self.sheet.setFrame(on_page(s));
         self.caption.setFrame(inside(picker::TITLE, s));
+        let vr = picker::volume_row();
+        let vp = picker::volume_parts();
+        self.volume.root.setFrame(inside(vr, s));
+        self.volume.glyph.setFrame(inside(vp.glyph, vr));
+        self.volume.value.setFrame(inside(vp.value, vr));
         for (slot, row) in self.rows.iter().enumerate() {
-            let r = picker::row(slot);
+            let r = picker::row(PickerView::Outputs, slot);
             row.root.setFrame(inside(r, s));
-            let (icon, name, check) = picker::row_parts(r);
-            row.icon.setFrame(inside(icon, r));
-            row.name.setFrame(inside(name, r));
-            row.check.setFrame(inside(check, r));
+            let well = picker::well(r);
+            row.well.setFrame(inside(well, r));
+            row.icon.setFrame(inside(TokRect::new(0.0, 0.0, well.w, well.h), TokRect::new(0.0, 0.0, well.w, well.h)));
         }
         self.segments.setFrame(inside(picker::segments(), s));
         for (i, v) in [PickerView::Outputs, PickerView::Apps].into_iter().enumerate() {
@@ -353,16 +527,16 @@ impl MediaExtras {
         let shown = picker::view_tab(self.view.get());
         motion::no_actions(|| self.segment.setFrame(inside(shown, s)));
         for (slot, row) in self.mix.iter().enumerate() {
-            let r = picker::row(slot);
+            let r = mixer::row(slot);
             row.root.setFrame(inside(r, s));
             let parts = mixer::row_parts(r);
             row.icon.setFrame(inside(parts.icon, r));
             row.name.setFrame(inside(parts.name, r));
-            row.track.setFrame(inside(parts.track, r));
             row.mute.setFrame(inside(parts.mute, r));
         }
-        let first = picker::row(0);
-        self.note.setFrame(inside(TokRect::new(first.x + 8.0, first.y + (first.h - 18.0) / 2.0, first.w - 16.0, 18.0), s));
+        let first = mixer::row(0);
+        let x = picker::text_x(first);
+        self.note.setFrame(inside(TokRect::new(x, first.y + (first.h - 16.0) / 2.0, first.right() - picker::ROW_PAD - x, 16.0), s));
     }
 
     /// Shuffle / repeat state and tint, the output button, the picker rows.
@@ -394,6 +568,8 @@ impl MediaExtras {
             self.output.setContentTintColor(Some(&ramp(Label::Primary)));
         }
 
+        let high = crate::accessibility::increase_contrast();
+        let tones = look::picker_tones(high);
         let view = self.view(d);
         let mixer_on = d.mixer.is_some();
         // Mixer off: the "OUTPUT" eyebrow. On: the Output / Apps segments.
@@ -434,9 +610,19 @@ impl MediaExtras {
             self.caption.setTextColor(Some(&color(1.0, 1.0, 1.0, tokens::style(TextRole::Source).alpha)));
             set_role_text(&self.caption, TextRole::Source, crate::settings::t("island.output"));
         }
-        let shown = picker::visible(self.rows(d), self.first.get(), page_h);
+        let shown = picker::visible(view, self.rows(d), self.first.get(), page_h);
         self.first.set(shown.start);
         let devices = view == PickerView::Outputs;
+        let hover = self.hover.get();
+        let hover_bg = |on: bool| if on { color(1.0, 1.0, 1.0, tones.hover).CGColor() } else { color(0.0, 0.0, 0.0, 0.0).CGColor() };
+
+        // The volume row.
+        self.volume.root.setHidden(!devices);
+        if devices {
+            self.render_volume(d, hover == Some(Hover::Volume), high);
+        }
+
+        let accent = output_accent();
         let mut ids = Vec::new();
         for (slot, row) in self.rows.iter().enumerate() {
             let i = shown.start + slot;
@@ -444,19 +630,55 @@ impl MediaExtras {
             row.root.setHidden(item.is_none());
             let Some(o) = item else { continue };
             ids.push(o.id);
+            // The filled well is the state (Control Center's): the accent
+            // with a white glyph on the current output, a quiet grey well
+            // with a Primary glyph on the others.
+            let (well_bg, glyph) = if o.selected { (accent.clone(), color(1.0, 1.0, 1.0, 1.0)) } else { (color(1.0, 1.0, 1.0, tones.well), ramp(Label::Primary)) };
+            layer(&row.well).setBackgroundColor(Some(&well_bg.CGColor()));
             row.icon.setImage(symbol(o.symbol, ROW_PT).as_deref());
-            row.icon.setContentTintColor(Some(&on(o.selected)));
-            let weight = if o.selected { unsafe { NSFontWeightSemibold } } else { unsafe { NSFontWeightRegular } };
-            row.name.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, weight)));
+            row.icon.setContentTintColor(Some(&glyph));
+            let detail = o.detail(|k| crate::settings::t(k).to_owned());
+            let r = picker::row(PickerView::Outputs, slot);
+            let parts = picker::device_parts(r, detail.is_some());
+            row.name.setFrame(inside(parts.name, r));
+            row.detail.setFrame(inside(parts.detail, r));
             row.name.setStringValue(&NSString::from_str(&o.name));
-            row.check.setImage(if o.selected { symbol("checkmark", ROW_PT) } else { None }.as_deref());
-            row.check.setContentTintColor(Some(&on(true)));
-            let capsule = if o.selected { color(1.0, 1.0, 1.0, look::TAB_CAPSULE_WHITE).CGColor() } else { color(0.0, 0.0, 0.0, 0.0).CGColor() };
-            layer(&row.root).setBackgroundColor(Some(&capsule));
-            row.root.setAccessibilityElement(true);
-            row.root.setAccessibilityLabel(Some(&NSString::from_str(&o.name)));
+            row.name.setTextColor(Some(&ramp(Label::Primary)));
+            row.detail.setHidden(detail.is_none());
+            row.detail.setStringValue(&NSString::from_str(detail.as_deref().unwrap_or("")));
+            row.detail.setTextColor(Some(&ramp(Label::Secondary)));
+            motion::no_actions(|| layer(&row.root).setBackgroundColor(Some(&hover_bg(hover == Some(Hover::Row(slot))))));
+            // VoiceOver: "AirPods Pro, Bluetooth · 82%, current output".
+            let mut spoken = o.name.clone();
+            if let Some(dt) = &detail {
+                spoken = format!("{spoken}, {dt}");
+            }
+            if o.selected {
+                spoken = format!("{spoken}, {}", crate::settings::t("island.output.current"));
+            }
+            crate::accessibility::set_label(&row.hit, &spoken);
+            row.hit.setAccessibilitySelected(o.selected);
         }
         *self.slot_ids.borrow_mut() = ids;
+
+        // The footer: a hairline, then "Sound Settings…" (Outputs only).
+        let s = picker::sheet(page_h);
+        let footer = picker::footer(view, shown.len()).filter(|_| devices);
+        self.footer.setHidden(footer.is_none());
+        self.divider.setHidden(footer.is_none());
+        if let (Some(f), Some(line)) = (footer, picker::divider(view, shown.len())) {
+            self.footer.setFrame(inside(f, s));
+            self.footer_label.setFrame(inside(picker::footer_label(f), f));
+            self.divider.setFrame(inside(line, s));
+            layer(&self.divider).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tones.divider).CGColor()));
+            let text = crate::settings::t("island.sound_settings");
+            self.footer_label.setStringValue(&NSString::from_str(text));
+            let on = hover == Some(Hover::Footer);
+            self.footer_label.setTextColor(Some(&ramp(if on { Label::Primary } else { Label::Secondary })));
+            motion::no_actions(|| layer(&self.footer).setBackgroundColor(Some(&hover_bg(on))));
+            crate::accessibility::set_label(&self.footer_hit, text);
+        }
+
         let apps: &[MixerApp] = match (&d.mixer, view) {
             (Some(m), PickerView::Apps) => &m.apps,
             _ => &[],
@@ -470,7 +692,8 @@ impl MediaExtras {
                 Some((key, l)) if *key == a.key => *l,
                 _ => a.level,
             };
-            self.render_mix_row(row, a, level);
+            let dragging = self.drag.borrow().as_ref().is_some_and(|(key, _)| *key == a.key);
+            self.render_mix_row(row, slot, a, level, hover == Some(Hover::Mix(slot)) || dragging, high);
         }
         let note = match (&d.mixer, view) {
             (Some(MixerState { blocked: true, .. }), PickerView::Apps) => Some("island.mixer.blocked"),
@@ -483,8 +706,36 @@ impl MediaExtras {
         }
     }
 
-    fn render_mix_row(&self, row: &MixRow, a: &MixerApp, level: f32) {
-        let high = crate::accessibility::increase_contrast();
+    /// The volume row: the level being dragged, else the system's.
+    fn render_volume(&self, d: &Display, hover: bool, high: bool) {
+        let (level, muted) = match (self.volume_drag.get(), d.volume) {
+            (Some(l), _) => (l, false),
+            (None, Some((l, m))) => (l, m),
+            (None, None) => (0.0, false),
+        };
+        let shown = if muted { 0.0 } else { level };
+        let grow = hover || self.volume_drag.get().is_some();
+        let vr = picker::volume_row();
+        let t = picker::slider_track(picker::volume_parts().track, grow);
+        self.volume.slider.show(inside(t, vr), shown, muted, high);
+        let glyph = if muted || shown <= 0.0 {
+            "speaker.slash.fill"
+        } else if shown < 0.5 {
+            "speaker.wave.1.fill"
+        } else {
+            "speaker.wave.2.fill"
+        };
+        self.volume.glyph.setImage(symbol(glyph, ROW_PT).as_deref());
+        self.volume.glyph.setContentTintColor(Some(&rgba(contrast_rgba(look::mixer_speaker(muted), high))));
+        let percent = dyn_core::mixer::percent(shown);
+        self.volume.value.setStringValue(&NSString::from_str(&format!("{percent}%")));
+        self.volume.value.setTextColor(Some(&ramp(Label::Secondary)));
+        let title = crate::settings::t("island.output.volume");
+        self.volume.root.setAccessibilityElement(true);
+        self.volume.root.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title}, {percent}%"))));
+    }
+
+    fn render_mix_row(&self, row: &MixRow, slot: usize, a: &MixerApp, level: f32, grow: bool, high: bool) {
         // A level set but not applied (no audio-capture permission): the row
         // shows what plays (100 %) and names the saved level; the sheet's note
         // says what to allow.
@@ -503,16 +754,9 @@ impl MediaExtras {
                 row.icon.setContentTintColor(Some(&ramp(Label::Secondary)));
             }
         }
-        let t = row.track.frame().size;
-        // No implicit animation: the fill follows the pointer exactly.
-        objc2_quartz_core::CATransaction::begin();
-        objc2_quartz_core::CATransaction::setDisableActions(true);
-        // Control Center's slider: a neutral fill on the translucent track;
-        // muted dims both.
-        layer(&row.track).setBackgroundColor(Some(&rgba(contrast_rgba(look::mixer_track(a.muted), high)).CGColor()));
-        row.fill.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(t.width * CGFloat::from(dyn_core::mixer::clamp_level(level)), t.height)));
-        row.fill.setBackgroundColor(Some(&rgba(contrast_rgba(look::mixer_fill(a.muted), high)).CGColor()));
-        objc2_quartz_core::CATransaction::commit();
+        let r = mixer::row(slot);
+        let t = mixer::track(&mixer::row_parts(r), grow);
+        row.slider.show(inside(t, r), level, a.muted, high);
         let symbol_name = if a.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" };
         if let Some(img) = symbol(symbol_name, ROW_PT) {
             row.mute.setImage(Some(&img));
@@ -540,6 +784,8 @@ impl MediaExtras {
             return false;
         }
         *self.drag.borrow_mut() = None;
+        self.volume_drag.set(None);
+        self.hover.set(None);
         if open {
             self.first.set(0);
             self.sheet.setHidden(false);
@@ -558,8 +804,6 @@ impl MediaExtras {
         true
     }
 
-
-
     /// App behind visible mixer row `slot` (`d`'s apps).
     pub(super) fn app_at<'a>(&self, d: &'a Display, slot: usize) -> Option<(usize, &'a MixerApp)> {
         let i = self.first.get() + slot;
@@ -572,11 +816,18 @@ impl MediaExtras {
     }
 
     /// Scroll the list by `steps` rows (+ = down); whether it moved.
-    pub(super) fn scroll(&self, steps: i32, rows: usize, page_h: f32) -> bool {
+    pub(super) fn scroll(&self, steps: i32, d: &Display, page_h: f32) -> bool {
         let want = (self.first.get() as i64 + i64::from(steps)).max(0) as usize;
-        let next = picker::clamp_first(want, rows, page_h);
+        let next = picker::clamp_first(self.view(d), want, self.rows(d), page_h);
+        self.hover.set(None);
         self.first.replace(next) != next
     }
+}
+
+/// The current output's well: the system accent, darkened if needed so the
+/// white glyph reads (as the ask card's primary button).
+fn output_accent() -> Retained<NSColor> {
+    ask_accent()
 }
 
 /// A media-page rect (`tok_layout::media`, below the tab row) in the page's
@@ -630,7 +881,10 @@ mod tests {
     }
 
     #[test]
-    fn slots_cover_the_tallest_page() {
-        assert!(SLOTS >= picker::max_rows(tok_layout::page_heights::MEDIA_TRANSLATION));
+    fn slots_cover_the_tallest_list() {
+        for view in [PickerView::Outputs, PickerView::Apps] {
+            let h = picker::content_height(view, usize::MAX);
+            assert!(SLOTS >= picker::max_rows(view, h.max(tok_layout::page_heights::MEDIA_TRANSLATION)), "{view:?}");
+        }
     }
 }

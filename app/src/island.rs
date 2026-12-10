@@ -50,6 +50,7 @@ pub use dyn_style::layout::{Mode, Page};
 
 #[path = "media_extras.rs"]
 mod extras;
+use extras::SliderHit;
 #[path = "lyric_area.rs"]
 mod lyric_area;
 #[path = "idle_glance.rs"]
@@ -264,6 +265,8 @@ pub struct Display {
     pub repeat: Option<dyn_core::RepeatMode>,
     /// Audio outputs for the picker (`AudioState::picker_rows`).
     pub outputs: Vec<dyn_core::OutputRow>,
+    /// The default output's volume (0..=1) and mute: the picker's slider.
+    pub volume: Option<(f32, bool)>,
     /// The per-app mixer's apps (`Some` while `media.per_app_volume` is on
     /// and supported: the picker gets its Apps view).
     pub mixer: Option<dyn_core::mixer::MixerState>,
@@ -709,6 +712,9 @@ define_class!(
                 self.fire(&format!("output:{id}"));
             }
         }
+        /// The picker's "Sound Settings…" row.
+        #[unsafe(method(actionSoundSettings:))]
+        fn action_sound_settings(&self, _s: Option<&AnyObject>) { self.fire("sound-settings"); }
         /// A caption of the picker's title row (tag 0 = Output, 1 = Apps).
         #[unsafe(method(actionPickerView:))]
         fn action_picker_view(&self, s: Option<&AnyObject>) {
@@ -2874,6 +2880,19 @@ impl Island {
         }
     }
 
+    /// `--demo-output=hover`: the picker's second row as under the pointer.
+    pub fn demo_picker_hover(&self) {
+        self.extras.demo_hover();
+        self.render_content();
+    }
+
+    /// Close the output picker if it is open (its "Sound Settings…" row).
+    pub fn close_picker(&self) {
+        if self.extras.is_open() {
+            self.toggle_picker();
+        }
+    }
+
     /// Expand on the media page with the picker open on its Apps list (the
     /// mixer's forgotten-mute cue was clicked).
     pub fn show_mixer_apps(&self) {
@@ -2912,19 +2931,39 @@ impl Island {
         Some(dyn_core::mixer::MixerAction::Mute { key, muted }.encode())
     }
 
-    /// Press (`down`) or drag on a mixer slider: the row holds the level under
-    /// the pointer and the app follows at once. Whether the event was taken.
+    /// Press (`down`) or drag on a picker slider (the output volume or an
+    /// app's level): the slider holds the level under the pointer and the
+    /// system / app follows at once. Whether the event was taken.
     fn mixer_from_event(&self, e: &NSEvent, down: bool) -> bool {
-        let held = self.extras.drag().map(|(key, _)| key);
+        let held_app = self.extras.drag().map(|(key, _)| key);
+        let held = match (self.extras.volume_drag(), &held_app) {
+            (Some(_), _) => Some(true),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        };
         if !down && held.is_none() {
             return false;
         }
         if self.mode() != Mode::Expanded || self.page.get() != Page::Media || !self.extras.is_open() {
             return false;
         }
-        let Some((i, f)) = self.extras.slider_at(e.locationInWindow(), self.media_page_h(), held.is_some()) else { return false };
+        let hit = self.extras.slider_at(e.locationInWindow(), &self.display.borrow(), self.media_page_h(), held);
+        let Some(hit) = hit else { return false };
+        let (i, f) = match hit {
+            SliderHit::Volume(f) => {
+                // Whole percent, as the readout shows it.
+                let level = (f * 100.0).round() / 100.0;
+                if self.extras.volume_drag() != Some(level) {
+                    self.extras.set_volume_drag(Some(level));
+                    self.render_content();
+                    self.host.fire(&format!("output-volume:{level:.2}"));
+                }
+                return true;
+            }
+            SliderHit::App(i, f) => (i, f),
+        };
         let level = dyn_core::mixer::level_from_fraction(f);
-        let key = match (held, i) {
+        let key = match (held_app, i) {
             (Some(key), _) => key,
             (None, Some(i)) => match self.display.borrow().mixer.as_ref().and_then(|m| m.apps.get(i)) {
                 Some(a) => a.key.clone(),
@@ -2940,9 +2979,19 @@ impl Island {
         true
     }
 
-    /// The slider was let go: the row keeps the level until the mixer
+    /// A slider was let go: it keeps the level until the system / mixer
     /// reports it.
     fn commit_mixer(&self) {
+        if let Some(level) = self.extras.volume_drag() {
+            self.extras.set_volume_drag(None);
+            {
+                let mut d = self.display.borrow_mut();
+                // Raising unmutes (`set_volume`); lowering keeps a mute.
+                let muted = d.volume.is_some_and(|(was, m)| m && level <= was);
+                d.volume = Some((level, muted));
+            }
+            self.render_content();
+        }
         let Some((key, level)) = self.extras.drag() else { return };
         self.extras.set_drag(None);
         self.update_mixer_app(&key, |a| a.level = level);
@@ -2966,8 +3015,8 @@ impl Island {
         if !self.extras.is_open() {
             return false;
         }
-        let rows = self.extras.rows(&self.display.borrow());
-        if self.extras.scroll(steps, rows, self.media_page_h()) {
+        let moved = self.extras.scroll(steps, &self.display.borrow(), self.media_page_h());
+        if moved {
             self.render_content();
         }
         true
@@ -3743,6 +3792,14 @@ impl Island {
     /// The pointer moved over the hover area: the spot follows it along the
     /// island's top edge (throttled in `Rim::spot_move`).
     fn pointer_moved(&self, e: &NSEvent) {
+        // The open picker's row under the pointer gets its hover look.
+        if self.extras.is_open() {
+            let over = (self.mode() == Mode::Expanded && self.page.get() == Page::Media && self.event_in_island(e)).then(|| e.locationInWindow());
+            let changed = self.extras.hover_at(over, &self.display.borrow(), self.media_page_h());
+            if changed {
+                self.render_content();
+            }
+        }
         if !self.specular_on() || !self.event_in_island(e) {
             self.rim.spot_leave();
             return;

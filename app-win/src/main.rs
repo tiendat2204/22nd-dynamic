@@ -194,6 +194,7 @@ fn demo_display(position: f64) -> island::Display {
         // `--demo-mixer` / `--demo-output`: outputs to pick and fake apps in the mixer.
         outputs: if demo_mixer() { dyn_core::mixer::demo_outputs() } else { Vec::new() },
         mixer: demo_mixer().then(dyn_core::mixer::demo),
+        volume: demo_mixer().then_some((dyn_core::mixer::DEMO_VOLUME, false)),
         ..Default::default()
     }
 }

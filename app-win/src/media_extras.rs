@@ -1,11 +1,14 @@
 //! The expanded media page's optional controls: shuffle / repeat beside the
 //! transport (shown only when the player supports them), the audio output
 //! button in the tab row and the output picker it opens — a sheet over the
-//! media page listing the output devices (glyph, name, checkmark on the
-//! default; the selected one sets the default output). With the per-app
-//! mixer on (`media.per_app_volume`) the sheet's title row has two captions,
-//! Output and Apps; the Apps view lists one row per app playing audio (its
-//! icon, name, a level slider drawn like the progress bar, a mute toggle).
+//! media page laid out like the macOS one (Control Center's Sound module):
+//! the output volume slider, one row per device (a round icon well, filled
+//! with the system accent on the default output; the name over a type line)
+//! and a "Sound settings" row. With the per-app mixer on
+//! (`media.per_app_volume`) the sheet's title row has two captions, Output
+//! and Apps; the Apps view lists one row per app playing audio in the same
+//! grid (its icon in the well, name, a level slider drawn like the progress
+//! bar, a mute toggle).
 //!
 //! A child of [`crate::island`], so it builds from the island's own visual
 //! helpers. The island hooks it in at its build, layout, render, press,
@@ -24,16 +27,62 @@ const SLOTS: usize = 8;
 /// Picker caption ("OUTPUT"): the media page's caps eyebrow.
 const CAPTION: TextStyle = token(TextRole::Source);
 
-fn row_name(selected: bool) -> TextStyle {
-    TextStyle::text(13.0, if selected { Weight::Semibold } else { Weight::Regular }, Label::Primary.alpha() as f32)
+fn row_name() -> TextStyle {
+    TextStyle::text(picker::NAME_PT, Weight::Regular, Label::Primary.alpha() as f32)
 }
 
+fn row_detail() -> TextStyle {
+    TextStyle::text(picker::DETAIL_PT, Weight::Regular, Label::Secondary.alpha() as f32)
+}
+
+/// A device row: the whole row presses as one button (its label the name).
 struct Row {
     button: Button,
-    /// Neutral capsule behind the selected row.
-    capsule: SpriteVisual,
+    /// The round icon well: the accent on the default output, a quiet grey
+    /// on the others.
+    well_brush: CompositionColorBrush,
     icon: TextSurface,
-    check: TextSurface,
+    detail: TextSurface,
+}
+
+/// A slider: the progress bar's track and fill (kept alive with its row).
+struct Slider {
+    _track: ContainerVisual,
+    track_brush: CompositionColorBrush,
+    _clip: CompositionRoundedRectangleGeometry,
+    fill: SpriteVisual,
+    fill_brush: CompositionColorBrush,
+}
+
+impl Slider {
+    fn build(c: &Compositor, parent: &ContainerVisual, t: Rect) -> Result<Slider> {
+        let track = container(c, parent)?;
+        track.SetOffset(Vector3 { X: t.x, Y: t.y, Z: 0.0 })?;
+        track.SetSize(Vector2 { X: t.w, Y: t.h })?;
+        let clip = round_clip(c, &track, (t.w, t.h), t.h / 2.0)?;
+        let (bg, track_brush) = solid(c, &track, label(Label::Quaternary))?;
+        bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let (fill, fill_brush) = solid(c, &track, fill_tint(None, true, false))?;
+        fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        fill.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+        Ok(Slider { _track: track, track_brush, _clip: clip, fill, fill_brush })
+    }
+
+    /// Control Center's slider: a neutral fill on the translucent track;
+    /// muted dims both.
+    fn show(&self, level: f32, muted: bool, hc: bool) -> Result<()> {
+        self.fill.SetScale(Vector3 { X: dyn_core::mixer::clamp_level(level), Y: 1.0, Z: 1.0 })?;
+        self.fill_brush.SetColor(color(contrast_tint(rgba(look::mixer_fill(muted)), hc)))?;
+        self.track_brush.SetColor(color(contrast_tint(rgba(look::mixer_track(muted)), hc)))
+    }
+}
+
+/// The Outputs view's volume row: speaker glyph, slider, level readout.
+struct Volume {
+    root: ContainerVisual,
+    glyph: TextSurface,
+    slider: Slider,
+    value: TextSurface,
 }
 
 /// One row of the Apps view.
@@ -43,12 +92,7 @@ struct MixRow {
     /// When the app has no icon.
     fallback: TextSurface,
     name: TextSurface,
-    /// Kept alive with the row (positioned once in [`mix_row`]).
-    _track: ContainerVisual,
-    track_brush: CompositionColorBrush,
-    _clip: CompositionRoundedRectangleGeometry,
-    fill: SpriteVisual,
-    fill_brush: CompositionColorBrush,
+    slider: Slider,
     mute: Button,
 }
 
@@ -62,6 +106,11 @@ struct Sheet {
     /// "APPS", right of "OUTPUT" while the mixer is on.
     apps_caption: TextSurface,
     rows: Vec<Row>,
+    volume: Volume,
+    /// The hairline over the footer, and the "Sound settings" row.
+    divider: SpriteVisual,
+    divider_brush: CompositionColorBrush,
+    footer: Button,
     mix: Vec<MixRow>,
     /// "No app is playing sound" / the permission hint, on the first row.
     note: TextSurface,
@@ -81,6 +130,8 @@ pub(super) struct MediaExtras {
     /// A slider being dragged: (app key, level); the row holds it (by key:
     /// the list may reorder mid-drag).
     drag: RefCell<Option<(String, f32)>>,
+    /// The output volume slider being dragged, at this level.
+    volume_drag: Cell<Option<f32>>,
     /// App icons by executable path (`None`: the shell has none).
     icons: RefCell<HashMap<String, Option<Rc<[u8]>>>>,
 }
@@ -111,45 +162,61 @@ impl MediaExtras {
         let caption = TextSurface::new(r, CAPTION)?;
         add(&root, caption.visual())?;
         caption.set_frame(picker::TITLE)?;
+        let tones = look::picker_tones(false);
         let mut rows = Vec::with_capacity(SLOTS);
         for i in 0..SLOTS {
-            let name = TextSurface::new(r, row_name(false))?;
+            let row = picker::row(PickerView::Outputs, i);
+            let name = TextSurface::new(r, row_name())?;
             let button = Button::new(c, &root, name)?;
-            let (capsule, _) = solid(c, &button.root, (1.0, 1.0, 1.0, look::TAB_CAPSULE_WHITE as f32))?;
-            // Below the name.
-            button.root.Children()?.Remove(&capsule)?;
-            button.root.Children()?.InsertAtBottom(&capsule)?;
-            let row = picker::row(i);
-            let (icon_r, name_r, check_r) = picker::row_parts(row);
-            capsule.SetOffset(Vector3 { X: row.x, Y: row.y, Z: 0.0 })?;
-            capsule.SetSize(Vector2 { X: row.w, Y: row.h })?;
-            round_clip(c, &capsule, (row.w, row.h), picker::ROW_RADIUS)?;
-            let icon = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Secondary)))?;
+            let well_r = picker::well(row);
+            let (well, well_brush) = solid(c, &button.root, (1.0, 1.0, 1.0, tones.well as f32))?;
+            well.SetOffset(Vector3 { X: well_r.x, Y: well_r.y, Z: 0.0 })?;
+            well.SetSize(Vector2 { X: well_r.w, Y: well_r.h })?;
+            round_clip(c, &well, (well_r.w, well_r.h), well_r.w / 2.0)?;
+            let icon = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Primary)))?;
             add(&button.root, icon.visual())?;
-            icon.set_frame(icon_r)?;
-            let check = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Primary)))?;
-            add(&button.root, check.visual())?;
-            check.set_frame(check_r)?;
-            button.set_frame(name_r)?;
+            icon.set_frame(well_r)?;
+            let detail = TextSurface::new(r, row_detail())?;
+            add(&button.root, detail.visual())?;
+            button.set_frame(picker::device_parts(row, true).name)?;
             // The press scales the whole row about its centre.
             button.root.SetCenterPoint(Vector3 { X: row.x + row.w / 2.0, Y: row.y + row.h / 2.0, Z: 0.0 })?;
             button.root.SetIsVisible(false)?;
-            rows.push(Row { button, capsule, icon, check });
+            rows.push(Row { button, well_brush, icon, detail });
         }
+        let volume = {
+            let root = container(c, &root)?;
+            let v = picker::volume_parts();
+            let glyph = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Primary)))?;
+            add(&root, glyph.visual())?;
+            glyph.set_frame(v.glyph)?;
+            let slider = Slider::build(c, &root, v.track)?;
+            // Rex's touch: the level in tabular digits, muted.
+            let value = TextSurface::new(r, TextStyle::mono(picker::DETAIL_PT, Label::Secondary.alpha() as f32).align(HAlign::Right))?;
+            add(&root, value.visual())?;
+            value.set_frame(v.value)?;
+            root.SetIsVisible(false)?;
+            Volume { root, glyph, slider, value }
+        };
+        let (divider, divider_brush) = solid(c, &root, (1.0, 1.0, 1.0, tones.divider as f32))?;
+        divider.SetIsVisible(false)?;
+        let footer = Button::new(c, &root, TextSurface::new(r, TextStyle::text(picker::NAME_PT, Weight::Regular, Label::Secondary.alpha() as f32))?)?;
+        footer.root.SetIsVisible(false)?;
         let apps_caption = TextSurface::new(r, CAPTION)?;
         add(&root, apps_caption.visual())?;
         apps_caption.set_frame(picker::view_tab(PickerView::Apps))?;
         apps_caption.visual().SetIsVisible(false)?;
         let mut mix = Vec::with_capacity(SLOTS);
         for i in 0..SLOTS {
-            mix.push(mix_row(r, &root, picker::row(i))?);
+            mix.push(mix_row(r, &root, layout::mixer::row(i))?);
         }
-        let note = TextSurface::new(r, row_name(false))?;
+        let note = TextSurface::new(r, row_name())?;
         add(&root, note.visual())?;
-        let first = picker::row(0);
-        note.set_frame(Rect::new(first.x + 8.0, first.y + (first.h - 18.0) / 2.0, first.w - 16.0, 18.0))?;
+        let first = layout::mixer::row(0);
+        let x = picker::text_x(first);
+        note.set_frame(Rect::new(x, first.y + (first.h - 16.0) / 2.0, first.right() - picker::ROW_PAD - x, 16.0))?;
         note.visual().SetIsVisible(false)?;
-        let sheet = Sheet { root, brush, clip, back, caption, apps_caption, rows, mix, note };
+        let sheet = Sheet { root, brush, clip, back, caption, apps_caption, rows, volume, divider, divider_brush, footer, mix, note };
         Ok(MediaExtras {
             shuffle,
             repeat,
@@ -160,6 +227,7 @@ impl MediaExtras {
             first: Cell::new(0),
             view: Cell::new(PickerView::Outputs),
             drag: RefCell::new(None),
+            volume_drag: Cell::new(None),
             icons: RefCell::new(HashMap::new()),
         })
     }
@@ -179,12 +247,22 @@ impl MediaExtras {
             return false;
         }
         self.first.set(0);
+        self.volume_drag.set(None);
         true
     }
 
-    /// Rows of the open sheet's list (`PageState::picker`): the page fits it.
-    pub(super) fn picker_rows(&self, d: &Display) -> Option<usize> {
-        self.open.get().then(|| self.rows(d))
+    /// The open sheet's view and rows (`PageState::picker`): the page fits it.
+    pub(super) fn picker_rows(&self, d: &Display) -> Option<(PickerView, usize)> {
+        self.open.get().then(|| (self.view(d), self.rows(d)))
+    }
+
+    /// The output volume slider held at `level` (`None`: let go).
+    pub(super) fn set_volume_drag(&self, level: Option<f32>) {
+        self.volume_drag.set(level);
+    }
+
+    pub(super) fn volume_drag(&self) -> Option<f32> {
+        self.volume_drag.get()
     }
 
     /// A slider drag at `level` of app `key`, or its end (`None`).
@@ -278,21 +356,61 @@ impl MediaExtras {
         } else {
             sheet.caption.set_color(CAPTION.color)?;
         }
-        let shown = picker::visible(self.rows(d), self.first.get(), page_h);
+        let shown = picker::visible(view, self.rows(d), self.first.get(), page_h);
         self.first.set(shown.start);
         let devices = view == PickerView::Outputs;
+        let tones = look::picker_tones(hc);
+
+        // The volume row: the level being dragged, else the system's.
+        sheet.volume.root.SetIsVisible(devices)?;
+        if devices {
+            let (level, muted) = match (self.volume_drag.get(), d.volume) {
+                (Some(l), _) => (l, false),
+                (None, Some((l, m))) => (l, m),
+                (None, None) => (0.0, false),
+            };
+            let level = if muted { 0.0 } else { level };
+            sheet.volume.slider.show(level, muted, hc)?;
+            let glyph = if level <= 0.0 { "speaker.slash.fill" } else if level < 0.5 { "speaker.wave.1.fill" } else { "speaker.wave.2.fill" };
+            sheet.volume.glyph.set_text(&glyph_str(glyph))?;
+            sheet.volume.glyph.set_color(contrast_tint(rgba(look::mixer_speaker(muted)), hc))?;
+            sheet.volume.value.set_text(&format!("{}%", dyn_core::mixer::percent(level)))?;
+        }
+
+        let accent = accent_fill();
         let rows: Vec<Option<&OutputRow>> =
             (0..SLOTS).map(|slot| d.outputs.get(shown.start + slot).filter(|_| devices && shown.start + slot < shown.end)).collect();
-        for (row, item) in sheet.rows.iter().zip(rows) {
+        for (slot, (row, item)) in sheet.rows.iter().zip(rows).enumerate() {
             row.button.root.SetIsVisible(item.is_some())?;
             let Some(o) = item else { continue };
-            row.button.label.set_style(row_name(o.selected))?;
-            row.button.label.set_text(&o.name)?;
+            // The filled well is the state (Control Center's): the accent
+            // with a white glyph on the default output, a quiet grey well
+            // with a Primary glyph on the others.
+            row.well_brush.SetColor(color(if o.selected { accent } else { (1.0, 1.0, 1.0, tones.well as f32) }))?;
             row.icon.set_text(&glyph_str(o.symbol))?;
-            row.icon.set_color(tint(o.selected))?;
-            row.check.set_text(if o.selected { glyph_str("checkmark") } else { String::new() }.as_str())?;
-            row.check.set_color(tint(true))?;
-            row.capsule.SetIsVisible(o.selected)?;
+            row.icon.set_color(if o.selected { (1.0, 1.0, 1.0, 1.0) } else { contrast_tint(label(Label::Primary), hc) })?;
+            let detail = o.detail(|k| dyn_settings::i18n::t_in(lang, k).to_owned());
+            let parts = picker::device_parts(picker::row(PickerView::Outputs, slot), detail.is_some());
+            row.button.label.set_frame(parts.name)?;
+            row.button.label.set_text(&o.name)?;
+            row.detail.visual().SetIsVisible(detail.is_some())?;
+            row.detail.set_frame(parts.detail)?;
+            row.detail.set_text(detail.as_deref().unwrap_or(""))?;
+            row.detail.set_color(contrast_tint(label(Label::Secondary), hc))?;
+        }
+
+        // The footer: a hairline, then "Sound settings" (Outputs only).
+        let footer = picker::footer(view, shown.len()).filter(|_| devices);
+        sheet.footer.root.SetIsVisible(footer.is_some())?;
+        sheet.divider.SetIsVisible(footer.is_some())?;
+        if let (Some(f), Some(line)) = (footer, picker::divider(view, shown.len())) {
+            sheet.divider.SetOffset(Vector3 { X: line.x, Y: line.y, Z: 0.0 })?;
+            sheet.divider.SetSize(Vector2 { X: line.w, Y: line.h })?;
+            sheet.divider_brush.SetColor(color((1.0, 1.0, 1.0, tones.divider as f32)))?;
+            sheet.footer.set_frame(picker::footer_label(f))?;
+            sheet.footer.root.SetCenterPoint(Vector3 { X: f.x + f.w / 2.0, Y: f.y + f.h / 2.0, Z: 0.0 })?;
+            sheet.footer.label.set_text(dyn_settings::i18n::t_in(lang, "island.sound_settings"))?;
+            sheet.footer.label.set_color(contrast_tint(label(Label::Secondary), hc))?;
         }
         let apps: &[MixerApp] = match (&d.mixer, view) {
             (Some(m), PickerView::Apps) => &m.apps,
@@ -333,11 +451,7 @@ impl MediaExtras {
         });
         let shown = row.icon.set(png)?;
         row.fallback.visual().SetIsVisible(!shown)?;
-        row.fill.SetScale(Vector3 { X: dyn_core::mixer::clamp_level(level), Y: 1.0, Z: 1.0 })?;
-        // Control Center's slider: a neutral fill on the translucent track;
-        // muted dims both.
-        row.fill_brush.SetColor(color(contrast_tint(rgba(look::mixer_fill(a.muted)), hc)))?;
-        row.track_brush.SetColor(color(contrast_tint(rgba(look::mixer_track(a.muted)), hc)))?;
+        row.slider.show(level, a.muted, hc)?;
         let symbol = if a.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" };
         row.mute.label.set_text(&glyph_str(symbol))?;
         row.mute.label.set_color(contrast_tint(rgba(look::mixer_speaker(a.muted)), hc))?;
@@ -353,6 +467,7 @@ impl MediaExtras {
         let root = &self.sheet.root;
         // The sheet and the media page cross-fade like two pages.
         *self.drag.borrow_mut() = None;
+        self.volume_drag.set(None);
         if open {
             self.first.set(0);
             root.SetIsVisible(true)?;
@@ -367,9 +482,9 @@ impl MediaExtras {
 
     /// Scroll the device list by `steps` rows (+ = down the list). Returns
     /// whether it moved.
-    pub(super) fn scroll(&self, steps: i32, rows: usize, page_h: f32) -> bool {
+    pub(super) fn scroll(&self, steps: i32, d: &Display, page_h: f32) -> bool {
         let want = (self.first.get() as i64 + i64::from(steps)).max(0) as usize;
-        let next = picker::clamp_first(want, rows, page_h);
+        let next = picker::clamp_first(self.view(d), want, self.rows(d), page_h);
         self.first.replace(next) != next
     }
 
@@ -388,6 +503,7 @@ impl MediaExtras {
                 let slot = i.checked_sub(self.first.get())?;
                 &self.sheet.mix.get(slot)?.mute
             }
+            Control::SoundSettings => &self.sheet.footer,
             _ => return None,
         })
     }
@@ -406,29 +522,33 @@ fn mix_row(r: &Renderer, parent: &ContainerVisual, row: Rect) -> Result<MixRow> 
     let parts = mixer::row_parts(row);
     let icon = ImageSurface::new(r)?;
     add(&root, icon.visual())?;
-    icon.set_frame(parts.icon, 4.0)?;
+    icon.set_frame(parts.icon, 6.0)?;
     let fallback = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Secondary)))?;
     add(&root, fallback.visual())?;
     fallback.set_frame(parts.icon)?;
     fallback.set_text(&glyph_str("music.note"))?;
-    let name = TextSurface::new(r, row_name(false))?;
+    let name = TextSurface::new(r, row_name())?;
     add(&root, name.visual())?;
     name.set_frame(parts.name)?;
     // The slider: the progress bar's track and fill.
-    let t = parts.track;
-    let track = container(c, &root)?;
-    track.SetOffset(Vector3 { X: t.x, Y: t.y, Z: 0.0 })?;
-    track.SetSize(Vector2 { X: t.w, Y: t.h })?;
-    let clip = round_clip(c, &track, (t.w, t.h), t.h / 2.0)?;
-    let (bg, track_brush) = solid(c, &track, label(Label::Quaternary))?;
-    bg.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-    let (fill, fill_brush) = solid(c, &track, fill_tint(None, true, false))?;
-    fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-    fill.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
+    let slider = Slider::build(c, &root, parts.track)?;
     let label_t = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Secondary)))?;
     let mute = Button::glyph(c, &root, label_t, picker::GLYPH_PT, None)?;
     mute.set_frame(parts.mute)?;
-    Ok(MixRow { root, icon, fallback, name, _track: track, track_brush, _clip: clip, fill, fill_brush, mute })
+    Ok(MixRow { root, icon, fallback, name, slider, mute })
+}
+
+/// The default output's well: the system accent (`UISettings`), darkened
+/// if needed so the white glyph reads (`dyn_style::agent::on_accent`), as
+/// the ask card's Allow.
+fn accent_fill() -> Rgba {
+    use windows::UI::ViewManagement::{UIColorType, UISettings};
+    let accent = UISettings::new()
+        .and_then(|s| s.GetColorValue(UIColorType::Accent))
+        .map(|c| (f64::from(c.R) / 255.0, f64::from(c.G) / 255.0, f64::from(c.B) / 255.0))
+        .unwrap_or(dyn_style::agent::DEFAULT_ACCENT);
+    let (r, g, b) = dyn_style::agent::on_accent(accent);
+    (r as f32, g as f32, b as f32, 1.0)
 }
 
 /// The output button shows while media plays and there is a device to list.
@@ -441,7 +561,7 @@ mod tests {
     use super::*;
 
     fn display(outputs: usize) -> Display {
-        let row = |i: usize| OutputRow { id: i as u32, name: format!("D{i}"), symbol: "tv", selected: i == 0 };
+        let row = |i: usize| OutputRow { id: i as u32, name: format!("D{i}"), symbol: "display", selected: i == 0, ..Default::default() };
         Display { has_media: true, outputs: (0..outputs).map(row).collect(), ..Default::default() }
     }
 
@@ -453,7 +573,10 @@ mod tests {
     }
 
     #[test]
-    fn slots_cover_the_tallest_page() {
-        assert!(SLOTS >= picker::max_rows(layout::page_heights::MEDIA_TRANSLATION));
+    fn slots_cover_the_tallest_list() {
+        for view in [PickerView::Outputs, PickerView::Apps] {
+            let h = picker::content_height(view, usize::MAX);
+            assert!(SLOTS >= picker::max_rows(view, h.max(layout::page_heights::MEDIA_TRANSLATION)), "{view:?}");
+        }
     }
 }

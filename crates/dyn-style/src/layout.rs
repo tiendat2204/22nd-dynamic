@@ -180,10 +180,11 @@ pub struct PageState {
     /// The lyric row carries a translation line (the setting is on and the
     /// track's lyrics are bilingual): one more row under it.
     pub translation: bool,
-    /// The output picker is open with this many rows (output devices, or
-    /// apps in the mixer's Apps view): the media page is as tall as the list
-    /// ([`mixer::content_height`]), at most [`mixer::MAX_ROWS`] rows.
-    pub picker: Option<usize>,
+    /// The output picker is open on this view with this many rows (output
+    /// devices, or apps in the mixer's Apps view): the media page is as tall
+    /// as the list ([`picker::content_height`]), at most
+    /// [`picker::max_listed`] rows.
+    pub picker: Option<(PickerView, usize)>,
     /// AI usage rows on the System page (`crate::quota::rows`, at most
     /// [`crate::quota::MAX_ROWS`]).
     pub quota_rows: usize,
@@ -229,7 +230,7 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
             };
             // The picker's list replaces the page's content: fit it, taller
             // or shorter than the media page.
-            state.picker.map_or(natural, mixer::content_height)
+            state.picker.map_or(natural, |(view, rows)| picker::content_height(view, rows))
         }
         Page::Shelf if state.shelf_count == 0 => SHELF_EMPTY,
         Page::Shelf => SHELF,
@@ -563,43 +564,82 @@ pub fn pin_capsule_rect() -> Rect {
 /// Output glyph point size (the gear's).
 pub const OUTPUT_GLYPH_PT: f32 = GEAR_GLYPH_PT;
 
-/// The output picker: a sheet over the media page listing the output devices
-/// (icon, name, checkmark on the default). Rects are relative to the pages
-/// rect ([`pages_rect`]), like the tab row.
+/// The output picker: a sheet over the media page, laid out like Control
+/// Center's Sound module. A header band holds the Output / Apps segmented
+/// control (mixer on) or the "Output" caption. The Outputs view then has the
+/// system volume slider, one row per device (a round icon well, filled with
+/// the accent on the current output; the name over a type line) and a
+/// "Sound Settings…" row under a hairline; the Apps view has one row per app
+/// (its icon in the same well, name, level slider, mute). Every row's content
+/// starts on the content inset; the hover / hit rect reaches [`picker::ROW_PAD`]
+/// past it. Rects are relative to the pages rect ([`pages_rect`]), like the
+/// tab row.
 pub mod picker {
-    use super::{Rect, CONTENT_INSET, EXPANDED, TAB_ROW};
+    use super::{PickerView, Rect, CONTENT_INSET, EXPANDED, TAB_ROW, TRACK_HOVER, TRACK_REST};
     use std::ops::Range;
 
     /// Inset of the sheet from the page edges.
     pub const SHEET_INSET: f32 = 8.0;
     pub const SHEET_RADIUS: f32 = 16.0;
-    /// "OUTPUT" caption.
-    pub const TITLE: Rect = Rect::new(CONTENT_INSET, TAB_ROW + 4.0, EXPANDED.0 - 2.0 * CONTENT_INSET, 16.0);
-    pub const ROW_H: f32 = 28.0;
-    pub const ROW_PITCH: f32 = 30.0;
-    pub const ROW_RADIUS: f32 = ROW_H / 2.0;
-    const ROWS_TOP: f32 = TAB_ROW + 24.0;
-    const BOTTOM_PAD: f32 = 4.0;
-    const ROW_X: f32 = CONTENT_INSET - 8.0;
-    /// Device glyph and checkmark size, points.
-    pub const GLYPH_PT: f32 = 13.0;
-    /// While the mixer is on the title row is a two-segment control ("Output",
-    /// "Apps", sentence case) drawn like the tab row: a recessed track with
-    /// the shown view's segment raised. Each segment's width…
-    pub const SEG_W: f32 = 76.0;
-    /// …the raised segment's inset inside the track…
+    /// Top of the header band (segments or caption), under the tab row.
+    const HEADER_TOP: f32 = TAB_ROW + 4.0;
+    /// The segmented control's height: a recessed track with the shown
+    /// view's segment raised (drawn like the tab row), spanning the content
+    /// width so it lines up with the list under it.
+    pub const SEG_H: f32 = 24.0;
+    /// The raised segment's inset inside the track.
     pub const SEG_INSET: f32 = 2.0;
-    /// …and the track's height (in the caption's band, above the rows).
-    pub const SEG_H: f32 = 20.0;
     pub const SEG_RADIUS: f32 = SEG_H / 2.0;
     /// Segment label size, points.
     pub const SEG_LABEL_PT: f32 = 12.0;
     /// Room around a segment that still takes its click.
-    const TAB_SLOP: f32 = 5.0;
+    const TAB_SLOP: f32 = 3.0;
+    /// "Output" caption (mixer off), in the header band.
+    pub const TITLE: Rect = Rect::new(CONTENT_INSET, HEADER_TOP + 4.0, EXPANDED.0 - 2.0 * CONTENT_INSET, 16.0);
 
-    /// The segment control's track, under the tab row's track.
+    /// Room between a row's hover rect and its content (each side).
+    pub const ROW_PAD: f32 = 8.0;
+    const ROW_X: f32 = CONTENT_INSET - ROW_PAD;
+    pub const ROW_H: f32 = 34.0;
+    pub const ROW_PITCH: f32 = ROW_H;
+    /// The hover highlight's corners (a soft rounded rect, not a capsule).
+    pub const ROW_RADIUS: f32 = 10.0;
+    /// The round icon well (device glyph, or the app's icon), points.
+    pub const WELL: f32 = 26.0;
+    /// Device glyph in the well, mute and volume glyphs, points.
+    pub const GLYPH_PT: f32 = 13.0;
+    /// Well to text.
+    const TEXT_GAP: f32 = 10.0;
+    /// Device name and type line sizes, points, and their line boxes.
+    pub const NAME_PT: f32 = 13.0;
+    pub const DETAIL_PT: f32 = 11.0;
+    const NAME_H: f32 = 16.0;
+    const DETAIL_H: f32 = 14.0;
+    /// The trailing column: the volume readout, a mixer row's mute toggle.
+    pub const TRAIL_W: f32 = 36.0;
+    /// The Outputs view's volume slider row.
+    pub const VOLUME_H: f32 = 26.0;
+    /// Header band to the first row under it.
+    const HEADER_GAP: f32 = 4.0;
+    /// Volume row to the device list.
+    const LIST_GAP: f32 = 4.0;
+    /// The "Sound Settings…" row, under a hairline in the gap above it.
+    pub const FOOTER_H: f32 = 26.0;
+    const FOOTER_GAP: f32 = 6.0;
+    /// Room under the last row, to the island's bottom edge (the rows' corner
+    /// radius keeps them clear of its corners).
+    pub const BOTTOM: f32 = 8.0;
+    /// Rows the list grows the page for; more scroll.
+    pub const MAX_OUTPUTS: usize = 5;
+    pub const MAX_APPS: usize = 6;
+    /// How far around a thin slider track a press still takes it.
+    const GRAB: (f32, f32) = (6.0, 9.0);
+
+    /// The segmented control's track, its edges on the content inset (as the
+    /// tab track's capsule is).
     pub fn segments() -> Rect {
-        Rect::new(super::tab_track::left(), TAB_ROW + 2.0, 2.0 * SEG_W + 2.0 * SEG_INSET, SEG_H)
+        let x = CONTENT_INSET - SEG_INSET;
+        Rect::new(x, HEADER_TOP, EXPANDED.0 - 2.0 * x, SEG_H)
     }
 
     /// Raised segment radius: concentric with the track.
@@ -607,18 +647,20 @@ pub mod picker {
         super::concentric(SEG_RADIUS, SEG_INSET)
     }
 
-    /// The segment of `view` (its label and the raised capsule while shown).
-    pub fn view_tab(view: super::PickerView) -> Rect {
+    /// The segment of `view` (its label and the raised capsule while shown):
+    /// two equal halves of the track.
+    pub fn view_tab(view: PickerView) -> Rect {
         let i = match view {
-            super::PickerView::Outputs => 0.0,
-            super::PickerView::Apps => 1.0,
+            PickerView::Outputs => 0.0,
+            PickerView::Apps => 1.0,
         };
         let t = segments();
-        Rect::new(t.x + SEG_INSET + i * SEG_W, t.y + SEG_INSET, SEG_W, SEG_H - 2.0 * SEG_INSET)
+        let w = (t.w - 2.0 * SEG_INSET) / 2.0;
+        Rect::new(t.x + SEG_INSET + i * w, t.y + SEG_INSET, w, SEG_H - 2.0 * SEG_INSET)
     }
 
-    /// Where a click picks `view`'s caption.
-    pub fn view_tab_hit(view: super::PickerView) -> Rect {
+    /// Where a click picks `view`'s segment.
+    pub fn view_tab_hit(view: PickerView) -> Rect {
         let r = view_tab(view);
         Rect::new(r.x - TAB_SLOP, r.y - TAB_SLOP, r.w + 2.0 * TAB_SLOP, r.h + 2.0 * TAB_SLOP)
     }
@@ -628,34 +670,159 @@ pub mod picker {
         Rect::new(SHEET_INSET, TAB_ROW + 2.0, EXPANDED.0 - 2.0 * SHEET_INSET, page_h - 2.0 - SHEET_INSET / 2.0)
     }
 
-    /// Visible row slot `i` (0 = top).
-    pub fn row(i: usize) -> Rect {
-        Rect::new(ROW_X, ROWS_TOP + i as f32 * ROW_PITCH, EXPANDED.0 - 2.0 * ROW_X, ROW_H)
+    /// The Outputs view's volume slider row.
+    pub fn volume_row() -> Rect {
+        Rect::new(ROW_X, HEADER_TOP + SEG_H + HEADER_GAP, EXPANDED.0 - 2.0 * ROW_X, VOLUME_H)
     }
 
-    /// Device glyph, name and checkmark inside a row rect.
-    pub fn row_parts(r: Rect) -> (Rect, Rect, Rect) {
-        let icon = Rect::new(r.x + 8.0, r.y + (r.h - 18.0) / 2.0, 22.0, 18.0);
-        let check = Rect::new(r.right() - 30.0, icon.y, 22.0, 18.0);
-        let name = Rect::new(icon.right() + 6.0, r.y + (r.h - 18.0) / 2.0, check.x - icon.right() - 12.0, 18.0);
-        (icon, name, check)
+    fn list_top(view: PickerView) -> f32 {
+        match view {
+            PickerView::Outputs => volume_row().bottom() + LIST_GAP,
+            PickerView::Apps => HEADER_TOP + SEG_H + HEADER_GAP,
+        }
     }
 
-    /// Row slots that fit a page `page_h` tall.
-    pub fn max_rows(page_h: f32) -> usize {
-        let avail = TAB_ROW + page_h - BOTTOM_PAD - ROWS_TOP;
-        (((avail + (ROW_PITCH - ROW_H)) / ROW_PITCH).floor().max(1.0)) as usize
+    /// Room the view keeps under its rows before [`BOTTOM`]: the Outputs
+    /// view's "Sound Settings…" row.
+    fn footer_room(view: PickerView) -> f32 {
+        match view {
+            PickerView::Outputs => FOOTER_GAP + FOOTER_H,
+            PickerView::Apps => 0.0,
+        }
     }
 
-    /// First shown device for a wished-for `first`, with `rows` devices.
-    pub fn clamp_first(first: usize, rows: usize, page_h: f32) -> usize {
-        first.min(rows.saturating_sub(max_rows(page_h)))
+    /// Visible row slot `i` (0 = top) of `view`'s list: its hover / hit rect.
+    pub fn row(view: PickerView, i: usize) -> Rect {
+        Rect::new(ROW_X, list_top(view) + i as f32 * ROW_PITCH, EXPANDED.0 - 2.0 * ROW_X, ROW_H)
     }
 
-    /// Devices shown (indices into the rows), scrolled to `first`.
-    pub fn visible(rows: usize, first: usize, page_h: f32) -> Range<usize> {
-        let first = clamp_first(first, rows, page_h);
-        first..(first + max_rows(page_h)).min(rows)
+    /// The icon well of a row rect `r`, on the content inset.
+    pub fn well(r: Rect) -> Rect {
+        Rect::new(r.x + ROW_PAD, r.y + (r.h - WELL) / 2.0, WELL, WELL)
+    }
+
+    /// Where a row's text starts (after the well).
+    pub fn text_x(r: Rect) -> f32 {
+        well(r).right() + TEXT_GAP
+    }
+
+    /// The trailing column of a row rect `r` (`h` tall, centred).
+    pub fn trail(r: Rect, h: f32) -> Rect {
+        Rect::new(r.right() - ROW_PAD - TRAIL_W, r.y + (r.h - h) / 2.0, TRAIL_W, h)
+    }
+
+    /// The parts of a device row.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct DeviceParts {
+        pub well: Rect,
+        pub name: Rect,
+        /// The type line ("Bluetooth · 82%") under the name.
+        pub detail: Rect,
+    }
+
+    /// The parts of the device row in `r`; without a type line (`detail`
+    /// false) the name is centred on the well.
+    pub fn device_parts(r: Rect, detail: bool) -> DeviceParts {
+        let x = text_x(r);
+        let w = r.right() - ROW_PAD - x;
+        let block = if detail { NAME_H + DETAIL_H } else { NAME_H };
+        let top = r.y + (r.h - block) / 2.0;
+        let name = Rect::new(x, top, w, NAME_H);
+        DeviceParts { well: well(r), name, detail: Rect::new(x, name.bottom(), w, DETAIL_H) }
+    }
+
+    /// The parts of the volume row.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct VolumeParts {
+        /// The speaker glyph, centred on the well column.
+        pub glyph: Rect,
+        /// The slider track at rest ([`slider_track`] for the hovered height).
+        pub track: Rect,
+        /// The level readout ("62%"), right aligned in the trailing column.
+        pub value: Rect,
+    }
+
+    pub fn volume_parts() -> VolumeParts {
+        let r = volume_row();
+        let w = well(r);
+        let glyph = Rect::new(w.x, r.y + (r.h - 18.0) / 2.0, w.w, 18.0);
+        let value = trail(r, 16.0);
+        let x = text_x(r);
+        let track = Rect::new(x, r.y + (r.h - TRACK_REST) / 2.0, value.x - TEXT_GAP - x, TRACK_REST);
+        VolumeParts { glyph, track, value }
+    }
+
+    /// A slider track `t` (at rest), growing about its centre while hovered
+    /// or dragged (as the progress bar does).
+    pub fn slider_track(t: Rect, hover: bool) -> Rect {
+        let h = if hover { TRACK_HOVER } else { TRACK_REST };
+        Rect::new(t.x, t.y + (t.h - h) / 2.0, t.w, h)
+    }
+
+    /// Where a press takes the slider whose track is `t`.
+    pub fn slider_grab(t: Rect) -> Rect {
+        Rect::new(t.x - GRAB.0, t.y - GRAB.1, t.w + 2.0 * GRAB.0, t.h + 2.0 * GRAB.1)
+    }
+
+    /// The fraction of track `t` at `x` (same coordinates), clamped.
+    pub fn slider_fraction(t: Rect, x: f32) -> f32 {
+        ((x - t.x) / t.w).clamp(0.0, 1.0)
+    }
+
+    /// The "Sound Settings…" row under `shown` visible device rows (Outputs
+    /// view only).
+    pub fn footer(view: PickerView, shown: usize) -> Option<Rect> {
+        (view == PickerView::Outputs).then(|| {
+            let last = list_top(view) + shown.max(1) as f32 * ROW_PITCH;
+            Rect::new(ROW_X, last + FOOTER_GAP, EXPANDED.0 - 2.0 * ROW_X, FOOTER_H)
+        })
+    }
+
+    /// The hairline over the footer: the content width, 1 pt tall, in the
+    /// middle of the gap.
+    pub fn divider(view: PickerView, shown: usize) -> Option<Rect> {
+        let f = footer(view, shown)?;
+        Some(Rect::new(CONTENT_INSET, f.y - FOOTER_GAP / 2.0 - 0.5, EXPANDED.0 - 2.0 * CONTENT_INSET, 1.0))
+    }
+
+    /// The footer's label, on the content inset like the wells.
+    pub fn footer_label(f: Rect) -> Rect {
+        Rect::new(f.x + ROW_PAD, f.y + (f.h - NAME_H) / 2.0, f.w - 2.0 * ROW_PAD, NAME_H)
+    }
+
+    /// Rows the list grows the page for.
+    pub fn max_listed(view: PickerView) -> usize {
+        match view {
+            PickerView::Outputs => MAX_OUTPUTS,
+            PickerView::Apps => MAX_APPS,
+        }
+    }
+
+    /// Row slots of `view` that fit a page `page_h` tall.
+    pub fn max_rows(view: PickerView, page_h: f32) -> usize {
+        let avail = TAB_ROW + page_h - BOTTOM - footer_room(view) - list_top(view);
+        ((avail / ROW_PITCH).floor().max(1.0)) as usize
+    }
+
+    /// Media page height (under the tab row) that shows `rows` rows of
+    /// `view` (at least one: the "nothing playing" line; at most
+    /// [`max_listed`]), never shorter than the shortest media page, so a
+    /// short list keeps clear of the island's bottom corners.
+    pub fn content_height(view: PickerView, rows: usize) -> f32 {
+        let n = rows.clamp(1, max_listed(view)) as f32;
+        let fit = list_top(view) - TAB_ROW + n * ROW_PITCH + footer_room(view) + BOTTOM;
+        fit.max(super::page_heights::NOT_PLAYING)
+    }
+
+    /// First shown row for a wished-for `first`, with `rows` rows.
+    pub fn clamp_first(view: PickerView, first: usize, rows: usize, page_h: f32) -> usize {
+        first.min(rows.saturating_sub(max_rows(view, page_h)))
+    }
+
+    /// Rows shown (indices into the list), scrolled to `first`.
+    pub fn visible(view: PickerView, rows: usize, first: usize, page_h: f32) -> Range<usize> {
+        let first = clamp_first(view, first, rows, page_h);
+        first..(first + max_rows(view, page_h)).min(rows)
     }
 }
 
@@ -670,23 +837,20 @@ pub enum PickerView {
 }
 
 /// The per-app mixer rows in the output picker's Apps view: the same row
-/// slots as the device list ([`picker::row`]), each with the app's icon, its
-/// name, a level slider (the progress bar's track and fill) and a mute
-/// toggle.
+/// slots and icon well as the device list ([`picker::row`], [`picker::well`]),
+/// each with the app's icon, its name, a level slider (the progress bar's
+/// track and fill) and a mute toggle in the trailing column.
 pub mod mixer {
-    use super::{picker, Rect, TRACK_HOVER, TRACK_REST};
+    use super::{picker, PickerView, Rect};
 
-    /// The app icon's square, points.
-    pub const ICON: f32 = 18.0;
-    pub const NAME_W: f32 = 104.0;
-    /// The mute toggle (speaker glyph at [`picker::GLYPH_PT`]).
-    pub const MUTE: (f32, f32) = (24.0, 20.0);
-    /// Rows the list grows the page for; more scroll.
-    pub const MAX_ROWS: usize = 6;
-    /// Room under the last row, to the island's bottom edge.
-    pub const BOTTOM: f32 = 10.0;
-    /// How far around the thin track a press still takes the slider.
-    const GRAB: (f32, f32) = (6.0, 9.0);
+    /// The app icon: the device list's well, points.
+    pub const ICON: f32 = picker::WELL;
+    pub const NAME_W: f32 = 100.0;
+    /// The mute toggle's height (its width is [`picker::TRAIL_W`]; speaker
+    /// glyph at [`picker::GLYPH_PT`]).
+    pub const MUTE_H: f32 = 24.0;
+    /// Name to slider, slider to mute.
+    const GAP: f32 = 10.0;
 
     /// The parts of one mixer row.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -700,43 +864,34 @@ pub mod mixer {
 
     /// The parts of the row in rect `r` ([`picker::row`]).
     pub fn row_parts(r: Rect) -> RowParts {
-        let icon = Rect::new(r.x + 8.0, r.y + (r.h - ICON) / 2.0, ICON, ICON);
-        let name = Rect::new(icon.right() + 8.0, r.y + (r.h - 18.0) / 2.0, NAME_W, 18.0);
-        let mute = Rect::new(r.right() - 6.0 - MUTE.0, r.y + (r.h - MUTE.1) / 2.0, MUTE.0, MUTE.1);
-        let x = name.right() + 8.0;
-        let track = Rect::new(x, r.y + (r.h - TRACK_REST) / 2.0, mute.x - 8.0 - x, TRACK_REST);
+        let icon = picker::well(r);
+        let x = picker::text_x(r);
+        let name = Rect::new(x, r.y + (r.h - 16.0) / 2.0, NAME_W, 16.0);
+        let mute = picker::trail(r, MUTE_H);
+        let tx = name.right() + GAP;
+        let track = Rect::new(tx, r.y + (r.h - super::TRACK_REST) / 2.0, mute.x - GAP - tx, super::TRACK_REST);
         RowParts { icon, name, track, mute }
     }
 
     /// The slider track of a row, growing about its centre while hovered or
-    /// dragged (as the progress bar does).
+    /// dragged.
     pub fn track(parts: &RowParts, hover: bool) -> Rect {
-        let t = parts.track;
-        let h = if hover { TRACK_HOVER } else { TRACK_REST };
-        Rect::new(t.x, t.y + (t.h - h) / 2.0, t.w, h)
+        picker::slider_track(parts.track, hover)
     }
 
     /// Where a press takes the slider.
     pub fn grab(parts: &RowParts) -> Rect {
-        let t = parts.track;
-        Rect::new(t.x - GRAB.0, t.y - GRAB.1, t.w + 2.0 * GRAB.0, t.h + 2.0 * GRAB.1)
+        picker::slider_grab(parts.track)
     }
 
     /// The fraction of the track at `x` (same coordinates), clamped.
     pub fn fraction_at(parts: &RowParts, x: f32) -> f32 {
-        ((x - parts.track.x) / parts.track.w).clamp(0.0, 1.0)
+        picker::slider_fraction(parts.track, x)
     }
 
-    /// Media page height (under the tab row) that shows `rows` rows of the
-    /// output picker, devices or apps (at least one: the "nothing playing"
-    /// line; at most [`MAX_ROWS`]).
-    pub fn content_height(rows: usize) -> f32 {
-        let n = rows.clamp(1, MAX_ROWS) as f32;
-        // Caption, the rows, and the room under the last one; never shorter
-        // than the shortest media page, so a short list keeps clear of the
-        // island's bottom corners.
-        let fit = (picker::row(0).y - super::TAB_ROW) + (n - 1.0) * picker::ROW_PITCH + picker::ROW_H + BOTTOM;
-        fit.max(super::page_heights::NOT_PLAYING)
+    /// Visible row slot `i` of the Apps view.
+    pub fn row(i: usize) -> Rect {
+        picker::row(PickerView::Apps, i)
     }
 }
 
@@ -890,6 +1045,10 @@ pub enum Control {
     Output,
     /// Row of the output picker: index into the picker's rows.
     Device(usize),
+    /// The Outputs view's volume slider, at this fraction (0..=1).
+    OutputVolume(f32),
+    /// The Outputs view's "Sound Settings…" row.
+    SoundSettings,
     /// A caption of the picker's title row (the mixer is on): show that view.
     PickerView(PickerView),
     /// A mixer row's slider (index into the apps), at this fraction (0..=1).
@@ -974,12 +1133,21 @@ pub fn control_at_with(p: (f32, f32), pages: Rect, page: Page, chrome: &MediaChr
                 }
             }
         }
-        let shown = picker::visible(pk.rows, pk.first, pk.page_h);
-        let (slot, i) = shown.clone().enumerate().find(|&(slot, _)| inside(picker::row(slot), local))?;
+        let shown = picker::visible(pk.view, pk.rows, pk.first, pk.page_h);
+        if pk.view == PickerView::Outputs {
+            let v = picker::volume_parts();
+            if inside(picker::slider_grab(v.track), local) {
+                return Some(Control::OutputVolume(picker::slider_fraction(v.track, local.0)));
+            }
+            if picker::footer(pk.view, shown.len()).is_some_and(|f| inside(f, local)) {
+                return Some(Control::SoundSettings);
+            }
+        }
+        let (slot, i) = shown.clone().enumerate().find(|&(slot, _)| inside(picker::row(pk.view, slot), local))?;
         if pk.view == PickerView::Outputs {
             return Some(Control::Device(i));
         }
-        let parts = mixer::row_parts(picker::row(slot));
+        let parts = mixer::row_parts(mixer::row(slot));
         if inside(parts.mute, local) {
             return Some(Control::MixerMute(i));
         }
@@ -1230,24 +1398,34 @@ mod tests {
 
     #[test]
     fn picker_rows_fit_the_page_and_take_the_media_controls_place() {
-        assert_eq!(picker::max_rows(EXPANDED.1), 5);
-        assert_eq!(picker::max_rows(EXPANDED.1 + LYRIC_ROW), 6);
-        let last = picker::row(picker::max_rows(EXPANDED.1) - 1);
-        assert!(last.bottom() <= TAB_ROW + EXPANDED.1, "{last:?}");
-        assert!(picker::row(0).y >= picker::TITLE.bottom());
-        let pages = Rect::new(0.0, 0.0, EXPANDED.0, TAB_ROW + EXPANDED.1);
+        use PickerView::{Apps, Outputs};
+        assert_eq!(picker::max_rows(Outputs, picker::content_height(Outputs, 5)), 5);
+        assert_eq!(picker::max_rows(Apps, EXPANDED.1), 4);
+        let h = picker::content_height(Outputs, 3);
+        let last = picker::row(Outputs, picker::max_rows(Outputs, h) - 1);
+        assert!(last.bottom() <= TAB_ROW + h, "{last:?}");
+        assert!(picker::volume_row().y >= picker::segments().bottom());
+        assert!(picker::row(Outputs, 0).y >= picker::volume_row().bottom());
+        assert!(picker::row(Apps, 0).y >= picker::segments().bottom());
+        let pages = Rect::new(0.0, 0.0, EXPANDED.0, TAB_ROW + 400.0);
         let open = |rows, first| MediaChrome {
             output: true,
             shuffle: true,
-            picker: Some(PickerState { rows, first, page_h: EXPANDED.1, view: PickerView::Outputs, apps: false }),
+            picker: Some(PickerState { rows, first, page_h: picker::content_height(Outputs, rows), view: Outputs, apps: false }),
             ..Default::default()
         };
         let centre = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        assert_eq!(control_at_with(centre(picker::row(1)), pages, Page::Media, &open(3, 0)), Some(Control::Device(1)));
+        assert_eq!(control_at_with(centre(picker::row(Outputs, 1)), pages, Page::Media, &open(3, 0)), Some(Control::Device(1)));
         // Scrolled by two: the second visible row is device 3.
-        assert_eq!(control_at_with(centre(picker::row(1)), pages, Page::Media, &open(9, 2)), Some(Control::Device(3)));
-        // No row there.
-        assert_eq!(control_at_with(centre(picker::row(3)), pages, Page::Media, &open(3, 0)), None);
+        assert_eq!(control_at_with(centre(picker::row(Outputs, 1)), pages, Page::Media, &open(9, 2)), Some(Control::Device(3)));
+        // Under the last row: the footer, then nothing.
+        let footer = picker::footer(Outputs, 3).unwrap();
+        assert!(footer.y >= picker::row(Outputs, 2).bottom());
+        assert_eq!(control_at_with(centre(footer), pages, Page::Media, &open(3, 0)), Some(Control::SoundSettings));
+        assert_eq!(control_at_with(centre(picker::row(Outputs, 4)), pages, Page::Media, &open(3, 0)), None);
+        // The volume slider.
+        let t = picker::volume_parts().track;
+        assert_eq!(control_at_with((t.x + t.w / 2.0, t.y + 5.0), pages, Page::Media, &open(3, 0)), Some(Control::OutputVolume(0.5)));
         // The media buttons under the sheet are blocked; the tab row still works.
         let toggle = (media::TOGGLE.x + 5.0, TAB_ROW + media::TOGGLE.y + 5.0);
         assert_ne!(control_at_with(toggle, pages, Page::Media, &open(1, 0)), Some(Control::Toggle));
@@ -1264,15 +1442,16 @@ mod tests {
             ..Default::default()
         };
         let centre = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        let parts = mixer::row_parts(picker::row(0));
+        let parts = mixer::row_parts(mixer::row(0));
         // Scrolled by one: slot 0 is app 1.
         assert_eq!(control_at_with(centre(parts.mute), pages, Page::Media, &apps(PickerView::Apps)), Some(Control::MixerMute(1)));
         let t = parts.track;
         assert_eq!(control_at_with((t.x + t.w / 4.0, t.y + 6.0), pages, Page::Media, &apps(PickerView::Apps)), Some(Control::MixerLevel(1, 0.25)));
         assert_eq!(control_at_with((t.x - 5.0, t.y), pages, Page::Media, &apps(PickerView::Apps)), Some(Control::MixerLevel(1, 0.0)));
-        // The name is no control; the same spot is a device in the Outputs view.
+        // The name is no control; a device row's name is its device.
         assert_eq!(control_at_with(centre(parts.name), pages, Page::Media, &apps(PickerView::Apps)), None);
-        assert_eq!(control_at_with(centre(parts.name), pages, Page::Media, &apps(PickerView::Outputs)), Some(Control::Device(1)));
+        let dev = picker::device_parts(picker::row(PickerView::Outputs, 0), true);
+        assert_eq!(control_at_with(centre(dev.name), pages, Page::Media, &apps(PickerView::Outputs)), Some(Control::Device(1)));
         for view in [PickerView::Outputs, PickerView::Apps] {
             let tab = centre(picker::view_tab(view));
             assert_eq!(control_at_with(tab, pages, Page::Media, &apps(PickerView::Apps)), Some(Control::PickerView(view)));
@@ -1283,61 +1462,89 @@ mod tests {
     }
 
     #[test]
-    fn mixer_row_parts_fit_the_row() {
-        let r = picker::row(0);
-        let p = mixer::row_parts(r);
-        assert!(p.icon.x >= r.x && p.mute.right() <= r.right());
-        assert!(p.name.right() < p.track.x && p.track.right() < p.mute.x);
-        assert!(p.track.w >= 120.0, "{:?}", p.track);
-        const { assert!(mixer::ICON >= MIN_GLYPH_PT) };
-        assert!(picker::view_tab(PickerView::Outputs).right() <= picker::view_tab(PickerView::Apps).x);
-        // The segment control sits in the caption band, inside its track, above the rows.
+    fn picker_rows_share_one_grid() {
+        use PickerView::{Apps, Outputs};
+        let (out, app) = (picker::row(Outputs, 0), mixer::row(0));
+        // Wells on the content inset, the same size in both views; text in one column.
+        let d = picker::device_parts(out, true);
+        let m = mixer::row_parts(app);
+        assert_eq!((d.well.x, d.well.w, d.well.h), (CONTENT_INSET, picker::WELL, picker::WELL));
+        assert_eq!((m.icon.x, m.icon.w), (d.well.x, d.well.w));
+        assert_eq!(d.name.x, m.name.x);
+        assert_eq!(picker::volume_parts().track.x, d.name.x);
+        assert!((26.0..=28.0).contains(&picker::WELL));
+        // The trailing columns line up: volume readout and mute.
+        assert_eq!(picker::volume_parts().value.right(), m.mute.right());
+        assert_eq!(m.mute.right(), EXPANDED.0 - CONTENT_INSET);
+        // The segmented control spans the content width, its segments equal.
         let seg = picker::segments();
-        for v in [PickerView::Outputs, PickerView::Apps] {
+        assert_eq!(picker::view_tab(Outputs).x, CONTENT_INSET);
+        assert_eq!(picker::view_tab(Apps).right(), EXPANDED.0 - CONTENT_INSET);
+        assert_eq!(picker::view_tab(Outputs).w, picker::view_tab(Apps).w);
+        for v in [Outputs, Apps] {
             let t = picker::view_tab(v);
             assert!(t.x >= seg.x && t.right() <= seg.right() && t.y >= seg.y && t.bottom() <= seg.bottom());
+            // A segment's hit never reaches the row under the band.
+            assert!(picker::view_tab_hit(v).bottom() <= picker::volume_row().y.min(picker::row(Apps, 0).y));
         }
-        assert!(seg.y >= TAB_ROW && seg.bottom() < picker::row(0).y);
-        const { assert!(picker::SEG_LABEL_PT >= MIN_GLYPH_PT) };
-        let hover = mixer::track(&p, true);
-        assert_eq!((hover.h, hover.y + hover.h / 2.0), (TRACK_HOVER, p.track.y + p.track.h / 2.0));
+        // Name and type line inside the row, on one block centred on the well.
+        assert!(d.name.y >= out.y && d.detail.bottom() <= out.bottom());
+        let block = (d.name.y + d.detail.bottom()) / 2.0;
+        assert_eq!(block, d.well.y + d.well.h / 2.0);
+        let single = picker::device_parts(out, false);
+        assert_eq!(single.name.y + single.name.h / 2.0, d.well.y + d.well.h / 2.0);
+        assert!(m.name.right() < m.track.x && m.track.right() < m.mute.x);
+        assert!(m.track.w >= 120.0, "{:?}", m.track);
+        const { assert!(picker::SEG_LABEL_PT >= MIN_GLYPH_PT && picker::DETAIL_PT >= MIN_GLYPH_PT) };
+        let hover = mixer::track(&m, true);
+        assert_eq!((hover.h, hover.y + hover.h / 2.0), (TRACK_HOVER, m.track.y + m.track.h / 2.0));
+        // 8-pt grid insets: row pad and bottom.
+        assert_eq!((picker::ROW_PAD, picker::BOTTOM), (8.0, 8.0));
     }
 
     #[test]
     fn mixer_list_fits_the_media_page() {
         let st = PageState { has_media: true, ..PageState::default() };
-        for n in 0..=mixer::MAX_ROWS + 2 {
-            let h = page_height(Page::Media, PageState { picker: Some(n), ..st });
-            // Every row up to the cap, and no empty slot under the last one
-            // once the list is taller than the shortest page.
-            let shown = n.clamp(1, mixer::MAX_ROWS);
-            assert!(picker::max_rows(h) >= shown, "{n} rows in {h}");
-            if h > page_heights::NOT_PLAYING {
-                assert_eq!(picker::max_rows(h), shown, "{n} rows in {h}");
+        for view in [PickerView::Outputs, PickerView::Apps] {
+            for n in 0..=picker::max_listed(view) + 2 {
+                let h = page_height(Page::Media, PageState { picker: Some((view, n)), ..st });
+                // Every row up to the cap, and no empty slot under the last one
+                // once the list is taller than the shortest page.
+                let shown = n.clamp(1, picker::max_listed(view));
+                assert!(picker::max_rows(view, h) >= shown, "{view:?}: {n} rows in {h}");
+                if h > page_heights::NOT_PLAYING {
+                    assert_eq!(picker::max_rows(view, h), shown, "{view:?}: {n} rows in {h}");
+                }
+                assert!(h >= page_heights::NOT_PLAYING);
+                assert_eq!(h, picker::content_height(view, n));
+                let last = picker::row(view, shown - 1);
+                assert!(last.bottom() <= picker::sheet(h).bottom(), "{n}");
+                let bottom = picker::footer(view, shown).map_or(last.bottom(), |f| f.bottom());
+                assert!(TAB_ROW + h - bottom >= picker::BOTTOM, "{view:?} {n}");
             }
-            assert!(h >= page_heights::NOT_PLAYING);
-            assert_eq!(h, mixer::content_height(n));
-            let last = picker::row(shown - 1);
-            assert!(last.bottom() <= picker::sheet(h).bottom(), "{n}");
         }
-        assert_eq!(mixer::content_height(6), 212.0);
+        // The tallest picker stays within the lyric page's reach (+ one row).
+        assert!(picker::content_height(PickerView::Outputs, 9) <= page_heights::MEDIA_TRANSLATION + picker::ROW_PITCH);
+        assert!(picker::content_height(PickerView::Apps, 9) <= page_heights::MEDIA_TRANSLATION);
         // Fewer rows than the media page is tall: the page shrinks to them.
-        assert_eq!(page_height(Page::Media, PageState { picker: Some(2), ..st }), mixer::content_height(2));
-        assert!(mixer::content_height(4) < page_heights::MEDIA);
-        assert_eq!(page_height(Page::Media, PageState { picker: Some(6), ..st }), 212.0);
+        let two = PageState { picker: Some((PickerView::Apps, 2)), ..st };
+        assert_eq!(page_height(Page::Media, two), picker::content_height(PickerView::Apps, 2));
+        assert!(picker::content_height(PickerView::Apps, 3) < page_heights::MEDIA);
         // Not playing: no picker, no growth.
-        assert_eq!(page_height(Page::Media, PageState { picker: Some(6), has_media: false, ..st }), page_heights::NOT_PLAYING);
-        assert_eq!(mixer::fraction_at(&mixer::row_parts(picker::row(0)), -50.0), 0.0);
+        let idle = PageState { picker: Some((PickerView::Apps, 6)), has_media: false, ..st };
+        assert_eq!(page_height(Page::Media, idle), page_heights::NOT_PLAYING);
+        assert_eq!(mixer::fraction_at(&mixer::row_parts(mixer::row(0)), -50.0), 0.0);
     }
 
     #[test]
     fn picker_scroll_is_clamped() {
-        assert_eq!(picker::clamp_first(0, 3, EXPANDED.1), 0);
-        assert_eq!(picker::clamp_first(4, 3, EXPANDED.1), 0);
-        assert_eq!(picker::clamp_first(9, 8, EXPANDED.1), 3);
-        assert_eq!(picker::clamp_first(1, 8, EXPANDED.1), 1);
-        assert_eq!(picker::visible(8, 3, EXPANDED.1), 3..8);
-        assert_eq!(picker::visible(2, 0, EXPANDED.1), 0..2);
+        use PickerView::Apps;
+        assert_eq!(picker::clamp_first(Apps, 0, 3, EXPANDED.1), 0);
+        assert_eq!(picker::clamp_first(Apps, 4, 3, EXPANDED.1), 0);
+        assert_eq!(picker::clamp_first(Apps, 9, 8, EXPANDED.1), 4);
+        assert_eq!(picker::clamp_first(Apps, 1, 8, EXPANDED.1), 1);
+        assert_eq!(picker::visible(Apps, 8, 4, EXPANDED.1), 4..8);
+        assert_eq!(picker::visible(Apps, 2, 0, EXPANDED.1), 0..2);
     }
 
     fn input() -> SizeInput {

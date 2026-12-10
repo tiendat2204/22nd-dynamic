@@ -166,6 +166,8 @@ pub struct Display {
     pub repeat: Option<dyn_core::RepeatMode>,
     /// Audio outputs for the picker (`AudioState::picker_rows`).
     pub outputs: Vec<dyn_core::OutputRow>,
+    /// The default output's volume (0..=1) and mute: the picker's slider.
+    pub volume: Option<(f32, bool)>,
     /// The per-app mixer's apps (`Some` while `media.per_app_volume` is on:
     /// the picker gets its Apps view).
     pub mixer: Option<dyn_core::mixer::MixerState>,
@@ -2774,8 +2776,32 @@ impl Island {
     /// they share their x).
     pub fn mixer_fraction(&self, p: (f32, f32)) -> f32 {
         let pages = self.size_for(Mode::Expanded).map(pages_rect).unwrap_or_default();
-        let parts = layout::mixer::row_parts(layout::picker::row(0));
+        let parts = layout::mixer::row_parts(layout::mixer::row(0));
         layout::mixer::fraction_at(&parts, p.0 - pages.x)
+    }
+
+    /// The level under `p` (island DIPs) for an output volume slider drag.
+    pub fn volume_fraction(&self, p: (f32, f32)) -> f32 {
+        let pages = self.size_for(Mode::Expanded).map(pages_rect).unwrap_or_default();
+        let t = layout::picker::volume_parts().track;
+        layout::picker::slider_fraction(t, p.0 - pages.x)
+    }
+
+    /// The output volume slider held at `level` (`None`: let go; the row
+    /// keeps `level` until the system reports it).
+    pub fn set_volume_drag(&self, level: Option<f32>, done: Option<f32>) -> Result<()> {
+        self.views.extras.set_volume_drag(level);
+        if let Some(v) = done {
+            let mut d = self.display.borrow_mut();
+            let muted = d.volume.is_some_and(|(was, m)| m && v <= was);
+            d.volume = Some((v, muted));
+        }
+        self.render_content()
+    }
+
+    /// The held output volume level.
+    pub fn volume_drag(&self) -> Option<f32> {
+        self.views.extras.volume_drag()
     }
 
     /// A mixer slider held at `level` for app `key` (`None`: let go).
@@ -2791,8 +2817,8 @@ impl Island {
 
     /// Wheel over the open picker: scroll its rows (`steps` + = down).
     pub fn scroll_picker(&self, steps: i32) -> Result<()> {
-        let rows = self.views.extras.rows(&self.display.borrow());
-        if self.views.extras.scroll(steps, rows, self.media_page_h()) {
+        let moved = self.views.extras.scroll(steps, &self.display.borrow(), self.media_page_h());
+        if moved {
             self.render_content()?;
         }
         Ok(())

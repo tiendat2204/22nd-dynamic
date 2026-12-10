@@ -44,9 +44,16 @@ define_class!(
             // `--demo-mixer`: the demo with an output and fake mixer apps; the
             // picker opens on its Apps view (no audio is touched).
             let demo_mixer = args.iter().any(|a| a == "--demo-mixer");
-            // `--demo-output`: the same demo with the picker open on its
-            // Output view (fake devices; the real output is never touched).
-            let demo_output = args.iter().any(|a| a == "--demo-output");
+            // `--demo-output[=hover|plain]`: the same demo with the picker open
+            // on its Output view (fake devices; the real output and volume are
+            // never touched); `=hover` shows the second row hovered, `=plain`
+            // the picker without the mixer (no Output / Apps segments).
+            let demo_output: Option<String> = args.iter().find_map(|a| {
+                (a == "--demo-output").then(String::new).or_else(|| a.strip_prefix("--demo-output=").map(str::to_string))
+            });
+            let demo_plain = demo_output.as_deref() == Some("plain");
+            let demo_hover = demo_output.as_deref() == Some("hover");
+            let demo_output = demo_output.is_some();
             let demo_picker = demo_mixer || demo_output;
             // `--demo-calendar[=secs]`: the meeting pill / card from a fake store (no EventKit).
             let demo_calendar = args.iter().find_map(|a| a.strip_prefix("--demo-calendar")).map(|r| r.strip_prefix('=').and_then(|s| s.parse::<i64>().ok()).unwrap_or(75));
@@ -190,7 +197,8 @@ define_class!(
                         clock: clock_string(),
                         accent: Some((0.98, 0.45, 0.62)),
                         outputs: if demo_picker { dyn_core::mixer::demo_outputs() } else { Vec::new() },
-                        mixer: demo_picker.then(dyn_core::mixer::demo),
+                        mixer: (demo_picker && !demo_plain).then(dyn_core::mixer::demo),
+                        volume: demo_picker.then_some((dyn_core::mixer::DEMO_VOLUME, false)),
                         ..Default::default()
                     });
                 });
@@ -267,6 +275,9 @@ define_class!(
                         i.toggle_picker();
                         if demo_mixer {
                             i.set_picker_view(dyn_style::layout::PickerView::Apps);
+                        }
+                        if demo_hover {
+                            i.demo_picker_hover();
                         }
                     });
                 });

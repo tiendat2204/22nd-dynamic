@@ -996,6 +996,8 @@ impl Pointer {
                 }
             }
             Control::PickerView(view) => log_err("picker", with_island(|i| i.set_picker_view(view)).unwrap_or(Ok(()))),
+            Control::OutputVolume(f) => output_volume(f, true),
+            Control::SoundSettings => action("sound-settings"),
             Control::MixerLevel(i, f) => {
                 if let Some(key) = mixer_key(i) {
                     mixer_level(key, dyn_core::mixer::level_from_fraction(f), true);
@@ -1121,6 +1123,10 @@ impl InputSink for Pointer {
         if matches!(c, Control::Seek(_)) {
             scrub(p);
         }
+        // The output volume slider follows the pointer at once.
+        if let Control::OutputVolume(f) = c {
+            output_volume(f, false);
+        }
         // A mixer slider follows the pointer at once (the app's volume too).
         if let Control::MixerLevel(i, f) = c {
             if let Some(key) = mixer_key(i) {
@@ -1137,6 +1143,10 @@ impl InputSink for Pointer {
         if matches!(pressed, Control::Seek(_)) {
             // The knob follows the pointer along the bar.
             scrub(p);
+            return;
+        }
+        if let Control::OutputVolume(_) = pressed {
+            output_volume(with_island(|isl| isl.volume_fraction(p)).unwrap_or(0.0), false);
             return;
         }
         if let Control::MixerLevel(..) = pressed {
@@ -1196,6 +1206,7 @@ impl InputSink for Pointer {
                 track_hover(matches!(now, Some(Control::Seek(_))));
             }
             // Let go anywhere: the level where the pointer is (x only).
+            (Control::OutputVolume(_), _) => output_volume(with_island(|isl| isl.volume_fraction(p)).unwrap_or(0.0), true),
             (Control::MixerLevel(i, _), _) => {
                 let f = with_island(|isl| isl.mixer_fraction(p)).unwrap_or(0.0);
                 let key = with_island(|isl| isl.mixer_drag()).flatten().map(|(k, _)| k).or_else(|| mixer_key(i));
@@ -1243,7 +1254,23 @@ impl InputSink for Pointer {
             if let Control::MixerLevel(..) = pressed {
                 log_err("mixer", with_island(|i| i.set_mixer_drag(None)).unwrap_or(Ok(())));
             }
+            if let Control::OutputVolume(_) = pressed {
+                log_err("volume", with_island(|i| i.set_volume_drag(None, None)).unwrap_or(Ok(())));
+            }
         }
+    }
+}
+
+/// The picker's output volume slider at fraction `f` (whole percent): the
+/// row holds it and the system follows at once; `done` (released) lets go,
+/// the row keeping the level until the system reports it.
+fn output_volume(f: f32, done: bool) {
+    let level = (f.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    let changed = with_island(|isl| isl.volume_drag() != Some(level)).unwrap_or(false);
+    let r = with_island(|isl| if done { isl.set_volume_drag(None, Some(level)) } else { isl.set_volume_drag(Some(level), None) });
+    log_err("volume", r.unwrap_or(Ok(())));
+    if changed || done {
+        action(&format!("output-volume:{level:.2}"));
     }
 }
 
@@ -1684,6 +1711,7 @@ pub fn refresh() {
         d.accent = named.or(accent);
         d.has_lyrics = has_lyrics;
         d.outputs = output_rows();
+        d.volume = STATE.with(|s| s.borrow().sys.audio().map(|a| (a.volume, a.muted)));
         d.mixer = crate::backends::mixer_on().then(|| STATE.with(|s| s.borrow().mixer.clone()).unwrap_or_default());
         d.lyric = lyric;
         d.lyric_next = lyric_next;
@@ -1790,6 +1818,29 @@ fn output_rows() -> Vec<dyn_core::OutputRow> {
     STATE.with(|s| s.borrow().sys.audio().map(|a| a.picker_rows()).unwrap_or_default())
 }
 
+/// The picker's volume slider: the default output's volume (no HUD: the
+/// slider shows it). `DYN_OUTPUT_DRY_RUN` set: only log it.
+fn set_output_volume(v: f32) {
+    let v = v.clamp(0.0, 1.0);
+    if std::env::var_os("DYN_OUTPUT_DRY_RUN").is_some() {
+        eprintln!("22nd Dynamic: output picker (dry run): would set the volume to {v:.2}");
+        return;
+    }
+    if let Err(e) = dyn_win_system::set_volume(v) {
+        eprintln!("22nd Dynamic: output volume: {e}");
+    }
+}
+
+/// The picker's "Sound settings" row: Settings › System › Sound.
+fn open_sound_settings() {
+    use windows::core::w;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    log_err("picker", with_island(|i| if i.picker_open() { i.toggle_picker().map(|_| ()) } else { Ok(()) }).unwrap_or(Ok(())));
+    // SAFETY: static NUL-terminated strings.
+    unsafe { ShellExecuteW(None, w!("open"), w!("ms-settings:sound"), None, None, SW_SHOWNORMAL) };
+}
+
 /// Make output `id` the default (off the UI thread: the endpoint switch can
 /// take a moment). `DYN_OUTPUT_DRY_RUN` set: only log what would be switched
 /// (live checks that must not change the user's device).
@@ -1859,6 +1910,14 @@ pub fn action(name: &str) {
     }
     if let Some(id) = name.strip_prefix("output:").and_then(|v| v.parse::<u32>().ok()) {
         set_default_output(id);
+        return;
+    }
+    if let Some(v) = name.strip_prefix("output-volume:").and_then(|v| v.parse::<f32>().ok()) {
+        set_output_volume(v);
+        return;
+    }
+    if name == "sound-settings" {
+        open_sound_settings();
         return;
     }
     if name == "shuffle" || name == "repeat" {

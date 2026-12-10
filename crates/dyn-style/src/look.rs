@@ -385,6 +385,26 @@ pub fn mixer_speaker(muted: bool) -> (f64, f64, f64, f64) {
     white(if muted { Label::Secondary } else { Label::Primary })
 }
 
+/// Output picker tones (white alphas over the glass), Control Center's Sound
+/// module: the icon well of an output that is not the current one (the
+/// current one is filled with the system accent), the soft highlight of the
+/// row under the pointer, and the hairline over "Sound Settings…".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickerTones {
+    pub well: f64,
+    pub hover: f64,
+    pub divider: f64,
+}
+
+/// [`PickerTones`], stronger under Increase Contrast.
+pub const fn picker_tones(high_contrast: bool) -> PickerTones {
+    if high_contrast {
+        PickerTones { well: 0.26, hover: 0.16, divider: 0.24 }
+    } else {
+        PickerTones { well: 0.14, hover: 0.08, divider: 0.10 }
+    }
+}
+
 /// Output picker sheet over the media page (which fades out under it): a
 /// raised dark card, black under High Contrast.
 pub fn picker_sheet(high_contrast: bool) -> (f64, f64, f64, f64) {
