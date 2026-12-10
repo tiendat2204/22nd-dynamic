@@ -38,7 +38,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
 use super::config::{
-    Accent, Align, Config, Dock, GlassPreset, HudStyle, Language, MotionStyle, PillWidth, Position, Transition,
+    Accent, Align, Config, Dock, GlassPreset, HudStyle, Language, MotionStyle, MultiActivity, PillWidth, Position, Transition,
     VisualizerStyle,
 };
 use super::t;
@@ -1247,6 +1247,15 @@ fn island_page(p: &mut Page) {
     p.toggle(t("island.show_battery"), None, |c| c.island.show_battery, |c, v| c.island.show_battery = v);
     p.toggle(t("island.show_cpu_ram"), None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v);
     p.toggle(t("island.privacy_dots"), Some(t("island.privacy_dots.desc")), |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v);
+    // Two activities at once: side by side in the island, or the bubble.
+    let multi: Vec<&str> = MultiActivity::ALL.iter().map(|m| t(m.key())).collect();
+    p.popup(
+        t("island.multi_activity"),
+        Some(t("island.multi_activity.desc")),
+        &multi,
+        |c| MultiActivity::ALL.iter().position(|m| *m == c.island.multi_activity).unwrap_or(0),
+        |c, i| c.island.multi_activity = MultiActivity::ALL[i.min(MultiActivity::ALL.len() - 1)],
+    );
 
     p.card(Some(t("island.group.visibility")));
     p.toggle(t("island.fullscreen_autohide"), None, |c| c.island.fullscreen_autohide, |c, v| c.island.fullscreen_autohide = v);
@@ -1794,6 +1803,10 @@ fn developer_card(p: &mut Page) {
     }))];
     rex_rows.extend(hosts_row(p));
     p.enable_when(|c| c.developer.rex, rex_rows);
+    // Rex refused a client action: Later / Mute need its Remote Control.
+    if dyn_rex::remote_control() == Some(false) {
+        p.row(t("dev.rex.remote"), Some(t("dev.rex.remote_hint")), None);
+    }
     let output = p.toggle(t("dev.output"), Some(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v);
     p.enable_when(|c| c.developer.rex, vec![Retained::into_super(output)]);
     let vscode = p.toggle(t("dev.vscode"), Some(t("dev.vscode.desc")), |c| c.developer.open_in_vscode, |c, v| c.developer.open_in_vscode = v);

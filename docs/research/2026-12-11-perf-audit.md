@@ -124,3 +124,68 @@ are in place. Costs are measured where marked **(m)** and estimated everywhere e
 6. **Fullscreen detection via `ABN_FULLSCREENAPP` (#8).**
 
 With 1–3 done, default settings with music playing should sit near the `quiet` row (0.03 %), plus the spectrum capture itself.
+
+## After lane P
+
+Measured 2026-12-10 (evening) on the same PC with release builds of `db3c515` (before) and of lane P (after).
+Each run used an empty temp `APPDATA` / `LOCALAPPDATA` and started only when no other `22nd-dynamic-win` was running.
+After a 12 s warm-up, `TotalProcessorTime` was read over a 60 s window. Before and after ran back to back for each row.
+**No media was playing** (there was no media session at all), and the live spectrum cannot be measured
+without touching the owner's playback, so it was not measured: in the default rows the visualizer is at rest. Rex is installed
+(`C:\Program Files\Rex Server\rex.exe`); its server was not running.
+
+| Config | Before (CPU / 60 s) | After (CPU / 60 s) | Children (before → after) |
+|---|---|---|---|
+| default, compact (notifications on, Rex on, visualizer Bars at rest) | 828 ms (run 1: 938) | **94 ms** | `rex events` + `rex ls` (or `rex api call client.list`) → none |
+| visualizer Off, rest default | 672 ms (run 1: 688) | **109 ms** | `rex api call client.list` → none |
+| quiet (visualizer Off, Rex off, notifications off) | 62.5 ms | **31 ms** | none |
+| quiet + notifications on | 625 ms (run 1: 391) | **47 ms** | none |
+| quiet + Rex on, no server | 109 ms + 2 `rex.exe` | **31 ms**, no process | `rex events`, `rex ls` → none |
+| visualizer live (music playing) | not measured (nothing playing) | — | — |
+
+Private bytes were 15–16 MB both before and after. Threads: 21–27. While notifications are on and the island is shown,
+the notify hint thread adds one.
+
+What changed (audit numbering):
+
+1. **Toasts.** The 1 Hz `GetNotificationsAsync` is gone. A change notification on
+   `%LOCALAPPDATA%\Microsoft\Windows\Notifications` now triggers a read 0.3 s later, plus one follow-up.
+   During a burst there is at most one read per 2 s. The fallback read backs off from 1 s to 30 s (10 s if
+   the folder cannot be watched). Measured: a toast writes `wpndatabase.db-wal` within 0.3 s, and **every
+   read writes it too** (~40 writes during the ~0.5 s read). Writes up to 2.5 s after our own read are
+   therefore ignored. Live check: a test toast showed on the island within ~1.2 s. Worst-case latency:
+   a toast that lands in that 2.5 s window waits for the fallback read (≤ 30 s).
+   While the island is hidden or the display is off, nothing runs: no reads, no scans, no hint thread
+   (`dyn_win_notify::set_active`, fed by `backends::set_shown`). When it comes back, only a toast younger
+   than 2 min is announced.
+2. **Tabs.** A browser window title change now triggers the UIA scan (`EVENT_OBJECT_NAMECHANGE`,
+   `OBJID_WINDOW`, hooked per browser pid; the pids come from a foreground hook). The scan runs ≥ 0.5 s
+   after the change and ≥ 5 s after the last scan. Otherwise it runs every 60 s (was 8 s). A background tab
+   whose count changes without a window title change is seen within 60 s.
+3. **Rex reconnect.** On Windows the local server is detected by listing `\\.\pipe\`, which spawns
+   nothing and opens no client connection. The check backs off from 5 s to 60 s, and runs at once when a
+   Rex window comes to the front. `find_rex()` is cached by path + mtime: `rex version` runs once per
+   install, at start.
+4. **Visualizer.** The live glides are built once: one keyframe animation per bar or dot property, each
+   ending on an expression into one `CompositionPropertySet`. A frame calls `InsertScalar` and restarts
+   only the targets that moved ≥ 0.004. A frame creates no Composition objects or `HSTRING`s. Not
+   measured (no music).
+5. **Downloads.** A partial file whose size has not changed for 30 s is no longer sampled. Windows then
+   also watches size and write changes in the folder (macOS: every FSEvents rescan) and samples again
+   on the next one.
+8. **Fullscreen.** A hidden app bar with no position receives `ABN_FULLSCREENAPP`. Once that signal has
+   arrived (island on the primary monitor), the `EVENT_OBJECT_LOCATIONCHANGE` hook is no longer installed.
+   Until then, or on another monitor, the old hook stays, so nothing regresses where the shell signal
+   never comes. Not tested with a real fullscreen transition (that needs the foreground).
+9. **Rex output peek.** Each read is one `rex do -e <script>` process (format + blob_read + pwd)
+   instead of 1–3 `rex api call`s. If that fails where the separate calls work (an older Rex), the
+   separate calls are used for the rest of the run. Not tested live (no Rex server running here).
+
+Left for other lanes or files:
+- #10 and #15 (`app-win/src/island.rs`, `controller.rs`): render while suppressed; artwork decoded 3–4× per track.
+- #18: the spectrum's 2 s device check.
+- #19: clock and lyric refresh while hidden.
+- #20: `compose.rs` pointer specular.
+- #21: the `update.rs` tick.
+- #22: weather is not paused while hidden (`dyn-weather` + `backends.rs`).
+- The macOS items.

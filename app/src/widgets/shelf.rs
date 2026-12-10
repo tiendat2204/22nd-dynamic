@@ -310,19 +310,21 @@ impl ShelfView {
     fn build(&self, mtm: MainThreadMarker) {
         let iv = self.ivars();
 
-        // Header: tray glyph + "Shelf" + count ............ [AirDrop] [Clear]
+        // Header: tray glyph + count .................. [AirDrop] [Clear]
+        // No "Shelf" title: the tab already says it (as Windows).
         let glyph = NSImageView::imageViewWithImage(&symbol("tray.full.fill", 13.0).expect("SF Symbol"), mtm);
         glyph.setContentTintColor(Some(&label_white(Label::Secondary)));
         glyph.setFrame(top_rect(22.0, HEADER_TOP + 4.0, 20.0, 18.0));
         self.addSubview(&glyph);
 
+        // Kept (hidden) for `localize`; the tab names the page.
         let title = label(mtm, 14.0, unsafe { NSFontWeightSemibold }, Label::Primary.alpha());
         title.setStringValue(&NSString::from_str(strings::shelf_title(language())));
-        title.setFrame(top_rect(46.0, HEADER_TOP + 4.0, 50.0, 18.0));
+        title.setHidden(true);
         self.addSubview(&title);
 
-        let count = label(mtm, 12.0, unsafe { NSFontWeightMedium }, Label::Tertiary.alpha());
-        count.setFrame(top_rect(94.0, HEADER_TOP + 5.0, 90.0, 16.0));
+        let count = label(mtm, 13.0, unsafe { NSFontWeightMedium }, Label::Secondary.alpha());
+        count.setFrame(top_rect(46.0, HEADER_TOP + 4.0, 160.0, 18.0));
         self.addSubview(&count);
 
         let clear = pill_button(mtm, strings::clear(language()), "xmark", self, sel!(clearAll:));

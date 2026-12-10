@@ -55,6 +55,10 @@ use extras::SliderHit;
 mod lyric_area;
 #[path = "idle_glance.rs"]
 mod idle_glance;
+#[path = "pair_slots.rs"]
+mod pair_slots;
+
+use dyn_core::pair::{Change, Side};
 
 /// A transient live activity.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,6 +117,13 @@ pub struct Activity {
     /// An app bundle whose icon fills the card's glyph tile (the hot
     /// process card, `crate::hot`), untinted on a clear tile.
     pub app_icon: Option<String>,
+    /// The value it shows as a side of a pair (`dyn_core::pair`; the
+    /// meeting's `5m`); `None`: its level, if any.
+    pub slot_value: Option<String>,
+    /// Small capsules stacked in the alert card's trailing slot
+    /// (`dyn_style::alert::buttons`): (label, action), at most two — a Rex
+    /// card's Later / Mute once Rex takes client actions.
+    pub stacked: Vec<(String, String)>,
 }
 
 /// The compact command card's parts besides the glyph and the command.
@@ -198,6 +209,8 @@ const BUBBLE: CGFloat = tok_layout::BUBBLE as CGFloat;
 const NOTCH_EXPANDED_W: CGFloat = 440.0;
 const NOTCH_TOP_PAD: CGFloat = 8.0;
 const NOTCH_EXPANDED_PAD: CGFloat = NOTCH_TOP_PAD + 10.0;
+/// The command card's tile corner, × its side (Rex's tab tile, as the Dev rows).
+const CMD_TILE_RADIUS: f32 = 0.3;
 /// Karaoke: the current line's alpha before the fill reaches it.
 const KARAOKE_BASE_ALPHA: f64 = 0.45;
 
@@ -249,6 +262,9 @@ pub struct Display {
     pub timer_attached: bool,
     /// The detached bubble (second activity), if any.
     pub bubble: Option<Bubble>,
+    /// Side by side (`island.multi_activity` = Pair): the two activities
+    /// sharing the compact island (no bubble then).
+    pub pair: Option<crate::pair_view::Pair>,
     /// Battery / CPU & RAM text for the idle pill (empty = none).
     pub status: String,
     /// Camera, microphone in use (privacy dots).
@@ -478,6 +494,14 @@ pub struct Island {
     glass_merge: Option<GlassMerge>,
     /// Language the Shelf / Timer pages' text was last set in.
     page_language: Cell<Option<dyn_settings::Language>>,
+    /// Side by side: the two sides' views in the compact root (`pair_slots`).
+    pair: pair_slots::PairViews,
+    /// The side a press landed on (its click, `open_on_click`), the side
+    /// scaled by that press, and the side the pointer entered (hover-open
+    /// opens its page).
+    pair_press: Cell<Option<Side>>,
+    pair_scaled: Cell<Option<Side>>,
+    pair_hover: Cell<Option<Side>>,
 }
 
 /// The alert card's activity and its dwell (hover pauses it).
@@ -530,6 +554,8 @@ struct AlertView {
     /// capsule, the card's close action) and Update (the accent, primary).
     upd_later: Retained<NSButton>,
     upd_update: Retained<NSButton>,
+    /// `Activity::stacked`: Later over Mute in the trailing slot.
+    stacked: [Retained<NSButton>; 2],
 }
 
 /// The `--glass-merge` experiment's views (see `GlassMerge::build`).
@@ -662,6 +688,8 @@ define_class!(
                 with(|i| {
                     i.drag_begin();
                     i.click_pending.set(true);
+                    // Side by side: the press and its click belong to a side.
+                    i.pair_press.set(i.pair_side_at(i.host.convertPoint_fromView(e.locationInWindow(), None)));
                     i.press_island();
                 });
             }
@@ -798,6 +826,12 @@ define_class!(
             with(|i| i.close_card(None));
         }
 
+        /// A Rex card's Later / Mute (`Activity::stacked`).
+        #[unsafe(method(actionCardStack0:))]
+        fn action_card_stack0(&self, _s: Option<&AnyObject>) { self.stacked(0); }
+        #[unsafe(method(actionCardStack1:))]
+        fn action_card_stack1(&self, _s: Option<&AnyObject>) { self.stacked(1); }
+
         /// The ask card's buttons (`dyn_style::agent`): the card's session answers.
         #[unsafe(method(actionAgentAllow:))]
         fn action_agent_allow(&self, _s: Option<&AnyObject>) { self.answer_ask(dyn_style::agent::AskButton::Allow.action()); }
@@ -812,6 +846,16 @@ define_class!(
 );
 
 impl HostView {
+    /// The alert card's stacked button `n` (Later, Mute): its action, then
+    /// the card goes.
+    fn stacked(&self, n: usize) {
+        let action = with(|i| i.alert.borrow().as_ref().and_then(|c| c.act.stacked.get(n).map(|(_, a)| a.clone()))).flatten();
+        if let Some(a) = action {
+            self.fire(&a);
+        }
+        with(|i| i.close_card(None));
+    }
+
     /// Fire `<verb>:<session key>:<request>` for the ask card on screen —
     /// only for a press that began on this same request, after the card had
     /// been up `ARM_SECS` (a click aimed at a card that just changed counts
@@ -1802,8 +1846,8 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     }
     // The compact command card (`dyn_style::dev::layout`): Rex's monospaced
     // command, the duration in tabular figures, the jump hint.
+    // The program's name in the UI font, semibold (Rex: mono only for output).
     let cmd_title = label(mtm, CGFloat::from(dyn_style::dev::layout::TITLE_PT), unsafe { NSFontWeightSemibold }, 1.0);
-    cmd_title.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(CGFloat::from(dyn_style::dev::layout::TITLE_PT), unsafe { NSFontWeightSemibold })));
     cmd_title.setTextColor(Some(&ramp(Label::Primary)));
     // Keeps the program and the end of a long name.
     cmd_title.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
@@ -1851,6 +1895,15 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     badge.setHidden(true);
     crate::accessibility::set_decorative(&badge);
     root.addSubview(&badge);
+    // A Rex card's Later / Mute (hidden on other cards).
+    let stacked = [
+        ask_button(host, sel!(actionCardStack0:), dyn_style::agent::ButtonStyle::Secondary),
+        ask_button(host, sel!(actionCardStack1:), dyn_style::agent::ButtonStyle::Secondary),
+    ];
+    for b in &stacked {
+        b.setHidden(true);
+        root.addSubview(b);
+    }
     // The update card's pair (hidden on other cards).
     let upd_later = ask_button(host, sel!(actionCardClose:), dyn_style::agent::ButtonStyle::Secondary);
     let upd_update = ask_button(host, sel!(actionCardPrimary:), dyn_style::agent::ButtonStyle::Primary);
@@ -1888,6 +1941,7 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         badge,
         upd_later,
         upd_update,
+        stacked,
     }
 }
 
@@ -2374,6 +2428,7 @@ impl Island {
             clip.addSubview(&root);
             CompactView { root, art, eq, text, wing, lyric }
         };
+        let pair = pair_slots::PairViews::build(mtm, &compact.root);
 
         let expanded = {
             let root = layer_view(mtm, NSRect::ZERO);
@@ -2851,6 +2906,10 @@ impl Island {
             ask_overflow: Cell::new(false),
             glass_merge,
             page_language: Cell::new(None),
+            pair,
+            pair_press: Cell::new(None),
+            pair_scaled: Cell::new(None),
+            pair_hover: Cell::new(None),
         }
     }
 
@@ -3034,6 +3093,8 @@ impl Island {
         for r in [&self.value_roll, &self.wing_roll, &self.clock_roll] {
             r.rescale();
         }
+        self.pair.lead.rescale();
+        self.pair.trail.rescale();
     }
 
     fn size_for(&self, mode: Mode) -> NSSize {
@@ -3041,6 +3102,13 @@ impl Island {
             // The bare notch; the Keep Awake cup / weather glance adds a
             // wing on each side (never content over the camera housing).
             (Some(n), Mode::Idle) => NSSize::new(self.resting_idle_w(), n.height),
+            // Side by side: the mirrored wings (`dyn_style::pair`), wider
+            // while either side shows a value; media keeps its lyric row.
+            (Some(n), Mode::Compact) if self.display.borrow().pair.is_some() => {
+                let wide = self.display.borrow().pair.as_ref().is_some_and(|p| p.any_wide());
+                let row = if self.compact_lyric_visible() { COMPACT_LYRIC_ROW } else { 0.0 };
+                NSSize::new(CGFloat::from(dyn_style::pair::notch_pair_width(n.width as f32, wide)), n.height + row)
+            }
             (Some(n), Mode::Compact) if self.peek_shows() => {
                 // The peek's row is wider than the lyric's: a title and artist.
                 NSSize::new(n.width + 2.0 * 90.0, n.height + COMPACT_LYRIC_ROW)
@@ -3278,6 +3346,26 @@ impl Island {
         self.dev.scroll(steps, self.page_h() as f32)
     }
 
+    /// A Dev page key while the island has the keyboard: select a row, or
+    /// open the selected one (`gestures::dev_key`).
+    pub fn dev_key(&self, key: crate::gestures::DevKey) {
+        use crate::gestures::DevKey;
+        use dyn_style::dev_page::nav::Step;
+        if self.mode() != Mode::Expanded || self.page.get() != Page::Dev {
+            return;
+        }
+        let h = self.page_h() as f32;
+        match key {
+            DevKey::Up => self.dev.select(Step::Up, h),
+            DevKey::Down => self.dev.select(Step::Down, h),
+            DevKey::Open => {
+                if let Some(action) = self.dev.open_selected() {
+                    self.host.fire(&action);
+                }
+            }
+        }
+    }
+
     /// `--demo-dev=hover`: a row as under the pointer.
     pub fn demo_dev_hover(&self, slot: usize) {
         self.dev.demo_hover(slot, self.page_h() as f32);
@@ -3453,7 +3541,8 @@ impl Island {
         // breaks show the title instead, as DynamicRust does.
         let lyrics = notch && crate::settings::read(|c| c.lyrics.enabled) && {
             let d = self.display.borrow();
-            compact_media(&d) && d.has_lyrics
+            // Paired, media keeps its row whichever side it holds.
+            (compact_media(&d) || d.pair.as_ref().is_some_and(|p| p.has_media())) && d.has_lyrics
         };
         notch_lyric_row(notch, self.peek_shows(), lyrics)
     }
@@ -3469,7 +3558,7 @@ impl Island {
         let d = self.display.borrow();
         if d.activity.is_some() || self.alert.borrow().is_some() {
             Mode::Activity
-        } else if d.has_media || d.timer.is_some() {
+        } else if d.has_media || d.timer.is_some() || d.pair.is_some() {
             Mode::Compact
         } else {
             Mode::Idle
@@ -3500,10 +3589,13 @@ impl Island {
         self.set_bulge(inside && !(open && delay_ms == 0));
         match (inside, self.mode()) {
             (true, Mode::Idle | Mode::Compact | Mode::Activity) => {
+                // Side by side: hover opens the page of the side it entered.
+                self.pair_hover.set(self.pair_side_at_pointer());
                 if !open {
                     return;
                 }
                 if delay_ms == 0 {
+                    self.open_pair_page();
                     self.apply(Mode::Expanded, true);
                     return;
                 }
@@ -3533,6 +3625,7 @@ impl Island {
             with(|i| {
                 let current = i.hover_gen.get() == gen && i.hover_open_gen.get() == open_gen;
                 if current && i.mode() != Mode::Expanded && i.mouse_inside() {
+                    i.open_pair_page();
                     i.apply(Mode::Expanded, true);
                 }
             });
@@ -3652,6 +3745,18 @@ impl Island {
     }
 
     fn open_on_click(&self) {
+        // Side by side: the side under the press acts (its own click, else
+        // it opens on its page).
+        let pressed = self.pair_press.take().filter(|_| self.mode() == Mode::Compact).and_then(|s| self.pair_side(s));
+        if let Some(side) = pressed {
+            if let Some(action) = side.click {
+                self.host.fire(&action);
+                return;
+            }
+            if let Some(page) = side.page {
+                self.set_page(page);
+            }
+        }
         // An activity with its own click (a finished download: show it in
         // Finder) takes the click instead of opening the island.
         if self.mode() == Mode::Activity {
@@ -3838,7 +3943,13 @@ impl Island {
             (true, false) => dyn_style::dev::layout::GLYPH_PT,
             (false, _) => dyn_style::alert::GLYPH_PT,
         };
-        let glyph = logo.unwrap_or(&a.icon);
+        // The command card: one tile in every state, the tool's logo (or the
+        // terminal glyph) on it and the status as a badge on its corner.
+        let cmd_status = cmd
+            .and_then(|_| dyn_style::status::Status::ALL.into_iter().find(|s| s.symbol() == a.icon))
+            .filter(|s| *s != dyn_style::status::Status::Working);
+        let program = if cmd_status.is_some() { dyn_style::dev::FINISHED_ICON } else { a.icon.as_str() };
+        let glyph = logo.unwrap_or(if cmd.is_some() { program } else { &a.icon });
         let app_icon = a.app_icon.as_deref().filter(|_| cmd.is_none());
         let shown = match app_icon {
             Some(path) => format!("app:{path}"),
@@ -3855,20 +3966,22 @@ impl Island {
                 *v.shown_icon.borrow_mut() = shown;
             }
         }
-        v.icon.setContentTintColor(if app_icon.is_some() { None } else { Some(color(r, g, b, 1.0)) }.as_deref());
+        let neutral = cmd.is_some() && (cmd_status.is_some() || logo.is_some());
+        let icon_tint = if neutral { ramp(Label::Primary) } else { color(r, g, b, 1.0) };
+        v.icon.setContentTintColor(if app_icon.is_some() { None } else { Some(icon_tint) }.as_deref());
         v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
         let fill = if cmd.is_some() { dyn_style::dev::layout::DISC_ALPHA } else { 0.18 };
         // Behind a logo: the neutral tile (the brand colour carries it); an
         // app icon stands on its own.
         let tile_fill = if app_icon.is_some() {
             color(0.0, 0.0, 0.0, 0.0)
-        } else if logo.is_some() {
+        } else if logo.is_some() || neutral {
             ramp(Label::Quaternary)
         } else {
             color(r, g, b, fill)
         };
         layer(&v.tile).setBackgroundColor(Some(&tile_fill.CGColor()));
-        v.badge.setHidden(logo.is_none() || cmd.is_none());
+        v.badge.setHidden(cmd.is_none() || (logo.is_none() && cmd_status.is_none()));
         let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
         v.title.setStringValue(&NSString::from_str(&a.text));
         v.title.setFont(Some(&alert_title_font(a.mono)));
@@ -3881,7 +3994,10 @@ impl Island {
                 v.upd_update.setHidden(true);
             }
         }
+        self.layout_stacked(&a.stacked, c.wide.is_none() && a.buttons.is_none() && a.ask.is_none() && cmd.is_none());
         let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };
+        // The status badge's tint (the command card's).
+        let status_tint = color(r, g, b, 1.0);
         // The ask card: its own layout (`dyn_style::agent`) and the buttons.
         let ask = a.ask.clone();
         let h = self.card_size().height;
@@ -3991,13 +4107,13 @@ impl Island {
                 }
             }
             v.tile.setFrame(flip(r.disc, h));
-            layer(&v.tile).setCornerRadius(CGFloat::from(r.disc.w / 2.0));
+            layer(&v.tile).setCornerRadius(CGFloat::from(r.disc.w * CMD_TILE_RADIUS));
             v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
-            if logo.is_some() {
+            if logo.is_some() || cmd_status.is_some() {
                 if let Some(img) = symbol(&a.icon, CGFloat::from(dyn_style::logo::BADGE_PT)) {
                     v.badge.setImage(Some(&img));
                 }
-                v.badge.setContentTintColor(v.icon.contentTintColor().as_deref());
+                v.badge.setContentTintColor(Some(&status_tint));
                 v.badge.setFrame(flip(dyn_style::logo::badge_rect(r.disc), h));
             }
             v.cmd_title.setStringValue(&NSString::from_str(&a.text));
@@ -4041,6 +4157,36 @@ impl Island {
         v.close.setFrame(flip(r.close, h));
         v.close.setHidden(false);
         v.close.setAccessibilityLabel(Some(&NSString::from_str(&b.close_label)));
+    }
+
+    /// A Rex card's Later / Mute stacked in the trailing slot
+    /// (`dyn_style::alert::buttons`), the text column stopping before it;
+    /// hidden on every other card (`on`: the plain alert card).
+    fn layout_stacked(&self, stacked: &[(String, String)], on: bool) {
+        let v = &self.alert_view;
+        let on = on && !stacked.is_empty();
+        for (n, b) in v.stacked.iter().enumerate() {
+            b.setHidden(!on || n >= stacked.len());
+        }
+        if !on {
+            return;
+        }
+        let h = CGFloat::from(dyn_style::alert::SIZE.1);
+        let r = dyn_style::alert::rects_with(dyn_style::alert::BUTTON_W);
+        v.title.setFrame(flip(r.title, h));
+        v.subtitle.setFrame(flip(r.subtitle, h));
+        let rects = dyn_style::alert::buttons();
+        // One button: centred in the slot.
+        let one = stacked.len() == 1;
+        for (n, (b, (label, _))) in v.stacked.iter().zip(stacked).enumerate() {
+            let mut rect = rects[n];
+            if one {
+                let slot = dyn_style::alert::slot(dyn_style::alert::BUTTON_W);
+                rect.y = slot.y + (slot.h - rect.h) / 2.0;
+            }
+            b.setTitle(&NSString::from_str(label));
+            b.setFrame(flip(rect, h));
+        }
     }
 
     /// The update card's text column and its Later / Update pair
@@ -4097,7 +4243,13 @@ impl Island {
     fn press_island(&self) {
         let springs = motion::springs();
         let mode = self.mode();
-        if crate::polish::swells(springs.elastic, mode == Mode::Expanded) && !self.pressed.replace(true) {
+        // Side by side: the pressed side's content dips, not the whole island.
+        let side = self.pair_press.get().filter(|_| mode == Mode::Compact);
+        if let Some(side) = side {
+            if self.pair_scaled.replace(Some(side)).is_none() {
+                self.press_pair(side, true);
+            }
+        } else if crate::polish::swells(springs.elastic, mode == Mode::Expanded) && !self.pressed.replace(true) {
             self.press_spring.set(Some(springs.interactive));
             self.apply(mode, true);
         }
@@ -4126,6 +4278,9 @@ impl Island {
     /// The press ended (release, drag, pointer gone): the swell springs back.
     fn release_press(&self) {
         self.press_gen.set(self.press_gen.get() + 1);
+        if let Some(side) = self.pair_scaled.take() {
+            self.press_pair(side, false);
+        }
         if self.pressed.replace(false) && self.mode() != Mode::Expanded {
             self.press_spring.set(Some(motion::springs().pop));
             self.apply(self.mode(), true);
@@ -4293,8 +4448,14 @@ impl Island {
         let old_compact = self.size_for(Mode::Compact);
         let old_expanded = self.size_for(Mode::Expanded);
         let old_idle_w = self.resting_idle_w();
+        // Side by side: a side whose member changes in place cross-fades
+        // (set up before its new content lands).
+        let old_pair = self.display.borrow().pair.clone();
+        let pair_live = self.mode() == Mode::Compact && on_screen(&self.compact.root);
+        self.pair_replacing(old_pair.as_ref(), d.pair.as_ref(), pair_live);
         *self.display.borrow_mut() = d;
         self.render_content();
+        self.pair_moved(old_pair.as_ref(), pair_live);
         self.update_rim_color();
         // Text changed but the pill keeps its width: the label update is enough.
         let idle_changed = idle_changed && self.resting_idle_w() != old_idle_w;
@@ -4367,6 +4528,11 @@ impl Island {
         if mode != Mode::Activity {
             // The download pill's ring spins only while the pill is the island.
             self.activity.ring.stop();
+        }
+        if mode != Mode::Compact {
+            // Likewise a side's spinning ring (`layout_pair` resumes it).
+            self.pair.lead.stop_ring();
+            self.pair.trail.stop_ring();
         }
         let expanding = mode == Mode::Expanded && prev != Mode::Expanded;
         // The motion style's springs (Snappy / Natural / Off), Reduce
@@ -4688,7 +4854,8 @@ impl Island {
     /// The "Up Next" peek is on (media in the compact island).
     fn peek_shows(&self) -> bool {
         let d = self.display.borrow();
-        compact_media(&d) && d.peek.is_some()
+        // Paired: no peek (a 3–4 s extra beside two activities).
+        compact_media(&d) && d.peek.is_some() && d.pair.is_none()
     }
 
     /// A lyric line (or the peek, sized the same way) is showing in the
@@ -4712,7 +4879,13 @@ impl Island {
     /// art + gap + measured line + gap + equalizer, lines 1–3, icon).
     fn floating_compact_size(&self) -> NSSize {
         use crate::settings::config::PillWidth;
-        let (w, h) = tok_layout::compact_size(self.lyric_pill_spec());
+        let (w, h) = if self.display.borrow().pair.is_some() {
+            // Side by side: always the title pill's width (a lyric pill with
+            // width Auto springs to it); a leading lyric keeps its height.
+            dyn_style::pair::pill_size(self.lyric_pill_spec())
+        } else {
+            tok_layout::compact_size(self.lyric_pill_spec())
+        };
         // The peek widens the pill, never narrows it below the title pill.
         let w = if self.peek_shows() { w.max(tok_layout::compact_size(None).0) } else { w };
         // Keep room for the shadow and privacy dots inside the *scaled* panel too.
@@ -4950,6 +5123,214 @@ impl Island {
         }
     }
 
+    // ------------------------------------------------------------ side by side
+
+    /// Lay the pair out in the compact island of `size` (`band_h`: the
+    /// notch row the wings sit in; `pill`: a leading lyric pill). Media on
+    /// the leading side keeps the compact art / title (the title stops before
+    /// the trailing segment; under a notch the art and equalizer move into the
+    /// left wing); any other leading side and the trailing side are
+    /// `pair_slots`.
+    fn layout_pair(&self, size: NSSize, band_h: CGFloat, pill: Option<tok_layout::LyricPill>) {
+        let d = self.display.borrow();
+        let Some(p) = d.pair.as_ref() else { return };
+        let (w, h) = (size.width as f32, size.height as f32);
+        let scale = self.panel.backingScaleFactor();
+        let r = |rect| self.align(flip(rect, size.height));
+        let lead_media = p.leading.is_media();
+        let g = dyn_style::pair::GLYPH;
+        match self.geo.get().notch {
+            Some(n) => {
+                let band = band_h as f32;
+                let rects = dyn_style::pair::notch_pair_rects(n.width as f32, band, p.leading.wide(), p.trailing.wide());
+                let wing = dyn_style::pair::notch_wing(p.any_wide());
+                if lead_media {
+                    self.compact.art.setFrame(r(rects.lead_glyph));
+                    if let Some(v) = rects.lead_value {
+                        // The equalizer hugs the notch.
+                        self.compact.eq.setFrame(r(tok_layout::Rect::new(v.right() - 20.0, v.y + (v.h - 14.0) / 2.0, 20.0, 14.0)));
+                    }
+                } else {
+                    let parts = pair_slots::Parts { glyph: rects.lead_glyph, value: rects.lead_value, eq_right: true, text: None };
+                    self.pair.lead.layout(tok_layout::Rect::new(0.0, 0.0, wing, band), size.height, parts, scale);
+                }
+                let parts = pair_slots::Parts { glyph: rects.trail_glyph, value: rects.trail_value, eq_right: false, text: None };
+                self.pair.trail.layout(tok_layout::Rect::new(w - wing, 0.0, wing, band), size.height, parts, scale);
+            }
+            None => {
+                let rects = dyn_style::pair::pair_rects((w, h), pill, p.trailing.wide(), scale as f32);
+                if lead_media {
+                    self.compact.text.setFrame(r(rects.lead_text));
+                } else {
+                    let a = rects.lead_art;
+                    let glyph = tok_layout::Rect::new(a.x + (a.w - g) / 2.0, (h - g) / 2.0, g, g);
+                    let text = tok_layout::Rect::new(rects.lead_text.x, (h - 16.0) / 2.0, rects.lead_text.w, 16.0);
+                    let parts = pair_slots::Parts { glyph, value: None, eq_right: false, text: Some(text) };
+                    self.pair.lead.layout(tok_layout::Rect::new(0.0, 0.0, rects.segment.x, h), size.height, parts, scale);
+                }
+                let parts = pair_slots::Parts { glyph: rects.b_glyph, value: rects.b_value, eq_right: false, text: None };
+                self.pair.trail.layout(rects.segment, size.height, parts, scale);
+                self.pair.set_divider(rects.divider, size.height);
+            }
+        }
+        self.pair.trail.resume_ring();
+        // A leading side that is not media is drawn by its slot.
+        if !lead_media {
+            self.pair.lead.resume_ring();
+            self.compact.art.setHidden(true);
+            self.compact.text.setHidden(true);
+        }
+    }
+
+    /// Draw the pair's content (`render_content`); the compact equalizer
+    /// steps aside while paired (the trailing side owns that edge), except
+    /// under a notch where leading media shows it in its wing.
+    fn render_pair(&self) {
+        let d = self.display.borrow();
+        let notch = self.geo.get().has_notch();
+        let eq_shown = d.pair.as_ref().is_none_or(|p| notch && p.leading.is_media() && p.leading.eq);
+        let el = layer(&self.compact.eq);
+        if (el.opacity() > 0.5) != eq_shown {
+            let c = timing::CONTENT;
+            let live = self.mode() == Mode::Compact && on_screen(&self.compact.root);
+            let to = if eq_shown { 1.0 } else { 0.0 };
+            match (live, eq_shown) {
+                (false, _) => motion::no_actions(|| {
+                    el.removeAllAnimations();
+                    el.setOpacity(to);
+                }),
+                (true, true) => motion::fade(&el, to, c.in_duration, c.in_delay),
+                (true, false) => motion::fade(&el, to, c.out_duration, 0.0),
+            }
+        }
+        let Some(p) = d.pair.as_ref() else { return };
+        let eq_style = crate::settings::read(|c| c.media.visualizer_style);
+        let eq_on = d.playing && eq_style != dyn_settings::VisualizerStyle::Off && motion::springs().loops;
+        let high = crate::accessibility::increase_contrast();
+        let eq_look = rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high));
+        let live = self.mode() == Mode::Compact && on_screen(&self.compact.root);
+        if !p.leading.is_media() {
+            self.pair.lead.render(&p.leading, !notch, live && self.pair.lead.is_on(), eq_on, &eq_look);
+        }
+        self.pair.trail.render(&p.trailing, false, live && self.pair.trail.is_on(), eq_on, &eq_look);
+    }
+
+    /// Before the new display lands: a side whose member changes in place
+    /// cross-fades (`live`: the compact island is on screen).
+    fn pair_replacing(&self, old: Option<&crate::pair_view::Pair>, new: Option<&crate::pair_view::Pair>, live: bool) {
+        if !live {
+            return;
+        }
+        use crate::pair_view::change;
+        if change(old.map(|p| &p.trailing), new.map(|p| &p.trailing)) == Change::Replaced {
+            self.pair.trail.replace();
+        }
+        fn lead(p: Option<&crate::pair_view::Pair>) -> Option<&crate::pair_view::PairSide> {
+            p.map(|p| &p.leading).filter(|s| !s.is_media())
+        }
+        if change(lead(old), lead(new)) == Change::Replaced {
+            self.pair.lead.replace();
+        }
+    }
+
+    /// After the new display landed: the trailing side (and the hairline)
+    /// comes in about its outer edge or goes, an arrival bounces and is
+    /// spoken once, and a changed arrangement is laid out again. The
+    /// survivor never moves; Reduce Motion cross-fades (`motion::content_about`).
+    fn pair_moved(&self, old: Option<&crate::pair_view::Pair>, live: bool) {
+        use crate::pair_view::change;
+        let new = self.display.borrow().pair.clone();
+        let notch = self.geo.get().has_notch();
+        // Another arrangement (who leads, a side's width): lay it out again
+        // first, so a side comes in at its place.
+        let key = |p: Option<&crate::pair_view::Pair>| p.map(|p| (p.leading.member, p.leading.wide(), p.trailing.wide()));
+        if key(old) != key(new.as_ref()) && self.mode() == Mode::Compact {
+            let size = self.body.frame().size;
+            motion::no_actions(|| self.layout_content(Mode::Compact, size));
+        }
+        let trail = change(old.map(|p| &p.trailing), new.as_ref().map(|p| &p.trailing));
+        match trail {
+            Change::In => {
+                self.pair.trail.present(true, live);
+                self.pair.divider_on(!notch, live);
+            }
+            Change::Out => {
+                self.pair.trail.present(false, live);
+                self.pair.divider_on(false, live);
+            }
+            Change::Same | Change::Replaced => {}
+        }
+        if let Some(t) = new.as_ref().map(|p| &p.trailing) {
+            let fresh = t.arrival && old.map(|p| p.trailing.id) != Some(t.id);
+            if fresh && matches!(trail, Change::In | Change::Replaced) {
+                if live {
+                    self.pair.trail.attention();
+                }
+                crate::accessibility::announce(&t.label);
+            }
+        }
+        let lead = |p: Option<&crate::pair_view::Pair>| p.map(|p| p.leading.clone()).filter(|s| !s.is_media());
+        match change(lead(old).as_ref(), lead(new.as_ref()).as_ref()) {
+            // The leading side changes hands with the island's mode or the
+            // pair forming: no slide of its own.
+            Change::In => self.pair.lead.present(true, false),
+            Change::Out => self.pair.lead.present(false, false),
+            Change::Same | Change::Replaced => {}
+        }
+    }
+
+    /// The side of the paired compact island under `p` (host coordinates).
+    fn pair_side_at(&self, p: NSPoint) -> Option<Side> {
+        if self.mode() != Mode::Compact {
+            return None;
+        }
+        let wide = self.display.borrow().pair.as_ref()?.trailing.wide();
+        let r = self.rect_for(Mode::Compact);
+        let size = (r.size.width as f32, r.size.height as f32);
+        let at = ((p.x - r.origin.x) as f32, (r.origin.y + r.size.height - p.y) as f32);
+        match self.geo.get().notch {
+            Some(_) => dyn_style::pair::hit_notch(size, at),
+            None => dyn_style::pair::hit_floating(size, wide, at),
+        }
+    }
+
+    /// The side under the pointer now.
+    fn pair_side_at_pointer(&self) -> Option<Side> {
+        let window = self.panel.convertPointFromScreen(NSEvent::mouseLocation());
+        self.pair_side_at(self.host.convertPoint_fromView(window, None))
+    }
+
+    /// What `side` of the pair shows.
+    fn pair_side(&self, side: Side) -> Option<crate::pair_view::PairSide> {
+        let d = self.display.borrow();
+        let p = d.pair.as_ref()?;
+        Some(match side {
+            Side::Leading => p.leading.clone(),
+            Side::Trailing => p.trailing.clone(),
+        })
+    }
+
+    /// Hover-open on a pair: the page of the side the pointer entered.
+    fn open_pair_page(&self) {
+        let page = self.pair_hover.take().and_then(|s| self.pair_side(s)).and_then(|s| s.page);
+        if let Some(page) = page {
+            self.set_page(page);
+        }
+    }
+
+    /// Press feedback on one side (`timing::GLYPH_PRESS`): its content dips.
+    fn press_pair(&self, side: Side, down: bool) {
+        let lead_media = self.display.borrow().pair.as_ref().is_some_and(|p| p.leading.is_media());
+        let views: Vec<&NSView> = match side {
+            Side::Leading if lead_media => vec![&self.compact.art, &self.compact.text],
+            Side::Leading => vec![&self.pair.lead.root],
+            Side::Trailing => vec![&self.pair.trail.root],
+        };
+        for v in views {
+            motion::press(&layer(v), down);
+        }
+    }
+
     fn layout_content(&self, mode: Mode, size: NSSize) {
         self.sync_karaoke();
         let full = NSRect::new(NSPoint::ZERO, size);
@@ -5006,6 +5387,7 @@ impl Island {
                 self.compact.art.setHidden(!rects.show_art);
                 self.set_compact_text_mode(lyric_pill.then_some(rects.lines));
                 self.compact.text.setFrame(r(rects.text));
+                self.layout_pair(size, h, pill);
                 self.update_text_fades();
             }
             Mode::Expanded => {
@@ -5324,6 +5706,8 @@ impl Island {
     /// Increase Contrast switched (and once at launch): restyle everything
     /// built with the label ramp, the rim and the bubble.
     pub fn accessibility_changed(&self) {
+        // Reduce Transparency: the pair's hairline turns grey on the solid fill.
+        self.pair.restyle(crate::accessibility::reduce_transparency());
         self.restyle_contrast();
         self.render_content();
         self.style_secondary(0.0);
@@ -5539,6 +5923,9 @@ impl Island {
             }
         }
         self.compact_timer.set(timer_only);
+        drop(d);
+        self.render_pair();
+        let d = self.display.borrow();
 
         // The System Monitor page (a no-op when nothing changed).
         self.system.apply(&d.monitor, &d.quota_rows, d.accent);
@@ -6078,6 +6465,7 @@ impl Island {
 
     pub fn set_artwork(&self, image: Option<&NSImage>) {
         *self.artwork.borrow_mut() = image.map(objc2::Message::retain);
+        self.pair.set_artwork(image);
         for (v, tile) in [
             (&self.compact.art, COMPACT_ART_TILE),
             (&self.bubble_art, BUBBLE_ART_TILE),
@@ -6646,7 +7034,8 @@ fn black_opacity(black: bool, solid: bool, dim: f32, high_contrast: bool) -> f32
 /// The compact island shows the focus timer: it is attached (the arbiter), or
 /// it is all there is.
 fn compact_shows_timer(d: &Display) -> bool {
-    d.timer.is_some() && (d.timer_attached || !d.has_media)
+    // Paired, the timer is a side (`pair_slots`), never the compact tile.
+    d.pair.is_none() && d.timer.is_some() && (d.timer_attached || !d.has_media)
 }
 
 /// A pushed activity arrives in the bubble: the unspent arrival, not shown
@@ -6681,7 +7070,8 @@ fn live_key(a: Option<&Activity>) -> Option<u64> {
 /// The compact island shows media (not the timer holding it; Windows
 /// `timer_compact()` parity).
 fn compact_media(d: &Display) -> bool {
-    d.has_media && !compact_shows_timer(d)
+    // Paired, the compact art / title are media's only on the leading side.
+    d.has_media && !compact_shows_timer(d) && d.pair.as_ref().is_none_or(|p| p.leading.is_media())
 }
 
 /// Colour of the black layer: black, except while the split mask is

@@ -5,7 +5,10 @@
 //! download ends. [`Tracker`] turns the folder's file-name changes into [`DownloadEvent`]s.
 //! It is pure: the platform watcher feeds it the changes, file sizes and the time (ms, any
 //! monotonic epoch), and samples sizes only while [`Tracker::busy`] (at most every
-//! [`TICK_MS`]), so a quiet folder costs nothing.
+//! [`TICK_MS`]), so a quiet folder costs nothing. A partial file whose size has not moved for
+//! [`STALL_MS`] (a paused, failed or abandoned download) is no longer sampled: it is left
+//! alone until the folder changes again ([`Tracker::poke`]), so a leftover `.crdownload`
+//! never keeps the watcher ticking.
 
 /// Size sampling interval while a download runs (≤ 2 Hz).
 pub const TICK_MS: u64 = 500;
@@ -14,6 +17,9 @@ pub const GRACE_MS: u64 = 2000;
 /// A partial file already there at start that was not written for this long is a leftover
 /// of an interrupted download, not a running one.
 pub const STALE_SECS: u64 = 30;
+/// A tracked partial file whose size has not changed for this long stops being sampled
+/// (until [`Tracker::poke`]).
+pub const STALL_MS: u64 = 30_000;
 
 /// Chromium / Edge, Firefox, Safari, Opera, Free Download Manager and other tools.
 const SUFFIXES: [&str; 6] = [".crdownload", ".part", ".download", ".opdownload", ".fdmdownload", ".partial"];
@@ -68,6 +74,10 @@ struct Active {
     file: String,
     name: String,
     last: Sample,
+    /// When its size last moved (or it was first sampled, or the folder was poked).
+    moved_at: Option<u64>,
+    /// Not sampled: unchanged for [`STALL_MS`].
+    stalled: bool,
 }
 
 /// A removed partial file waiting for its final file.
@@ -96,7 +106,22 @@ impl Tracker {
     /// A download is running or a removed one waits for its final file: sample every
     /// [`TICK_MS`]; otherwise only wait for changes.
     pub fn busy(&self) -> bool {
-        !self.active.is_empty() || !self.pending.is_empty()
+        self.active.iter().any(|d| !d.stalled) || !self.pending.is_empty()
+    }
+
+    /// Partial files are tracked but none is sampled (all stalled): the watcher should
+    /// wake on any write in the folder (and then [`Self::poke`]), not on a timer.
+    pub fn stalled(&self) -> bool {
+        !self.busy() && !self.active.is_empty()
+    }
+
+    /// Something in the folder changed (a write, a name): stalled downloads are sampled
+    /// again, from `now`.
+    pub fn poke(&mut self, now: u64) {
+        for d in self.active.iter_mut().filter(|d| d.stalled) {
+            d.stalled = false;
+            d.moved_at = Some(now);
+        }
     }
 
     /// Partial files being tracked (folder names).
@@ -113,7 +138,7 @@ impl Tracker {
                     return Vec::new();
                 }
                 let e = event(&name, Sample::default(), DownloadState::Started);
-                self.active.push(Active { file: file.into(), name, last: Sample::default() });
+                self.active.push(Active { file: file.into(), name, last: Sample::default(), moved_at: None, stalled: false });
                 vec![e]
             }
             None => {
@@ -163,12 +188,15 @@ impl Tracker {
     pub fn sample(&mut self, now: u64, read: impl Fn(&str) -> Option<Sample>) -> Vec<DownloadEvent> {
         let mut out = Vec::new();
         let mut gone = Vec::new();
-        for d in &mut self.active {
+        for d in self.active.iter_mut().filter(|d| !d.stalled) {
             match read(&d.file) {
                 Some(s) => {
                     if s != d.last {
                         d.last = s;
+                        d.moved_at = Some(now);
                         out.push(event(&d.name, s, DownloadState::Progress));
+                    } else if now.saturating_sub(*d.moved_at.get_or_insert(now)) >= STALL_MS {
+                        d.stalled = true;
                     }
                 }
                 None => gone.push(d.file.clone()),
@@ -411,6 +439,38 @@ mod tests {
         }
         assert_eq!(states(&ev), [("".into(), Started), ("s.iso".into(), Progress), ("s.iso".into(), Done)]);
         assert!(!t.busy());
+    }
+
+    #[test]
+    fn an_abandoned_partial_file_stops_the_ticks_until_the_folder_changes() {
+        let mut t = Tracker::default();
+        t.added("big.iso.crdownload");
+        // Waiting for the server at 0 bytes: the stall clock starts at the first sample.
+        assert!(t.sample(1000, |_| Some(s(0))).is_empty());
+        assert!(t.sample(1000 + STALL_MS - 1, |_| Some(s(0))).is_empty());
+        assert!(t.busy());
+        assert_eq!(t.sample(1000, |_| Some(s(10))).len(), 1);
+        // Paused: the size stays put; still sampled until the stall time is up.
+        assert!(t.sample(1000 + STALL_MS - 1, |_| Some(s(10))).is_empty());
+        assert!(t.busy());
+        assert!(t.sample(1000 + STALL_MS, |_| Some(s(10))).is_empty());
+        assert!(!t.busy(), "no more ticks for an abandoned download");
+        assert!(t.stalled());
+        assert_eq!(t.files(), ["big.iso.crdownload"], "still tracked: a rename still finishes it");
+        // Stalled files are not read at all.
+        assert!(t.sample(99_999, |_| panic!("read while stalled")).is_empty());
+        // The user resumes it: a write in the folder pokes the tracker; growth shows again.
+        t.poke(100_000);
+        assert!(t.busy());
+        assert_eq!(states(&t.sample(100_000, |_| Some(s(20)))), [("big.iso".into(), Progress)]);
+        // A fresh stall clock: no stall until STALL_MS after the poke.
+        assert!(t.sample(100_000 + STALL_MS - 1, |_| Some(s(20))).is_empty());
+        assert!(t.busy());
+        // Finishing still works from the stalled state.
+        t.sample(100_000 + 2 * STALL_MS, |_| Some(s(20)));
+        assert!(t.stalled());
+        assert_eq!(states(&t.renamed("big.iso.crdownload", "big.iso")), [("big.iso".into(), Done)]);
+        assert!(!t.busy() && !t.stalled());
     }
 
     #[test]

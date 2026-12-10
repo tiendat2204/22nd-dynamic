@@ -70,6 +70,27 @@ fn is_browser_exe(exe: &str) -> bool {
     )
 }
 
+/// Chromium's or Firefox's top-level window class (Electron apps share Chromium's).
+pub(crate) fn has_browser_class(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 48];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+    let cls = &cls[..len.max(0) as usize];
+    let is = |name: &str| cls.len() == name.len() && cls.iter().zip(name.bytes()).all(|(&a, b)| a == u16::from(b));
+    is("Chrome_WidgetWin_1") || is("MozillaWindowClass")
+}
+
+/// A visible, titled top-level window of a real browser process. `cache` remembers per
+/// window whether its process is a browser, so repeat calls make no process queries.
+pub(crate) fn is_browser_window(hwnd: HWND, cache: &mut HashMap<isize, bool>) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) <= 0 {
+            return false;
+        }
+    }
+    has_browser_class(hwnd)
+        && *cache.entry(hwnd.0 as isize).or_insert_with(|| window_exe_name(hwnd).is_some_and(|e| is_browser_exe(&e)))
+}
+
 /// Visible, titled top-level Chromium / Firefox browser windows. `cache` remembers per
 /// window whether its process is a browser, so repeat calls make no process queries.
 pub(crate) fn collect_browser_windows(out: &mut Vec<HWND>, cache: &mut HashMap<isize, bool>) {
@@ -80,25 +101,8 @@ pub(crate) fn collect_browser_windows(out: &mut Vec<HWND>, cache: &mut HashMap<i
     }
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) <= 0 {
-                return BOOL(1);
-            }
-            let mut cls = [0u16; 48];
-            let len = GetClassNameW(hwnd, &mut cls);
-            if len <= 0 {
-                return BOOL(1);
-            }
-            let cls = String::from_utf16_lossy(&cls[..len as usize]);
-            if cls == "Chrome_WidgetWin_1" || cls == "MozillaWindowClass" {
-                let is_browser = *ctx
-                    .cache
-                    .entry(hwnd.0 as isize)
-                    .or_insert_with(|| window_exe_name(hwnd).is_some_and(|e| is_browser_exe(&e)));
-                if is_browser {
-                    ctx.wins.push(hwnd);
-                }
-            }
+        if is_browser_window(hwnd, ctx.cache) {
+            ctx.wins.push(hwnd);
         }
         BOOL(1)
     }

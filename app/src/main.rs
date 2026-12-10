@@ -61,6 +61,8 @@ mod tint;
 mod update;
 #[cfg(target_os = "macos")]
 mod onboarding;
+#[cfg(any(target_os = "macos", test))]
+mod pair_view;
 #[cfg(target_os = "macos")]
 mod widgets;
 #[cfg(target_os = "macos")]

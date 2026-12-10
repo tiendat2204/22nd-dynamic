@@ -125,7 +125,6 @@ struct RexCard {
     block: String,
     seen_key: String,
     window: String,
-    activity: Activity,
 }
 
 /// A command running in one Rex block, and what its output said last.
@@ -738,14 +737,13 @@ fn show_status(ch: &StatusChange) {
     let secs = if ch.state == RexState::Blocked { DEV_WAITING_SECS } else { DEV_DONE_SECS };
     let activity = card_activity(&card);
     let click = focus_click(&ch.session_id, &ch.block_id);
-    let id = show(Kind::DevStatus, key, activity.clone(), secs, click);
+    let id = show(Kind::DevStatus, key, activity, secs, click);
     let info = RexCard {
         id,
         session: ch.session_id.clone(),
         block: ch.block_id.clone(),
         seen_key: ch.seen_key.clone(),
         window: ch.window_id.clone(),
-        activity,
     };
     DEV.with(|d| {
         let mut d = d.borrow_mut();
@@ -767,24 +765,19 @@ fn take_rex_card(key: u64) {
     }
 }
 
-/// The first Rex card of the run asks Rex once whether it takes client
-/// actions (Remote Control): Later / Mute show only if it does; if not,
-/// Studio › System › Developer says how to turn it on. Never polled.
+/// A Rex card asks Rex whether it takes client actions (Remote Control):
+/// the first card of the run, and after a refusal the next card once the
+/// back-off ran out (`dyn_rex::reprobe_due`: the user may have followed the
+/// hint). Later / Mute show only if it does; if not, Studio › System ›
+/// Developer says how to turn it on. Never polled.
 fn probe_remote_control(session: &str, block: &str) {
-    if dyn_rex::remote_control().is_some() {
-        return;
-    }
     DEV.with(|d| {
         if let Some(h) = d.borrow().hub.as_ref() {
             h.probe_remote_control(session, block, |_| {
                 ui::post_from_any(|| {
-                    // Draw the buttons on the card up now (or the Studio hint).
-                    let cards: Vec<RexCard> = DEV.with(|d| d.borrow().card_info.values().cloned().collect());
-                    for c in cards {
-                        if live(c.id) {
-                            with_system(|sys| (sys.update_activity(c.id, c.activity.clone()), ()));
-                        }
-                    }
+                    // The card up redraws with (or without) its buttons, same
+                    // id and dwell; the Studio hint follows.
+                    crate::controller::with_island(|i| i.redraw_alert());
                     crate::controller::publish_live();
                 });
             });
@@ -851,7 +844,9 @@ fn show_notice(n: &dyn_core::rex::RexNotice) {
     let key = key_of(&n.block_id);
     let (covered, carded, on_screen) = DEV.with(|d| {
         let d = d.borrow();
-        (d.agent_blocks.covers(&n.block_id), d.rex_cards.get(&key).is_some_and(|id| live(*id)), d.on_screen.clone())
+        // A tab muted from a card stays quiet for its notices and bells too.
+        let muted = !n.window_id.is_empty() && d.muted.contains(&n.window_id);
+        (d.agent_blocks.covers(&n.block_id) || muted, d.rex_cards.get(&key).is_some_and(|id| live(*id)), d.on_screen.clone())
     });
     let source = CommandSource::Rex { session_id: n.session_id.clone(), block_id: n.block_id.clone(), label: String::new() };
     if covered || carded || terminal_is_frontmost(&source, frontmost().as_deref(), on_screen.as_deref()) {
@@ -1420,6 +1415,7 @@ pub fn demo(kind: &str) {
                 title: if kind == "notify" { "Tests passed".into() } else { String::new() },
                 body: if kind == "notify" { "412 passed, 0 failed".into() } else { String::new() },
                 bell: kind == "bell",
+                window_id: String::new(),
             };
             show_notice(&n);
             return;

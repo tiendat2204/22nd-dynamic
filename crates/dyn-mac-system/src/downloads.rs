@@ -68,6 +68,8 @@ impl Watch {
     fn rescan(&mut self) {
         let now_list = list(&self.dir);
         let now = self.now();
+        // Any change in the folder (a resumed download's writes too) wakes stalled ones.
+        self.tracker.poke(now);
         for ch in diff(&self.listing, &now_list) {
             let ev = self.tracker.apply(&ch, now);
             self.emit(ev);
