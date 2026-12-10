@@ -881,7 +881,7 @@ fn system(lang: Language) -> Vec<Group> {
         group(
             Some(t("system.group.developer")),
             vec![
-                // Rex: no Windows watcher yet (the macOS Studio has the row).
+                toggle(t("dev.rex"), text(t("dev.rex.desc")), |c| c.developer.rex, |c, v| c.developer.rex = v),
                 toggle(t("dev.long"), text(t("dev.long.desc")), |c| c.developer.long_commands, |c, v| c.developer.long_commands = v),
                 number(
                     t("dev.threshold"),
@@ -1081,9 +1081,9 @@ mod tests {
         assert_eq!(shape(Section::Media), [1, 1, 1]);
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
-        // provider rows; Developer (minus the macOS-only Rex row); then Keep Awake (switch,
-        // for an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 5, 2, 3]);
+        // provider rows; Developer (Rex, long commands, threshold, always, ignore, snippet); then
+        // Keep Awake (switch, for an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 6, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices.
@@ -1206,9 +1206,9 @@ mod tests {
                 }
             }
         }
-        // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: long commands, always show;
-        // + Agents: enabled, approvals, brand logos; + About: check for updates automatically.
-        assert_eq!(n, 48);
+        // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: Rex, long commands,
+        // always show; + Agents: enabled, approvals, brand logos; + About: check for updates automatically.
+        assert_eq!(n, 49);
     }
 
     #[test]
