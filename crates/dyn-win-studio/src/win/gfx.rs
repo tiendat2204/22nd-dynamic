@@ -140,6 +140,19 @@ impl Gfx {
         }
     }
 
+    /// A polyline with round caps and joins (the drop-down chevron).
+    pub fn stroke_lines(&self, points: &[(f32, f32)], width: f32, color: u32) {
+        let pts: Vec<PointF> = points.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+        unsafe {
+            let mut pen: *mut GpPen = null_mut();
+            GdipCreatePen1(color, width, UnitWorld, &mut pen);
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipDrawLines(self.g, pen, pts.as_ptr(), pts.len() as i32);
+            GdipDeletePen(pen);
+        }
+    }
+
     pub fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, color: u32) {
         unsafe {
             let mut brush: *mut GpSolidFill = null_mut();

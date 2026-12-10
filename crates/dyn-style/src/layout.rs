@@ -664,6 +664,9 @@ pub mod picker {
     /// The "Sound Settings…" row, under a hairline in the gap above it.
     pub const FOOTER_H: f32 = 26.0;
     const FOOTER_GAP: f32 = 6.0;
+    /// Extra room under the footer, so its row stays out of the island's
+    /// bottom corner curve.
+    const FOOTER_LIFT: f32 = 6.0;
     /// Room under the last row, to the island's bottom edge (the rows' corner
     /// radius keeps them clear of its corners).
     pub const BOTTOM: f32 = 8.0;
@@ -724,7 +727,7 @@ pub mod picker {
     /// view's "Sound Settings…" row.
     fn footer_room(view: PickerView) -> f32 {
         match view {
-            PickerView::Outputs => FOOTER_GAP + FOOTER_H,
+            PickerView::Outputs => FOOTER_GAP + FOOTER_H + FOOTER_LIFT,
             PickerView::Apps => 0.0,
         }
     }
@@ -823,9 +826,11 @@ pub mod picker {
         Some(Rect::new(CONTENT_INSET, f.y - FOOTER_GAP / 2.0 - 0.5, EXPANDED.0 - 2.0 * CONTENT_INSET, 1.0))
     }
 
-    /// The footer's label, on the content inset like the wells.
+    /// The footer's label, on the device names' column (clear of the
+    /// island's bottom-left corner curve, which the well column sits in).
     pub fn footer_label(f: Rect) -> Rect {
-        Rect::new(f.x + ROW_PAD, f.y + (f.h - NAME_H) / 2.0, f.w - 2.0 * ROW_PAD, NAME_H)
+        let x = text_x(f);
+        Rect::new(x, f.y + (f.h - NAME_H) / 2.0, f.right() - ROW_PAD - x, NAME_H)
     }
 
     /// Rows the list grows the page for.

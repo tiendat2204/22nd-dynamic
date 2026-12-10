@@ -103,6 +103,8 @@ struct Volume {
 /// One row of the Apps view.
 struct MixRow {
     root: ContainerVisual,
+    /// The round well behind the icon (the device rows' quiet grey).
+    well_brush: CompositionColorBrush,
     icon: ImageSurface,
     /// When the app has no icon.
     fallback: TextSurface,
@@ -494,7 +496,7 @@ impl MediaExtras {
             sheet.volume.value.set_text(&format!("{}%", dyn_core::mixer::percent(level)))?;
         }
 
-        let accent = accent_fill();
+        let accent = accent_fill(d.accent);
         let rows: Vec<Option<&OutputRow>> =
             (0..SLOTS).map(|slot| d.outputs.get(shown.start + slot).filter(|_| devices && shown.start + slot < shown.end)).collect();
         for (slot, (row, item)) in sheet.rows.iter().zip(rows).enumerate() {
@@ -509,7 +511,9 @@ impl MediaExtras {
             let detail = o.detail(|k| dyn_settings::i18n::t_in(lang, k).to_owned());
             let parts = picker::device_parts(picker::row(PickerView::Outputs, slot), detail.is_some());
             row.button.label.set_frame(parts.name)?;
-            row.button.label.set_text(&o.name)?;
+            // The device's own name ("Wuzhi Audio"), not the endpoint's "Speakers (…)".
+            let bluetooth = o.kind == dyn_core::AudioDeviceKind::Bluetooth;
+            row.button.label.set_text(&dyn_win_system::classify::output_display_name(&o.name, bluetooth))?;
             row.detail.visual().SetIsVisible(detail.is_some())?;
             row.detail.set_frame(parts.detail)?;
             row.detail.set_text(detail.as_deref().unwrap_or(""))?;
@@ -545,6 +549,7 @@ impl MediaExtras {
             };
             let grow = dragging || hover == Some(Hover::Mix(slot));
             row.slider.place(mixer::track(&mixer::row_parts(mixer::row(slot)), grow))?;
+            row.well_brush.SetColor(color((1.0, 1.0, 1.0, tones.well as f32)))?;
             self.render_mix_row(row, a, level, hc)?;
         }
         let note = match (&d.mixer, view) {
@@ -646,9 +651,15 @@ fn mix_row(r: &Renderer, parent: &ContainerVisual, row: Rect) -> Result<MixRow> 
     let root = container(c, parent)?;
     root.SetIsVisible(false)?;
     let parts = mixer::row_parts(row);
+    // The app's icon sits in the same round well as a device glyph.
+    let well = parts.icon;
+    let (well_v, well_brush) = solid(c, &root, (1.0, 1.0, 1.0, look::picker_tones(false).well as f32))?;
+    well_v.SetOffset(Vector3 { X: well.x, Y: well.y, Z: 0.0 })?;
+    well_v.SetSize(Vector2 { X: well.w, Y: well.h })?;
+    round_clip(c, &well_v, (well.w, well.h), well.w / 2.0)?;
     let icon = ImageSurface::new(r)?;
     add(&root, icon.visual())?;
-    icon.set_frame(parts.icon, 6.0)?;
+    icon.set_frame(mix_icon(well), 3.0)?;
     let fallback = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Secondary)))?;
     add(&root, fallback.visual())?;
     fallback.set_frame(parts.icon)?;
@@ -661,19 +672,53 @@ fn mix_row(r: &Renderer, parent: &ContainerVisual, row: Rect) -> Result<MixRow> 
     let label_t = TextSurface::new(r, TextStyle::icon(picker::GLYPH_PT, label(Label::Secondary)))?;
     let mute = Button::glyph(c, &root, label_t, picker::GLYPH_PT, None)?;
     mute.set_frame(parts.mute)?;
-    Ok(MixRow { root, icon, fallback, name, slider, mute })
+    Ok(MixRow { root, well_brush, icon, fallback, name, slider, mute })
 }
 
-/// The default output's well: the system accent (`UISettings`), darkened
-/// if needed so the white glyph reads (`dyn_style::agent::on_accent`), as
-/// the ask card's Allow.
-fn accent_fill() -> Rgba {
+/// The app icon inside its well: 16 of the well's 26, centred.
+fn mix_icon(well: Rect) -> Rect {
+    let s = (well.w * MIX_ICON_SHARE).round();
+    Rect::new(well.x + (well.w - s) / 2.0, well.y + (well.h - s) / 2.0, s, s)
+}
+
+/// Share of the well the app icon fills.
+const MIX_ICON_SHARE: f32 = 0.62;
+
+/// Below this HSL saturation the system accent is a grey (Windows' "dark
+/// grey" accents) and would not mark the current output: the app's accent
+/// (or the default blue) takes its place.
+const MIN_ACCENT_SATURATION: f64 = 0.25;
+
+fn saturation((r, g, b): (f64, f64, f64)) -> f64 {
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    if max - min < 1e-9 {
+        0.0
+    } else if l > 0.5 {
+        (max - min) / (2.0 - max - min)
+    } else {
+        (max - min) / (max + min)
+    }
+}
+
+/// The accent the current output's well takes: the system's, unless it is a
+/// grey; then the app's (`Display::accent`), then the default blue.
+fn well_accent(system: Option<(f64, f64, f64)>, app: Option<(f64, f64, f64)>) -> (f64, f64, f64) {
+    let colourful = |c: &(f64, f64, f64)| saturation(*c) >= MIN_ACCENT_SATURATION;
+    system.filter(colourful).or(app.filter(colourful)).unwrap_or(dyn_style::agent::DEFAULT_ACCENT)
+}
+
+/// The default output's well: the system accent (`UISettings`; a grey one
+/// gives way to the app's accent, see [`well_accent`]), darkened if needed so
+/// the white glyph reads (`dyn_style::agent::on_accent`), as the ask card's
+/// Allow.
+fn accent_fill(app: Option<(f64, f64, f64)>) -> Rgba {
     use windows::UI::ViewManagement::{UIColorType, UISettings};
-    let accent = UISettings::new()
+    let system = UISettings::new()
         .and_then(|s| s.GetColorValue(UIColorType::Accent))
         .map(|c| (f64::from(c.R) / 255.0, f64::from(c.G) / 255.0, f64::from(c.B) / 255.0))
-        .unwrap_or(dyn_style::agent::DEFAULT_ACCENT);
-    let (r, g, b) = dyn_style::agent::on_accent(accent);
+        .ok();
+    let (r, g, b) = dyn_style::agent::on_accent(well_accent(system, app));
     (r as f32, g as f32, b as f32, 1.0)
 }
 
@@ -696,6 +741,28 @@ mod tests {
         assert!(has_outputs(&display(1)));
         assert!(!has_outputs(&display(0)));
         assert!(!has_outputs(&Display { has_media: false, ..display(2) }));
+    }
+
+    #[test]
+    fn a_grey_system_accent_gives_way_to_the_apps() {
+        let grey = (0x4C as f64 / 255.0, 0x4A as f64 / 255.0, 0x48 as f64 / 255.0);
+        let blue = (0.0, 0.47, 0.83);
+        let pink = (0.98, 0.45, 0.62);
+        assert_eq!(well_accent(Some(blue), Some(pink)), blue, "a real system accent wins");
+        assert_eq!(well_accent(Some(grey), Some(pink)), pink);
+        assert_eq!(well_accent(Some(grey), None), dyn_style::agent::DEFAULT_ACCENT);
+        assert_eq!(well_accent(Some(grey), Some((0.5, 0.5, 0.5))), dyn_style::agent::DEFAULT_ACCENT, "graphite too");
+        assert_eq!(well_accent(None, None), dyn_style::agent::DEFAULT_ACCENT);
+        assert!(saturation(grey) < 0.05);
+        assert!(saturation(blue) > 0.9);
+    }
+
+    #[test]
+    fn the_app_icon_is_centred_in_its_well() {
+        let well = Rect::new(22.0, 10.0, 26.0, 26.0);
+        let i = mix_icon(well);
+        assert_eq!((i.w, i.h), (16.0, 16.0));
+        assert_eq!((i.x + i.w / 2.0, i.y + i.h / 2.0), (35.0, 23.0));
     }
 
     #[test]

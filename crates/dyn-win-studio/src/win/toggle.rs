@@ -25,9 +25,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -88,15 +86,6 @@ fn pushed(hwnd: HWND) -> bool {
 /// Keyboard cues on: focus indicators are visible (the user has used the keyboard).
 fn cues(hwnd: HWND) -> bool {
     unsafe { SendMessageW(hwnd, WM_QUERYUISTATE, None, None) }.0 as u32 & UISF_HIDEFOCUS == 0
-}
-
-/// The accent colour of the system, `0xRRGGBB`.
-fn system_accent() -> u32 {
-    let (mut c, mut opaque) = (0u32, BOOL(0));
-    match unsafe { DwmGetColorizationColor(&mut c, &mut opaque) } {
-        Ok(()) => switch::from_colorization(c),
-        Err(_) => switch::FALLBACK_ACCENT,
-    }
 }
 
 fn invalidate(hwnd: HWND) {
@@ -199,7 +188,7 @@ fn draw(hwnd: HWND, st: &State, hdc: HDC, w: i32, h: i32) {
     };
     let focused = enabled && unsafe { GetFocus() } == hwnd && cues(hwnd);
     let geo = Geometry::new(dpi(hwnd));
-    let colors = switch::colors(on, enabled, state, system_accent());
+    let colors = switch::colors(on, enabled, state, super::util::accent());
 
     unsafe {
         let card = solid_brush(pal::CARD);

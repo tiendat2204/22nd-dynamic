@@ -3,10 +3,13 @@
 //!
 //! * [`ShelfStore`]: `dyn_widgets::shelf::Shelf` bound to its JSON file (load
 //!   and prune on open, save after every change).
-//! * [`ShelfPage`]: the Composition visuals: header with item count and a
-//!   "Clear" pill, a dashed drop zone (shown when empty or while a drag
-//!   hovers), and a clipped, horizontally scrolling row of tiles (file icon,
-//!   name, hover highlight, a × to remove).
+//! * [`ShelfPage`]: the Composition visuals: a header with the item count
+//!   and a "Clear" pill (no title: the tab says "Shelf"; no header at all on
+//!   the empty shelf), a dashed drop zone (the whole empty page, or over the
+//!   row while a drag hovers), and a clipped, horizontally scrolling row of
+//!   tiles (file icon, name, hover highlight, a × to remove). Tiles the row's
+//!   edge cuts are faded, and a "+N" pill counts the ones past the trailing
+//!   edge (a click scrolls on to them).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -120,8 +123,15 @@ const fn alpha(l: Label) -> f32 {
 }
 
 const NAME: TextStyle = TextStyle::text(11.0, Weight::Medium, alpha(Label::Primary)).align(HAlign::Center);
-/// Header title; also what its width is measured with.
-const TITLE: TextStyle = TextStyle::text(14.0, Weight::Semibold, alpha(Label::Primary));
+/// The header's item count ("8 items").
+const COUNT: TextStyle = TextStyle::text(13.0, Weight::Semibold, alpha(Label::Secondary));
+/// The "+3" pill's label; also what its width is measured with.
+const MORE: TextStyle = TextStyle::text(12.0, Weight::Semibold, alpha(Label::Primary)).align(HAlign::Center);
+
+/// The "+N" pill's width for a label `text_w` wide.
+fn more_width(text_w: f32) -> f32 {
+    (text_w + 16.0).max(lay::MORE_H + 8.0).ceil()
+}
 
 /// The Clear pill's glyph / label: Primary, Tertiary with nothing to clear.
 fn clear_color(live: bool) -> crate::render::Rgba {
@@ -154,7 +164,8 @@ struct ViewState {
 
 pub struct ShelfPage {
     r: Renderer,
-    title: TextSurface,
+    /// Tray glyph, count and Clear: hidden on the empty shelf.
+    header: ContainerVisual,
     count: TextSurface,
     /// The Clear pill (background, glyph, label): its opacity is the hover
     /// reveal (`crate::reveal`).
@@ -176,6 +187,11 @@ pub struct ShelfPage {
     empty_sub: TextSurface,
     row: ContainerVisual,
     strip: ContainerVisual,
+    /// The "+N" pill over the row's trailing edge, and its width.
+    more: ContainerVisual,
+    more_bg: Rounded,
+    more_label: TextSurface,
+    more_w: Cell<f32>,
     tiles: RefCell<Vec<Tile>>,
     state: RefCell<ViewState>,
     /// Icons by (path, pixel size): a hover or a reorder never asks the shell again.
@@ -213,12 +229,12 @@ impl ShelfPage {
         zone.Shapes()?.Append(&shape)?;
         add(&root, &zone)?;
 
-        // Header: tray glyph, title, count, Clear pill.
-        let header = text(&root, TextStyle::icon(13.0, label(Label::Secondary)), lay::HEADER_GLYPH)?;
-        header.set_text(&crate::icons::glyph_str("tray.full.fill"))?;
-        let title = text(&root, TITLE, lay::title(80.0))?;
-        let count = text(&root, TextStyle::text(12.0, Weight::Medium, alpha(Label::Tertiary)), lay::count(40.0))?;
-        let clear = container(c, &root)?;
+        // Header: tray glyph, item count, Clear pill.
+        let header = container(c, &root)?;
+        let tray = text(&header, TextStyle::icon(13.0, label(Label::Secondary)), lay::HEADER_GLYPH)?;
+        tray.set_text(&crate::icons::glyph_str("tray.full.fill"))?;
+        let count = text(&header, COUNT, lay::COUNT)?;
+        let clear = container(c, &header)?;
         clear.SetOpacity(crate::reveal::clear_opacity(false, false, false))?;
         let clear_bg = Rounded::new(c, &clear, lay::CLEAR, lay::CLEAR.h / 2.0, white(0.12), k)?;
         let clear_glyph = text(
@@ -247,9 +263,15 @@ impl ShelfPage {
         let strip = container(c, &row)?;
         strip.SetSize(Vector2 { X: lay::ROW.w, Y: lay::ROW.h })?;
 
+        // "+N" over the trailing edge (above the row).
+        let more = container(c, &root)?;
+        more.SetIsVisible(false)?;
+        let more_bg = Rounded::new(c, &more, lay::more(40.0), lay::MORE_H / 2.0, white(0.22), k)?;
+        let more_label = text(&more, MORE, lay::more(40.0))?;
+
         Ok(ShelfPage {
             r: r.clone(),
-            title,
+            header,
             count,
             clear,
             reveal: Cell::new((false, false)),
@@ -267,6 +289,10 @@ impl ShelfPage {
             empty_sub,
             row,
             strip,
+            more,
+            more_bg,
+            more_label,
+            more_w: Cell::new(40.0),
             tiles: RefCell::new(Vec::new()),
             state: RefCell::new(ViewState::default()),
             icons: RefCell::new(HashMap::new()),
@@ -281,6 +307,11 @@ impl ShelfPage {
 
     pub fn scroll(&self) -> f32 {
         self.state.borrow().scroll
+    }
+
+    /// The "+N" pill's width as last laid out (`lay::hit`).
+    pub fn more_w(&self) -> f32 {
+        self.more_w.get()
     }
 
     /// Show `items` (rebuilds the tiles that changed) in `lang`.
@@ -331,11 +362,8 @@ impl ShelfPage {
     }
 
     fn sync_header(&self, n: usize, lang: Language) -> Result<()> {
-        let title = strings::shelf_title(lang);
-        self.title.set_text(title)?;
-        let title_w = self.r.measure(title, &TITLE)?;
-        self.title.set_frame(lay::title(title_w + 2.0))?;
-        self.count.set_frame(lay::count(title_w))?;
+        // The empty shelf is all drop zone: no count, nothing to clear.
+        self.header.SetIsVisible(n > 0)?;
         self.count.set_text(&strings::count_label(lang, n))?;
         self.clear_label.set_text(strings::clear(lang))?;
         // "Clear" is dimmed with nothing to clear.
@@ -447,6 +475,9 @@ impl ShelfPage {
             t.remove.SetIsVisible(on)?;
             t.remove_bg.set_fill(white(if st.hover == Some(lay::Hit::Remove(i)) { 0.38 } else { 0.22 }))?;
         }
+        if lay::hidden_after(st.n, st.scroll) > 0 {
+            self.more_bg.set_fill(white(if st.hover == Some(lay::Hit::More) { 0.34 } else { 0.22 }))?;
+        }
         let clear_on = st.hover == Some(lay::Hit::Clear) && st.n > 0;
         let live = if st.n > 0 { 1.0 } else { 0.4 };
         self.clear_bg.set_fill(white((if clear_on { 0.20 } else { 0.12 }) * live))
@@ -477,6 +508,7 @@ impl ShelfPage {
     }
 
     fn apply_scroll(&self, animate: bool) -> Result<()> {
+        self.paint_edges(animate)?;
         let k = self.r.scale();
         let x = -crate::layout::snap(self.state.borrow().scroll, k);
         if animate {
@@ -486,6 +518,39 @@ impl ShelfPage {
             motion::rest(&self.strip, "Offset.X", x)?;
             self.strip.SetOffset(Vector3 { X: x, Y: 0.0, Z: 0.0 })
         }
+    }
+
+    /// Fade the tiles the row's edges cut, and count the ones past the
+    /// trailing edge on the "+N" pill (instant when not `animate`).
+    fn paint_edges(&self, animate: bool) -> Result<()> {
+        let (n, scroll, hover) = {
+            let st = self.state.borrow();
+            (st.n, st.scroll, st.hover)
+        };
+        let secs = if animate { dyn_style::timing::REVEAL.fade } else { 0.0 };
+        let c = self.r.compositor();
+        for (i, t) in self.tiles.borrow().iter().enumerate() {
+            let to = if lay::is_cut(i, n, scroll) { lay::CUT_OPACITY } else { 1.0 };
+            fade(c, &t.root, to, secs)?;
+        }
+        let hidden = lay::hidden_after(n, scroll);
+        self.more.SetIsVisible(hidden > 0)?;
+        if hidden > 0 {
+            let text = format!("+{hidden}");
+            let w = more_width(self.r.measure(&text, &MORE)?);
+            self.more_w.set(w);
+            let r = lay::more(w);
+            self.more_label.set_text(&text)?;
+            self.more_label.set_frame(r)?;
+            self.more_bg.set_frame(r, lay::MORE_H / 2.0, self.r.scale())?;
+            self.more_bg.set_fill(white(if hover == Some(lay::Hit::More) { 0.34 } else { 0.22 }))?;
+        }
+        Ok(())
+    }
+
+    /// Scroll on by a rowful (the "+N" pill).
+    pub fn scroll_page(&self) -> Result<bool> {
+        self.scroll_by(lay::ROW.w - 2.0 * lay::TILE_W)
     }
 
     /// Page left the screen: nothing hovered, no drag highlight.
@@ -505,7 +570,7 @@ fn place_zone(zone: &ShapeVisual, geo: &CompositionRoundedRectangleGeometry, r: 
 fn hit_index(h: lay::Hit) -> Option<usize> {
     match h {
         lay::Hit::Tile(i) | lay::Hit::Remove(i) => Some(i),
-        lay::Hit::Clear => None,
+        lay::Hit::Clear | lay::Hit::More => None,
     }
 }
 
@@ -608,5 +673,12 @@ mod tests {
         assert_eq!(hit_index(lay::Hit::Tile(3)), Some(3));
         assert_eq!(hit_index(lay::Hit::Remove(2)), Some(2));
         assert_eq!(hit_index(lay::Hit::Clear), None);
+        assert_eq!(hit_index(lay::Hit::More), None);
+    }
+
+    #[test]
+    fn the_more_pill_fits_its_label() {
+        assert_eq!(more_width(10.0), lay::MORE_H + 8.0, "a short label still makes a pill");
+        assert_eq!(more_width(30.0), 46.0);
     }
 }

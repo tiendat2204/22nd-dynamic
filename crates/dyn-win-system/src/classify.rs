@@ -169,6 +169,84 @@ pub fn is_bluetooth_offload_pin(friendly: &str) -> bool {
     l.contains("smart sound technology") && l.contains("bluetooth")
 }
 
+/// Endpoint names Windows puts in front of the device's own name
+/// ("Speakers (Wuzhi Audio)"): they say what the jack is, not what the device is.
+const GENERIC_ENDPOINTS: [&str; 16] = [
+    "speakers",
+    "speaker",
+    "headphones",
+    "headphone",
+    "headset",
+    "headset earphone",
+    "earphones",
+    "speakers/headphones",
+    "speakers / headphones",
+    "line",
+    "line out",
+    "output",
+    "audio",
+    "digital output",
+    "loa",
+    "tai nghe",
+];
+
+/// Splits `"Outer (Inner)"` at the parenthesis that closes the name (nested ones inside the
+/// inner part are kept: `"Speakers (Realtek(R) Audio)"`).
+fn split_trailing_parens(s: &str) -> Option<(&str, &str)> {
+    let body = s.strip_suffix(')')?;
+    let mut depth = 1usize;
+    for (i, c) in body.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((body[..i].trim(), body[i + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Drops trademark marks: `"Realtek(R) Audio"` -> `"Realtek Audio"`.
+fn strip_marks(s: &str) -> String {
+    let mut out = s.to_string();
+    for mark in ["(R)", "(r)", "(TM)", "(tm)", "\u{ae}", "\u{2122}"] {
+        out = out.replace(mark, "");
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What the output picker calls an endpoint: the device's product name, not the endpoint's
+/// `"Speakers (…)"` wrapper. `"Speakers (Wuzhi Audio)"` -> `"Wuzhi Audio"`,
+/// `"MSI MP251L E2 (NVIDIA High Definition Audio)"` -> `"MSI MP251L E2"` (a named endpoint
+/// keeps its own name and drops the driver), `"Speakers (Realtek(R) Audio)"` ->
+/// `"Realtek Audio"`. A Bluetooth endpoint also loses its profile suffix and the re-pair
+/// number (`"Headphones (2- WH-1000XM4 Stereo)"` -> `"WH-1000XM4"`).
+pub fn output_display_name(friendly: &str, bluetooth: bool) -> String {
+    let s = friendly.trim();
+    let name = match split_trailing_parens(s) {
+        Some((outer, inner)) if !inner.is_empty() && (outer.is_empty() || GENERIC_ENDPOINTS.contains(&outer.to_lowercase().as_str())) => {
+            if bluetooth {
+                bluetooth_device_name(s)
+            } else {
+                strip_duplicate_prefix(inner).to_string()
+            }
+        }
+        Some((outer, _)) if !outer.is_empty() => outer.to_string(),
+        _ if bluetooth => bluetooth_device_name(s),
+        _ => s.to_string(),
+    };
+    let clean = strip_marks(&name);
+    if clean.is_empty() {
+        s.to_string()
+    } else {
+        clean
+    }
+}
+
 /// Stable 32-bit id (FNV-1a) for an endpoint id string, for `AudioDevice::id`.
 pub fn endpoint_id_hash(id: &str) -> u32 {
     let mut h: u32 = 0x811c_9dc5;
@@ -309,6 +387,34 @@ mod tests {
         assert_eq!(bluetooth_device_name("AirPods Pro"), "AirPods Pro");
         assert_eq!(bluetooth_device_name("Headphones (AirPods Pro - Find My Stereo)"), "AirPods Pro - Find My");
         assert_eq!(bluetooth_device_name(""), "");
+    }
+
+    #[test]
+    fn output_names_drop_the_endpoint_wrapper() {
+        assert_eq!(output_display_name("Speakers (Wuzhi Audio)", true), "Wuzhi Audio");
+        assert_eq!(output_display_name("Speakers (Steam Streaming Speakers)", false), "Steam Streaming Speakers");
+        assert_eq!(output_display_name("Speakers (Steam Streaming Microphone)", false), "Steam Streaming Microphone");
+        assert_eq!(output_display_name("Speakers (Realtek(R) Audio)", false), "Realtek Audio");
+        assert_eq!(output_display_name("Headphones (2- WH-1000XM4 Stereo)", true), "WH-1000XM4");
+        assert_eq!(output_display_name("Headset Earphone (Jabra Evolve 65)", false), "Jabra Evolve 65");
+        assert_eq!(output_display_name("Speakers/Headphones (Realtek Audio)", false), "Realtek Audio");
+    }
+
+    #[test]
+    fn named_endpoints_keep_their_name_and_drop_the_driver() {
+        assert_eq!(output_display_name("MSI MP251L E2 (NVIDIA High Definition Audio)", false), "MSI MP251L E2");
+        assert_eq!(output_display_name("Digital Audio (S/PDIF) (High Definition Audio Device)", false), "Digital Audio (S/PDIF)");
+        assert_eq!(output_display_name("LG HDR 4K (Intel(R) Display Audio)", false), "LG HDR 4K");
+    }
+
+    #[test]
+    fn plain_names_pass_through() {
+        assert_eq!(output_display_name("  AirPods Pro  ", true), "AirPods Pro");
+        assert_eq!(output_display_name("CABLE Input", false), "CABLE Input");
+        assert_eq!(output_display_name("Speakers", false), "Speakers");
+        assert_eq!(output_display_name("Speakers ()", false), "Speakers");
+        assert_eq!(output_display_name("Odd (name", false), "Odd (name");
+        assert_eq!(output_display_name("", false), "");
     }
 
     #[test]

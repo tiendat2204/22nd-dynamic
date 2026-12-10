@@ -918,6 +918,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("onboard.skip", "Skip", "Bỏ qua", "跳过"),
     ("onboard.skip.row", "Skip setup", "Bỏ qua thiết lập", "跳过设置"),
     ("onboard.skip.desc", "You can open this tour again from Studio › About.", "Bạn có thể mở lại hướng dẫn này trong Studio › Giới thiệu.", "可在工作室 › 关于中再次打开本导览。"),
+    // ---- Studio › About: what the app itself uses (sampled only while the page shows)
+    ("about.resources", "This app uses", "Ứng dụng đang dùng", "本应用占用"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

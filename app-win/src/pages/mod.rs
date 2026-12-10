@@ -573,9 +573,9 @@ impl Inner {
         match self.visible.get()? {
             Page::Shelf => {
                 let st = self.store.borrow();
-                shelf_lay::hit(p, st.len(), self.shelf.scroll()).map(Target::Shelf)
+                shelf_lay::hit(p, st.len(), self.shelf.scroll(), self.shelf.more_w()).map(Target::Shelf)
             }
-            Page::Timer => timer_lay::hit(p, PRESETS.len()).map(Target::Timer),
+            Page::Timer => timer_lay::hit(p, PRESETS.len(), !self.timer.chips_shown()).map(Target::Timer),
             // Read-only pages have no controls; the Dev page is not drawn here yet.
             Page::Media | Page::System | Page::Dev => None,
         }
@@ -721,6 +721,7 @@ impl Inner {
                     self.shelf_changed(None);
                 }
             }
+            shelf_lay::Hit::More => log("scroll", self.shelf.scroll_page().map(drop)),
         }
     }
 
