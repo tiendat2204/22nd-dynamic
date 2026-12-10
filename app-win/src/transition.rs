@@ -60,6 +60,18 @@ pub fn legs(kind: Transition, w: f32, h: f32) -> Option<(Leg, Leg)> {
     }
 }
 
+/// Seconds the incoming leg waits so its text shows no earlier than
+/// `ready` (the pill has widened for it, `crate::morph::reach`): the leg
+/// starts `ready` less the part of a `secs` transition before it shows
+/// (a Fade's out share; a Slide or Wipe moves in at once). 0 when ready now.
+pub fn in_wait(kind: Transition, secs: f64, ready: f64) -> f64 {
+    let shows_at = match kind {
+        Transition::Fade | Transition::Karaoke => f64::from(OUT_SHARE) * secs,
+        Transition::Slide | Transition::Wipe | Transition::Instant => 0.0,
+    };
+    (ready - shows_at).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +95,19 @@ mod tests {
         // ≈ 0.12 s out at the default 0.32 s.
         assert!(((o1 as f64) * 0.32 - 0.12).abs() < 0.01);
         assert_eq!((out.from, out.to, inn.from, inn.to), ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)));
+    }
+
+    #[test]
+    fn incoming_text_waits_for_a_widening_pill() {
+        // Fade: the new line starts showing at 38 % of 0.32 s; a pill ready
+        // at 0.25 s holds the leg 0.128 s.
+        let w = in_wait(Transition::Fade, 0.32, 0.25);
+        assert!((w - (0.25 - 0.38 * 0.32)).abs() < 1e-6, "{w}");
+        assert!((w + f64::from(OUT_SHARE) * 0.32 - 0.25).abs() < 1e-6);
+        assert_eq!(in_wait(Transition::Slide, 0.32, 0.25), 0.25);
+        // Ready before the fade shows anything: no wait.
+        assert_eq!(in_wait(Transition::Fade, 0.32, 0.05), 0.0);
+        assert_eq!(in_wait(Transition::Wipe, 0.32, 0.0), 0.0);
     }
 
     #[test]

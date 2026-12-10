@@ -2161,6 +2161,41 @@ Hand checks:
 5. **Windows, real Rex:** a real agent / command peek — the running card rests as the pill after 6 s; Later /
    Mute on a real Rex done card (Remote Control on).
 
+## Polish wave 2026-12-11 — motion2
+
+Windows island items from the second UI/UX audit (`docs/research/2026-12-11-uiux-audit-2.md`), live-checked with
+frame strips on a tagged instance (before / after in the session scratchpad `polish2/motion2/`). All motion stays
+on the compositor; the new work is per event (a face swap, a timer second), nothing per frame.
+
+- **#2 card → resting pill, #3 banner in** (`app-win/src/island.rs`): the activity presentation has one host
+  visual per face (pill parts, banner, alert, command, ask). A new face on screen fades and shrinks the old one
+  out now and brings the new one in on `morph::content_hold` (`Island::swap_face` / `face_in`). A card arriving
+  from Idle / Compact materializes once its shape has grown (`materialize(.., hold)`); a pill-high HUD still pops
+  at once.
+- **#4 compact lyric swap**: a longer line's incoming leg waits until the pill has covered 90 % of its widening
+  (`morph::reach`, `transition::in_wait`, `CrossText::set_text_after`).
+- **#5 collapse**: `morph::SETTLE_RATIO` 1.3 → 2.0. The empty pill went from ≈ 200 ms to ≈ 120 ms, with no overlap with the art.
+- **#7 pair timer ring**: it re-bases whenever the run isn't where the running animation is (`ring_restarts`),
+  also from `set_timer`. A replaced or part-way run now drains.
+- **#9 text HUD width**: text-only activities size to their label (`layout::activity_text_width`, floor
+  120 pt), unless paired.
+- **#10 / #14 glyphs** (`dyn_style::phosphor`, shared with macOS): Num Lock draws Phosphor `number-square-one`
+  (fill when on, bold outline when off) instead of Segoe "10". The chrome gear is `gear-six-bold` (an outline
+  like the pin).
+- **#15 glass on light**: `glass::CARD_FLOOR` 0.75 → 0.81 and `lyric_scroll::NEIGHBOUR_OPACITY` 0.42 → 0.60
+  (shared). Over pure white, the eyebrow measured 3.9 → 4.5:1 (max pixel, small text) and the neighbour
+  lyric line 4.4 → 6.7:1.
+
+**Mac hand checks** (type-checked only):
+1. The gear in the expanded header is now an outline, and the Num Lock HUD shows a boxed "1": filled when on,
+   outline when off.
+2. Lyric neighbour lines are brighter (0.60 row opacity). Judge it against the current line on a dark and a
+   light wallpaper.
+3. These Windows fixes have Mac counterparts not ported here. Check whether the Mac app shows the same issues:
+   - Text-only HUD width: `app/src/island.rs` still sizes the activity at the HUD width.
+   - Card → pill hard cut and banner-in clipping: the Mac activity swaps content in place.
+   - A replaced focus-timer run leaving the paired ring full.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

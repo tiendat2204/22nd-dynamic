@@ -3,8 +3,11 @@
 //! `layout::media::lyric_rows`: 0 above (the line leaving), 1 previous,
 //! 2 current, 3 next, 4 below (where a new next line comes in from).
 
-/// Opacity and scale of the dimmed neighbour lines.
-pub const NEIGHBOUR_OPACITY: f32 = 0.42;
+/// Opacity and scale of the dimmed neighbour lines: over the Primary line
+/// colour that is ≈ 0.55, between Tertiary and Secondary — still clearly
+/// behind the current line, and ≥ 4.5:1 over white on the card
+/// (`glass::CARD_FLOOR`; 0.42 measured 3.0:1).
+pub const NEIGHBOUR_OPACITY: f32 = 0.60;
 pub const NEIGHBOUR_SCALE: f32 = 0.92;
 /// The emphasis (opacity / scale) follows the scroll over this long (s).
 pub const EMPHASIS_SECS: f64 = 0.38;
@@ -106,7 +109,7 @@ mod tests {
     fn neighbours_are_dimmed_and_smaller() {
         assert_eq!(emphasis(CUR), (1.0, 1.0));
         let (op, sc) = emphasis(PREV);
-        assert!(op < 0.6 && sc < 1.0);
+        assert!(op <= 0.6 && sc < 1.0);
         assert_eq!(emphasis(PREV), emphasis(NEXT));
         assert_eq!(emphasis(ABOVE).0, 0.0);
         assert_eq!(emphasis(BELOW).0, 0.0);

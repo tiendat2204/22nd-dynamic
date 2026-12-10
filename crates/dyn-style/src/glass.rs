@@ -43,8 +43,10 @@ pub const TINT_ALPHA_SCALE: f32 = 0.15;
 /// Least total darkening on the capsule (idle / compact / HUD pill).
 pub const COMPACT_FLOOR: f32 = 0.66;
 /// Least total darkening on a card or the expanded island
-/// (`look::THICK_H` and taller).
-pub const CARD_FLOOR: f32 = 0.75;
+/// (`look::THICK_H` and taller): dense enough that the Tertiary text the
+/// card carries (the player's name, the dimmed lyric lines) clears 4.5:1
+/// over pure white too (audit 2 #15: 4.19:1 and 3.0:1 at 0.75).
+pub const CARD_FLOOR: f32 = 0.81;
 
 /// The look of the island's glass, in the units Composition wants.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,7 +153,7 @@ mod tests {
         // dim 0.40 at full alpha on the capsule: the blur still shows.
         let d = darkening(&glass());
         assert!((0.6..0.7).contains(&d), "darkening {d}");
-        assert!(darkening_card(&glass()) < 0.8);
+        assert!(darkening_card(&glass()) < 0.82);
     }
 
     #[test]
@@ -168,6 +170,16 @@ mod tests {
             }
             assert!(look.dim_card >= look.dim, "{p:?}: the card is never thinner");
         }
+    }
+
+    #[test]
+    fn card_text_tiers_clear_aa_over_white() {
+        use crate::look::Label;
+        // The eyebrow (Tertiary) and the lyric's neighbour lines (Primary
+        // dimmed by their row) on the expanded card.
+        assert!(contrast_over_white(CARD_FLOOR, Label::Tertiary.alpha() as f32) >= 4.5);
+        let neighbour = Label::Primary.alpha() as f32 * crate::lyric_scroll::NEIGHBOUR_OPACITY;
+        assert!(contrast_over_white(CARD_FLOOR, neighbour) >= 4.5);
     }
 
     #[test]

@@ -660,6 +660,10 @@ fn content_move(on: bool, how: Option<Motion>) -> ContentMove {
     }
 }
 
+/// An activity entering this much taller than the pill it came from is a
+/// card: its content waits for the shape ([`Island::materialize`]).
+const CARD_GROW_MIN: f32 = 8.0;
+
 /// Shortest keyframe animation used for a delayed "set at once" (seconds).
 const INSTANT: f64 = 0.001;
 
@@ -1331,6 +1335,13 @@ impl CrossText {
     /// New text; `transition` = (kind, seconds), or `None` to swap at once
     /// (also used while the label isn't on screen).
     fn set_text(&self, c: &Compositor, text: &str, transition: Option<(Transition, f64)>) -> Result<()> {
+        self.set_text_after(c, text, transition, 0.0)
+    }
+
+    /// [`CrossText::set_text`] whose incoming leg waits `wait` seconds (the
+    /// pill widens for the new line first, [`transition::in_wait`]); the
+    /// outgoing one leaves now.
+    fn set_text_after(&self, c: &Compositor, text: &str, transition: Option<(Transition, f64)>, wait: f64) -> Result<()> {
         let front = self.front.get();
         if self.labels[front].text() == text {
             return Ok(());
@@ -1355,11 +1366,12 @@ impl CrossText {
             }
             return self.labels[front].set_content(text, self.style.get(), self.local());
         };
-        self.push(c, text, (out, inn), secs)
+        self.push(c, text, (out, inn), secs, wait)
     }
 
-    /// The incoming label gets `text`; both run their legs.
-    fn push(&self, c: &Compositor, text: &str, (out, inn): (Leg, Leg), secs: f64) -> Result<()> {
+    /// The incoming label gets `text`; both run their legs (the incoming one
+    /// after `wait`).
+    fn push(&self, c: &Compositor, text: &str, (out, inn): (Leg, Leg), secs: f64, wait: f64) -> Result<()> {
         let front = self.front.get();
         let back = 1 - front;
         self.labels[back].set_content(text, self.style.get(), self.local())?;
@@ -1368,11 +1380,11 @@ impl CrossText {
         let kids = self.root.Children()?;
         kids.Remove(&self.slots[back])?;
         kids.InsertAtTop(&self.slots[back])?;
-        run_leg(c, &self.slots[front], out, secs, true)?;
+        run_leg(c, &self.slots[front], out, secs, true, 0.0)?;
         if let Some(f) = self.follower.borrow().as_ref() {
-            run_leg(c, f, inn, secs, false)?;
+            run_leg(c, f, inn, secs, false, wait)?;
         }
-        run_leg(c, &self.slots[back], inn, secs, false)
+        run_leg(c, &self.slots[back], inn, secs, false, wait)
     }
 }
 
@@ -1382,7 +1394,8 @@ impl CrossText {
 /// and an opacity windowed to part of the time ([`OpacityCurve::Within`],
 /// Fade: out, then in),
 /// which shows the old text fully until the new one has moved in.
-fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool) -> Result<()> {
+/// `delay`: the leg starts that much later, at its first key frame meanwhile.
+fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool, delay: f64) -> Result<()> {
     let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
     for (prop, from, to) in [
         ("Opacity", leg.opacity.0, leg.opacity.1),
@@ -1423,6 +1436,10 @@ fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_cu
             a.InsertKeyFrameWithEasingFunction(1.0, to, &ease)?;
         }
         a.SetDuration(secs(duration))?;
+        if delay > 0.0 {
+            a.SetDelayTime(secs(delay))?;
+            a.SetDelayBehavior(windows::UI::Composition::AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+        }
         v.StartAnimation(&HSTRING::from(prop), &a)?;
     }
     Ok(())
@@ -1866,8 +1883,51 @@ struct MorphView {
     title_expanded: TextSurface,
 }
 
+/// What the activity presentation draws: the pill's parts or one card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Face {
+    Pill,
+    Banner,
+    Alert,
+    Command,
+    Ask,
+}
+
+impl Face {
+    const ALL: [Face; 5] = [Face::Pill, Face::Banner, Face::Alert, Face::Command, Face::Ask];
+}
+
+/// How a redraw changes the activity's face ([`face_swap`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaceSwap {
+    /// Same face: drawn in place.
+    Same,
+    /// A first face, or off screen: set at once.
+    AtOnce,
+    /// On screen: this old face fades out now, the new one comes in once
+    /// the shape allows (`Island::apply`, `morph::content_hold`) — a card
+    /// ending into the resting pill, a banner over a pill (audit 2 #2, #3).
+    Fade(Face),
+}
+
+fn face_swap(prev: Option<Face>, now: Face, on_screen: bool) -> FaceSwap {
+    match prev {
+        Some(p) if p == now => FaceSwap::Same,
+        Some(p) if on_screen => FaceSwap::Fade(p),
+        _ => FaceSwap::AtOnce,
+    }
+}
+
 struct ActivityView {
     root: ContainerVisual,
+    /// One host per [`Face`] (the pill's parts, then each card's view): the
+    /// face swap fades and scales these, never the views inside.
+    hosts: [ContainerVisual; 5],
+    /// The face drawn now, the one still fading out, and whether the
+    /// current one waits for `Island::apply` to bring it in.
+    face: Cell<Option<Face>>,
+    fading: Cell<Option<Face>>,
+    face_pending: Cell<bool>,
     /// Holds the icon; carries the attention bounce (Scale about the icon's centre).
     icon_root: ContainerVisual,
     icon: TextSurface,
@@ -1963,8 +2023,36 @@ struct PairFace {
     badge: TextSurface,
     /// The member drawn here.
     member: Cell<Option<dyn_core::pair::Member>>,
-    /// The ring as last started: (running, fraction).
-    ring_state: Cell<Option<(bool, f32)>>,
+    /// The ring as last started.
+    ring_state: Cell<Option<RingRun>>,
+}
+
+/// A trailing ring as last started: running (draining to 0 over `secs`)
+/// or still at `fraction`, from clock second `at`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RingRun {
+    running: bool,
+    fraction: f32,
+    secs: f64,
+    at: f64,
+}
+
+/// Whether the ring must restart to show `fraction` with `left` seconds
+/// to go (`running`) at clock second `now`: a first draw, a pause or
+/// resume, a paused ring that moved, or a run that isn't where the last
+/// animation is now — a run replaced, or one that started part-way
+/// (audit 2 #7: it stayed a full circle).
+fn ring_restarts(last: Option<RingRun>, running: bool, fraction: f32, left: f64, now: f64) -> bool {
+    let Some(r) = last else { return true };
+    if r.running != running {
+        return true;
+    }
+    if !running {
+        return (r.fraction - fraction).abs() > 0.001;
+    }
+    let left_now = (r.secs - (now - r.at).max(0.0)).max(0.0);
+    let fraction_now = if r.secs > 0.0 { r.fraction * (left_now / r.secs) as f32 } else { 0.0 };
+    (left_now - left).abs() > 1.5 || (fraction_now - fraction).abs() > 0.02
 }
 
 impl PairFace {
@@ -2030,6 +2118,32 @@ impl PairFace {
         })
     }
 
+    /// Start the ring again when it isn't where `p` says ([`ring_restarts`];
+    /// always when `fresh`): one linear key frame from the fraction now to 0
+    /// over the time left, run by the compositor. Called per draw and per
+    /// timer second — never per frame.
+    fn sync_ring(&self, c: &Compositor, p: &PairSlot, fresh: bool) -> Result<()> {
+        let dyn_core::pair::Glyph::Ring { fraction, .. } = p.content.glyph else { return Ok(()) };
+        let running = p.ring_secs.is_some();
+        let left = p.ring_secs.unwrap_or(0.0);
+        let now = crate::controller::clock_now();
+        if !fresh && !ring_restarts(self.ring_state.get(), running, fraction, left, now) {
+            return Ok(());
+        }
+        self.ring_state.set(Some(RingRun { running, fraction, secs: left, at: now }));
+        motion::stop(&self.ring_geo, "TrimEnd")?;
+        match p.ring_secs.filter(|s| *s > 0.0) {
+            Some(secs) => {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrame(0.0, fraction)?;
+                a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &c.CreateLinearEasingFunction()?)?;
+                a.SetDuration(secs_span(secs))?;
+                self.ring_geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)
+            }
+            None => self.ring_geo.SetTrimEnd(fraction),
+        }
+    }
+
     /// Place the parts: `glyph` and `value` boxes in the segment's coordinates.
     fn layout(&self, glyph: Rect, value: Rect, k: f32) -> Result<()> {
         self.art.set_frame(glyph, dyn_style::pair::ART_RADIUS, k, None)?;
@@ -2064,34 +2178,14 @@ impl PairFace {
             self.glyph.set_text("")?;
         }
         match glyph {
-            Glyph::Ring { fraction, symbol } => {
+            Glyph::Ring { symbol, .. } => {
                 self.ring.SetIsVisible(true)?;
                 self.ring_brush.SetColor(color(tint))?;
                 self.inner.set_text(&symbol.map(glyph_str).unwrap_or_default())?;
-                let state = (p.ring_secs.is_some(), fraction);
-                let moved = match self.ring_state.get() {
-                    Some((run, f)) => run != state.0 || (!run && (f - fraction).abs() > 0.001),
-                    None => true,
-                };
-                if fresh || moved {
-                    self.ring_state.set(Some(state));
-                    motion::stop(&self.ring_geo, "TrimEnd")?;
-                    match p.ring_secs.filter(|s| *s > 0.0) {
-                        // One linear keyframe over the time left (the
-                        // compositor runs it; re-based on pause / resume).
-                        Some(secs) => {
-                            let a = c.CreateScalarKeyFrameAnimation()?;
-                            a.InsertKeyFrame(0.0, fraction)?;
-                            a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &c.CreateLinearEasingFunction()?)?;
-                            a.SetDuration(secs_span(secs))?;
-                            self.ring_geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)?;
-                        }
-                        None => self.ring_geo.SetTrimEnd(fraction)?,
-                    }
-                }
+                self.sync_ring(c, p, fresh)?;
             }
             _ => {
-                if self.ring_state.take().is_some_and(|(run, _)| run) {
+                if self.ring_state.take().is_some_and(|r| r.running) {
                     motion::stop(&self.ring_geo, "TrimEnd")?;
                 }
                 self.ring.SetIsVisible(false)?;
@@ -2453,14 +2547,21 @@ impl Views {
 
         let activity = {
             let root = container(c, content)?;
-            let icon_root = container(c, &root)?;
+            let hosts = [container(c, &root)?, container(c, &root)?, container(c, &root)?, container(c, &root)?, container(c, &root)?];
+            for h in &hosts {
+                for p in ["Opacity", "Scale.X", "Scale.Y"] {
+                    motion::rest(h, p, 1.0)?;
+                }
+            }
+            let parts = &hosts[Face::Pill as usize];
+            let icon_root = container(c, parts)?;
             let icon_s = icon("speaker.wave.2.fill", ACTIVITY_GLYPH, label(Label::Primary), &icon_root)?;
             for p in ["Scale.X", "Scale.Y"] {
                 motion::rest(&icon_root, p, 1.0)?;
             }
-            let text_s = text(ACTIVITY_TEXT, &root)?;
-            let value = DigitRow::new(r, &root, ACTIVITY_VALUE)?;
-            let track = container(c, &root)?;
+            let text_s = text(ACTIVITY_TEXT, parts)?;
+            let value = DigitRow::new(r, parts, ACTIVITY_VALUE)?;
+            let track = container(c, parts)?;
             // Resized (with fully round caps) by `layout_content`.
             let track_clip = round_clip(c, &track, (1.0, 1.0), 0.5)?;
             let (bg, track_brush) = solid(c, &track, label(Label::Quaternary))?;
@@ -2468,12 +2569,16 @@ impl Views {
             let (fill, fill_brush) = solid(c, &track, label(Label::Primary))?;
             fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
-            let banner = banner_view::BannerView::build(r, &root)?;
-            let alert = AlertView::build(r, &root)?;
-            let ask = ask_view::AskView::build(r, &root)?;
-            let command = command_view::CommandView::build(r, &root)?;
+            let banner = banner_view::BannerView::build(r, &hosts[Face::Banner as usize])?;
+            let alert = AlertView::build(r, &hosts[Face::Alert as usize])?;
+            let ask = ask_view::AskView::build(r, &hosts[Face::Ask as usize])?;
+            let command = command_view::CommandView::build(r, &hosts[Face::Command as usize])?;
             ActivityView {
                 root,
+                hosts,
+                face: Cell::new(None),
+                fading: Cell::new(None),
+                face_pending: Cell::new(false),
                 icon_root,
                 icon: icon_s,
                 text: text_s,
@@ -3100,6 +3205,10 @@ impl Island {
             if self.download_on().is_some() {
                 return Ok(crate::glance::DOWNLOAD_SIZE);
             }
+            if let Some(text) = self.text_activity() {
+                let w = fit_width(self.renderer.measure(&text, &ACTIVITY_TEXT)?);
+                return Ok((layout::activity_text_width(w), layout::ACTIVITY.1));
+            }
         }
         let input = SizeInput {
             idle_text_w: if mode == Mode::Idle { self.renderer.measure(&self.idle_text(), &IDLE_CLOCK)? } else { 0.0 },
@@ -3109,6 +3218,20 @@ impl Island {
             page_state: Some(self.page_state()),
         };
         Ok(layout::size_for(mode, &input))
+    }
+
+    /// The label of a text-only activity pill (no level, no card, nothing
+    /// paired: a pair keeps its constant width), sized to its content
+    /// (audit 2 #9: "Caps Lock on" sat in a 290 pt HUD).
+    fn text_activity(&self) -> Option<String> {
+        let d = self.display.borrow();
+        let a = d.activity.as_ref()?;
+        let card = a.command.is_some()
+            || a.icon == crate::banner::ICON
+            || a.icon == crate::glance::DOWNLOAD_ICON
+            || polish::alert_for(&a.icon, &a.text).is_some()
+            || d.agent_ask.as_ref().is_some_and(|q| q.id == a.id);
+        (a.level.is_none() && !card && d.pair.is_none() && !a.text.is_empty()).then(|| a.text.clone())
     }
 
     /// The notification banner, while the attached activity is one.
@@ -3453,6 +3576,12 @@ impl Island {
                     p.content = SlotContent::timer(left, total, run);
                     p.ring_secs = run.then_some(left);
                 }
+                // A run replaced or re-based: the ring follows.
+                let shown = self.pair_shown.borrow().as_ref().is_some_and(|s| s.member == Member::Timer);
+                if shown {
+                    let pv = &self.views.pair;
+                    pv.faces[pv.front.get()].sync_ring(self.compositor(), p, false)?;
+                }
             }
             if d.timer == text {
                 return Ok(true);
@@ -3550,7 +3679,24 @@ impl Island {
         write(&mut self.display.borrow_mut());
         let comp = self.compositor();
         let v = &self.views;
-        v.morph.text.set_text(comp, &self.compact_text(), self.text_transition(mode == Mode::Compact))?;
+        // A longer line waits until the pill has widened for it (else it
+        // fades in cut by the pill's end, audit 2 #4).
+        let compact_how = self.text_transition(mode == Mode::Compact);
+        let wait = match compact_how {
+            Some((kind, secs)) if mode == Mode::Compact => {
+                let new_size = self.size_for(mode)?;
+                let springs = self.springs.get();
+                match springs.mode_motion(mode) {
+                    Motion::Spring(s) if new_size.0 > old_size.0 => {
+                        let p = polish::axis_plan(s, old_size, new_size, springs.elastic);
+                        transition::in_wait(kind, secs, morph::reach(p.w, p.w_delay, old_size.0, new_size.0, morph::WIDEN_SHARE))
+                    }
+                    _ => 0.0,
+                }
+            }
+            _ => 0.0,
+        };
+        v.morph.text.set_text_after(comp, &self.compact_text(), compact_how, wait)?;
         let lyric_on = mode == Mode::Expanded && self.page.get() == Page::Media;
         {
             let d = self.display.borrow();
@@ -3769,8 +3915,11 @@ impl Island {
         } else {
             0.0
         };
+        // An activity's next face (a card into the resting pill, a banner
+        // over a pill) waits the same way (`swap_face`).
+        let face_swap = prev == mode && mode == Mode::Activity && self.views.activity.face_pending.get();
         let hold = match plan {
-            Some(p) if prev != mode => morph::content_hold(p.h, p.h_delay, from.1, size.1, clear),
+            Some(p) if prev != mode || face_swap => morph::content_hold(p.h, p.h_delay, from.1, size.1, clear),
             _ => 0.0,
         };
         match plan {
@@ -3844,8 +3993,11 @@ impl Island {
         // A HUD / alert materializes out of the island (scale 0.6 → 1 on the
         // pop spring, opacity over its first 40 %).
         if transition && mode == Mode::Activity && matches!(how, Some(Motion::Spring(_))) {
-            self.materialize(&self.views.activity.root)?;
+            // A card waits for its shape; a pill-high HUD pops at once.
+            let grows = size.1 - from.1 > CARD_GROW_MIN;
+            self.materialize(&self.views.activity.root, if grows { hold } else { 0.0 })?;
         }
+        self.face_in(mode, prev, how, hold, size)?;
         self.update_eq()?;
         self.views.pages.show(self.page.get(), mode == Mode::Expanded)?;
         // Expanding, leaving or a new page: the reveal follows where the
@@ -5146,28 +5298,38 @@ impl Island {
         }
         let Some(act) = d.activity.as_ref() else {
             // None on screen: the next one arrives afresh.
+            a.face.set(None);
             a.kind.borrow_mut().take();
             a.level.set(None);
             a.spoken.borrow_mut().clear();
             return Ok(());
         };
         let ask = d.agent_ask.clone().filter(|q| q.id == act.id);
-        a.ask.set_visible(ask.is_some())?;
         let banner = d.banner.as_ref().filter(|_| act.icon == crate::banner::ICON && ask.is_none());
-        a.banner.set_visible(banner.is_some())?;
         let cmd = act.command.clone().filter(|_| banner.is_none() && ask.is_none());
         let alert = polish::alert_for(&act.icon, &act.text).filter(|_| banner.is_none() && ask.is_none() && cmd.is_none());
-        a.alert.root.SetIsVisible(alert.is_some())?;
-        a.command.root.SetIsVisible(cmd.is_some())?;
-        let pill_parts = banner.is_none() && alert.is_none() && ask.is_none() && cmd.is_none();
+        let face = match () {
+            _ if ask.is_some() => Face::Ask,
+            _ if banner.is_some() => Face::Banner,
+            _ if cmd.is_some() => Face::Command,
+            _ if alert.is_some() => Face::Alert,
+            _ => Face::Pill,
+        };
+        // A face fading out stays drawn under its host until it is gone.
+        let swapping = self.swap_face(face)?;
+        let keep = |f: Face| face == f || a.fading.get() == Some(f);
+        a.ask.set_visible(keep(Face::Ask))?;
+        a.banner.set_visible(keep(Face::Banner))?;
+        a.alert.root.SetIsVisible(keep(Face::Alert))?;
+        a.command.root.SetIsVisible(keep(Face::Command))?;
         for v in [a.icon_root.cast::<Visual>()?, a.value.root().cast()?] {
-            v.SetIsVisible(pill_parts)?;
+            v.SetIsVisible(keep(Face::Pill))?;
         }
         // The label shows itself only with text (`TextSurface` hides an
         // empty one); forcing it visible here would bring back the last
         // drawn text under a level ("Caps Lock 40") when the empty text
         // didn't redraw. Hidden under a card; set with its text below.
-        if !pill_parts {
+        if !keep(Face::Pill) {
             a.text.visual().SetIsVisible(false)?;
         }
         if let Some(q) = ask {
@@ -5203,7 +5365,7 @@ impl Island {
             drop(d);
             if cue {
                 let springs = self.springs.get();
-                let on_screen = self.mode() == Mode::Activity;
+                let on_screen = self.mode() == Mode::Activity && !swapping;
                 a.command.bounce(self.compositor(), &springs, on_screen)?;
                 if on_screen && springs.glint && self.glass.rim_on() && self.cfg.borrow().glass.glint {
                     self.glass.sweep(rects.size.0, rects.size.1 / 2.0)?;
@@ -5226,7 +5388,7 @@ impl Island {
             let fresh = a.spoken.borrow_mut().should(cue, live::kind(&act.icon), &words);
             drop(d);
             if cue {
-                let on_screen = self.mode() == Mode::Activity;
+                let on_screen = self.mode() == Mode::Activity && !swapping;
                 a.alert.effect(self.compositor(), al.effect, &springs, on_screen)?;
                 // Rex attention shine: a card replacing another on screen
                 // (entering, the mode change glints already).
@@ -5358,8 +5520,10 @@ impl Island {
     }
 
     /// Grow `v` in out of the island (`timing::MATERIALIZE` under the motion
-    /// budget; its centre point is the island's). Nothing on the fade path.
-    fn materialize(&self, v: &ContainerVisual) -> Result<()> {
+    /// budget; its centre point is the island's) after `hold` seconds (a
+    /// card waits for its shape, `morph::content_hold`, so it isn't drawn
+    /// full size inside the small pill). Nothing on the fade path.
+    fn materialize(&self, v: &ContainerVisual, hold: f64) -> Result<()> {
         let springs = self.springs.get();
         let m = timing::Materialize::under(&springs);
         if springs.fade || m.scale_from >= 1.0 {
@@ -5368,9 +5532,63 @@ impl Island {
         let c = self.compositor();
         v.SetOpacity(0.0)?;
         for p in ["Scale.X", "Scale.Y"] {
-            motion::spring_from(c, v, p, m.scale_from as f32, 0.0, 1.0, springs.pop, 0.0)?;
+            motion::spring_from(c, v, p, m.scale_from as f32, 0.0, 1.0, springs.pop, hold)?;
         }
-        motion::ease(c, v, "Opacity", 1.0, m.opacity_duration(springs.pop), 0.0, Some(motion::CONTENT_EASE))
+        motion::ease(c, v, "Opacity", 1.0, m.opacity_duration(springs.pop), hold, Some(motion::CONTENT_EASE))
+    }
+
+    /// The activity's face becomes `face` ([`face_swap`]): on screen the old
+    /// one fades and shrinks out now and the new one waits, hidden, for
+    /// [`Island::apply`] ([`Island::face_in`]); otherwise both are set at
+    /// once. Whether a fade runs.
+    fn swap_face(&self, face: Face) -> Result<bool> {
+        let a = &self.views.activity;
+        let on_screen = self.mode() == Mode::Activity && !self.suppressed.get();
+        let host = |f: Face| &a.hosts[f as usize];
+        let rest = |f: Face, o: f32, sc: f32| -> Result<()> {
+            let h = host(f);
+            for p in ["Opacity", "Scale.X", "Scale.Y"] {
+                motion::stop(h, p)?;
+            }
+            h.SetOpacity(o)?;
+            h.SetScale(Vector3 { X: sc, Y: sc, Z: 1.0 })
+        };
+        match face_swap(a.face.replace(Some(face)), face, on_screen) {
+            FaceSwap::Same => Ok(false),
+            FaceSwap::AtOnce => {
+                a.fading.set(None);
+                a.face_pending.set(false);
+                for f in Face::ALL {
+                    rest(f, 1.0, 1.0)?;
+                }
+                Ok(false)
+            }
+            FaceSwap::Fade(old) => {
+                let how = self.springs.get().mode_motion(Mode::Activity);
+                let center = content_center(self.shown_size.get(), (0.0, 0.0));
+                host(old).SetCenterPoint(center)?;
+                move_content(self.compositor(), host(old), content_move(false, Some(how)))?;
+                // Hidden at the incoming content's resting scale until `face_in`.
+                rest(face, 0.0, timing::CONTENT.scale as f32)?;
+                a.fading.set(Some(old));
+                a.face_pending.set(true);
+                Ok(true)
+            }
+        }
+    }
+
+    /// A face waiting from [`Island::swap_face`] comes in: on the content
+    /// move `how` after `hold` while the island stays an activity, else at once.
+    fn face_in(&self, mode: Mode, prev: Mode, how: Option<Motion>, hold: f64, size: (f32, f32)) -> Result<()> {
+        let a = &self.views.activity;
+        if !a.face_pending.replace(false) {
+            return Ok(());
+        }
+        let Some(face) = a.face.get() else { return Ok(()) };
+        let h = &a.hosts[face as usize];
+        let swap = mode == Mode::Activity && prev == Mode::Activity;
+        h.SetCenterPoint(content_center(size, (0.0, 0.0)))?;
+        move_content(self.compositor(), h, held_move(content_move(true, how.filter(|_| swap)), true, hold))
     }
 
     /// The activity icon's attention bounce (`timing::ATTENTION`): it jumps
@@ -5398,6 +5616,37 @@ impl Island {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_face_on_screen_fades_and_otherwise_jumps() {
+        assert_eq!(face_swap(Some(Face::Alert), Face::Alert, true), FaceSwap::Same);
+        // A card ending into the resting pill; a banner over a pill.
+        assert_eq!(face_swap(Some(Face::Alert), Face::Pill, true), FaceSwap::Fade(Face::Alert));
+        assert_eq!(face_swap(Some(Face::Pill), Face::Banner, true), FaceSwap::Fade(Face::Pill));
+        // Arriving afresh (the root materializes) or off screen: at once.
+        assert_eq!(face_swap(None, Face::Banner, true), FaceSwap::AtOnce);
+        assert_eq!(face_swap(Some(Face::Pill), Face::Alert, false), FaceSwap::AtOnce);
+    }
+
+    #[test]
+    fn ring_follows_a_replaced_or_part_way_run() {
+        let run = |fraction, secs, at| Some(RingRun { running: true, fraction, secs, at });
+        // First draw, pause / resume.
+        assert!(ring_restarts(None, true, 1.0, 60.0, 0.0));
+        assert!(ring_restarts(run(1.0, 60.0, 0.0), false, 0.9, 54.0, 6.0));
+        // A run ticking as the animation expects: left alone.
+        assert!(!ring_restarts(run(1.0, 60.0, 0.0), true, 0.9, 54.0, 6.0));
+        assert!(!ring_restarts(run(0.5, 30.0, 10.0), true, 0.25, 15.0, 25.0));
+        // 25 min replaced by 1 min skipped to 0:10: re-based (the audit's
+        // full circle at 0:03).
+        assert!(ring_restarts(run(1.0, 1500.0, 0.0), true, 10.0 / 60.0, 10.0, 2.0));
+        // A fresh run of the same length restarted from full: re-based.
+        assert!(ring_restarts(run(1.0, 60.0, 0.0), true, 1.0, 60.0, 20.0));
+        // Paused: only a moved fraction.
+        let paused = Some(RingRun { running: false, fraction: 0.4, secs: 0.0, at: 0.0 });
+        assert!(!ring_restarts(paused, false, 0.4, 0.0, 9.0));
+        assert!(ring_restarts(paused, false, 0.3, 0.0, 9.0));
+    }
 
     #[test]
     fn pages_follow_the_content_height() {

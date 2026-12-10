@@ -23,7 +23,7 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "light.max" => 0xEA80,    // Lightbulb (keyboard backlight)
         // Lock keys (on / off differ by tint) and USB devices.
         "capslock.fill" | "capslock" => 0xE752,           // Shift arrow
-        "number.square.fill" | "number.square" => 0xF14F, // "10"
+        "number.square.fill" | "number.square" => 0xF14F, // "10" (fallback; drawn as Phosphor)
         "cable.connector" => 0xE88E,                      // USB
         "cable.connector.slash" => 0xECF0,                // USB plug (removed)
         // Charging.
