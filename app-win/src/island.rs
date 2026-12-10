@@ -1323,9 +1323,16 @@ struct CrossText {
     front: Cell<usize>,
     style: Cell<TextStyle>,
     size: Cell<(f32, f32)>,
+    /// Runs the incoming text's leg too (the compact karaoke fill's host).
+    follower: RefCell<Option<ContainerVisual>>,
 }
 
 impl CrossText {
+    /// `v` moves and fades in with each incoming text.
+    fn follow(&self, v: ContainerVisual) {
+        *self.follower.borrow_mut() = Some(v);
+    }
+
     fn new(r: &Renderer, parent: &ContainerVisual, style: TextStyle) -> Result<CrossText> {
         let c = r.compositor();
         let root = container(c, parent)?;
@@ -1346,6 +1353,7 @@ impl CrossText {
             front: Cell::new(0),
             style: Cell::new(style),
             size: Cell::new((0.0, 0.0)),
+            follower: RefCell::new(None),
         })
     }
 
@@ -1392,6 +1400,13 @@ impl CrossText {
             }
             self.slots[front].SetOpacity(1.0)?;
             self.slots[1 - front].SetOpacity(0.0)?;
+            if let Some(f) = self.follower.borrow().as_ref() {
+                for p in ["Opacity", "Offset.X", "Offset.Y"] {
+                    motion::stop(f, p)?;
+                }
+                f.SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })?;
+                f.SetOpacity(1.0)?;
+            }
             return self.labels[front].set_content(text, self.style.get(), self.local());
         };
         self.push(c, text, (out, inn), secs)
@@ -1408,6 +1423,9 @@ impl CrossText {
         kids.Remove(&self.slots[back])?;
         kids.InsertAtTop(&self.slots[back])?;
         run_leg(c, &self.slots[front], out, secs, true)?;
+        if let Some(f) = self.follower.borrow().as_ref() {
+            run_leg(c, f, inn, secs, false)?;
+        }
         run_leg(c, &self.slots[back], inn, secs, false)
     }
 }
@@ -2253,7 +2271,11 @@ impl Views {
             let title = SharedMotion::new(c, &root)?;
             let text_s = CrossText::new(r, &title.slots[0], COMPACT_TEXT)?;
             text_s.set_overflow(Overflow::Fade)?;
-            let text_fill = crate::lyric_area::KaraokeFill::new(r, &title.slots[0], COMPACT_TEXT)?;
+            // The fill rides the incoming line's leg (`CrossText::follow`):
+            // a lit part of the new line never shows over the old one.
+            let fill_host = container(c, &title.slots[0])?;
+            text_s.follow(fill_host.clone());
+            let text_fill = crate::lyric_area::KaraokeFill::new(r, &fill_host, COMPACT_TEXT)?;
             let title_expanded = text(TITLE, &title.slots[1])?;
             title_expanded.set_overflow(Overflow::Marquee)?;
             MorphView { root, art, art_compact, art_expanded, title, text: text_s, text_fill, title_expanded }
@@ -3346,8 +3368,15 @@ impl Island {
         let plan = spring.map(|s| polish::axis_plan(s, from, size, springs.elastic));
         // Shape first, content last: incoming content that doesn't travel
         // waits for the height (`morph::content_hold`).
+        // Expanding to Media: until the transport row (scaled in from the
+        // top, `content_top`) clears the growing edge.
+        let clear = if mode == Mode::Expanded && self.page.get() == Page::Media {
+            (pages_rect(size).y + TAB_ROW + media::TOGGLE.bottom()) * timing::CONTENT.scale as f32
+        } else {
+            0.0
+        };
         let hold = match plan {
-            Some(p) if prev != mode => morph::content_hold(p.h, p.h_delay, from.1, size.1),
+            Some(p) if prev != mode => morph::content_hold(p.h, p.h_delay, from.1, size.1, clear),
             _ => 0.0,
         };
         match plan {
@@ -3774,10 +3803,12 @@ impl Island {
         let compact = &self.views.compact.eq;
         compact.set_style(c, style)?;
         compact.set_running(c, self.mode() == Mode::Compact && playing && !timer_only)?;
-        // The expanded one trails the title while the media page shows.
+        // The expanded one trails the title while the media page shows;
+        // stationary under Reduce Motion (animation effects off).
         let expanded = &self.views.expanded.eq;
         expanded.set_style(c, style)?;
-        expanded.set_running(c, self.mode() == Mode::Expanded && self.page.get() == Page::Media && playing)
+        let moves = playing && !self.reduce_motion.get();
+        expanded.set_running(c, self.mode() == Mode::Expanded && self.page.get() == Page::Media && moves)
     }
 
     /// The compact equalizer moves and the island is on screen: a live
