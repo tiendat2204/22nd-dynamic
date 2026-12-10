@@ -180,11 +180,12 @@ pub fn old_path(bundle: &Path) -> PathBuf {
 }
 
 /// Copy the checked app next to the running one (`ditto`, keeps signatures
-/// and attributes). An earlier attempt of this same process is removed first.
+/// and attributes). Refused when the name is already taken.
 pub fn stage(app: &Path, bundle: &Path) -> Result<PathBuf, InstallError> {
     let new = staged_path(bundle);
-    if new.exists() {
-        std::fs::remove_dir_all(&new).map_err(|_| InstallError::Copy)?;
+    // Never remove something already there: it is not ours to delete.
+    if new.symlink_metadata().is_ok() {
+        return Err(InstallError::Copy);
     }
     let ok = Command::new("/usr/bin/ditto")
         .arg(app)
@@ -329,16 +330,25 @@ mod tests {
     }
 
     #[test]
-    fn stages_with_ditto_and_replaces_an_old_stage() {
+    fn stages_with_ditto() {
         let src = scratch("stage-src");
         let app = fake_app(&src, crate::BUNDLE_ID, "0.3.0");
         let dst = scratch("stage-dst");
         let bundle = dst.join(crate::APP_NAME);
-        std::fs::create_dir_all(staged_path(&bundle).join("junk")).unwrap();
         let new = stage(&app, &bundle).unwrap();
         assert!(new.join("Contents/Info.plist").is_file());
-        assert!(!new.join("junk").exists());
         assert!(can_replace(&bundle) || !bundle.exists());
+    }
+
+    #[test]
+    fn stage_never_removes_something_already_there() {
+        let src = scratch("stage-keep-src");
+        let app = fake_app(&src, crate::BUNDLE_ID, "0.3.0");
+        let dst = scratch("stage-keep-dst");
+        let bundle = dst.join(crate::APP_NAME);
+        std::fs::create_dir_all(staged_path(&bundle).join("keep")).unwrap();
+        assert_eq!(stage(&app, &bundle), Err(InstallError::Copy));
+        assert!(staged_path(&bundle).join("keep").exists());
     }
 
     #[test]
