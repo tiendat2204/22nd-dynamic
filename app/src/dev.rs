@@ -386,6 +386,7 @@ fn show_port(card: &PortCard) -> u64 {
         card.key(),
         Activity {
             icon: PORT_ICON.into(),
+            logo: tool_logo(dyn_style::logo::for_program(&card.program)),
             text: title,
             tint: (r, g, b),
             status: Some(status),
@@ -622,7 +623,14 @@ fn show_command(ev: &CommandEvent) {
 /// The compact command card for `ev`; a click that focuses a Rex block gets
 /// the jump hint.
 fn command_activity(ev: &CommandEvent, click: Option<String>) -> Activity {
-    card_activity(dyn_style::dev::command_card(ev, t), click, None)
+    let a = card_activity(dyn_style::dev::command_card(ev, t), click, None);
+    Activity { logo: tool_logo(dyn_style::logo::for_command(&ev.name)), ..a }
+}
+
+/// A dev tool's logo token for a card, unless Studio's "Show brand logos"
+/// is off (then the card keeps its glyph, as the agents' cards do).
+fn tool_logo(logo: Option<dyn_style::logo::Logo>) -> Option<String> {
+    logo.filter(|_| settings::read(|c| c.agents.brand_logos)).map(|l| l.token())
 }
 
 /// A card as the island's activity; `live`: the running card's key.

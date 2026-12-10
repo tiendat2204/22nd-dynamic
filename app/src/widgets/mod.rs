@@ -113,7 +113,12 @@ pub(crate) fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
     symbol_weighted(name, points, unsafe { NSFontWeightSemibold })
 }
 
+/// A glyph: the vector mark a name resolves to (`dyn_style::mark`, the
+/// island's cache; `weight` is the mark's own), else the SF Symbol.
 pub(crate) fn symbol_weighted(name: &str, points: CGFloat, weight: CGFloat) -> Option<Retained<NSImage>> {
+    if dyn_style::mark::Mark::resolve(name).is_some() {
+        return crate::island::symbol(name, points);
+    }
     let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
     let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
     img.imageWithSymbolConfiguration(&cfg)

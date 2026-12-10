@@ -100,6 +100,11 @@ pub struct Activity {
     /// The alert card's title in a monospaced face (a dev server's
     /// `localhost:5173`).
     pub mono: bool,
+    /// A dev tool's logo token (`dyn_style::logo`, `logo:vite`) shown in
+    /// the glyph's place; on the command card `icon` (the status glyph)
+    /// becomes a badge on the logo's corner. `icon` stays the activity's
+    /// glyph name (VoiceOver wording, effects).
+    pub logo: Option<String>,
 }
 
 /// The compact command card's parts besides the glyph and the command.
@@ -486,6 +491,9 @@ struct AlertView {
     /// The running card's progress bar: the track and its fill.
     cmd_bar: Retained<NSView>,
     cmd_fill: Retained<NSView>,
+    /// The status badge on a dev tool's logo (`Activity::logo`): the status
+    /// glyph on a disc of the card's surface, at the logo's corner.
+    badge: Retained<NSImageView>,
 }
 
 /// The `--glass-merge` experiment's views (see `GlassMerge::build`).
@@ -1017,13 +1025,12 @@ fn found(name: &str, img: Option<Retained<NSImage>>) -> Option<Retained<NSImage>
     img
 }
 
-/// A semibold SF Symbol at `points`, built once and then served from a cache.
-fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
-    // An AI tool's brand mark (`dyn_style::brand`): drawn, not an SF Symbol.
-    if let Some(brand) = dyn_style::brand::Brand::from_token(name) {
-        let hc = crate::accessibility::increase_contrast();
-        let key = (format!("{name}@{hc}"), points.to_bits(), 0);
-        return SYMBOLS.with(|cache| cache.borrow_mut().entry(key).or_insert_with(|| Some(brand_image(brand, points, hc))).clone());
+/// A glyph at `points`, built once and then served from a cache: a vector
+/// mark (`dyn_style::mark`: the Phosphor UI icon an SF Symbol name maps to,
+/// an AI tool's brand mark, a dev tool's logo) or else a semibold SF Symbol.
+pub(crate) fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
+    if let Some(mark) = dyn_style::mark::Mark::resolve(name) {
+        return Some(cached_mark(mark, points));
     }
     let weight = unsafe { NSFontWeightSemibold };
     let key = (name.to_owned(), points.to_bits(), weight.to_bits());
@@ -1040,15 +1047,44 @@ fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
     })
 }
 
-/// A brand mark as a vector image `points` tall, in the brand colour; under
-/// Increase Contrast a template image (it takes the view's tint, monochrome).
-fn brand_image(brand: dyn_style::brand::Brand, points: CGFloat, high_contrast: bool) -> Retained<NSImage> {
-    use dyn_style::brand::{Seg, VIEW_BOX};
+thread_local! {
+    /// Addresses of the drawn mark images (cached for the process, so the
+    /// addresses stay theirs): SF Symbol effects do nothing on them
+    /// (`fx::symbol_effect` runs its Core Animation stand-in instead).
+    static DRAWN: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
+}
+
+/// Is `img` a drawn mark (not an SF Symbol)?
+pub(crate) fn is_drawn(img: &NSImage) -> bool {
+    DRAWN.with(|d| d.borrow().contains(&(img as *const NSImage as usize)))
+}
+
+/// `mark` at `points`, built once per (mark, size, Increase Contrast).
+fn cached_mark(mark: dyn_style::mark::Mark, points: CGFloat) -> Retained<NSImage> {
+    let hc = crate::accessibility::increase_contrast();
+    let key = (format!("{}@{hc}", mark.key()), points.to_bits(), 0);
+    SYMBOLS.with(|cache| {
+        let img = cache.borrow_mut().entry(key).or_insert_with(|| Some(mark_image(mark, points, hc))).clone().expect("drawn mark");
+        DRAWN.with(|d| d.borrow_mut().insert(&*img as *const NSImage as usize));
+        img
+    })
+}
+
+/// A vector mark (`dyn_style::mark`) as an image `mark.side(points)` square,
+/// drawn at the backing scale wherever it lands (crisp on Retina and at any
+/// island Size). A UI icon is a template image (it takes the view's tint, as
+/// an SF Symbol does); a brand mark or logo is drawn in its own colour, and
+/// under Increase Contrast becomes a template too (monochrome).
+fn mark_image(mark: dyn_style::mark::Mark, points: CGFloat, high_contrast: bool) -> Retained<NSImage> {
+    use dyn_style::brand::Seg;
     use objc2_app_kit::NSBezierPath;
-    let segs = brand.segments();
-    let (r, g, b) = brand.tint(high_contrast);
+    let segs = mark.segments();
+    let view_box = mark.view_box();
+    let own = mark.color(high_contrast).filter(|_| !high_contrast);
+    let (r, g, b) = own.unwrap_or((0.0, 0.0, 0.0));
+    let side = mark.side(points);
     let draw = block2::RcBlock::new(move |rect: NSRect| -> objc2::runtime::Bool {
-        let k = rect.size.height / VIEW_BOX;
+        let k = rect.size.height / view_box;
         let p = |x: f64, y: f64| NSPoint::new(rect.origin.x + x * k, rect.origin.y + y * k);
         let path = NSBezierPath::bezierPath();
         let mut cur = NSPoint::ZERO;
@@ -1077,22 +1113,27 @@ fn brand_image(brand: dyn_style::brand::Brand, points: CGFloat, high_contrast: b
                 Seg::Close => path.closePath(),
             }
         }
-        if brand.even_odd() {
+        if mark.even_odd() {
             path.setWindingRule(objc2_app_kit::NSWindingRule::EvenOdd);
         }
         color(r, g, b, 1.0).setFill();
         path.fill();
         objc2::runtime::Bool::YES
     });
-    let img = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(points, points), true, &draw);
-    img.setTemplate(high_contrast);
+    let img = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(side, side), true, &draw);
+    img.setTemplate(own.is_none());
     img
 }
 
-/// A semibold SF Symbol at `points` drawn with `variableValue` (0..=1): the
-/// variable layers (speaker waves, …) fill up to the value. Cached with the
-/// symbols, keyed by the value in whole percent (at most 101 per symbol).
+/// A glyph at `points` drawn with `variableValue` (0..=1): the Phosphor
+/// stand-in for the level (`Mark::resolve_level`), or a semibold SF Symbol
+/// whose variable layers (speaker waves, …) fill up to the value. Cached
+/// with the symbols, keyed by the value in whole percent (at most 101 per
+/// symbol).
 fn variable_symbol(name: &str, points: CGFloat, value: f64) -> Option<Retained<NSImage>> {
+    if let Some(mark) = dyn_style::mark::Mark::resolve_level(name, value) {
+        return Some(cached_mark(mark, points));
+    }
     let pct = (value.clamp(0.0, 1.0) * 100.0).round();
     let weight = unsafe { NSFontWeightSemibold };
     let key = (format!("{name}@{pct}"), points.to_bits(), weight.to_bits());
@@ -1712,6 +1753,20 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         crate::accessibility::set_decorative(v);
         root.addSubview(v);
     }
+    // The logo's status badge: drawn over the tile's corner, ringed by the
+    // card's surface so it reads apart from the logo.
+    let badge = NSImageView::new(mtm);
+    badge.setWantsLayer(true);
+    badge.setImageScaling(NSImageScaling::ScaleNone);
+    {
+        let l = layer(&badge);
+        let (r, g, b) = dyn_style::logo::SURFACE;
+        l.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
+        l.setCornerRadius(CGFloat::from(dyn_style::logo::BADGE) / 2.0);
+    }
+    badge.setHidden(true);
+    crate::accessibility::set_decorative(&badge);
+    root.addSubview(&badge);
     root.setAccessibilityElement(true);
     root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
     layer(&root).setOpacity(0.0);
@@ -1738,6 +1793,7 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         cmd_line,
         cmd_bar,
         cmd_fill,
+        badge,
     }
 }
 
@@ -3350,10 +3406,18 @@ impl Island {
             (r, g, b)
         });
         let cmd = c.cmd.zip(a.command.as_ref());
-        let pt = if cmd.is_some() { dyn_style::dev::layout::GLYPH_PT } else { dyn_style::alert::GLYPH_PT };
-        let shown = format!("{}@{pt}", a.icon);
+        // A dev tool's logo takes the glyph's place (`dyn_style::logo`); on
+        // the command card the status glyph becomes its badge.
+        let logo = a.logo.as_deref().filter(|l| dyn_style::logo::Logo::from_token(l).is_some());
+        let pt = match (cmd.is_some(), logo.is_some()) {
+            (true, true) => dyn_style::logo::LOGO_PT,
+            (true, false) => dyn_style::dev::layout::GLYPH_PT,
+            (false, _) => dyn_style::alert::GLYPH_PT,
+        };
+        let glyph = logo.unwrap_or(&a.icon);
+        let shown = format!("{glyph}@{pt}");
         if *v.shown_icon.borrow() != shown {
-            if let Some(img) = symbol(&a.icon, CGFloat::from(pt)) {
+            if let Some(img) = symbol(glyph, CGFloat::from(pt)) {
                 v.icon.setImage(Some(&img));
                 *v.shown_icon.borrow_mut() = shown;
             }
@@ -3361,7 +3425,10 @@ impl Island {
         v.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
         let fill = if cmd.is_some() { dyn_style::dev::layout::DISC_ALPHA } else { 0.18 };
-        layer(&v.tile).setBackgroundColor(Some(&color(r, g, b, fill).CGColor()));
+        // Behind a logo: the neutral tile (the brand colour carries it).
+        let tile_fill = if logo.is_some() { ramp(Label::Quaternary) } else { color(r, g, b, fill) };
+        layer(&v.tile).setBackgroundColor(Some(&tile_fill.CGColor()));
+        v.badge.setHidden(logo.is_none() || cmd.is_none());
         let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
         v.title.setStringValue(&NSString::from_str(&a.text));
         v.title.setFont(Some(&alert_title_font(a.mono)));
@@ -3479,6 +3546,13 @@ impl Island {
             v.tile.setFrame(flip(r.disc, h));
             layer(&v.tile).setCornerRadius(CGFloat::from(r.disc.w / 2.0));
             v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
+            if logo.is_some() {
+                if let Some(img) = symbol(&a.icon, CGFloat::from(dyn_style::logo::BADGE_PT)) {
+                    v.badge.setImage(Some(&img));
+                }
+                v.badge.setContentTintColor(v.icon.contentTintColor().as_deref());
+                v.badge.setFrame(flip(dyn_style::logo::badge_rect(r.disc), h));
+            }
             v.cmd_title.setStringValue(&NSString::from_str(&a.text));
             v.cmd_title.setFrame(flip(r.title, h));
             v.cmd_trailing.setStringValue(&NSString::from_str(&look.trailing));

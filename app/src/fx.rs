@@ -214,7 +214,10 @@ pub fn symbol_effect(view: &NSImageView, effect: SymbolEffect, delay: f64) {
         return;
     }
     let native = native_effect(effect).zip(native_options(effect.timing().looping));
-    let can = view.respondsToSelector(sel!(addSymbolEffect:options:animated:));
+    // A drawn mark (Phosphor icon, logo) is no SF Symbol: native effects
+    // would do nothing on it, so it gets the Core Animation stand-in.
+    let drawn = view.image().is_some_and(|i| crate::island::is_drawn(&i));
+    let can = !drawn && view.respondsToSelector(sel!(addSymbolEffect:options:animated:));
     match native {
         Some((e, o)) if can => {
             let gen = effect_gen(view);
