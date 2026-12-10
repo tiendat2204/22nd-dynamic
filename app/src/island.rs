@@ -3113,16 +3113,14 @@ impl Island {
     /// Notch displays can't show text in the compact pill (the notch hides the
     /// centre), so the lyric goes in a row below the notch.
     fn compact_lyric_visible(&self) -> bool {
-        if self.peek_shows() {
-            return true;
-        }
-        if !self.geo.get().has_notch() || !crate::settings::read(|c| c.lyrics.enabled) {
-            return false;
-        }
+        let notch = self.geo.get().has_notch();
         // Kept for the whole song (no height jump at every instrumental break);
         // breaks show the title instead, as DynamicRust does.
-        let d = self.display.borrow();
-        compact_media(&d) && d.has_lyrics
+        let lyrics = notch && crate::settings::read(|c| c.lyrics.enabled) && {
+            let d = self.display.borrow();
+            compact_media(&d) && d.has_lyrics
+        };
+        notch_lyric_row(notch, self.peek_shows(), lyrics)
     }
 
     // ------------------------------------------------------------ state
@@ -6540,6 +6538,15 @@ impl Progress {
     }
 }
 
+/// The notch island's second row (`compact.lyric`, under the notch) shows:
+/// only under a notch, for the "Up Next" peek or a song with lyrics
+/// (`lyrics`: lyrics on and the compact media has them). A floating pill
+/// draws the peek / lyric in its own text line: the row there would draw the
+/// same text a second time, 1–2 pt off (a doubled title on a track change).
+fn notch_lyric_row(notch: bool, peek: bool, lyrics: bool) -> bool {
+    notch && (peek || lyrics)
+}
+
 /// Slide the next text in from below (lyrics / titles).
 fn push_transition(v: &NSView) {
     use crate::settings::Transition;
@@ -6742,6 +6749,22 @@ mod tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    #[test]
+    fn the_notch_lyric_row_never_shows_on_a_floating_pill() {
+        // Floating: the pill's own text line draws the peek / lyric; a
+        // second row with the same text drew it twice (doubled title on a
+        // track change that widened the pill).
+        for peek in [false, true] {
+            for lyrics in [false, true] {
+                assert!(!notch_lyric_row(false, peek, lyrics));
+            }
+        }
+        // Notch: the peek always takes the row, a song with lyrics keeps it.
+        assert!(notch_lyric_row(true, true, false));
+        assert!(notch_lyric_row(true, false, true));
+        assert!(!notch_lyric_row(true, false, false));
     }
 
     #[test]
