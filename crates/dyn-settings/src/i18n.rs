@@ -803,6 +803,19 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("privacy.camera.one", "{app} is using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.many", "{app} are using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.unnamed", "Camera in use", "Camera đang được dùng", "摄像头正在使用"),
+    // Polish wave 2026-12-11, cards lane: Dev tab by priority, stale rows, Rex card actions.
+    ("dev.page.failed", "Failed", "Lỗi", "失败"),
+    ("dev.page.stale", "No updates", "Không có cập nhật", "暂无更新"),
+    ("dev.page.host_waiting", "Waiting", "Đang chờ", "等待中"),
+    ("dev.rex.later", "Later", "Để sau", "稍后"),
+    ("dev.rex.mute", "Mute", "Tắt tiếng", "静音"),
+    ("dev.rex.bell", "Bell", "Chuông", "响铃"),
+    (
+        "dev.rex.remote_hint",
+        "Later and Mute on Rex cards need Rex's Settings › General › Remote Control.",
+        "Nút Để sau và Tắt tiếng trên thẻ Rex cần bật Remote Control trong Cài đặt › Chung của Rex.",
+        "Rex 卡片上的“稍后”和“静音”需要在 Rex 的设置 › 通用中打开 Remote Control。",
+    ),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

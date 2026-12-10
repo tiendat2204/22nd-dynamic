@@ -19,6 +19,9 @@ pub const PORT_DISMISS_PREFIX: &str = "rex-port-dismiss:";
 pub const PORT_VISIT_PREFIX: &str = "rex-port-visit:";
 /// Open the file a first error named, by its token.
 pub const OPEN_PREFIX: &str = "dev-open:";
+/// A Rex card's Later (`client.tab.unread`) and Mute (`client.tab.mute`).
+pub const LATER_PREFIX: &str = "rex-later:";
+pub const MUTE_PREFIX: &str = "rex-mute:";
 
 /// A developer click.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +31,10 @@ pub enum DevAction {
     PortDismiss(u16),
     PortVisit(u16),
     OpenFile(u64),
+    /// Dismiss a Rex card and leave its pane unread in Rex.
+    Later { session: String, block: String },
+    /// Mute the card's Rex tab (in Rex and on the island).
+    Mute { session: String, window: String },
 }
 
 impl DevAction {
@@ -43,7 +50,20 @@ impl DevAction {
             DevAction::PortDismiss(p) => format!("{PORT_DISMISS_PREFIX}{p}"),
             DevAction::PortVisit(p) => format!("{PORT_VISIT_PREFIX}{p}"),
             DevAction::OpenFile(t) => format!("{OPEN_PREFIX}{t}"),
+            DevAction::Later { session, block } => format!("{LATER_PREFIX}{session} {block}"),
+            DevAction::Mute { session, window } => format!("{MUTE_PREFIX}{session} {window}"),
         }
+    }
+
+    /// Later for a Rex card's block, or `None` for an invalid id.
+    pub fn later(session: &str, block: &str) -> Option<DevAction> {
+        (valid_id(session) && valid_id(block) && block.starts_with("block:"))
+            .then(|| DevAction::Later { session: session.into(), block: block.into() })
+    }
+
+    /// Mute for a Rex card's tab, or `None` for an invalid id.
+    pub fn mute(session: &str, window: &str) -> Option<DevAction> {
+        (valid_id(session) && crate::valid_window(window)).then(|| DevAction::Mute { session: session.into(), window: window.into() })
     }
 
     /// The action `s` names, checked; `None` for anything else.
@@ -60,6 +80,14 @@ impl DevAction {
         }
         if let Some(p) = s.strip_prefix(PORT_VISIT_PREFIX) {
             return rex_ports::parse_port(p).map(DevAction::PortVisit);
+        }
+        if let Some(rest) = s.strip_prefix(LATER_PREFIX) {
+            let (session, block) = rest.split_once(' ')?;
+            return DevAction::later(session, block);
+        }
+        if let Some(rest) = s.strip_prefix(MUTE_PREFIX) {
+            let (session, window) = rest.split_once(' ')?;
+            return DevAction::mute(session, window);
         }
         if let Some(t) = s.strip_prefix(OPEN_PREFIX) {
             return t.parse().ok().filter(|_| t.bytes().all(|b| b.is_ascii_digit())).map(DevAction::OpenFile);
@@ -88,6 +116,8 @@ mod tests {
             DevAction::PortDismiss(3000),
             DevAction::PortVisit(8000),
             DevAction::OpenFile(7),
+            DevAction::later(S, B).unwrap(),
+            DevAction::mute(S, "window:01a258a1-2192-7d0b-a07c-0000000000aa").unwrap(),
         ];
         for a in all {
             assert_eq!(DevAction::parse(&a.encode()), Some(a.clone()), "{a:?}");
@@ -111,6 +141,9 @@ mod tests {
             "dev-open:C:\\x",
             "dev-open:",
             "app-activate:x",
+            &format!("rex-later:{S} {S}"),
+            &format!("rex-mute:{S} {B}"),
+            &format!("rex-mute:{S} window:a;b"),
             "",
         ] {
             assert_eq!(DevAction::parse(bad), None, "{bad}");
