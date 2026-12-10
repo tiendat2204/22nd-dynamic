@@ -1459,7 +1459,12 @@ fn set_output_volume(v: f32) {
                 a.volume = v;
             }
         }),
-        Err(e) => eprintln!("22nd Dynamic: output volume: {e:?}"),
+        Err(e) => {
+            eprintln!("22nd Dynamic: output volume: {e:?}");
+            // The device refused (no software volume, e.g. HDMI passthrough):
+            // put the slider back to the real level once the drag has let go.
+            crate::island::dispatch_after(0.3, refresh);
+        }
     }
 }
 

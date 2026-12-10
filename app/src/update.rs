@@ -189,7 +189,11 @@ pub fn action(name: &str) -> bool {
             install();
         }
         LATER => take_card(),
-        "update-check" => check(Trigger::Manual),
+        "update-check" => {
+            // Checking by hand undoes Skip This Version: the user asked again.
+            settings::update(|c| c.updates.skipped.clear());
+            check(Trigger::Manual)
+        }
         "update-skip" => {
             let v = STATE.with(|s| s.borrow().updater.release().map(|r| r.version.to_string()));
             if let Some(v) = v {
