@@ -64,6 +64,8 @@ pub(super) struct MediaExtras {
     output: Retained<NSButton>,
     /// The picker: above everything on the media page.
     sheet: Retained<NSView>,
+    /// The media page's own views (faded out under the open sheet).
+    content: Retained<NSView>,
     caption: Retained<NSTextField>,
     rows: Vec<Row>,
     /// "APPS" right of "OUTPUT" while the mixer is on; both captions are
@@ -87,9 +89,10 @@ pub(super) struct MediaExtras {
 }
 
 impl MediaExtras {
-    /// Shuffle / repeat and the sheet on the media page `root`, the output
-    /// button in `tabbar`; buttons send to `host`.
-    pub(super) fn build(mtm: MainThreadMarker, host: &HostView, root: &NSView, tabbar: &NSView) -> MediaExtras {
+    /// Shuffle / repeat in the media page's `content`, the sheet on its
+    /// `root` (above `content`), the output button in `tabbar`; buttons send
+    /// to `host`.
+    pub(super) fn build(mtm: MainThreadMarker, host: &HostView, root: &NSView, content: &NSView, tabbar: &NSView) -> MediaExtras {
         let shuffle = symbol_button(mtm, "shuffle", MODE_PT, host, sel!(actionShuffle:));
         let repeat = symbol_button(mtm, "repeat", MODE_PT, host, sel!(actionRepeat:));
         shuffle.setFrame(on_page_media(tok_layout::media::SHUFFLE));
@@ -104,19 +107,15 @@ impl MediaExtras {
         }
         for b in [&shuffle, &repeat] {
             b.setHidden(true);
-            root.addSubview(b);
+            content.addSubview(b);
         }
         output.setHidden(true);
         tabbar.addSubview(&output);
 
+        // No card of its own: the rows sit on the island's glass, as Control
+        // Center's do, and the media page under them fades out while it is
+        // open ([`MediaExtras::set_open`]).
         let sheet = layer_view(mtm, NSRect::ZERO);
-        {
-            let l = layer(&sheet);
-            let (r, g, b, a) = look::picker_sheet(false);
-            l.setBackgroundColor(Some(&color(r, g, b, a).CGColor()));
-            l.setCornerRadius(CGFloat::from(picker::SHEET_RADIUS));
-            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
-        }
         sheet.setHidden(true);
         let caption = role_label(mtm, TextRole::Source);
         sheet.addSubview(&caption);
@@ -199,6 +198,7 @@ impl MediaExtras {
             repeat,
             output,
             sheet,
+            content: objc2::Message::retain(content),
             caption,
             rows,
             apps_caption,
@@ -233,10 +233,9 @@ impl MediaExtras {
         true
     }
 
-    /// Apps listed while the open sheet shows them (`PageState::mixer`).
-    pub(super) fn mixer_rows(&self, d: &Display) -> Option<usize> {
-        let m = d.mixer.as_ref()?;
-        (self.open.get() && self.view(d) == PickerView::Apps).then_some(m.apps.len())
+    /// Rows of the open sheet's list (`PageState::picker`): the page fits it.
+    pub(super) fn picker_rows(&self, d: &Display) -> Option<usize> {
+        self.open.get().then(|| self.rows(d))
     }
 
     /// Rows listed in the current view.
@@ -360,8 +359,6 @@ impl MediaExtras {
             self.output.setContentTintColor(Some(&on(true)));
         }
 
-        let (r, g, b, a) = look::picker_sheet(crate::accessibility::increase_contrast());
-        layer(&self.sheet).setBackgroundColor(Some(&color(r, g, b, a).CGColor()));
         let view = self.view(d);
         let mixer_on = d.mixer.is_some();
         self.apps_caption.setHidden(!mixer_on);
@@ -491,12 +488,21 @@ impl MediaExtras {
             self.first.set(0);
             self.sheet.setHidden(false);
             motion::fade_from(&layer(&self.sheet), 0.0, 1.0, timing::PAGE_IN, 0.0);
+            motion::fade(&layer(&self.content), 0.0, timing::PAGE_IN, 0.0);
         } else {
-            // Hidden at once: its rows must not take clicks any more.
+            // Hidden at once: its rows must not take clicks any more. The page
+            // is back at once too (a morph may start right after).
             self.sheet.setHidden(true);
+            let l = layer(&self.content);
+            motion::no_actions(|| {
+                l.removeAnimationForKey(&NSString::from_str("fade"));
+                l.setOpacity(1.0);
+            });
         }
         true
     }
+
+
 
     /// App behind visible mixer row `slot` (`d`'s apps).
     pub(super) fn app_at<'a>(&self, d: &'a Display, slot: usize) -> Option<(usize, &'a MixerApp)> {

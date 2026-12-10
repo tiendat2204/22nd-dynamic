@@ -182,10 +182,9 @@ impl MediaExtras {
         true
     }
 
-    /// Apps listed while the open sheet shows them (`PageState::mixer`).
-    pub(super) fn mixer_rows(&self, d: &Display) -> Option<usize> {
-        let m = d.mixer.as_ref()?;
-        (self.open.get() && self.view(d) == PickerView::Apps).then_some(m.apps.len())
+    /// Rows of the open sheet's list (`PageState::picker`): the page fits it.
+    pub(super) fn picker_rows(&self, d: &Display) -> Option<usize> {
+        self.open.get().then(|| self.rows(d))
     }
 
     /// A slider drag at `level` of app `key`, or its end (`None`).

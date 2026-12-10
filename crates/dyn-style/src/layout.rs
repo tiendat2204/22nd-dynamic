@@ -180,9 +180,10 @@ pub struct PageState {
     /// The lyric row carries a translation line (the setting is on and the
     /// track's lyrics are bilingual): one more row under it.
     pub translation: bool,
-    /// The output picker shows its Apps view with this many apps: the media
-    /// page is at least as tall as the list ([`mixer::content_height`]).
-    pub mixer: Option<usize>,
+    /// The output picker is open with this many rows (output devices, or
+    /// apps in the mixer's Apps view): the media page is as tall as the list
+    /// ([`mixer::content_height`]), at most [`mixer::MAX_ROWS`] rows.
+    pub picker: Option<usize>,
     /// AI usage rows on the System page (`crate::quota::rows`, at most
     /// [`crate::quota::MAX_ROWS`]).
     pub quota_rows: usize,
@@ -226,7 +227,9 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
             } else {
                 MEDIA
             };
-            state.mixer.map_or(natural, |n| natural.max(mixer::content_height(n)))
+            // The picker's list replaces the page's content: fit it, taller
+            // or shorter than the media page.
+            state.picker.map_or(natural, mixer::content_height)
         }
         Page::Shelf if state.shelf_count == 0 => SHELF_EMPTY,
         Page::Shelf => SHELF,
@@ -661,6 +664,8 @@ pub mod mixer {
     pub const MUTE: (f32, f32) = (24.0, 20.0);
     /// Rows the list grows the page for; more scroll.
     pub const MAX_ROWS: usize = 6;
+    /// Room under the last row, to the island's bottom edge.
+    pub const BOTTOM: f32 = 10.0;
     /// How far around the thin track a press still takes the slider.
     const GRAB: (f32, f32) = (6.0, 9.0);
 
@@ -703,12 +708,16 @@ pub mod mixer {
         ((x - parts.track.x) / parts.track.w).clamp(0.0, 1.0)
     }
 
-    /// Media page height (under the tab row) that shows `rows` apps (at
-    /// least one: the "nothing playing" line; at most [`MAX_ROWS`]).
+    /// Media page height (under the tab row) that shows `rows` rows of the
+    /// output picker, devices or apps (at least one: the "nothing playing"
+    /// line; at most [`MAX_ROWS`]).
     pub fn content_height(rows: usize) -> f32 {
         let n = rows.clamp(1, MAX_ROWS) as f32;
-        // Caption, the rows, and the sheet's padding under the last one.
-        (picker::row(0).y - super::TAB_ROW) + (n - 1.0) * picker::ROW_PITCH + picker::ROW_H + 8.0
+        // Caption, the rows, and the room under the last one; never shorter
+        // than the shortest media page, so a short list keeps clear of the
+        // island's bottom corners.
+        let fit = (picker::row(0).y - super::TAB_ROW) + (n - 1.0) * picker::ROW_PITCH + picker::ROW_H + BOTTOM;
+        fit.max(super::page_heights::NOT_PLAYING)
     }
 }
 
@@ -1268,21 +1277,29 @@ mod tests {
     }
 
     #[test]
-    fn mixer_list_grows_the_media_page() {
+    fn mixer_list_fits_the_media_page() {
         let st = PageState { has_media: true, ..PageState::default() };
         for n in 0..=mixer::MAX_ROWS + 2 {
-            let h = page_height(Page::Media, PageState { mixer: Some(n), ..st });
-            // Every app up to the cap has its row; the page never shrinks.
-            assert!(picker::max_rows(h) >= n.clamp(1, mixer::MAX_ROWS), "{n} rows in {h}");
-            assert!(h >= page_heights::MEDIA);
-            let last = picker::row(n.clamp(1, mixer::MAX_ROWS) - 1);
+            let h = page_height(Page::Media, PageState { picker: Some(n), ..st });
+            // Every row up to the cap, and no empty slot under the last one
+            // once the list is taller than the shortest page.
+            let shown = n.clamp(1, mixer::MAX_ROWS);
+            assert!(picker::max_rows(h) >= shown, "{n} rows in {h}");
+            if h > page_heights::NOT_PLAYING {
+                assert_eq!(picker::max_rows(h), shown, "{n} rows in {h}");
+            }
+            assert!(h >= page_heights::NOT_PLAYING);
+            assert_eq!(h, mixer::content_height(n));
+            let last = picker::row(shown - 1);
             assert!(last.bottom() <= picker::sheet(h).bottom(), "{n}");
         }
-        assert_eq!(mixer::content_height(6), 210.0);
-        assert_eq!(page_height(Page::Media, PageState { mixer: Some(2), ..st }), page_heights::MEDIA);
-        assert_eq!(page_height(Page::Media, PageState { mixer: Some(6), ..st }), 210.0);
+        assert_eq!(mixer::content_height(6), 212.0);
+        // Fewer rows than the media page is tall: the page shrinks to them.
+        assert_eq!(page_height(Page::Media, PageState { picker: Some(2), ..st }), mixer::content_height(2));
+        assert!(mixer::content_height(4) < page_heights::MEDIA);
+        assert_eq!(page_height(Page::Media, PageState { picker: Some(6), ..st }), 212.0);
         // Not playing: no picker, no growth.
-        assert_eq!(page_height(Page::Media, PageState { mixer: Some(6), has_media: false, ..st }), page_heights::NOT_PLAYING);
+        assert_eq!(page_height(Page::Media, PageState { picker: Some(6), has_media: false, ..st }), page_heights::NOT_PLAYING);
         assert_eq!(mixer::fraction_at(&mixer::row_parts(picker::row(0)), -50.0), 0.0);
     }
 
@@ -1315,7 +1332,7 @@ mod tests {
 
     #[test]
     fn page_heights_follow_content() {
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, mixer: None, quota_rows: 0 };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, picker: None, quota_rows: 0 };
         // Media unchanged: 178, + the three-line lyric area.
         assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
         assert_eq!(page_height(Page::Media, st(true, true, 0)), 178.0 + LYRIC_AREA);
@@ -1341,7 +1358,7 @@ mod tests {
     #[test]
     fn size_for_uses_the_page_height_when_given() {
         let with = |page, s| SizeInput { page, page_state: Some(s), ..input() };
-        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false, mixer: None, quota_rows: 0 };
+        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false, picker: None, quota_rows: 0 };
         let lyrics = PageState { lyrics: true, ..playing };
         // Media heights are today's.
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
@@ -1499,7 +1516,7 @@ mod tests {
 
     #[test]
     fn translation_row_adds_height_under_the_lyric() {
-        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false, mixer: None, quota_rows: 0 };
+        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false, picker: None, quota_rows: 0 };
         assert_eq!(page_height(Page::Media, st), page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         assert_eq!(page_heights::MEDIA_TRANSLATION, page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         // Only with the lyric row, only on the media page.
@@ -1600,7 +1617,7 @@ mod tests {
 
     #[test]
     fn system_page_height_follows_its_rows() {
-        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery, mixer: None, quota_rows: 0 };
+        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery, picker: None, quota_rows: 0 };
         assert_eq!(page_height(Page::System, st(false)), page_heights::SYSTEM);
         assert_eq!(page_height(Page::System, st(true)), page_heights::SYSTEM_BATTERY);
         const { assert!(page_heights::SYSTEM_BATTERY > page_heights::SYSTEM) };

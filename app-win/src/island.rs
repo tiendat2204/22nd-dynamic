@@ -2802,7 +2802,7 @@ impl Island {
             shelf_count: self.views.pages.shelf_count(),
             translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
-            mixer: self.views.extras.mixer_rows(&d),
+            picker: self.views.extras.picker_rows(&d),
             quota_rows: d.quota_rows.len(),
         }
     }
@@ -4151,7 +4151,7 @@ mod tests {
     #[test]
     fn pages_follow_the_content_height() {
         use layout::{page_heights, size_for, PageState};
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, mixer: None, quota_rows: 0 };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, picker: None, quota_rows: 0 };
         let size = |page, s| size_for(Mode::Expanded, &SizeInput { page, page_state: Some(s), ..SizeInput::default() });
         for (page, s, h) in [
             (Page::Media, st(true, false, 0), page_heights::MEDIA),

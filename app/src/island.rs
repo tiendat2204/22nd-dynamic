@@ -1826,6 +1826,8 @@ struct CompactView {
 
 struct ExpandedView {
     root: Retained<NSView>,
+    /// Everything on the media page but the output picker's sheet.
+    content: Retained<NSView>,
     art: Retained<NSImageView>,
     title: Retained<NSTextField>,
     artist: Retained<NSTextField>,
@@ -2073,6 +2075,13 @@ impl Island {
 
         let expanded = {
             let root = layer_view(mtm, NSRect::ZERO);
+            // The page's own views, in one container the open output picker
+            // fades out (its sheet is the root's other child). Root
+            // coordinates: at the origin, `EXPANDED` big, not clipping (the
+            // lyric row hangs below it).
+            let content = layer_view(mtm, NSRect::new(NSPoint::ZERO, crate::widgets::EXPANDED));
+            content.setClipsToBounds(false);
+            root.addSubview(&content);
             let art = NSImageView::imageViewWithImage(&placeholder(tok_layout::media::ART.w).unwrap(), mtm);
             art.setWantsLayer(true);
             art.setImageScaling(NSImageScaling::ScaleNone);
@@ -2082,7 +2091,7 @@ impl Island {
             al.setCornerCurve(unsafe { kCACornerCurveContinuous });
             al.setMasksToBounds(true);
             al.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
-            root.addSubview(&art);
+            content.addSubview(&art);
 
             let title = role_label(mtm, TextRole::Title);
             let artist = role_label(mtm, TextRole::Artist);
@@ -2109,7 +2118,7 @@ impl Island {
             knob.setOpacity(0.0);
             // On the page, above the track (whose view clips its sublayers).
             knob.setZPosition(10.0);
-            layer(&root).addSublayer(&knob);
+            layer(&content).addSublayer(&knob);
             let translation = role_label(mtm, TextRole::Artist);
             translation.setAlignment(objc2_app_kit::NSTextAlignment::Center);
             translation.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -2142,10 +2151,10 @@ impl Island {
             let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::TITLE));
 
             for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &translation, &prev, &toggle, &next] {
-                root.addSubview(v);
+                content.addSubview(v);
             }
             for (b, rect) in nudge.iter().zip([m::NUDGE_EARLIER, m::NUDGE_VALUE, m::NUDGE_LATER]) {
-                root.addSubview(b);
+                content.addSubview(b);
                 b.setFrame(r(rect));
                 b.setHidden(true);
             }
@@ -2161,7 +2170,7 @@ impl Island {
             next.setFrame(r(m::NEXT));
             // Lyric row lives below the controls (negative y); the root's bounds
             // origin is shifted down when lyrics exist (see layout_content).
-            let lyrics = lyric_area::LyricArea::new(mtm, &root);
+            let lyrics = lyric_area::LyricArea::new(mtm, &content);
             translation.setFrame(r(m::TRANSLATION));
             translation.setWantsLayer(true);
             translation.setHidden(true);
@@ -2175,7 +2184,7 @@ impl Island {
                 Retained::into_super(Retained::into_super(toggle.clone())),
                 Retained::into_super(Retained::into_super(next.clone())),
             ];
-            ExpandedView { root, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows }
+            ExpandedView { root, content, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -2248,7 +2257,7 @@ impl Island {
         }
         crate::accessibility::set_label(&gear, crate::accessibility::label::SETTINGS);
         crate::accessibility::set_label(&pin, crate::accessibility::label::KEEP_EXPANDED);
-        let extras = extras::MediaExtras::build(mtm, &host, &expanded.root, &tabbar);
+        let extras = extras::MediaExtras::build(mtm, &host, &expanded.root, &expanded.content, &tabbar);
         pages.addSubview(&tabbar);
         clip.addSubview(&pages);
 
@@ -2713,7 +2722,7 @@ impl Island {
             shelf_count: self.shelf.count(),
             translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
-            mixer: self.extras.mixer_rows(&d),
+            picker: self.extras.picker_rows(&d),
             quota_rows: d.quota_rows.len(),
         }
     }
@@ -2755,10 +2764,11 @@ impl Island {
     /// Show the picker's Outputs or Apps list (a caption was clicked); the
     /// island follows the Apps list's height.
     pub fn set_picker_view(&self, view: tok_layout::PickerView) {
+        // Measured before the switch: the page's height follows the view.
+        let before = self.size_for(Mode::Expanded);
         if !self.extras.set_view(view) {
             return;
         }
-        let before = self.size_for(Mode::Expanded);
         self.render_content();
         if self.mode() == Mode::Expanded && self.size_for(Mode::Expanded) != before {
             self.apply(Mode::Expanded, true);
