@@ -704,6 +704,9 @@ pub struct Developer {
     /// Open the file a first error names in VS Code (`vscode://file/…`)
     /// instead of its default app.
     pub open_in_vscode: bool,
+    /// The island's Dev tab (agents, Rex commands, ports, recent commands);
+    /// shown only while a feature that feeds it is on ([`Config::dev_tab_shown`]).
+    pub dev_tab: bool,
 }
 
 impl Default for Developer {
@@ -718,6 +721,7 @@ impl Default for Developer {
             hosts: Vec::new(),
             rex_output: true,
             open_in_vscode: false,
+            dev_tab: true,
         }
     }
 }
@@ -997,6 +1001,12 @@ fn clampf(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
 }
 
 impl Config {
+    /// The island shows its Dev tab: the setting is on and something feeds
+    /// the page (Rex, long commands or the agents).
+    pub fn dev_tab_shown(&self) -> bool {
+        self.developer.dev_tab && (self.developer.rex || self.developer.long_commands || self.agents.enabled)
+    }
+
     pub const HOVER_DELAY_MAX_MS: u32 = 600;
     pub const SCALE_RANGE: (f64, f64) = (0.85, 1.25);
     pub const SPEED_RANGE: (f64, f64) = (0.3, 2.5);

@@ -87,7 +87,7 @@ pub struct Card {
     pub progress: Option<f32>,
 }
 
-fn units<'a>(t: &impl Fn(&'static str) -> &'a str) -> Units<'a> {
+pub(crate) fn units<'a>(t: &impl Fn(&'static str) -> &'a str) -> Units<'a> {
     let m = t(UNIT_KEYS[1]);
     // Latin units read "1m 23s"; CJK ones run together ("1分23秒").
     let sep = if m.is_ascii() { " " } else { "" };
