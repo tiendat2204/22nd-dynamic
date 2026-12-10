@@ -9,7 +9,7 @@
 //! is swallowed.
 
 use dyn_core::{volume_key_at_end, Event, EventSink, HudKind, HudState};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -26,15 +26,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 static AUDIO: AtomicU64 = AtomicU64::new(0);
 const KNOWN: u64 = 1 << 33;
 const MUTED: u64 = 1 << 32;
-/// A swallowed key-down per key (up, down): its key-up is swallowed too.
-static HELD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Per key (up, down), the press so far: [`SWALLOWED`] / [`PASSED`] bits of its key-downs.
+static PRESS: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+const SWALLOWED: u8 = 1;
+const PASSED: u8 = 2;
 static SINK: Mutex<Option<EventSink>> = Mutex::new(None);
 /// Posted by the hook to its own thread: show the HUD at the end (wparam = level bits).
 const WM_AT_END: u32 = WM_APP + 1;
 
-/// The output volume as last reported (every `Event::Audio`).
-pub(crate) fn note_audio(level: f32, muted: bool) {
-    AUDIO.store(KNOWN | if muted { MUTED } else { 0 } | u64::from(level.to_bits()), Ordering::Relaxed);
+/// The output volume as last reported (every `Event::Audio`); `None` without an output device
+/// (nothing is swallowed then).
+pub(crate) fn note_audio(audio: Option<(f32, bool)>) {
+    let v = audio.map_or(0, |(level, muted)| KNOWN | if muted { MUTED } else { 0 } | u64::from(level.to_bits()));
+    AUDIO.store(v, Ordering::Relaxed);
 }
 
 fn audio() -> Option<(f32, bool)> {
@@ -77,8 +81,8 @@ impl Drop for VolumeKeys {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
-        for h in &HELD {
-            h.store(false, Ordering::Relaxed);
+        for p in &PRESS {
+            p.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -115,17 +119,22 @@ enum KeyStep {
     Pass,
     /// Swallow a key-down at the end and show the HUD.
     SwallowAndShow,
-    /// Swallow the key-up of a swallowed key-down.
+    /// Swallow a key-up.
     Swallow,
 }
 
-fn key_step(up_key: bool, down: bool, held: bool, audio: Option<(f32, bool)>) -> KeyStep {
+/// One event of a press (`press`: [`SWALLOWED`] / [`PASSED`] bits of its key-downs so far)
+/// gives a step and the press after it. A key-up is swallowed only when no key-down of the
+/// press reached Windows (else Windows would see the key stay down: held from 98 %, the
+/// first down passes, the repeats at 100 % are swallowed, the up must pass).
+fn key_step(up_key: bool, down: bool, press: u8, audio: Option<(f32, bool)>) -> (KeyStep, u8) {
     if !down {
-        return if held { KeyStep::Swallow } else { KeyStep::Pass };
+        let step = if press == SWALLOWED { KeyStep::Swallow } else { KeyStep::Pass };
+        return (step, 0);
     }
     match audio {
-        Some((level, muted)) if volume_key_at_end(up_key, level, muted) => KeyStep::SwallowAndShow,
-        _ => KeyStep::Pass,
+        Some((level, muted)) if volume_key_at_end(up_key, level, muted) => (KeyStep::SwallowAndShow, press | SWALLOWED),
+        _ => (KeyStep::Pass, press | PASSED),
     }
 }
 
@@ -142,19 +151,17 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             if let Some(i) = key.filter(|_| down || msg == WM_KEYUP || msg == WM_SYSKEYUP) {
                 let audio = audio();
-                match key_step(i == 0, down, HELD[i].load(Ordering::Relaxed), audio) {
-                    KeyStep::Pass => HELD[i].store(false, Ordering::Relaxed),
+                let (step, press) = key_step(i == 0, down, PRESS[i].load(Ordering::Relaxed), audio);
+                PRESS[i].store(press, Ordering::Relaxed);
+                match step {
+                    KeyStep::Pass => {}
                     KeyStep::SwallowAndShow => {
-                        HELD[i].store(true, Ordering::Relaxed);
                         let level = audio.map_or(0.0, |(l, _)| l);
                         // The sink runs outside the hook, which must return at once.
                         let _ = PostThreadMessageW(GetCurrentThreadId(), WM_AT_END, WPARAM(level.to_bits() as usize), LPARAM(0));
                         return LRESULT(1);
                     }
-                    KeyStep::Swallow => {
-                        HELD[i].store(false, Ordering::Relaxed);
-                        return LRESULT(1);
-                    }
+                    KeyStep::Swallow => return LRESULT(1),
                 }
             }
         }
@@ -166,25 +173,43 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 mod tests {
     use super::*;
 
+    /// Runs a press (`true` = key-down) through [`key_step`] at the given levels.
+    fn press(up_key: bool, events: &[(bool, f32)]) -> Vec<KeyStep> {
+        let mut state = 0;
+        events
+            .iter()
+            .map(|&(down, level)| {
+                let (step, next) = key_step(up_key, down, state, Some((level, false)));
+                state = next;
+                step
+            })
+            .collect()
+    }
+
     #[test]
     fn only_presses_at_the_end_are_swallowed_with_their_release() {
-        let full = Some((1.0, false));
-        let zero = Some((0.0, false));
-        assert_eq!(key_step(true, true, false, full), KeyStep::SwallowAndShow);
-        assert_eq!(key_step(true, false, true, full), KeyStep::Swallow, "its key-up too");
-        assert_eq!(key_step(false, true, false, full), KeyStep::Pass, "down from 100 % moves");
-        assert_eq!(key_step(false, true, false, zero), KeyStep::SwallowAndShow);
-        assert_eq!(key_step(true, true, false, zero), KeyStep::Pass);
-        assert_eq!(key_step(true, false, false, full), KeyStep::Pass, "a key-up we did not swallow the press of");
-        assert_eq!(key_step(true, true, false, Some((1.0, true))), KeyStep::Pass, "muted: the key unmutes");
-        assert_eq!(key_step(true, true, false, None), KeyStep::Pass, "no level yet");
+        use KeyStep::*;
+        assert_eq!(press(true, &[(true, 1.0), (true, 1.0), (false, 1.0)]), [SwallowAndShow, SwallowAndShow, Swallow]);
+        assert_eq!(press(false, &[(true, 0.0), (false, 0.0)]), [SwallowAndShow, Swallow]);
+        assert_eq!(press(false, &[(true, 1.0), (false, 0.98)]), [Pass, Pass], "down from 100 % moves");
+        assert_eq!(press(true, &[(true, 0.0), (false, 0.02)]), [Pass, Pass]);
+        assert_eq!(
+            press(true, &[(true, 0.98), (true, 1.0), (true, 1.0), (false, 1.0)]),
+            [Pass, SwallowAndShow, SwallowAndShow, Pass],
+            "held from 98 %: Windows saw the key go down, so it sees it go up"
+        );
+        assert_eq!(press(true, &[(false, 1.0)]), [Pass], "a key-up without a press");
+        assert_eq!(key_step(true, true, 0, Some((1.0, true))).0, Pass, "muted: the key unmutes");
+        assert_eq!(key_step(true, true, 0, None).0, Pass, "no output / no level yet");
     }
 
     #[test]
     fn the_last_reported_level_is_read_back() {
-        note_audio(0.42, true);
+        note_audio(Some((0.42, true)));
         assert_eq!(audio(), Some((0.42, true)));
-        note_audio(1.0, false);
+        note_audio(Some((1.0, false)));
         assert_eq!(audio(), Some((1.0, false)));
+        note_audio(None);
+        assert_eq!(audio(), None, "no output device");
     }
 }

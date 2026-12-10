@@ -145,7 +145,8 @@ struct Worker {
 impl Worker {
     fn emit(&self, e: Event) {
         if let Event::Audio(a) = &e {
-            crate::volkeys::note_audio(a.volume, a.muted);
+            // No output device: no level to be at the end of.
+            crate::volkeys::note_audio(a.default_output.map(|_| (a.volume, a.muted)));
         }
         (self.sink)(e);
     }

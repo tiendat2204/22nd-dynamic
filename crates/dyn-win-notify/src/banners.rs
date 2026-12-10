@@ -27,6 +27,7 @@ use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
@@ -357,28 +358,84 @@ pub fn banner_guard(pid: &str) -> i32 {
     0
 }
 
-/// The running guard of this process, started on demand before the first banner is hidden.
+/// A guard that ends sooner than this after its start could not wait for the app (a pid it
+/// could not open): it is not respawned until the option is toggled.
+const GUARD_MIN_LIFE: Duration = Duration::from_secs(1);
+/// Guards started per option toggle (the first one included).
+const GUARD_MAX_SPAWNS: u32 = 3;
+
+/// What [`Guard::ensure`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Guarded {
+    /// The guard keeps running: hiding may go on.
+    Up,
+    /// A guard was just started. An earlier guard that ended has already restored the banners
+    /// behind the ledger's back, so the caller restores (idempotent) before hiding again.
+    Fresh,
+    /// No guard: nothing may be hidden.
+    Down,
+}
+
+/// After the last guard ended (`lived`, `None` = none started yet), start another one? Pure.
+pub(crate) fn may_spawn_guard(lived: Option<Duration>, spawns: u32) -> bool {
+    lived.is_none_or(|l| l >= GUARD_MIN_LIFE) && spawns < GUARD_MAX_SPAWNS
+}
+
+/// The guard of this process, started on demand before the first banner is hidden.
 #[derive(Default)]
 pub(crate) struct Guard {
-    child: Option<Child>,
+    child: Option<(Child, Instant)>,
+    spawns: u32,
+    given_up: bool,
 }
 
 impl Guard {
-    /// True when a guard is running (started now if needed). Without one nothing may be hidden.
-    pub fn ensure(&mut self) -> bool {
-        if self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
-            return true;
+    /// A running guard, started now if needed and allowed. Without one nothing may be hidden.
+    pub fn ensure(&mut self) -> Guarded {
+        if self.given_up {
+            return Guarded::Down;
         }
-        self.child = spawn_guard().inspect_err(|e| eprintln!("banners: guard failed, Windows' banners stay: {e}")).ok();
-        self.child.is_some()
+        let lived = match self.child.as_mut() {
+            Some((c, at)) => {
+                if matches!(c.try_wait(), Ok(None)) {
+                    return Guarded::Up;
+                }
+                Some(at.elapsed())
+            }
+            None => None,
+        };
+        self.child = None;
+        if !may_spawn_guard(lived, self.spawns) {
+            eprintln!("banners: the guard keeps ending, Windows' banners stay until the option is toggled");
+            self.given_up = true;
+            return Guarded::Down;
+        }
+        self.spawns += 1;
+        match spawn_guard() {
+            Ok(c) => {
+                self.child = Some((c, Instant::now()));
+                Guarded::Fresh
+            }
+            Err(e) => {
+                eprintln!("banners: guard failed, Windows' banners stay: {e}");
+                Guarded::Down
+            }
+        }
     }
 
     /// Stops the guard (after a restore: nothing is left for it to do).
     pub fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
+        if let Some((mut c, _)) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+
+    /// The option was toggled: stop, and allow new guards again.
+    pub fn reset(&mut self) {
+        self.stop();
+        self.spawns = 0;
+        self.given_up = false;
     }
 }
 
@@ -501,6 +558,15 @@ mod tests {
         assert_eq!(many[0], "App5", "the oldest go first");
         let text: String = (0..KNOWN_MAX + 3).map(|i| format!("X{i}\n")).collect();
         assert_eq!(parse_known(&text).len(), KNOWN_MAX);
+    }
+
+    #[test]
+    fn a_guard_that_ends_at_once_or_too_often_is_not_respawned() {
+        assert!(may_spawn_guard(None, 0), "the first one");
+        assert!(may_spawn_guard(Some(Duration::from_secs(60)), 1), "killed after a while: once more");
+        assert!(!may_spawn_guard(Some(Duration::from_millis(50)), 1), "ended at once: it cannot wait for us");
+        assert!(!may_spawn_guard(Some(Duration::from_secs(60)), GUARD_MAX_SPAWNS), "capped");
+        assert!(!may_spawn_guard(None, GUARD_MAX_SPAWNS), "spawn failures count too");
     }
 
     #[test]

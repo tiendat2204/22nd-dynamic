@@ -3,7 +3,7 @@
 //! thread drops every listener and UIA handle and blocks until re-enabled.
 
 use crate::tabs::{collect_browser_windows, scan_all_social_tabs, UiaTabScanner};
-use crate::banners::{default_state_file, BannerHider, Guard, SETTINGS};
+use crate::banners::{default_state_file, BannerHider, Guard, Guarded, SETTINGS};
 use crate::otp::find_otp;
 use crate::text::classify_brand;
 use crate::toast::{FreshToast, Toasts};
@@ -134,6 +134,8 @@ impl Worker {
             Msg::Enable(on) => self.enabled = on,
             Msg::HideBanners(on) if self.hide_banners != Some(on) => {
                 self.hide_banners = Some(on);
+                // A toggle lets a guard that gave up be tried again.
+                self.guard.reset();
                 if on {
                     // One pass to see which apps are in the Action Center now.
                     self.toast_dirty = true;
@@ -185,7 +187,19 @@ impl Worker {
             if t.allowed() && (self.toast_dirty || !t.has_events()) {
                 self.toast_dirty = false;
                 // Nothing is hidden without a guard to put it back if this process dies.
-                let hiding = self.hide_banners == Some(true) && self.guard.ensure();
+                let hiding = self.hide_banners == Some(true)
+                    && match self.guard.ensure() {
+                        Guarded::Up => true,
+                        Guarded::Fresh => {
+                            // An earlier guard that ended put the banners back: start over.
+                            self.hider.restore_all();
+                            true
+                        }
+                        Guarded::Down => {
+                            self.hider.restore_all();
+                            false
+                        }
+                    };
                 if hiding {
                     // Apps hidden in earlier runs: before their toasts, not after the first.
                     self.hider.hide_known();
@@ -199,7 +213,12 @@ impl Worker {
                 }
                 // An app met for the first time: Windows has already shown this toast as its
                 // own banner (its banner is off from now on), so the island does not repeat it.
-                banner = fresh.filter(|f| !island_skips(&f.aumid, &popped)).map(|f| toast_banner(f, &mut self.next_id));
+                // Unless Windows holds banners back (Focus Assist / Do Not Disturb, a full-screen
+                // app, presentation): then it showed none, and the island must.
+                let windows_pops_up = !popped.is_empty() && windows_shows_banners();
+                banner = fresh
+                    .filter(|f| !island_skips(&f.aumid, &popped, windows_pops_up))
+                    .map(|f| toast_banner(f, &mut self.next_id));
             }
         }
         // Toasts unreadable (access denied, no listener): the island cannot replace Windows' banners.
@@ -238,9 +257,17 @@ impl Worker {
     }
 }
 
-/// The island leaves out a toast whose app's own banner was still on when it arrived.
-fn island_skips(aumid: &str, popped: &[String]) -> bool {
-    !aumid.is_empty() && popped.iter().any(|a| a.eq_ignore_ascii_case(aumid))
+/// The island leaves out a toast whose app's own banner was still on when it arrived, when
+/// Windows was showing banners at all.
+fn island_skips(aumid: &str, popped: &[String], windows_pops_up: bool) -> bool {
+    windows_pops_up && !aumid.is_empty() && popped.iter().any(|a| a.eq_ignore_ascii_case(aumid))
+}
+
+/// Windows shows notification banners now (not Focus Assist / Do Not Disturb, full screen,
+/// presentation mode, or the quiet time after sign-in). Unknown counts as not.
+fn windows_shows_banners() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_ACCEPTS_NOTIFICATIONS};
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS)
 }
 
 fn next(id: &mut u64) -> u64 {
@@ -291,9 +318,10 @@ mod tests {
     #[test]
     fn only_a_toast_windows_already_popped_up_is_skipped() {
         let popped = vec!["Slack.Desktop".to_string()];
-        assert!(island_skips("slack.desktop", &popped));
-        assert!(!island_skips("Teams", &popped));
-        assert!(!island_skips("", &popped), "no app id: shown");
-        assert!(!island_skips("Slack.Desktop", &[]));
+        assert!(island_skips("slack.desktop", &popped, true));
+        assert!(!island_skips("Teams", &popped, true));
+        assert!(!island_skips("", &popped, true), "no app id: shown");
+        assert!(!island_skips("Slack.Desktop", &[], true));
+        assert!(!island_skips("Slack.Desktop", &popped, false), "Focus Assist / full screen: Windows showed none");
     }
 }
