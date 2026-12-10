@@ -44,7 +44,9 @@ define_class!(
             // `--demo-mixer`: the demo with an output and fake mixer apps; the
             // picker opens on its Apps view (no audio is touched).
             let demo_mixer = args.iter().any(|a| a == "--demo-mixer");
-            let demo = demo_split || demo_mixer || args.iter().any(|a| a == "--demo");
+            // `--demo-calendar[=secs]`: the meeting pill / card from a fake store (no EventKit).
+            let demo_calendar = args.iter().find_map(|a| a.strip_prefix("--demo-calendar")).map(|r| r.strip_prefix('=').and_then(|s| s.parse::<i64>().ok()).unwrap_or(75));
+            let demo = demo_split || demo_mixer || demo_calendar.is_some() || args.iter().any(|a| a == "--demo");
 
             // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
             if let Some(kind) = widgets::Preview::from_args(&args) {
@@ -104,7 +106,10 @@ define_class!(
             if demo && no_media.is_some() {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
             }
-            if demo {
+            if let Some(secs) = demo_calendar {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                island::dispatch_after(0.5, move || crate::meeting::demo(secs));
+            } else if demo {
                 let show = move || island::with(|i| i.set_display(Display {
                     title: "Midnight City".into(),
                     artist: "M83".into(),

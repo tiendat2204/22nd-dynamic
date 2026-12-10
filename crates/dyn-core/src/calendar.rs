@@ -113,7 +113,7 @@ impl Default for Prefs {
 
 /// Whether `m` counts at all: not all-day, cancelled or declined, in a chosen calendar.
 pub fn counts(m: &Meeting, calendars: &[String]) -> bool {
-    !m.all_day && !m.cancelled && !m.declined && m.end > m.start && (calendars.is_empty() || calendars.iter().any(|c| *c == m.calendar))
+    !m.all_day && !m.cancelled && !m.declined && m.end > m.start && (calendars.is_empty() || calendars.contains(&m.calendar))
 }
 
 /// The meeting to show at `now`: an ongoing one until its end (the latest

@@ -19,6 +19,7 @@
 mod audio;
 mod awake;
 mod bluetooth;
+mod calendar;
 mod camera;
 mod cf;
 mod downloads;
@@ -35,6 +36,7 @@ pub use audio::mic_in_use;
 pub use audio::{output_volume, read_audio_state, set_default_output, set_muted, set_volume, AudioError};
 pub use awake::KeepAwake;
 pub use bluetooth::BluetoothStatus;
+pub use calendar::CalendarWatch;
 pub use camera::camera_in_use;
 pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::{is_fullscreen_app_active, is_fullscreen_for_pid};

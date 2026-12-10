@@ -83,6 +83,35 @@ pub struct Activity {
     /// Action fired by a click on the island while this activity (or its
     /// card) shows, instead of opening it ("reveal-download").
     pub click: Option<String>,
+    /// Buttons on the alert card (a meeting: Join and ×).
+    pub buttons: Option<CardButtons>,
+    /// The card's dwell in seconds instead of `alert::DWELL` (a meeting card
+    /// stays until a minute after the start).
+    pub dwell: Option<f64>,
+    /// What VoiceOver says instead of the text (the meeting pill shows
+    /// "in 5 min" but says "Standup, in 5 min").
+    pub speech: Option<String>,
+}
+
+impl Activity {
+    /// What VoiceOver says for it.
+    pub fn spoken(&self) -> String {
+        self.speech.clone().unwrap_or_else(|| speech::speech(&self.icon, &self.text, self.level))
+    }
+}
+
+/// The alert card's buttons (`dyn_style::calendar::card_rects`): an
+/// optional labelled primary button and a × that dismisses.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardButtons {
+    /// The primary button's label ("Join"); `None` = only the ×.
+    pub primary: Option<String>,
+    /// Action fired by the primary button.
+    pub on_primary: String,
+    /// What VoiceOver calls the × ("Dismiss").
+    pub close_label: String,
+    /// Action fired by the ×.
+    pub on_close: String,
 }
 
 /// What the detached bubble beside the island shows (the arbiter's second
@@ -377,6 +406,9 @@ struct AlertView {
     icon: Retained<NSImageView>,
     title: Retained<NSTextField>,
     subtitle: Retained<NSTextField>,
+    /// The card's buttons (`Activity::buttons`): the primary capsule and the ×.
+    primary: Retained<NSButton>,
+    close: Retained<NSButton>,
     /// The glyph shown (re-set only on change: setting it ends an effect).
     shown_icon: RefCell<String>,
 }
@@ -605,6 +637,20 @@ define_class!(
         fn action_lyrics_later(&self, _s: Option<&AnyObject>) { self.fire("lyrics-later"); }
         #[unsafe(method(actionLyricsReset:))]
         fn action_lyrics_reset(&self, _s: Option<&AnyObject>) { self.fire("lyrics-offset-reset"); }
+        /// The alert card's primary button (a meeting's Join).
+        #[unsafe(method(actionCardPrimary:))]
+        fn action_card_primary(&self, _s: Option<&AnyObject>) {
+            if let Some(a) = with(|i| i.card_action(true)).flatten() {
+                self.fire(&a);
+            }
+        }
+        /// The alert card's ×.
+        #[unsafe(method(actionCardClose:))]
+        fn action_card_close(&self, _s: Option<&AnyObject>) {
+            if let Some(a) = with(|i| i.card_action(false)).flatten() {
+                self.fire(&a);
+            }
+        }
 
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool { true }
@@ -1342,7 +1388,7 @@ fn raise_capsule(capsule: &NSView) {
 
 /// The alert card's content (`dyn_style::alert::rects`): a concentric tile
 /// with the status glyph, a title and a subtitle.
-fn build_alert_view(mtm: MainThreadMarker) -> AlertView {
+fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     let r = dyn_style::alert::rects();
     let h = CGFloat::from(dyn_style::alert::SIZE.1);
     let root = layer_view(mtm, NSRect::ZERO);
@@ -1369,11 +1415,39 @@ fn build_alert_view(mtm: MainThreadMarker) -> AlertView {
     for v in [&*tile as &NSView, &icon, &title, &subtitle] {
         crate::accessibility::set_decorative(v);
     }
+    // The meeting card's buttons: a filled capsule ("Join") and a × disc.
+    let primary: Retained<NSButton> = unsafe {
+        let b: Retained<PressButton> =
+            msg_send![<PressButton as objc2::ClassType>::class(), buttonWithTitle: &*NSString::from_str(""), target: host, action: sel!(actionCardPrimary:)];
+        Retained::into_super(b)
+    };
+    primary.setBordered(false);
+    primary.setWantsLayer(true);
+    primary.setFont(Some(&NSFont::systemFontOfSize_weight(CGFloat::from(dyn_style::calendar::JOIN_PT), unsafe { NSFontWeightSemibold })));
+    primary.setContentTintColor(Some(&ramp(Label::Primary)));
+    {
+        let l = layer(&primary);
+        let (r, g, b) = dyn_style::look::SYSTEM_GREEN;
+        l.setBackgroundColor(Some(&color(r, g, b, 0.9).CGColor()));
+        l.setCornerRadius(CGFloat::from(dyn_style::calendar::BUTTON_H) / 2.0);
+        l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    }
+    let close = symbol_button(mtm, "xmark", 11.0, host, sel!(actionCardClose:));
+    close.setWantsLayer(true);
+    {
+        let l = layer(&close);
+        l.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
+        l.setCornerRadius(CGFloat::from(dyn_style::calendar::CLOSE) / 2.0);
+    }
+    for b in [&primary, &close] {
+        b.setHidden(true);
+        root.addSubview(b);
+    }
     root.setAccessibilityElement(true);
     root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
     layer(&root).setOpacity(0.0);
     root.setHidden(true);
-    AlertView { root, tile, icon, title, subtitle, shown_icon: RefCell::new(String::new()) }
+    AlertView { root, tile, icon, title, subtitle, primary, close, shown_icon: RefCell::new(String::new()) }
 }
 
 // ---------------------------------------------------------------- glass merge
@@ -1899,7 +1973,7 @@ impl Island {
             let ring = crate::ring::ProgressRing::new(&layer(&root));
             ActivityView { root, icon, text, track, fill, value, ring }
         };
-        let alert_view = build_alert_view(mtm);
+        let alert_view = build_alert_view(mtm, &host);
         clip.addSubview(&alert_view.root);
         let value_roll = crate::digits::DigitRoll::attach(&activity.value);
         let wing_roll = crate::digits::DigitRoll::attach(&compact.wing);
@@ -2751,7 +2825,7 @@ impl Island {
     fn show_alert(&self, act: Activity) {
         let replacing = self.alert.borrow().is_some();
         let now = objc2_quartz_core::CACurrentMediaTime();
-        let mut dwell = dyn_style::alert::Dwell::start(now, dyn_style::alert::DWELL);
+        let mut dwell = dyn_style::alert::Dwell::start(now, act.dwell.unwrap_or(dyn_style::alert::DWELL));
         if self.mouse_inside() {
             dwell.pause(now);
         }
@@ -2830,8 +2904,45 @@ impl Island {
         let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
         v.title.setStringValue(&NSString::from_str(&a.text));
         v.subtitle.setStringValue(&NSString::from_str(&subtitle));
+        self.layout_card_buttons(a.buttons.as_ref());
         let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };
         crate::accessibility::set_label(&v.root, &words);
+    }
+
+    /// Place the card's buttons (or hide them) and fit the text column
+    /// before them (`dyn_style::calendar::card_rects`).
+    fn layout_card_buttons(&self, buttons: Option<&CardButtons>) {
+        let v = &self.alert_view;
+        let h = CGFloat::from(dyn_style::alert::SIZE.1);
+        let Some(b) = buttons else {
+            let r = dyn_style::alert::rects();
+            v.title.setFrame(flip(r.title, h));
+            v.subtitle.setFrame(flip(r.subtitle, h));
+            v.primary.setHidden(true);
+            v.close.setHidden(true);
+            return;
+        };
+        let join_w = b.primary.as_ref().map(|label| {
+            v.primary.setTitle(&NSString::from_str(label));
+            v.primary.fittingSize().width.ceil() as f32 + 2.0 * dyn_style::calendar::JOIN_PAD
+        });
+        let r = dyn_style::calendar::card_rects(join_w);
+        v.title.setFrame(flip(r.title, h));
+        v.subtitle.setFrame(flip(r.subtitle, h));
+        v.primary.setHidden(r.join.is_none());
+        if let Some(j) = r.join {
+            v.primary.setFrame(flip(j, h));
+        }
+        v.close.setFrame(flip(r.close, h));
+        v.close.setHidden(false);
+        v.close.setAccessibilityLabel(Some(&NSString::from_str(&b.close_label)));
+    }
+
+    /// The card's button was clicked: its action (primary or ×).
+    fn card_action(&self, primary: bool) -> Option<String> {
+        let card = self.alert.borrow();
+        let b = card.as_ref()?.act.buttons.as_ref()?;
+        Some(if primary { b.on_primary.clone() } else { b.on_close.clone() })
     }
 
     /// A press on the resting island (not on a control): it swells on the
@@ -2956,7 +3067,7 @@ impl Island {
             Announcement::Now => {
                 self.announce_gen.set(gen); // a pending settle is stale now
                 if let Some(a) = &new {
-                    crate::accessibility::announce(&speech::speech(&a.icon, &a.text, a.level));
+                    crate::accessibility::announce(&a.spoken());
                 }
             }
             Announcement::Settled => {
@@ -2971,7 +3082,7 @@ impl Island {
                         if i.announce_gen.get() != gen {
                             return;
                         }
-                        let words = i.display.borrow().activity.as_ref().filter(|a| speech::kind(&a.icon) == kind).map(|a| speech::speech(&a.icon, &a.text, a.level));
+                        let words = i.display.borrow().activity.as_ref().filter(|a| speech::kind(&a.icon) == kind).map(|a| a.spoken());
                         if let Some(w) = words {
                             crate::accessibility::announce(&w);
                         }
@@ -4342,7 +4453,7 @@ impl Island {
         }
         a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         a.text.setStringValue(&NSString::from_str(&act.text));
-        crate::accessibility::set_label(&a.root, &speech::with_bubble(speech::speech(&act.icon, &act.text, act.level), bubble_label(&d)));
+        crate::accessibility::set_label(&a.root, &speech::with_bubble(act.spoken(), bubble_label(&d)));
         let kind = speech::kind(&act.icon);
         let same_kind = *self.value_kind.borrow() == kind;
         if !same_kind {

@@ -2,11 +2,13 @@
 //! (`dyn_core::calendar` decides *when*):
 //!
 //! - **Countdown pill** (from the lead time, ongoing until the end): the
-//!   calendar glyph in calendar red and "Standup · in 5 min". Low rank:
+//!   calendar glyph in calendar red and "in 5 min" (the compact island's
+//!   trailing wing holds a short word; the title is in what VoiceOver /
+//!   Narrator says, and on the card). Low rank:
 //!   playing media keeps the island and the meeting is the bubble.
 //! - **Meeting card** (a minute before the start): Rex's *blocked* status —
 //!   the meeting waits for the user — so the attention blue and a bounce; the
-//!   title, "10:00 – 10:30 · in 1 min", a **Join** button (when the event
+//!   title, "10:00 · in 1 min", a **Join** button (when the event
 //!   has a link) and a × to dismiss. macOS draws it on the alert card
 //!   ([`card_rects`]); Windows on the notification banner (its button slot).
 
@@ -27,19 +29,17 @@ pub const JOIN_GLYPH: &str = "video.fill";
 pub const TINT: (f64, f64, f64) = crate::look::SYSTEM_RED;
 /// The card's status: the meeting needs the user now.
 pub const CARD_STATUS: Status = Status::Blocked;
-/// Characters of the title kept on the pill (then "…").
-pub const PILL_TITLE_MAX: usize = 18;
 /// Characters of the title kept on the card.
 pub const CARD_TITLE_MAX: usize = 60;
 
 /// The words of one meeting at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Texts {
-    /// "Standup · in 5 min".
+    /// "in 5 min" (the pill's trailing wing).
     pub pill: String,
     /// The card's title ("Meeting" when the event has none).
     pub title: String,
-    /// "10:00 – 10:30 · in 1 min".
+    /// "10:00 · in 1 min" (the start in the user's clock).
     pub subtitle: String,
     /// What VoiceOver / Narrator says for the bubble: "Standup, in 5 min".
     pub speech: String,
@@ -51,8 +51,8 @@ pub fn texts(m: &Meeting, c: Countdown, lang: Language, clock: impl Fn(i64) -> S
     let title = if m.title.trim().is_empty() { t_in(lang, "calendar.untitled").to_string() } else { m.title.trim().to_string() };
     let words = c.text(|k| t_in(lang, k).to_string());
     Texts {
-        pill: format!("{} · {words}", shorten(&title, PILL_TITLE_MAX)),
-        subtitle: format!("{} – {} · {words}", clock(m.start), clock(m.end)),
+        pill: words.clone(),
+        subtitle: format!("{} · {words}", clock(m.start)),
         speech: format!("{title}, {words}"),
         title: shorten(&title, CARD_TITLE_MAX),
     }
@@ -143,16 +143,17 @@ mod tests {
     fn texts_in_every_language() {
         let m = meeting("Standup", true);
         let t = texts(&m, Countdown::In(5), Language::En, clock);
-        assert_eq!(t.pill, "Standup · in 5 min");
-        assert_eq!(t.subtitle, "10:00 – 10:30 · in 5 min");
+        assert_eq!(t.pill, "in 5 min");
+        assert_eq!(t.subtitle, "10:00 · in 5 min");
         assert_eq!(t.speech, "Standup, in 5 min");
-        assert_eq!(texts(&m, Countdown::Now, Language::En, clock).pill, "Standup · now");
-        assert_eq!(texts(&m, Countdown::EndsIn(12), Language::Vi, clock).pill, "Standup · còn 12 phút");
-        assert_eq!(texts(&m, Countdown::In(3), Language::Zh, clock).pill, "Standup · 3 分钟后");
+        assert_eq!(texts(&m, Countdown::Now, Language::En, clock).pill, "now");
+        assert_eq!(texts(&m, Countdown::EndsIn(12), Language::Vi, clock).pill, "còn 12 phút");
+        assert_eq!(texts(&m, Countdown::In(3), Language::Zh, clock).pill, "3 分钟后");
         let untitled = texts(&meeting("  ", false), Countdown::Now, Language::En, clock);
         assert_eq!(untitled.title, "Meeting");
-        let long = texts(&meeting("Quarterly planning with the whole team", false), Countdown::In(1), Language::En, clock);
-        assert_eq!(long.pill, "Quarterly plannin… · in 1 min");
+        let long = texts(&meeting(&"Quarterly planning ".repeat(5), false), Countdown::In(1), Language::En, clock);
+        assert_eq!(long.title.chars().count(), CARD_TITLE_MAX);
+        assert!(long.title.ends_with('…'));
         assert_eq!(card_glyph(&m), VIDEO_GLYPH);
         assert_eq!(card_glyph(&meeting("x", false)), GLYPH);
     }

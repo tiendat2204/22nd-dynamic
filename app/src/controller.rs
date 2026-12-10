@@ -230,6 +230,7 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             request_lyrics(&n);
         }
     }
+    crate::meeting::on_settings(cfg);
     schedule_lyrics();
     refresh();
 }
@@ -324,6 +325,8 @@ fn handle(ev: Event) {
             STATE.with(|s| s.borrow_mut().mixer = Some(m));
             refresh();
         }
+        // The next meeting's countdown and card (`crate::meeting`).
+        Event::Calendar(u) => crate::meeting::on_update(u),
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
         Event::Hotkey(h) => crate::input::hotkey(h),
     }
@@ -744,6 +747,28 @@ fn show_activity(kind: Kind, a: Activity) {
     show_activity_for(kind, a, kind.secs());
 }
 
+/// Push an activity for `secs` seconds (other modules: `crate::meeting`);
+/// returns its arbiter id.
+pub(crate) fn push_activity(kind: Kind, a: Activity, secs: f64) -> u64 {
+    show_activity_for(kind, a, secs)
+}
+
+/// Take an activity away early; refreshes when it was live.
+pub(crate) fn remove_activity(id: u64) {
+    if STATE.with(|s| s.borrow_mut().arbiter.remove(id)) {
+        arm_expiry();
+        refresh();
+    }
+}
+
+/// Whether the arbiter still holds activity `id` (not expired or replaced).
+pub(crate) fn activity_live(id: u64) -> bool {
+    STATE.with(|s| {
+        let s = s.borrow();
+        s.arbiter.get(id).is_some_and(|e| e.deadline > clock())
+    })
+}
+
 /// [`show_activity`] for `secs` seconds.
 fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
     let id = STATE.with(|s| {
@@ -1101,7 +1126,7 @@ fn slots(shown: Shown, entry: impl Fn(u64) -> Option<Activity>, arrival: Option<
             Some(Slot::Activity(id)) => activity(id).map(|a| Bubble::Activity {
                 id,
                 arrival: a.arrival,
-                label: dyn_style::speech::speech(&a.icon, &a.text, a.level),
+                label: a.spoken(),
                 icon: a.icon,
                 tint: a.tint,
             }),
@@ -1158,8 +1183,12 @@ pub fn action(name: &str) {
         "lyrics-offset-reset" => return nudge_lyrics(None),
         _ => {}
     }
+    if crate::meeting::action(name) {
+        return;
+    }
     // A swiped-away activity (`crate::input`): gone before its time.
     if let Some(id) = name.strip_prefix("dismiss:").and_then(|v| v.parse::<u64>().ok()) {
+        crate::meeting::swiped(id);
         let removed = STATE.with(|s| {
             let mut s = s.borrow_mut();
             // The download pill: it stays away (the watcher keeps reporting progress).

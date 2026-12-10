@@ -56,6 +56,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>NSBluetoothAlwaysUsageDescription</key><string>Show your AirPods and Bluetooth headphones when they connect.</string>
   <key>NSAppleEventsUsageDescription</key><string>Control music apps and jump to the browser tab that is playing.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Set each app's volume from the island (Per-app volume). Audio is only scaled and played back, never recorded or saved.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Show a countdown to your next meeting and a button to join it. Your calendar stays on this Mac.</string>
 </dict>
 </plist>
 PLIST

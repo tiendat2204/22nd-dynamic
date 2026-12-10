@@ -1,5 +1,5 @@
 //! Backends whose events the island shows later (the UI wave): downloads, system alerts,
-//! Keep Awake, the global hotkey and the weather glance.
+//! Keep Awake, the global hotkey, the weather glance and the calendar.
 //! Started with the controller, configured from the settings, reported through the
 //! controller's sink as `dyn_core::Event`s. Everything here is off (no thread) while its
 //! setting is off.
@@ -17,7 +17,7 @@ use crate::settings::Config;
 use dyn_core::hotkey::HotkeyAction;
 use dyn_weather::{WeatherConfig, WeatherService};
 use dyn_core::mixer::MixerAction;
-use dyn_mac_system::{AppVolumeMixer, DownloadWatcher, GlobalHotkey, KeepAwake};
+use dyn_mac_system::{AppVolumeMixer, CalendarWatch, DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
     sink: EventSink,
@@ -32,6 +32,8 @@ struct Backends {
     hotkey: Option<(String, GlobalHotkey)>,
     /// `weather.*`: started the first time the glance is turned on (idle while off).
     weather: Option<WeatherService>,
+    /// `calendar.enabled`: the EventKit reader (started = access asked the first time).
+    calendar: Option<CalendarWatch>,
     /// The Studio's shortcut recorder listens: the shortcut is unregistered meanwhile (it
     /// would toggle the island and never reach the recorder).
     hotkey_suspended: bool,
@@ -54,7 +56,7 @@ pub fn start(sink: EventSink) -> EventSink {
         eprintln!("22nd Dynamic: removed {orphans} leftover mixer taps");
     }
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None, calendar: None }));
     sink
 }
 
@@ -81,6 +83,9 @@ pub fn apply(cfg: &Config) {
         let want = cfg.weather.active_city().map(|city| WeatherConfig { city: city.to_string(), unit: cfg.weather.units });
         if want.is_some() || b.weather.is_some() {
             b.weather.get_or_insert_with(|| WeatherService::start(b.sink.clone())).set(want);
+        }
+        if cfg.calendar.enabled != b.calendar.is_some() {
+            b.calendar = if cfg.calendar.enabled { CalendarWatch::start(b.sink.clone()) } else { None };
         }
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
@@ -118,8 +123,16 @@ pub fn suspend_hotkey(on: bool) {
 
 /// `--action=` names the backends handle; `true` when `name` was one of them:
 /// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
-/// `weather-refresh`.
+/// `weather-refresh`, `calendar-refresh`.
 pub fn action(name: &str) -> bool {
+    if name == "calendar-refresh" {
+        B.with(|b| {
+            if let Some(c) = b.borrow().as_ref().and_then(|b| b.calendar.as_ref()) {
+                c.refresh();
+            }
+        });
+        return true;
+    }
     if let Some(a) = MixerAction::parse(name) {
         B.with(|b| {
             if let Some(m) = b.borrow().as_ref().and_then(|b| b.mixer.as_ref()) {

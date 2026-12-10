@@ -25,7 +25,7 @@ use objc2_app_kit::{
     NSColor, NSControl, NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
     NSEventModifierFlags, NSFont, NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular,
     NSFontWeightSemibold, NSGlassEffectView, NSImage, NSImageSymbolConfiguration, NSImageView,
-    NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSlider, NSSwitch,
+    NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem, NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSlider, NSSwitch,
     NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
     NSWindowTitleVisibility, NSWorkspace,
@@ -257,7 +257,26 @@ define_class!(
 
     unsafe impl NSObjectProtocol for Target {}
 
+    /// System › Calendar › Calendars: the pull-down lists the store's calendars as it opens.
+    unsafe impl NSMenuDelegate for Target {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            fill_calendar_menu(menu, self);
+        }
+    }
+
     impl Target {
+        /// System › Calendar › Calendars: a calendar picked (its tag indexes the list).
+        #[unsafe(method(calendarPick:))]
+        fn calendar_pick(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
+            let all = crate::meeting::calendars();
+            if let Some(name) = usize::try_from(item.tag()).ok().and_then(|i| all.get(i)) {
+                super::update(|c| c.calendar.toggle(name, &all));
+            }
+            refresh_live();
+        }
+
         #[unsafe(method(controlChanged:))]
         fn control_changed(&self, sender: Option<&AnyObject>) {
             let Some(sender) = sender else { return };
@@ -675,7 +694,9 @@ impl Studio {
         }
         let doc = page.finish();
         self.scroll.setDocumentView(Some(&doc));
-        doc.scrollPoint(NSPoint::ZERO);
+        // Dev aid (screenshots without scrolling by hand): `DYN_STUDIO_SCROLL=<points>`.
+        let y = std::env::var("DYN_STUDIO_SCROLL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        doc.scrollPoint(NSPoint::new(0.0, y));
         self.window.makeFirstResponder(None);
     }
 
@@ -997,7 +1018,7 @@ impl<'a> Page<'a> {
         Retained::into_super(seg)
     }
 
-    fn popup(&mut self, title: &str, desc: Option<&str>, items: &[&str], get: GetI, set: SetI) {
+    fn popup(&mut self, title: &str, desc: Option<&str>, items: &[&str], get: GetI, set: SetI) -> Retained<NSControl> {
         let pop = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), NSRect::ZERO, false);
         let strings: Vec<Retained<NSString>> = items.iter().map(|l| NSString::from_str(l)).collect();
         pop.addItemsWithTitles(&NSArray::from_retained_slice(&strings));
@@ -1009,6 +1030,7 @@ impl<'a> Page<'a> {
         let tag = self.studio.bind(Binding::Choice { get, set, view: Choice::Popup(pop.clone()) });
         self.wire(&pop, tag);
         self.row(title, desc, Some(&pop));
+        Retained::into_super(Retained::into_super(pop))
     }
 
     fn wire(&self, control: &NSControl, tag: isize) {
@@ -1381,6 +1403,8 @@ fn system_page(p: &mut Page) {
         p.studio.bind(Binding::Text { get: |_| weather_status_text(), view: desc });
     }
 
+    calendar_card(p);
+
     p.card(Some(t("system.group.general")));
     p.toggle_with(
         t("system.launch_at_login"),
@@ -1418,6 +1442,61 @@ fn system_page(p: &mut Page) {
     reset.setBezelStyle(NSBezelStyle::Push);
     reset.setFrameSize(reset.fittingSize());
     p.row(t("system.reset"), Some(t("system.reset.desc")), Some(&reset));
+}
+
+/// System › Calendar: the switch (turning it on asks for access), the
+/// lead time, which calendars, and the live status.
+fn calendar_card(p: &mut Page) {
+    use dyn_core::calendar::LEAD_CHOICES;
+    p.card(Some(t("system.group.calendar")));
+    p.toggle(t("calendar.enabled"), Some(t("calendar.enabled.desc")), |c| c.calendar.enabled, |c, v| c.calendar.enabled = v);
+    let leads: Vec<String> = LEAD_CHOICES.iter().map(|n| t("calendar.lead.choice").replace("{n}", &n.to_string())).collect();
+    let leads: Vec<&str> = leads.iter().map(String::as_str).collect();
+    let lead = p.popup(
+        t("calendar.lead"),
+        None,
+        &leads,
+        |c| LEAD_CHOICES.iter().position(|n| *n >= c.calendar.lead_min).unwrap_or(LEAD_CHOICES.len() - 1),
+        |c, i| c.calendar.lead_min = LEAD_CHOICES[i.min(LEAD_CHOICES.len() - 1)],
+    );
+    // Which calendars: a pull-down of check marks, filled as it opens.
+    let pick = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(p.mtm), NSRect::ZERO, true);
+    pick.setControlSize(NSControlSize::Small);
+    pick.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    if let Some(menu) = pick.menu() {
+        let target: &Target = &p.studio.target;
+        menu.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(target)));
+        fill_calendar_menu(&menu, target);
+    }
+    pick.sizeToFit();
+    pick.setFrameSize(NSSize::new(pick.frame().size.width.max(140.0), pick.frame().size.height));
+    p.row(t("calendar.calendars"), Some(t("calendar.calendars.desc")), Some(&pick));
+    let pick: Retained<NSControl> = Retained::into_super(Retained::into_super(pick));
+    p.enable_when(|c| c.calendar.enabled, vec![lead, pick]);
+    if let Some(desc) = p.row(t("calendar.status"), Some(""), None) {
+        p.studio.bind(Binding::Text { get: |_| crate::meeting::status_text(), view: desc });
+    }
+}
+
+/// The calendars pull-down: its title (all, or the chosen names), then one
+/// checked item per calendar the store reported.
+fn fill_calendar_menu(menu: &NSMenu, target: &Target) {
+    let mtm = MainThreadMarker::from(target);
+    let all = crate::meeting::calendars();
+    let chosen = super::read(|c| c.calendar.clone());
+    menu.removeAllItems();
+    let title = if chosen.calendars.is_empty() { t("calendar.calendars.all").to_string() } else { chosen.calendars.join(", ") };
+    let head = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(&title), None, &NSString::from_str("")) };
+    menu.addItem(&head);
+    for (i, name) in all.iter().enumerate() {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(name), Some(sel!(calendarPick:)), &NSString::from_str(""))
+        };
+        unsafe { item.setTarget(Some(target)) };
+        item.setTag(i as isize);
+        item.setState(if chosen.uses(name) { NSControlStateValueOn } else { NSControlStateValueOff });
+        menu.addItem(&item);
+    }
 }
 
 /// Keep Awake: not a setting (it ends with the app) but live state. A

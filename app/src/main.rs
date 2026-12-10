@@ -28,6 +28,8 @@ mod island;
 #[cfg(target_os = "macos")]
 mod marquee;
 #[cfg(target_os = "macos")]
+mod meeting;
+#[cfg(target_os = "macos")]
 mod morph;
 #[cfg(target_os = "macos")]
 mod motion;
