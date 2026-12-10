@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "app-win"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "dyn-ipc",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "regex",
  "serde",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-ipc"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "libc",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-lyrics"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "serde",
@@ -208,14 +208,14 @@ dependencies = [
 
 [[package]]
 name = "dyn-mac-hud"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
 ]
 
 [[package]]
 name = "dyn-mac-system"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "block2",
  "dyn-core",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-media"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64",
  "dyn-core",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-notify"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "dyn-ipc",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-quota"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "tempfile",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-rex"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "serde_json",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-settings"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "serde",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-style"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "dyn-settings",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-update"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "minisign",
  "minisign-verify",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-weather"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "serde",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-widgets"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "serde_json",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-win-media"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "dyn-media",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-win-notify"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "windows",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-win-studio"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "dyn-settings",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "dyn-win-system"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dyn-core",
  "windows",
@@ -1246,7 +1246,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "twentysecond-dynamic"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "block2",
  "dispatch2",
