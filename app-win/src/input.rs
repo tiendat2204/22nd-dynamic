@@ -577,15 +577,16 @@ mod win {
     fn place_hit(hit: &Weak<HitWindow>, zone: Zone) {
         let Some(hit) = hit.upgrade() else { return };
         // A drag may be nearing: reach past the island (`crate::dragnear`).
-        let by = INPUT.with(|i| i.borrow().drag_px);
-        let r = crate::dragnear::grow(zone.hit, by);
+        let (by, hidden) = INPUT.with(|i| (i.borrow().drag_px, i.borrow().suppressed));
+        let r = crate::dragnear::reach(zone.hit, zone.reveal, hidden, by);
         let corner = if r == zone.hit { zone.corner } else { zone.corner + by };
         hit.set_rect(windows::Win32::Foundation::RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, corner);
         INPUT.with(|i| i.borrow_mut().zone = Some(zone));
     }
 
     /// Grow the hit window (the drop target) by `dragnear`'s margin while a
-    /// drag may be nearing (`on`), or shrink it back.
+    /// drag may be nearing (`on`), or shrink it back. Tucked by auto-hide, it
+    /// grows from the reveal band ([`crate::dragnear::reach`]).
     pub fn set_drag_near(on: bool) {
         let (zone, hit, was) = INPUT.with(|i| {
             let i = i.borrow();
@@ -604,8 +605,8 @@ mod win {
 
     /// Client pixels of the hit window → panel-client pixels.
     fn client_origin(i: &Input, z: &Zone) -> (i32, i32) {
-        let by = if z.hit.is_empty() { 0 } else { i.drag_px };
-        (z.hit.left - by, z.hit.top - by)
+        let r = crate::dragnear::reach(z.hit, z.reveal, i.suppressed, i.drag_px);
+        (r.left, r.top)
     }
 
     /// The island is hidden for a fullscreen app (or shown again): stop watching the

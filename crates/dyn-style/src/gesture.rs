@@ -181,6 +181,37 @@ pub fn near(p: (f64, f64), r: (f64, f64, f64, f64), margin: f64) -> bool {
     p.0 >= x - margin && p.0 <= x + w + margin && p.1 >= y - margin && p.1 <= y + h + margin
 }
 
+/// What a drop zone that reaches out for a nearing drag (Windows: the hit
+/// window, grown by [`DRAG_NEAR_PT`]) grows from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NearBase {
+    /// The island on screen.
+    Island,
+    /// Auto-hide's reveal band at the top edge: the pill is tucked away, yet a
+    /// file drag brought to the top centre still opens the Shelf (and so
+    /// reveals the island), as the pointer alone would.
+    RevealBand,
+    /// No zone: the island is hidden for a fullscreen app (or from the tray).
+    /// A drag over a fullscreen app belongs to that app, and the hidden
+    /// windows take no input anyway.
+    Nothing,
+}
+
+/// Where the drag-near zone grows from: `island` (the island takes the
+/// pointer, i.e. it is not tucked), `band` (auto-hide watches a reveal band),
+/// `hidden` (hidden for a fullscreen app or from the tray).
+pub fn near_base(island: bool, band: bool, hidden: bool) -> NearBase {
+    if hidden {
+        NearBase::Nothing
+    } else if island {
+        NearBase::Island
+    } else if band {
+        NearBase::RevealBand
+    } else {
+        NearBase::Nothing
+    }
+}
+
 /// A drag crossed the zone's edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragEdge {
@@ -234,6 +265,17 @@ impl DragWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drag_zone_grows_from_the_island_or_the_reveal_band() {
+        assert_eq!(near_base(true, false, false), NearBase::Island);
+        assert_eq!(near_base(true, true, false), NearBase::Island, "auto-hide on, revealed");
+        assert_eq!(near_base(false, true, false), NearBase::RevealBand, "tucked away");
+        assert_eq!(near_base(false, false, false), NearBase::Nothing);
+        for (island, band) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(near_base(island, band, true), NearBase::Nothing, "hidden for a fullscreen app");
+        }
+    }
 
     #[test]
     fn rubber_band_is_signed_monotonic_and_bounded() {

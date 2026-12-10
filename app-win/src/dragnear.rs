@@ -1,25 +1,39 @@
 //! Open the Shelf when a file drag nears the island.
 //!
 //! Windows has no global "a drag started" signal, and a window around the
-//! island would swallow other apps' clicks. So the island's hit window (the
-//! OLE drop target, `pages::dnd`) grows by [`DRAG_NEAR_PT`] on every side only
-//! while some other app holds the mouse with the left button down — every
-//! drag (Explorer's included) starts that way. A file drag entering the
-//! grown window gets `DragEnter` there and expands the island on the Shelf,
-//! as a drag onto the island always did. While the button is held the other
-//! app has the mouse capture, so the larger window takes no clicks; it
-//! shrinks back as soon as the button is up.
+//! island would swallow other apps' clicks (a cross-process click cannot fall
+//! through a window that OLE can drop on: both use the same hit-test). So the
+//! island's hit window (the OLE drop target, `pages::dnd`) grows by
+//! [`DRAG_NEAR_PT`] on every side only while another app holds the left
+//! button after a drag-ish signal. A file drag entering the grown window gets
+//! `DragEnter` there — the real signal that a *file* drag is near — and
+//! expands the island on the Shelf, as a drag onto the island always did.
+//! While the button is held the other app has the mouse capture, so the larger
+//! window takes no clicks; it shrinks back as soon as the button is up.
 //!
-//! Cost: one out-of-context WinEvent per mouse capture change in other
-//! processes (`EVENT_SYSTEM_CAPTURESTART` / `END`, i.e. per press), and a
-//! 0.2 s re-check only while a button is held after a capture ended (a drag
-//! that hands the capture to OLE's own window).
+//! Signals (out-of-context WinEvents from other processes, rare: per press,
+//! not per move): a mouse capture starting or ending
+//! (`EVENT_SYSTEM_CAPTURESTART` / `END`: every Win32 drag, Explorer's
+//! included, starts with a press that captures, and OLE's `DoDragDrop` takes
+//! the capture again), and the UI Automation drag events
+//! (`EVENT_OBJECT_DRAGSTART` / `CANCEL` / `COMPLETE`) that drag-aware
+//! controls raise. Every signal only *starts* the zone; its life is the real
+//! button state, re-read every [`RECHECK_S`] while the zone is grown — a lost
+//! "end" event (the capturing window destroyed, a hung app) can never leave
+//! a grown window swallowing clicks.
+//!
+//! Auto-hide: while the pill is tucked the hit window covers nothing, so the
+//! zone grows from the reveal band at the top centre instead
+//! ([`dyn_style::gesture::near_base`]): a drag brought to the top centre
+//! opens the Shelf (revealing the island). Hidden for a fullscreen app there
+//! is no zone: the drag belongs to that app, and the hidden windows take no
+//! input.
 
-use dyn_style::gesture::DRAG_NEAR_PT;
+use dyn_style::gesture::{near_base, NearBase, DRAG_NEAR_PT};
 
 use crate::placement::PxRect;
 
-/// How often the button is re-checked while held without a capture (s).
+/// How often the button is re-read while the zone is grown (s).
 pub const RECHECK_S: f64 = 0.2;
 
 /// `r` grown by `by` pixels on every side (nothing to grow when empty: a
@@ -36,18 +50,18 @@ pub fn margin_px(k: f32) -> i32 {
     (DRAG_NEAR_PT as f32 * k).round() as i32
 }
 
-/// What a capture change means: (grow the zone now, re-check the button later).
-/// `start`: another app took the capture (else it let go); `left_down`: the
-/// (logical) left button is held.
-pub fn on_capture(start: bool, left_down: bool) -> (bool, bool) {
-    match (start, left_down) {
-        // Pressed in another app: it may become a drag.
-        (true, true) => (true, false),
-        // A right-button capture, or a click already over.
-        (_, false) => (false, false),
-        // Capture handed on with the button held (DragDetect → DoDragDrop):
-        // keep the zone until the button is up.
-        (false, true) => (true, true),
+/// The hit window's rect with the drag zone `by` pixels out (0: no drag):
+/// grown from the island (`hit`), or from auto-hide's reveal `band` while
+/// the pill is tucked; never while `hidden` (fullscreen app, tray).
+pub fn reach(hit: PxRect, band: Option<PxRect>, hidden: bool, by: i32) -> PxRect {
+    if by == 0 {
+        return hit;
+    }
+    let band = band.filter(|b| !b.is_empty());
+    match near_base(!hit.is_empty(), band.is_some(), hidden) {
+        NearBase::Island => grow(hit, by),
+        NearBase::RevealBand => band.map_or(hit, |b| grow(b, by)),
+        NearBase::Nothing => hit,
     }
 }
 
@@ -62,15 +76,16 @@ mod win {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART, SM_SWAPBUTTON, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS,
+        GetSystemMetrics, EVENT_OBJECT_DRAGCOMPLETE, EVENT_OBJECT_DRAGSTART, EVENT_SYSTEM_CAPTUREEND,
+        EVENT_SYSTEM_CAPTURESTART, SM_SWAPBUTTON, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     };
 
-    use super::{on_capture, RECHECK_S};
+    use super::RECHECK_S;
     use crate::ui::OneShot;
 
     thread_local! {
-        static HOOK: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
+        /// Capture start / end, and UIA drag start / cancel / complete.
+        static HOOKS: Cell<[Option<HWINEVENTHOOK>; 2]> = const { Cell::new([None, None]) };
         static RECHECK: OneShot = const { OneShot::new() };
     }
 
@@ -85,55 +100,53 @@ mod win {
 
     unsafe extern "system" fn on_event(
         _hook: HWINEVENTHOOK,
-        event: u32,
+        _event: u32,
         _hwnd: HWND,
         _object: i32,
         _child: i32,
         _thread: u32,
         _time: u32,
     ) {
-        let (grow, recheck) = on_capture(event == EVENT_SYSTEM_CAPTURESTART, left_down());
-        set(grow, recheck);
+        // Any signal (a capture or UIA drag starting, handed on or ending)
+        // means the same: the zone lives while the left button is held.
+        recheck();
     }
 
-    fn set(grow: bool, recheck: bool) {
-        crate::input::set_drag_near(grow);
-        RECHECK.with(|t| if recheck { t.schedule(RECHECK_S, poll) } else { t.cancel() });
-    }
-
-    /// The button was held after the capture moved on: still held?
-    fn poll() {
+    /// Grow the zone while the button is held (re-read every `RECHECK_S`),
+    /// shrink it once the button is up.
+    fn recheck() {
         let down = left_down();
-        set(down, down);
+        crate::input::set_drag_near(down);
+        RECHECK.with(|t| if down { t.schedule(RECHECK_S, recheck) } else { t.cancel() });
     }
 
-    /// Watch other apps' mouse captures (on the UI thread, which pumps messages).
-    pub fn start() {
-        if HOOK.with(|h| h.get()).is_some() {
-            return;
-        }
+    fn hook(from: u32, to: u32) -> Option<HWINEVENTHOOK> {
         // SAFETY: an out-of-context hook; the callback runs on this thread.
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_CAPTURESTART,
-                EVENT_SYSTEM_CAPTUREEND,
-                None,
-                Some(on_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
+        let h = unsafe {
+            SetWinEventHook(from, to, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
         };
-        if hook.is_invalid() {
-            eprintln!("22nd Dynamic: drag-approach zone unavailable");
+        (!h.is_invalid()).then_some(h)
+    }
+
+    /// Watch other apps' mouse captures and drags (on the UI thread, which pumps messages).
+    pub fn start() {
+        if HOOKS.with(|h| h.get()).iter().any(Option::is_some) {
             return;
         }
-        HOOK.with(|h| h.set(Some(hook)));
+        let hooks = [
+            hook(EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND),
+            // DRAGSTART, DRAGCANCEL, DRAGCOMPLETE.
+            hook(EVENT_OBJECT_DRAGSTART, EVENT_OBJECT_DRAGCOMPLETE),
+        ];
+        if hooks[0].is_none() {
+            eprintln!("22nd Dynamic: drag-approach zone: no capture events");
+        }
+        HOOKS.with(|h| h.set(hooks));
     }
 
     /// Stop watching (shutdown).
     pub fn stop() {
-        if let Some(h) = HOOK.with(|x| x.take()) {
+        for h in HOOKS.with(|x| x.take()).into_iter().flatten() {
             // SAFETY: our own hook.
             unsafe {
                 let _ = UnhookWinEvent(h);
@@ -157,10 +170,20 @@ mod tests {
     }
 
     #[test]
-    fn the_zone_lives_while_another_app_holds_the_left_button() {
-        assert_eq!(on_capture(true, true), (true, false), "a press elsewhere");
-        assert_eq!(on_capture(false, false), (false, false), "released");
-        assert_eq!(on_capture(true, false), (false, false), "a right-button capture");
-        assert_eq!(on_capture(false, true), (true, true), "handed on to the drag: keep and re-check");
+    fn a_tucked_island_reaches_out_from_the_reveal_band() {
+        let band = PxRect { left: 80, top: 0, right: 370, bottom: 24 };
+        let tucked = PxRect::default();
+        assert_eq!(reach(tucked, Some(band), false, 60), grow(band, 60));
+        assert_eq!(reach(tucked, Some(band), false, 0), tucked, "no drag: nothing");
+        assert_eq!(reach(tucked, Some(band), true, 60), tucked, "fullscreen app: no zone");
+        assert_eq!(reach(tucked, None, false, 60), tucked);
+    }
+
+    #[test]
+    fn a_shown_island_reaches_out_from_itself() {
+        let hit = PxRect { left: 100, top: 0, right: 350, bottom: 34 };
+        let band = PxRect { left: 80, top: 0, right: 370, bottom: 24 };
+        assert_eq!(reach(hit, Some(band), false, 60), grow(hit, 60));
+        assert_eq!(reach(hit, None, false, 0), hit);
     }
 }
