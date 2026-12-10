@@ -462,6 +462,10 @@ fn run() -> windows::core::Result<()> {
                 PanelEvent::Timer(_) => Ok(()),
                 PanelEvent::Relayout => island.relayout(),
                 PanelEvent::Material => island.refresh_material(),
+                PanelEvent::Clock => {
+                    meeting::clock_changed();
+                    Ok(())
+                }
                 PanelEvent::DeviceReplaced => {
                     if std::env::var_os("DYN_DEBUG").is_some() {
                         eprintln!("rendering device replaced: redrawing all surfaces");

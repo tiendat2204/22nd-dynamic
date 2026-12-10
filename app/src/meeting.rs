@@ -64,6 +64,34 @@ pub fn on_update(u: CalendarUpdate) {
     }
 }
 
+/// Re-read and re-schedule when the wall clock jumps: wake from sleep, the
+/// clock set, the time zone changed (the one-shot was armed for the old clock).
+/// Observers live as long as the app; they run on the main queue.
+pub fn observe_clock() {
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSSystemClockDidChangeNotification, NSSystemTimeZoneDidChangeNotification};
+    let block = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| clock_changed());
+    let main = NSOperationQueue::mainQueue();
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
+    let default = NSNotificationCenter::defaultCenter();
+    unsafe {
+        let names = [
+            (&workspace, objc2_app_kit::NSWorkspaceDidWakeNotification),
+            (&default, NSSystemClockDidChangeNotification),
+            (&default, NSSystemTimeZoneDidChangeNotification),
+        ];
+        for (center, name) in names {
+            std::mem::forget(center.addObserverForName_object_queue_usingBlock(Some(name), None, Some(&main), &block));
+        }
+    }
+}
+
+fn clock_changed() {
+    if enabled() {
+        controller::action("calendar-refresh");
+        tick();
+    }
+}
+
 /// Settings changed (lead time, calendars, off).
 pub fn on_settings(cfg: &crate::settings::Config) {
     if cfg.calendar.enabled || S.with(|s| s.borrow().demo) {

@@ -27,6 +27,13 @@ pub const VIDEO_GLYPH: &str = "video.fill";
 pub const JOIN_GLYPH: &str = "video.fill";
 /// Calendar red (the pill's glyph).
 pub const TINT: (f64, f64, f64) = crate::look::SYSTEM_RED;
+/// [`TINT`] as `0xRRGGBB` (the Windows banner's accent).
+pub fn tint_rgb24() -> u32 {
+    let (r, g, b) = TINT;
+    let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (c(r) << 16) | (c(g) << 8) | c(b)
+}
+
 /// The card's status: the meeting needs the user now.
 pub const CARD_STATUS: Status = Status::Blocked;
 /// Characters of the title kept on the card.
@@ -156,6 +163,11 @@ mod tests {
         assert!(long.title.ends_with('…'));
         assert_eq!(card_glyph(&m), VIDEO_GLYPH);
         assert_eq!(card_glyph(&meeting("x", false)), GLYPH);
+    }
+
+    #[test]
+    fn tint_as_rgb24() {
+        assert_eq!(tint_rgb24(), 0xFF453A, "system red");
     }
 
     #[test]

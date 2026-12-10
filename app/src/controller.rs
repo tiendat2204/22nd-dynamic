@@ -131,6 +131,7 @@ pub fn start() {
         h.set_caps_lock_hud(crate::settings::read(|c| c.system.system_huds));
     }
     let observers = observe_fullscreen();
+    crate::meeting::observe_clock();
     crate::widgets::timer::set_on_update(refresh);
     crate::widgets::timer::set_on_finish(|| {
         crate::widgets::timer::play_finish_sound();

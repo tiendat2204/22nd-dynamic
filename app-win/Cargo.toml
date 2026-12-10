@@ -83,6 +83,8 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    # The meeting card's times: each instant in its own UTC offset (`meeting::clock`).
+    "Win32_System_Time",
     # VARIANT for the UIA provider (`uia`: IRawElementProviderSimple::GetPropertyValue).
     "Win32_System_Variant",
     "Win32_System_WinRT",

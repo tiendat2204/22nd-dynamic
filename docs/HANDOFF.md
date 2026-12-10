@@ -1028,7 +1028,14 @@ What it does (both apps):
 - **macOS**: `dyn_mac_system::CalendarWatch` (EventKit, `requestFullAccessToEventsWithCompletion`,
   `EKEventStoreChangedNotification`). Without `NSCalendarsFullAccessUsageDescription` in the bundle (bare `cargo run`) it
   reports "unavailable" instead of asking (the prompt would crash the process). `packaging/bundle.sh` adds the usage
-  string and signs with `packaging/entitlements.plist` (`com.apple.security.personal-information.calendars`).
+  string and signs with the single `packaging/entitlements.plist` (audio-input for the mixer, calendars, Apple Events
+  for the osascript browser / music-app path); the media helper is signed first on its own, the app without `--deep`.
+- **Safety / limits**: Join opens only `meeting_link::safe_join_url` links (http(s), zoommtg, zoomus, msteams, facetime,
+  discord; no whitespace / control characters) — checked on the unwrapped conference link, in `Meeting::from_fields` and
+  again right before opening. Each field is scanned up to 32 KiB, at most 64 candidates, linear ranking. Zero-length
+  events are not meetings. Wake from sleep and clock / time-zone changes re-read and re-schedule (macOS workspace / system
+  notifications; Windows `PBT_APMRESUMEAUTOMATIC`, `WM_TIMECHANGE` → `PanelEvent::Clock`). Turning it off never waits on
+  the backend thread (signal + detach).
 - **Windows**: `dyn_win_system::CalendarWatch` (`AppointmentManager::RequestStoreAsync(AllCalendarsReadOnly)`,
   `StoreChanged`). Windows gives the store only to apps with package identity; this build is a plain exe, so it reports
   `Unavailable` without asking and the Studio greys the switch out with "Not available in this build…". A packaged (MSIX)
@@ -1037,7 +1044,7 @@ What it does (both apps):
   of check marks, empty = all; Windows: none until packaged), Status (off / waiting / denied / next meeting).
 - Dev: `--demo-calendar[=secs]` (macOS, default 75: pill, then the card 15 s later; fake store, no EventKit),
   `--action=calendar-demo[:secs]` (Windows debug builds), `DYN_OPEN_DRY_RUN=1` logs Join instead of opening,
-  `DYN_STUDIO_SCROLL=<pt>` scrolls the Studio pane (macOS screenshots).
+  `DYN_STUDIO_SCROLL=<pt>` scrolls the Studio pane (macOS debug builds, screenshots).
 
 ### Hand-check — macOS (owner)
 1. `ARCH=native packaging/bundle.sh`, run the app, Studio › System › Calendar › Next meeting on → the system asks for
@@ -1046,7 +1053,10 @@ What it does (both apps):
    Join opens Zoom/Meet; × removes card and pill. All-day / declined events never show.
 3. Music playing → the meeting is the bubble beside the artwork; the card still takes the island at T−1.
 4. Deny access (or later in System Settings) → Status says how to allow it. Calendars pull-down limits to the checked ones.
-5. Edit the event time in Calendar.app → the pill follows within a second (store-change notification).
+5. Edit the event time in Calendar.app → the pill follows within a second (store-change notification). Sleep across a
+   meeting's lead time / change the time zone → the pill is right on wake.
+7. `codesign -d --entitlements - "22nd Dynamic.app"` lists audio-input, calendars, apple-events; the helper has none;
+   YouTube lyrics (Automation prompt) still work.
 6. VoiceOver: the pill reads "<title>, in N min"; the card's Join and Dismiss are buttons.
 
 ### Hand-check — Windows (owner)
@@ -1058,8 +1068,6 @@ What it does (both apps):
 - EventKit and the appointment store were never exercised for real (owner's Mac in use; no Windows box).
 - The Windows card is a banner: a chat toast arriving meanwhile cuts it short (banner queue rules); any settings change
   while banners are off clears it (`apply_settings` → `clear_banners`).
-- Automation (YouTube lyrics) under the hardened runtime may also need `com.apple.security.automation.apple-events` in
-  the new entitlements file — not added here (other lane's feature; owner decision).
 - Windows Narrator reads the pill's countdown only (the Windows `Activity` has no speech override).
 
 ## Next

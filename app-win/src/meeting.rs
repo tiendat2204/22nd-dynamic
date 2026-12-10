@@ -24,10 +24,13 @@ use crate::ui::OneShot;
 /// The card banner's target hint: `meeting:<id>` (a banner of the same
 /// meeting updates in place).
 const HINT: &str = "meeting:";
-/// The badge: Segoe Fluent's calendar glyph (`icons`: `calendar`).
-const BADGE: &str = "\u{E787}";
-/// Calendar red, `0xRRGGBB` (`dyn_style::calendar::TINT`).
-const ACCENT: u32 = 0xFF453A;
+/// The badge: the calendar glyph (`icons`, `dyn_style::calendar::GLYPH`),
+/// drawn in the icon font by the banner.
+fn badge() -> &'static str {
+    static BADGE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    BADGE.get_or_init(|| Box::leak(crate::icons::glyph_str(style::GLYPH).into_boxed_str()))
+}
+
 
 #[derive(Default)]
 struct State {
@@ -55,13 +58,20 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Unix time `t` as the user's local time of day ("09:30", "9:30 AM").
+/// Unix time `t` as the user's local time of day ("09:30", "9:30 AM"),
+/// converted with the offset in force at `t` (a meeting after a DST change
+/// reads right).
 fn clock(t: i64) -> String {
-    let local = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let here = i64::from(local.wHour) * 60 + i64::from(local.wMinute);
-    let ahead = (t - now() as i64).div_euclid(60);
-    let mins = (here + ahead).rem_euclid(24 * 60);
-    dyn_settings::format_clock((mins / 60) as u32, (mins % 60) as u32, settings::read(|c| c.island.clock_24h))
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // 100 ns ticks since 1601-01-01.
+    let ticks = (t.max(0) as u64) * 10_000_000 + 116_444_736_000_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: plain conversions between stack values.
+    let ok = unsafe { FileTimeToSystemTime(&ft, &mut utc).is_ok() && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok() };
+    let (h, m) = if ok { (u32::from(local.wHour), u32::from(local.wMinute)) } else { (0, 0) };
+    dyn_settings::format_clock(h, m, settings::read(|c| c.island.clock_24h))
 }
 
 /// A backend report.
@@ -78,6 +88,15 @@ pub fn on_update(u: CalendarUpdate) {
     tick();
     if changed {
         crate::controller::publish_live();
+    }
+}
+
+/// The PC woke or its clock / time zone changed: re-read the store and
+/// re-schedule from the new wall clock.
+pub fn clock_changed() {
+    if enabled() {
+        crate::controller::action("calendar-refresh");
+        tick();
     }
 }
 
@@ -178,8 +197,8 @@ fn card(m: &Meeting, texts: &style::Texts, lang: Language) -> Banner {
         title: texts.title.clone(),
         body: texts.subtitle.clone(),
         icon: None,
-        accent: ACCENT,
-        badge: BADGE,
+        accent: style::tint_rgb24(),
+        badge: badge(),
         unread: 0,
         target: BannerTarget { window: 0, hint: format!("{HINT}{}", m.id) },
         otp: None,

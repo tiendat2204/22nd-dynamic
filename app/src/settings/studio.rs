@@ -266,13 +266,15 @@ define_class!(
     }
 
     impl Target {
-        /// System › Calendar › Calendars: a calendar picked (its tag indexes the list).
+        /// System › Calendar › Calendars: a calendar picked (by its name, the
+        /// item's title: the list may have changed since the menu opened).
         #[unsafe(method(calendarPick:))]
         fn calendar_pick(&self, sender: Option<&AnyObject>) {
             let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
+            let name = item.title().to_string();
             let all = crate::meeting::calendars();
-            if let Some(name) = usize::try_from(item.tag()).ok().and_then(|i| all.get(i)) {
-                super::update(|c| c.calendar.toggle(name, &all));
+            if all.contains(&name) {
+                super::update(|c| c.calendar.toggle(&name, &all));
             }
             refresh_live();
         }
@@ -694,8 +696,12 @@ impl Studio {
         }
         let doc = page.finish();
         self.scroll.setDocumentView(Some(&doc));
-        // Dev aid (screenshots without scrolling by hand): `DYN_STUDIO_SCROLL=<points>`.
-        let y = std::env::var("DYN_STUDIO_SCROLL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        // Dev aid, debug builds only (screenshots without scrolling by hand): `DYN_STUDIO_SCROLL=<points>`.
+        let y = if cfg!(debug_assertions) {
+            std::env::var("DYN_STUDIO_SCROLL").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         doc.scrollPoint(NSPoint::new(0.0, y));
         self.window.makeFirstResponder(None);
     }
@@ -1488,12 +1494,11 @@ fn fill_calendar_menu(menu: &NSMenu, target: &Target) {
     let title = if chosen.calendars.is_empty() { t("calendar.calendars.all").to_string() } else { chosen.calendars.join(", ") };
     let head = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(&title), None, &NSString::from_str("")) };
     menu.addItem(&head);
-    for (i, name) in all.iter().enumerate() {
+    for name in &all {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(name), Some(sel!(calendarPick:)), &NSString::from_str(""))
         };
         unsafe { item.setTarget(Some(target)) };
-        item.setTag(i as isize);
         item.setState(if chosen.uses(name) { NSControlStateValueOn } else { NSControlStateValueOff });
         menu.addItem(&item);
     }

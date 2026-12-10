@@ -92,7 +92,7 @@ pub fn mixer_on() -> bool {
 
 /// `--action=` names the backends handle; `true` when `name` was one of them:
 /// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
-/// `weather-refresh`.
+/// `weather-refresh`, `calendar-refresh`.
 pub fn action(name: &str) -> bool {
     if let Some(a) = MixerAction::parse(name) {
         B.with(|b| {
@@ -101,6 +101,14 @@ pub fn action(name: &str) -> bool {
                     MixerAction::Level { key, level } => m.set_level(&key, level),
                     MixerAction::Mute { key, muted } => m.set_muted(&key, muted),
                 }
+            }
+        });
+        return true;
+    }
+    if name == "calendar-refresh" {
+        B.with(|b| {
+            if let Some(c) = b.borrow().as_ref().and_then(|b| b.calendar.as_ref()) {
+                c.refresh();
             }
         });
         return true;

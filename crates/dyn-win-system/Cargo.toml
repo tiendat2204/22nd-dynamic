@@ -11,8 +11,8 @@ dyn-core = { path = "../dyn-core" }
 # `#[implement]` expands to `::windows_core::...` paths, so it must be a direct dependency.
 windows-core = "0.62"
 # The appointment store (`calendar`): `IAsyncOperation::join`, `IVector` of property names.
-windows-future = "0.3"
-windows-collections = "0.3"
+windows-future = "=0.3.2"
+windows-collections = "=0.3.2"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

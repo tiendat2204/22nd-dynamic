@@ -11,7 +11,6 @@
 
 use std::ptr::NonNull;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use dyn_core::calendar::{Access, CalendarUpdate, Links, Meeting, REFETCH_SECS};
@@ -33,10 +32,10 @@ enum Msg {
     Stop,
 }
 
-/// Reads the calendar while alive; dropping it stops the thread.
+/// Reads the calendar while alive; dropping it tells the thread to stop
+/// and returns at once (the thread finishes a read in progress, then exits).
 pub struct CalendarWatch {
     tx: Sender<Msg>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl CalendarWatch {
@@ -65,7 +64,9 @@ impl CalendarWatch {
                     }
                 }
                 loop {
-                    sink(Event::Calendar(read(&store)));
+                    // Each read's Objective-C temporaries are freed before the thread blocks.
+                    let update = objc2::rc::autoreleasepool(|_| read(&store));
+                    sink(Event::Calendar(update));
                     match rx.recv_timeout(Duration::from_secs(REFETCH_SECS as u64)) {
                         Ok(Msg::Refresh) | Err(RecvTimeoutError::Timeout) => {
                             // Coalesce a burst of change notifications into one read.
@@ -80,7 +81,8 @@ impl CalendarWatch {
                 }
             })
             .ok()?;
-        Some(CalendarWatch { tx, thread: Some(thread) })
+        drop(thread);
+        Some(CalendarWatch { tx })
     }
 
     /// Read again now (the countdown's meeting ended, the window moved).
@@ -91,10 +93,8 @@ impl CalendarWatch {
 
 impl Drop for CalendarWatch {
     fn drop(&mut self) {
+        // Signal and detach: never wait on the main thread for EventKit.
         let _ = self.tx.send(Msg::Stop);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }
 

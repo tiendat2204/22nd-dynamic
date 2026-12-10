@@ -71,6 +71,9 @@ pub enum PanelEvent {
     Material,
     /// The rendering device was replaced: redraw all content surfaces.
     DeviceReplaced,
+    /// The PC woke from sleep or the clock / time zone changed: wall-clock
+    /// schedules (the meeting countdown) re-check.
+    Clock,
 }
 
 /// Posted to the panel when [`PanelEvent`]s are left in the queue for
@@ -556,7 +559,14 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             // Energy Saver on/off (`PBT_POWERSETTINGCHANGE` for `GUID_POWER_SAVING_STATUS`,
             // registered in `Panel::create`) and the power source changing.
             dispatch(hwnd, Some(PanelEvent::Material));
+            if wparam.0 as u32 == windows::Win32::UI::WindowsAndMessaging::PBT_APMRESUMEAUTOMATIC {
+                dispatch(hwnd, Some(PanelEvent::Clock));
+            }
             LRESULT(1)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMECHANGE => {
+            dispatch(hwnd, Some(PanelEvent::Clock));
+            LRESULT(0)
         }
         WM_DEVICE_REPLACED => {
             dispatch(hwnd, Some(PanelEvent::DeviceReplaced));

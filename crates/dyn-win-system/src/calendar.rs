@@ -14,7 +14,6 @@
 //! in between.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dyn_core::calendar::{Access, CalendarUpdate, Links, Meeting, REFETCH_SECS};
@@ -50,10 +49,10 @@ enum Msg {
     Stop,
 }
 
-/// Reads the calendar while alive; dropping it stops the thread.
+/// Reads the calendar while alive; dropping it tells the thread to stop
+/// and returns at once (the thread finishes a read in progress, then exits).
 pub struct CalendarWatch {
     tx: Sender<Msg>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl CalendarWatch {
@@ -99,7 +98,8 @@ impl CalendarWatch {
                 }
             })
             .ok()?;
-        Some(CalendarWatch { tx, thread: Some(thread) })
+        drop(thread);
+        Some(CalendarWatch { tx })
     }
 
     /// Read again now.
@@ -110,10 +110,8 @@ impl CalendarWatch {
 
 impl Drop for CalendarWatch {
     fn drop(&mut self) {
+        // Signal and detach: never wait on the UI thread for the store.
         let _ = self.tx.send(Msg::Stop);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }
 
