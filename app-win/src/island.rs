@@ -4559,15 +4559,20 @@ impl Island {
             (PC::In, Some(p)) => {
                 let f = &pv.faces[front];
                 f.fill(c, p, art, eq_tint, false, &springs)?;
-                f.root.SetOpacity(1.0)?;
-                pv.faces[1 - front].root.SetOpacity(0.0)?;
+                fade(c, &f.root, 1.0, 0.0, 0.0, false)?;
+                fade(c, &pv.faces[1 - front].root, 0.0, 0.0, 0.0, false)?;
                 self.layout_pair(mode, self.size_for(mode)?, None)?;
+                // From 0.96 about the trailing edge (at full size on the fade path).
+                let from = if on_screen && !reduce { small } else { 1.0 };
+                for p in ["Scale.X", "Scale.Y"] {
+                    motion::rest(&pv.seg, p, from)?;
+                }
+                pv.seg.SetScale(Vector3 { X: from, Y: from, Z: 1.0 })?;
                 if on_screen {
-                    pv.slot.SetOpacity(0.0)?;
+                    fade(c, &pv.slot, 0.0, 0.0, 0.0, false)?;
                     motion::ease(c, &pv.slot, "Opacity", 1.0, in_fade.0, in_fade.1, Some(motion::CONTENT_EASE))?;
                     if !reduce {
                         for p in ["Scale.X", "Scale.Y"] {
-                            motion::rest(&pv.seg, p, small)?;
                             motion::ease(c, &pv.seg, p, 1.0, in_fade.0, in_fade.1, Some(motion::CONTENT_EASE))?;
                         }
                     }
@@ -4606,7 +4611,7 @@ impl Island {
                 pv.front.set(back);
                 if on_screen {
                     fade(c, &pv.faces[front].root, 0.0, out_fade.0, 0.0, true)?;
-                    f.root.SetOpacity(0.0)?;
+                    fade(c, &f.root, 0.0, 0.0, 0.0, false)?;
                     fade(c, &f.root, 1.0, in_fade.0, in_fade.1, true)?;
                     if cue {
                         self.pair_bounce(f, in_fade.1)?;
