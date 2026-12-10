@@ -131,6 +131,12 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Lệnh chạy lâu trong Rex hiện dòng cuối và tiến độ; lệnh lỗi hiện lỗi đầu tiên. Nhấn vào lỗi để mở tệp của nó.",
         "在 Rex 中运行较久的命令会显示最后一行输出和进度；失败的命令会显示第一个错误。点按错误可打开对应文件。",
     ),
+    (
+        "dev.vscode.desc.win",
+        "Off: the file opens in the app Windows uses for it.",
+        "Tắt: tệp mở bằng ứng dụng mặc định của Windows cho loại tệp đó.",
+        "关闭：用 Windows 中该类文件的默认应用打开。",
+    ),
     ("dev.vscode", "Open error files in VS Code", "Mở tệp lỗi bằng VS Code", "在 VS Code 中打开出错的文件"),
     (
         "dev.vscode.desc",
@@ -170,6 +176,13 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Theo dõi cả các máy chủ Rex bạn chọn: thẻ của chúng ghi tên máy chủ. Cổng trên máy chủ từ xa hiện không có nút Mở.",
         "同时关注你勾选的 Rex 主机：其卡片会显示主机名。远程主机上的端口不提供“打开”。",
     ),
+    (
+        "dev.hosts.desc.win",
+        "Also follow these Rex hosts (their names from rex hosts, separated by commas): their cards show the host's name. Ports on a host are shown without Open.",
+        "Theo dõi cả các máy chủ Rex này (tên trong rex hosts, cách nhau bằng dấu phẩy): thẻ của chúng ghi tên máy chủ. Cổng trên máy chủ từ xa hiện không có nút Mở.",
+        "同时关注这些 Rex 主机（rex hosts 中的名称，用逗号分隔）：其卡片会显示主机名。远程主机上的端口不提供“打开”。",
+    ),
+    ("dev.hosts.known", "Rex hosts: {list}", "Máy chủ Rex: {list}", "Rex 主机：{list}"),
     ("dev.hosts.none", "No Rex hosts yet. Add one with rex hosts add.", "Chưa có máy chủ Rex. Thêm bằng rex hosts add.", "还没有 Rex 主机。可用 rex hosts add 添加。"),
     ("dev.hosts.unknown", "Rex did not answer. Open Rex, then reopen Studio.", "Rex không phản hồi. Mở Rex rồi mở lại Studio.", "Rex 没有响应。请打开 Rex 后重新打开工作室。"),
     (

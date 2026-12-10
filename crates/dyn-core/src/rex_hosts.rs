@@ -56,6 +56,27 @@ pub fn watch_list(enabled: &[String]) -> Vec<String> {
     out
 }
 
+/// The labels typed in a text field (Windows Studio: "studio, attic"):
+/// split at commas and white space, then [`watch_list`]'s rules.
+pub fn parse_list(text: &str) -> Vec<String> {
+    let words: Vec<String> = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    watch_list(&words)
+}
+
+/// The labels as the text field shows them.
+pub fn join_list(labels: &[String]) -> String {
+    watch_list(labels).join(", ")
+}
+
+/// The enabled labels Rex itself lists (ignoring case, Rex's spelling):
+/// `rex -S <name>` with a name that is not a host's label is taken as an
+/// address, so a typed name is used only once Rex knows it. `known`
+/// `None` (Rex not read yet / did not answer): none.
+pub fn known_only(enabled: &[String], known: Option<&[String]>) -> Vec<String> {
+    let Some(known) = known else { return Vec::new() };
+    watch_list(enabled).iter().filter_map(|l| known.iter().find(|k| k.eq_ignore_ascii_case(l)).cloned()).collect()
+}
+
 /// A card's Rex name with the host after it: `api · studio-win`.
 pub fn with_host(label: &str, host: &str) -> String {
     if label.is_empty() {
@@ -96,6 +117,17 @@ mod tests {
         let many: Vec<String> = (0..20).map(|i| format!("h{i}")).collect();
         assert_eq!(watch_list(&many).len(), WATCH_MAX);
         assert_eq!(watch_list(&["Studio".into(), "studio".into(), "-x".into(), " attic ".into()]), ["Studio", "attic"]);
+    }
+
+    #[test]
+    fn typed_lists_are_checked_and_matched_to_rex() {
+        assert_eq!(parse_list(" studio-win,attic  box1,,-x a:1 Studio-Win"), ["studio-win", "attic", "box1"]);
+        assert_eq!(join_list(&["studio".into(), "-bad".into(), "attic".into()]), "studio, attic");
+        assert_eq!(parse_list(""), Vec::<String>::new());
+        let known = vec!["Studio-Win".to_string(), "attic".to_string()];
+        let typed = parse_list("studio-win, typo, attic");
+        assert_eq!(known_only(&typed, Some(&known)), ["Studio-Win", "attic"]);
+        assert!(known_only(&typed, None).is_empty(), "not read yet: nothing is watched");
     }
 
     #[test]
