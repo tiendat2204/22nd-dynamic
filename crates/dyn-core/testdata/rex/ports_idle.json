@@ -1,0 +1,1 @@
+{"status":"ok","ports":[{"port":49673,"address":"127.0.0.1","protocol":"tcp","first_seen_at":"2026-12-10T02:29:31Z","pid":29520}],"processes":[{"pid":29520,"user_id":501,"user":"dev","name":"claude","path":"/opt/homebrew/Caskroom/claude-code/2.1.332/claude","invoked_path":"/opt/homebrew/bin/claude","argv0":"claude","cwd":"/Users/dev/projects/web"}]}

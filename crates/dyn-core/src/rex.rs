@@ -457,6 +457,16 @@ impl RexBoard {
             .or_insert_with(|| Block { session_id: session_id.to_string(), ..Default::default() })
     }
 
+    /// The name a card shows for a block ([`display_label`]).
+    pub fn block_label(&self, block_id: &str) -> String {
+        self.label_of(block_id)
+    }
+
+    /// Is the block a known terminal?
+    pub fn has_block(&self, block_id: &str) -> bool {
+        self.blocks.contains_key(block_id)
+    }
+
     fn label_of(&self, block_id: &str) -> String {
         let b = self.blocks.get(block_id);
         let session = b.and_then(|b| self.sessions.get(&b.session_id)).map(String::as_str).unwrap_or("");

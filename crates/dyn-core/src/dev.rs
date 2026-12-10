@@ -116,6 +116,10 @@ pub enum DevEvent {
     RexOnScreen(Vec<String>),
     /// Rex quit, cannot be reached, or was turned off: drop every Rex activity.
     RexGone,
+    /// A dev server port opened in a Rex block (one card per appearance).
+    PortOpened(crate::rex_ports::PortCard),
+    /// That port closed, or its block / host went away: drop its card silently.
+    PortClosed { block_id: String, port: u16 },
 }
 
 // ---------------------------------------------------------------- names

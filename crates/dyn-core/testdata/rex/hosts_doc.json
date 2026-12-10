@@ -1,0 +1,28 @@
+{
+  "home": {
+    "label": "",
+    "endpoint": "unix:///Users/dev/Library/Application%20Support/rex/server.sock",
+    "this_machine": true,
+    "reached": true
+  },
+  "hosts": [
+    {
+      "id": "host:0199abcd-1234-7abc-8def-0123456789ab",
+      "label": "studio-win",
+      "endpoints": ["studio.tail1234.ts.net", "192.168.1.20:7297"],
+      "host_id": "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10",
+      "added_from": "laptop",
+      "updated_at": "2026-10-03T12:00:00Z"
+    },
+    {
+      "id": "host:6f1c1d4e-2b7a-5c39-8e0f-3a9b7c5d1e2f",
+      "label": "attic",
+      "endpoints": ["attic.example-tailnet.ts.net"],
+      "source": "init.lua:4"
+    },
+    { "label": "-oProxyCommand=x", "endpoints": ["evil"] },
+    { "label": "two words", "endpoints": ["x"] },
+    { "label": "Studio-Win", "endpoints": ["dup"] }
+  ],
+  "warnings": []
+}

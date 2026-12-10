@@ -159,6 +159,7 @@ pub fn on_dev(ev: DevEvent) {
             DEV.with(|d| d.borrow_mut().on_screen = None);
             clear_rex();
         }
+        DevEvent::PortOpened(_) | DevEvent::PortClosed { .. } => {}
     }
 }
 
