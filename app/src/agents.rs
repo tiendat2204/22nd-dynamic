@@ -163,6 +163,8 @@ fn activity(kind: Kind, key: u64, msg: &AgentMsg) -> Activity {
             tint: (r, g, b),
             status: Some(status),
             detail: Some(detail.lines().next().unwrap_or("").to_string()),
+            // The time it came trails the card (as Windows).
+            timed: true,
             ..Default::default()
         },
     };
