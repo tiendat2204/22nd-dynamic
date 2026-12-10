@@ -1251,11 +1251,16 @@ pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
     let (w, h) = size;
     let wing = w / 2.0;
     let right_x = w - wing + 6.0;
-    let right_w = wing - 18.0;
-    let icon = Rect::new(12.0, (h - 18.0) / 2.0, 22.0, 18.0);
+    // The same leading / trailing slots as the compact media pill: the glyph
+    // centred in the artwork's square (concentric with the cap), the text's
+    // glyphs ending where the equalizer ends (the label's 2 pt inset).
+    let art = compact_art(h);
+    let icon = Rect::new((h - art) / 2.0, (h - 18.0) / 2.0, art, 18.0);
+    let end = w - EQ_INSET + 2.0;
+    let right_w = end - right_x;
     // The bar runs from just after the icon to the value label, which ends
     // on the text's right edge and fits "100".
-    let value_x = w - 12.0 - ACTIVITY_VALUE_W;
+    let value_x = end - ACTIVITY_VALUE_W;
     let track_x = icon.right() + 12.0;
     let track_end = value_x - 8.0;
     ActivityRects {
@@ -1893,14 +1898,18 @@ mod tests {
     #[test]
     fn activity_rects_floating() {
         let a = activity_rects((290.0, 36.0));
-        assert_eq!(a.icon, Rect::new(12.0, 9.0, 22.0, 18.0));
+        // The compact pill's slots: the icon centred on the artwork tile,
+        // the text ending on the equalizer's edge.
+        let c = compact_rects((290.0, 36.0), None);
+        assert_eq!(a.icon, Rect::new(7.0, 9.0, 22.0, 18.0));
+        assert_eq!(a.icon.x + a.icon.w / 2.0, c.art.x + c.art.w / 2.0);
+        assert_eq!(a.text.right() - 2.0, c.eq.right());
         // Level bar: icon.right + 12 → 8 before the value.
-        assert_eq!(a.track, Rect::new(46.0, 15.5, 194.0, 5.0));
+        assert_eq!(a.track, Rect::new(41.0, 15.5, 203.0, 5.0));
         assert_eq!(a.track.x, a.icon.right() + 12.0);
-        assert_eq!(a.track.right(), 290.0 - 50.0);
-        assert_eq!(a.text.right(), 290.0 - 12.0);
+        assert_eq!(a.text.right(), 290.0 - 8.0);
         // Mono value ("62") right of the bar, ending with the text.
-        assert_eq!(a.value, Rect::new(248.0, 10.0, 30.0, 16.0));
+        assert_eq!(a.value, Rect::new(252.0, 10.0, 30.0, 16.0));
         // Room for "100": three 12 pt monospaced digits (~9.5 pt each with insets).
         assert!(a.value.w >= 3.0 * 9.5);
         assert_eq!(a.value.x - a.track.right(), 8.0);

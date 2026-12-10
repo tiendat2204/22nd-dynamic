@@ -75,7 +75,10 @@ pub const fn style(role: TextRole) -> TextStyle {
         TextRole::Source => t(11.0, Weight::Medium, Label::Tertiary),
         TextRole::Times => mono(11.0, Label::Secondary),
         TextRole::Lyric => t(13.0, Weight::Semibold, Label::Primary),
-        TextRole::Activity => t(12.0, Weight::Semibold, Label::Primary),
+        // The compact pill's trailing text ("in 2 min", the level value):
+        // monospaced digits like the clock and the timer wing, so a ticking
+        // countdown never jitters.
+        TextRole::Activity => mono(12.0, Label::Primary),
     }
 }
 
@@ -175,6 +178,7 @@ mod tests {
 
     #[test]
     fn clock_and_times_are_mono() {
+        assert!(style(TextRole::Activity).mono_digits);
         assert!(style(TextRole::Clock).mono_digits);
         assert!(style(TextRole::Times).mono_digits);
         assert!(!style(TextRole::Compact).mono_digits);

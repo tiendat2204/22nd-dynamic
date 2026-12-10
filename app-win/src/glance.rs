@@ -86,9 +86,11 @@ const DOWNLOAD_VALUE_W: f32 = 58.0;
 /// (left-aligned), the bar when the total is known, the value on the right.
 pub fn download_rects(size: (f32, f32), has_level: bool) -> crate::layout::ActivityRects {
     use crate::layout::Rect;
-    let (w, h) = size;
-    let icon = Rect::new(12.0, (h - 18.0) / 2.0, 22.0, 18.0);
-    let value = Rect::new(w - 12.0 - DOWNLOAD_VALUE_W, (h - 16.0) / 2.0, DOWNLOAD_VALUE_W, 16.0);
+    let h = size.1;
+    // The plain pill's leading / trailing slots (`layout::activity_rects`).
+    let slots = crate::layout::activity_rects(size);
+    let icon = slots.icon;
+    let value = Rect::new(slots.text.right() - DOWNLOAD_VALUE_W, (h - 16.0) / 2.0, DOWNLOAD_VALUE_W, 16.0);
     let text_x = icon.right() + 10.0;
     let end = value.x - 8.0;
     let text_w = if has_level { ((end - text_x) * 0.55).floor() } else { end - text_x };

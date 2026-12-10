@@ -4955,11 +4955,16 @@ impl Island {
                 // mono level value (the notch wing has no room for the value).
                 let floating = self.geo.get().notch.is_none();
                 a.value.setHidden(!(floating && has_level));
-                if floating && has_level {
+                if floating {
+                    // The compact media pill's slots (`layout::activity_rects`).
                     let rects = tok_layout::activity_rects((size.width as f32, h as f32));
                     let r = |rect| self.align(flip(rect, h));
-                    a.track.setFrame(r(rects.track));
-                    a.value.setFrame(r(rects.value));
+                    a.icon.setFrame(r(rects.icon));
+                    a.text.setFrame(r(rects.text));
+                    if has_level {
+                        a.track.setFrame(r(rects.track));
+                        a.value.setFrame(r(rects.value));
+                    }
                 }
                 self.layout_ring(size, floating);
                 self.render_activity();
@@ -5626,7 +5631,7 @@ impl Island {
         if floating {
             let rects = tok_layout::activity_rects((size.width as f32, h as f32));
             let r = |rect| self.align(flip(rect, h));
-            let value = tok_layout::Rect::new(size.width as f32 - 12.0 - RING_VALUE_W, rects.value.y, RING_VALUE_W, rects.value.h);
+            let value = tok_layout::Rect::new(rects.text.right() - RING_VALUE_W, rects.value.y, RING_VALUE_W, rects.value.h);
             let text_x = rects.icon.right() + 10.0;
             let text = tok_layout::Rect::new(text_x, rects.text.y, (value.x - 8.0 - text_x).max(0.0), rects.text.h);
             a.value.setHidden(false);
