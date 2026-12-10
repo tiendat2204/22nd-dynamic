@@ -283,6 +283,8 @@ pub const EXPANDED_RADIUS: f32 = 42.0;
 pub fn radius_for(mode: Mode, size: (f32, f32)) -> f32 {
     match mode {
         Mode::Expanded => EXPANDED_RADIUS,
+        // The ask card is a rounded card (its buttons sit in the corners).
+        Mode::Activity if size.0 == crate::agent::WIDTH => crate::agent::RADIUS,
         _ => size.1 / 2.0,
     }
 }

@@ -83,6 +83,8 @@ pub struct LiveStatus {
     /// AI usage per provider (Claude, Codex): "5-hour 82% · resets in 1h 12m · Weekly 40%";
     /// `None` while nothing was read.
     pub quota_lines: [Option<String>; 2],
+    /// Agents page: the hooks' state or the last install / uninstall result.
+    pub agents_line: String,
 }
 
 thread_local! {
@@ -281,6 +283,7 @@ pub fn page(section: Section, lang: Language) -> Page {
             Section::Lyrics => t("lyrics.subtitle"),
             Section::Media => t("media.subtitle"),
             Section::System => t("system.subtitle"),
+            Section::Agents => t("agents.subtitle"),
             Section::About => "",
         },
     );
@@ -290,6 +293,7 @@ pub fn page(section: Section, lang: Language) -> Page {
         Section::Lyrics => (None, lyrics(lang)),
         Section::Media => (None, media(lang)),
         Section::System => (None, system(lang)),
+        Section::Agents => (None, agents(lang)),
         Section::About => about(lang),
     };
     Page { section, title, subtitle, hero, groups }
@@ -939,6 +943,42 @@ fn system(lang: Language) -> Vec<Group> {
     ]
 }
 
+/// Request wait in whole seconds (`Agents::TIMEOUT_RANGE_S`).
+const AGENT_TIMEOUT: NumSpec = NumSpec { min: 15.0, max: 300.0, decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") };
+
+fn agents(lang: Language) -> Vec<Group> {
+    let t = |key: &'static str| tr(lang, key);
+    vec![
+        group(
+            None,
+            vec![
+                toggle(t("agents.enabled"), text(t("agents.enabled.desc")), |c| c.agents.enabled, |c, v| c.agents.enabled = v),
+                toggle(t("agents.approvals"), text(t("agents.approvals.desc")), |c| c.agents.approvals, |c, v| c.agents.approvals = v)
+                    .when(|c| c.agents.enabled),
+                number(t("agents.timeout"), Desc::None, AGENT_TIMEOUT, |c| f64::from(c.agents.timeout_s), |c, v| {
+                    c.agents.timeout_s = v.round() as u32
+                })
+                .when(|c| c.agents.enabled && c.agents.approvals),
+                toggle(t("agents.logos"), text(t("agents.logos.desc")), |c| c.agents.brand_logos, |c, v| c.agents.brand_logos = v)
+                    .when(|c| c.agents.enabled),
+            ],
+        ),
+        group(
+            Some(t("agents.hooks")),
+            vec![
+                // The host previews the change (diff) and asks before writing; a backup is kept.
+                Row::new(t("agents.hooks"), text(t("agents.hooks.desc")), Control::Action { label: t("agents.install"), action: "agents-install" }),
+                Row::new(t("agents.uninstall"), Desc::Live(|_, _| live_status().agents_line), Control::Action {
+                    label: t("agents.uninstall"),
+                    action: "agents-uninstall",
+                }),
+                Row::new(t("agents.codex_trust"), Desc::None, Control::None),
+                Row::new(t("agents.cli"), Desc::None, Control::None),
+            ],
+        ),
+    ]
+}
+
 fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
     let t = |key: &'static str| tr(lang, key);
     let hero = Hero {
@@ -1027,6 +1067,7 @@ mod tests {
         // for an hour).
         assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 5, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
+        assert_eq!(shape(Section::Agents), [4, 4]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
         assert_eq!(headings(Section::Lyrics)[0], None);
@@ -1144,8 +1185,9 @@ mod tests {
                 }
             }
         }
-        // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: long commands, always show.
-        assert_eq!(n, 44);
+        // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: long commands, always show;
+        // + Agents: enabled, approvals, brand logos.
+        assert_eq!(n, 47);
     }
 
     #[test]
@@ -1170,7 +1212,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 12);
+        assert_eq!(n, 13, "+1: Agents timeout");
     }
 
     #[test]

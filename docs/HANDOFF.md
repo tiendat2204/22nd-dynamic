@@ -1082,6 +1082,120 @@ What it does (both apps):
 - The Windows card is a banner: a chat toast arriving meanwhile cuts it short (banner queue rules); any settings change
   while banners are off clears it (`apply_settings` → `clear_banners`).
 - Windows Narrator reads the pill's countdown only (the Windows `Activity` has no speech override).
+## AI-agent status + notify CLI — 2026-12-10 (branch `feat-agents`), needs a hand check
+
+Claude Code / Codex sessions on the island, permission requests answered from it, and
+`22nd-notify` for scripts. Off by default (Studio › Agents).
+
+### What was built
+- **`crates/dyn-ipc`** (new): the local listener. macOS: Unix socket
+  `~/Library/Application Support/22nd Dynamic/ipc/agent.sock` (folder 0700, socket 0600, peer uid
+  checked with `getpeereid`). Windows: named pipe `\\.\pipe\22nd-dynamic-<user>`, protected DACL for the
+  current user's SID only, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`. One JSON line
+  each way, 64 KiB cap, 32 clients, 60 msgs/s, 5 s to send the first line. No network listener.
+  `hook.rs` parses Claude / Codex hook JSON and prints the `PermissionRequest` decision; `install.rs`
+  adds / removes our hooks (diff, timestamped backup `<file>.22nd-backup-YYYYMMDD-HHMMSS`, exact uninstall).
+  `DYN_IPC_ENDPOINT` overrides the endpoint (tests, manual runs only).
+- **`crates/dyn-notify`** (new, bin `22nd-notify`): `hook [<Event>] [--agent claude|codex|gemini|cursor|copilot]
+  [--timeout s]` and `send --title … [--body …] [--icon …] [--status …] [--id …]`. A request waits for the
+  island; island absent / off / Esc / timeout → prints nothing, exit 0 (the terminal prompt shows).
+  `AskUserQuestion` / `ExitPlanMode` are never answered (they need `updatedInput`). "Always Allow"
+  echoes Claude's suggested `addRules` with `destination: "session"` (never written to the user's files).
+- **`dyn_core::activity`**: keyed slots (`push_keyed_for`, `agent_entry`): one entry per session.
+  Ranks: `AgentAsk` just under the alerts (new `RANK_ASK`), `AgentWaiting` = banner, `Agent` (working)
+  = download, `AgentDone` (done / error / script) = transient (the completion bubble).
+- **`dyn_core::agent`**: `AgentMsg`, `Decision`, `Responder`, `AgentBoard` (pending requests; a newer
+  request, the session ending, or a later event passes the old one; `sweep` passes requests whose card
+  timed out or was swiped away; a closed connection withdraws the card, macOS only).
+- **`dyn_style::agent`** (ask card 400 × 124, radius 30, buttons trailing: [Always Allow] [Deny] [Allow],
+  no default) and **`dyn_style::brand`** (Simple Icons marks for Claude, Gemini, Cursor, Copilot + a small
+  SVG path parser; brand colour, white for black marks, monochrome under Increase Contrast; Codex and
+  scripts keep a glyph).
+- **macOS** (`app/src/agents.rs`, island ask card with NSButtons, brand marks as vector NSImages, Studio
+  › Agents with an NSAlert diff preview). The hotkey over an ask card only lends the keyboard; then Esc
+  passes. Seen running with a scratch HOME (ask card, working / done / script bubbles, timeout fallback).
+- **Windows** (`system.rs` agent board, `ask_view.rs`, brand marks drawn as D2D path geometry in
+  `render.rs`, Studio › Agents with a MessageBox diff preview). Type-checked only.
+- Config `agents { enabled: false, approvals: true, timeout_s: 60 (15–300) }`; i18n en / vi / zh.
+- Packaging: `bundle.sh` copies `22nd-notify` into `Contents/MacOS`; `build-windows.ps1` ships
+  `22nd-notify.exe` beside the exe. Install Hooks writes the absolute path of that copy.
+
+### Security review fixes (2026-12-10)
+- **Trusted listener only.** Windows: the pipe is named by the user's SID; the bridge opens it at
+  identification level (SQOS) and requires `GetNamedPipeServerProcessId`'s token user == our SID, else
+  "no island". macOS: the bridge requires the socket to be a socket owned by us in a folder owned by us
+  with no group/other bits (`client::trusted_socket`).
+- **Answers are bound to the request shown.** `ask_id` runs end to end (`agent-allow:<key>:<ask_id>`);
+  `AgentBoard::answer` needs key + ask_id; same-session requests queue (the card never swaps under the
+  cursor); buttons arm `ARM_SECS` = 0.7 s after a request reaches the card, and a press that began
+  earlier (or on another request) is ignored — both apps.
+- **The whole command is shown**: every line, `⏎` at breaks, wrapped at 52 columns in a monospaced
+  face, up to 10 rows (the card grows). Longer: head, `…`, the last row, and **no Allow / Always
+  Allow** (Deny / Esc only → terminal). Bidi / zero-width / BOM characters are stripped.
+- **Always Allow** (owner decision): saved like the terminal (`updatedPermissions`, destination
+  `localSettings` = the project's `.claude/settings.local.json`); offered only for exactly one scoped
+  rule of ≤ 44 characters, shown on the card ("Always Allow saves Bash(npm test)"), in the tooltip and
+  to VoiceOver / Narrator.
+- **Installer:** symlinks followed to the real file, permissions kept (file and backup), CRLF kept,
+  backups `create_new` with `-2…` on collision, `$CODEX_HOME`, dotted / inline `features` in Codex's
+  TOML refused, App Translocation refused. Codex `PermissionRequest` kept: verified (Context7,
+  `codex-rs/core/src/tools/approvals.rs`) that no decision falls back to Codex's own review.
+- **Gemini CLI, Cursor, Copilot CLI** (owner decision): status hooks only (no blocking events):
+  `~/.gemini/settings.json` (ms timeouts), `~/.cursor/hooks.json` (`version: 1`, flat entries), our own
+  `~/.copilot/hooks/22nd-dynamic.json` (removed on uninstall).
+- **Bridge wait = island wait:** the listener's first line to an asking client is `{"wait": N}`
+  (`agents.timeout_s`); the bridge waits N + 5 s within its cap.
+- **Windows preview:** the full diff opens in a text file; the box only asks to apply (nothing applied
+  without the file opening). Listener backs off 100 ms on accept errors.
+- **Brand marks:** Codex mark from lobe-icons (MIT); "Show brand logos" toggle (on) in Studio › Agents.
+- `22nd-notify send` exits 1 when the island is not running (documented).
+
+### Re-review fixes (2026-12-10)
+- Rows wrap by **display width** (`unicode-width` =0.2.3: wide CJK / full-width / emoji = 2 cells);
+  the apps measure the drawn rows (macOS: char-wrapped label height vs. `rows` lines; Windows: each
+  row's width) and hide Allow / Always when anything would not show.
+- `AgentBoard::sweep` visits each session once (sorted + dedup); the board itself refuses Allow /
+  Always for a request not shown in full (`with_fit`) and Always without a rule.
+- MCP / unknown tools show every argument (compact JSON). Always Allow is never offered (nor echoed by
+  the bridge) for commands with `; && || | & $( \` > <` or a newline.
+- Whole Unicode Cf category stripped (tags, interlinear annotations, …), plus CGJ and Hangul fillers;
+  U+2028 / U+2029 / NEL become visible line breaks.
+- macOS VoiceOver / Full Keyboard Access: a button press without a mouse event counts when the card has
+  been up `ARM_SECS`. Windows: the card's buttons are mouse-only (Narrator reads the card; Esc after the
+  hotkey passes); a card back from under a HUD re-arms (as macOS).
+- Cursor / Copilot uninstall removes the file when only our `version` would be left; otherwise only our
+  entries go.
+- Hook formats re-checked with Context7: Gemini CLI (`/google-gemini/gemini-cli` docs/hooks: settings.json
+  `hooks`, ms timeouts), Cursor (`/websites/cursor` hooks: `~/.cursor/hooks.json`, `version: 1`), Copilot
+  CLI (`/github/copilot-cli` changelog: personal hooks in `~/.copilot/hooks`, events incl. `agentStop`,
+  `sessionEnd`, `postToolUse`, `userPromptSubmitted`; the per-entry `bash` / `powershell` / `timeoutSec`
+  fields follow GitHub's hooks docs and were not in Context7: hand check).
+
+### Hand-check — macOS (owner)
+0. Click a button within 0.7 s of a card appearing: nothing happens; after that it answers.
+1. Studio › Agents: turn on; Install Hooks… shows a diff of `~/.claude/settings.json` (and `~/.codex` files
+   if Codex is installed); Cancel changes nothing; Apply writes a backup next to each file.
+2. In Claude Code, run a command that needs permission: the ask card shows (Claude mark in orange);
+   Allow / Deny / Always Allow answer it; doing nothing for the timeout → the terminal prompt shows.
+3. Hotkey over the card, then Esc → the terminal asks. Return does nothing. Swiping the card away → terminal.
+4. Working sessions sit in the bubble beside media; Stop → green check bubble; two sessions coexist.
+5. `22nd-notify send --title Build --body passed --status done` from a shell → bubble / card.
+6. Uninstall Hooks… removes only our entries (diff shows just them); Codex: `/hooks` trust prompt once.
+7. Increase Contrast: marks turn monochrome.
+
+### Hand-check — Windows (owner)
+Same list; Esc works after the hotkey lends the keyboard; the diff preview is a MessageBox (cut at 60
+lines); check the pipe refuses another user (`\\.\pipe\22nd-dynamic-<user>`).
+
+### Risks / open points
+- Codex `PermissionRequest` output assumed Claude-compatible (`hookSpecificOutput.decision.behavior`);
+  not verified against a running Codex. Gemini / Cursor / Copilot: accepted via `--agent`, not installed
+  by the Studio (their hook events differ; only Claude-style event names are understood).
+- Windows: no withdrawal on hang-up (a synchronous pipe read would block the answer's write); a later
+  event of the session or the timeout clears the card. Pipe-name squatting by another local user would
+  make our listener fail to start (reported in Studio), not leak.
+- Whether Claude Code shows its terminal prompt while the hook waits (or only after) was not tested
+  live (no real Claude Code was run against the bridge, by instruction).
 
 ## Next
 

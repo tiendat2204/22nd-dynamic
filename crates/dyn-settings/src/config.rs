@@ -763,6 +763,8 @@ pub struct Agents {
     /// How long a permission request waits for an answer before the agent
     /// asks in its terminal, seconds.
     pub timeout_s: u32,
+    /// Draw the tools' brand marks (Claude, Codex, …); off: plain symbols.
+    pub brand_logos: bool,
 }
 
 impl Agents {
@@ -778,7 +780,7 @@ impl Agents {
 
 impl Default for Agents {
     fn default() -> Self {
-        Agents { enabled: false, approvals: true, timeout_s: Self::DEFAULT_TIMEOUT_S }
+        Agents { enabled: false, approvals: true, timeout_s: Self::DEFAULT_TIMEOUT_S, brand_logos: true }
     }
 }
 

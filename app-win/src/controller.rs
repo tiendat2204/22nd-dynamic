@@ -46,6 +46,11 @@ use crate::tray::Tray;
 use crate::ui::{self, OneShot};
 
 /// The activity clock: seconds since the first call (monotonic).
+/// The controller's clock (the ask card's arming compares presses with it).
+pub fn clock_now() -> f64 {
+    now_s()
+}
+
 fn now_s() -> f64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -68,6 +73,14 @@ struct State {
     notify_on: bool,
     /// The banner part a left press went down on.
     banner_press: Option<crate::banner::Hit>,
+    /// The ask card button a left press went down on (with the session key
+    /// and request), if the card was armed when it did.
+    ask_press: Option<(dyn_style::agent::AskButton, u64, u64)>,
+    /// The AI-agent listener (`agents.enabled`), and why it failed to start.
+    agents: Option<dyn_ipc::server::Listener>,
+    /// The wait told to asking clients (`agents.timeout_s`).
+    agents_wait: Option<dyn_ipc::server::WaitSecs>,
+    agents_error: Option<String>,
     /// Activities, idle status, privacy dots, fullscreen auto-hide.
     sys: SystemState,
     /// Spectrum frames → equalizer levels (while the visualizer listens).
@@ -278,6 +291,7 @@ fn apply_settings(cfg: &Config) {
 fn on_settings(cfg: &Config) {
     crate::backends::apply(cfg);
     STATE.with(|s| s.borrow_mut().sys.set_dev_rules(cfg.developer.rules()));
+    apply_agents(cfg);
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
     crate::meeting::on_settings(cfg);
@@ -465,6 +479,10 @@ fn handle(ev: Event) {
             apply_system(r);
         }
         Event::Dev(_) => {}
+        Event::Agent(_) => {
+            let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
+            apply_system(r);
+        }
     }
 }
 
@@ -474,6 +492,143 @@ pub(crate) fn with_system<R>(f: impl FnOnce(&mut SystemState) -> (Reaction, R)) 
     let (r, out) = STATE.with(|s| f(s.borrow_mut().sys.at(now_s())));
     apply_system(r);
     out
+}
+
+// ---------------------------------------------------------------- agents
+
+/// Start or stop the AI-agent listener (`agents.enabled`; the pipe only this
+/// user can open). Its messages arrive as `Event::Agent` on the UI thread.
+fn apply_agents(cfg: &Config) {
+    let secs = cfg.agents.timeout_secs() as u64;
+    let running = STATE.with(|s| {
+        let s = s.borrow();
+        if let Some(w) = &s.agents_wait {
+            w.store(secs, std::sync::atomic::Ordering::SeqCst);
+        }
+        s.agents.is_some()
+    });
+    if cfg.agents.enabled && !running {
+        let sink = ui::sink();
+        let handler: dyn_ipc::server::Handler = Arc::new(move |ev| sink(Event::Agent(ev)));
+        let wait: dyn_ipc::server::WaitSecs = Arc::new(std::sync::atomic::AtomicU64::new(secs));
+        let started = dyn_ipc::Endpoint::default_for_user()
+            .ok_or_else(|| "no user SID".to_string())
+            .and_then(|ep| dyn_ipc::server::listen(ep, handler, wait.clone()).map_err(|e| e.to_string()));
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            match started {
+                Ok(l) => {
+                    s.agents = Some(l);
+                    s.agents_wait = Some(wait);
+                    s.agents_error = None;
+                }
+                Err(e) => {
+                    eprintln!("22nd Dynamic: agents listener: {e}");
+                    s.agents_error = Some(e);
+                }
+            }
+        });
+    } else if !cfg.agents.enabled {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.agents = None;
+            s.agents_error = None;
+        });
+    }
+}
+
+thread_local! {
+    /// The last hook install / uninstall's outcome (Studio › Agents).
+    static HOOKS_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Studio › Agents status line: the last result, a listener error, or
+/// whether our hooks are installed.
+fn agents_line(lang: dyn_settings::Language) -> String {
+    use dyn_settings::i18n::t_in;
+    if let Some(r) = HOOKS_RESULT.with(|r| r.borrow().clone()) {
+        return r;
+    }
+    if let Some(e) = STATE.with(|s| s.borrow().agents_error.clone()) {
+        return t_in(lang, "agents.failed").replace("{n}", &e);
+    }
+    let on = dyn_ipc::install::Paths::user().is_some_and(|p| dyn_ipc::install::installed(&p));
+    t_in(lang, if on { "agents.installed" } else { "agents.not_installed" }).to_string()
+}
+
+/// Install (or uninstall) our hooks from the Studio button: preview every
+/// file's diff in a confirm box (Cancel is the default), write only on OK,
+/// with a timestamped backup beside each file. Never runs on its own.
+fn agents_hooks(install: bool) {
+    use dyn_settings::i18n::t_in;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL};
+    let lang = settings::language();
+    let set = |text: String| {
+        HOOKS_RESULT.with(|r| *r.borrow_mut() = Some(text));
+        publish_live();
+    };
+    let Some(paths) = dyn_ipc::install::Paths::user() else { return set(t_in(lang, "agents.no_agents").into()) };
+    if paths.present().is_empty() {
+        return set(t_in(lang, "agents.no_agents").into());
+    }
+    let bridge = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("22nd-notify.exe"))).filter(|p| p.is_file());
+    let Some(bridge) = bridge else { return set(t_in(lang, "agents.failed").replace("{n}", "22nd-notify.exe")) };
+    let plans = match dyn_ipc::install::plan(&paths, &bridge, install) {
+        Ok(p) => p,
+        Err(e) => return set(t_in(lang, "agents.failed").replace("{n}", &e.to_string())),
+    };
+    if plans.is_empty() {
+        return set(t_in(lang, "agents.nothing").into());
+    }
+    // The whole diff, in a text file the user can scroll (Notepad or their
+    // editor); the box only asks. Nothing is applied that was not shown.
+    let diff: String = plans.iter().map(|p| p.diff()).collect::<Vec<_>>().join("\n");
+    let Some(preview) = dyn_core::paths::data_dir().map(|d| d.join("hooks-preview.diff.txt")) else { return };
+    let written = std::fs::create_dir_all(preview.parent().unwrap_or(&preview))
+        .and_then(|_| std::fs::write(&preview, diff.replace('\n', "\r\n")));
+    if let Err(e) = written {
+        return set(t_in(lang, "agents.failed").replace("{n}", &e.to_string()));
+    }
+    let file_w: Vec<u16> = preview.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let opened = unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute returns a value > 32 on success; without the file open, nothing is applied.
+    if opened.0 as isize <= 32 {
+        return set(t_in(lang, "agents.failed").replace("{n}", &preview.display().to_string()));
+    }
+    let text = format!("{}\n\n{}", t_in(lang, "agents.preview_file"), preview.display());
+    let title = t_in(lang, if install { "agents.install" } else { "agents.uninstall" }).trim_end_matches('…').to_string();
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text_w, title_w) = (wide(&text), wide(&title));
+    let owner = dyn_win_studio::hwnd().map(|h| windows::Win32::Foundation::HWND(h as *mut _));
+    let answer = unsafe { MessageBoxW(owner, PCWSTR(text_w.as_ptr()), PCWSTR(title_w.as_ptr()), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) };
+    if answer != IDOK {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    match dyn_ipc::install::apply(&plans, now) {
+        Ok(backups) => {
+            let names: Vec<String> = backups.iter().map(|b| b.display().to_string()).collect();
+            set(if names.is_empty() { t_in(lang, "agents.installed").into() } else { t_in(lang, "agents.done").replace("{n}", &names.join(", ")) })
+        }
+        Err(e) => set(t_in(lang, "agents.failed").replace("{n}", &e.to_string())),
+    }
+}
+
+/// Answer request `ask_id` of session `key` (a button, or Esc = pass); a
+/// stale request does nothing.
+pub fn answer_agent(key: u64, ask_id: u64, d: dyn_core::agent::Decision) {
+    let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).answer_agent(key, ask_id, d));
+    apply_system(r);
 }
 
 // ---------------------------------------------------------------- system
@@ -576,6 +731,7 @@ pub(crate) fn publish_live() {
         calendar_available: dyn_win_system::has_package_identity(),
         calendar_line: crate::meeting::status_line(lang),
         quota_lines: quota,
+        agents_line: agents_line(lang),
     };
     if dyn_win_studio::live_status() != live {
         dyn_win_studio::set_live_status(live);
@@ -937,6 +1093,14 @@ impl InputSink for Pointer {
     }
 
     fn pointer_down(&self, p: Point) -> bool {
+        // The ask card's buttons answer on release over the same button of
+        // the same request — and only a press that began once the card was
+        // armed (`ARM_SECS` after its request came on it).
+        if let Some(hit) = with_island(|i| i.ask_hit(p)).flatten() {
+            let armed = with_island(|i| dyn_style::agent::armed(i.ask_since(), now_s())).unwrap_or(false);
+            STATE.with(|s| s.borrow_mut().ask_press = armed.then_some(hit));
+            return true;
+        }
         // The banner takes every left press: open on release, or the ×.
         if let Some(hit) = with_island(|i| i.banner_hit(p)).flatten() {
             STATE.with(|s| s.borrow_mut().banner_press = Some(hit));
@@ -988,6 +1152,12 @@ impl InputSink for Pointer {
     }
 
     fn pointer_up(&self, p: Point) {
+        if let Some((button, key, ask_id)) = STATE.with(|s| s.borrow_mut().ask_press.take()) {
+            if with_island(|i| i.ask_hit(p)).flatten() == Some((button, key, ask_id)) {
+                answer_agent(key, ask_id, button.decision());
+            }
+            return;
+        }
         if let Some(hit) = STATE.with(|s| s.borrow_mut().banner_press.take()) {
             // Released on the part it went down on.
             if with_island(|i| i.banner_hit(p)).flatten() == Some(hit) {
@@ -1049,7 +1219,11 @@ impl InputSink for Pointer {
     }
 
     fn pointer_cancel(&self) {
-        STATE.with(|s| s.borrow_mut().banner_press = None);
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.banner_press = None;
+            s.ask_press = None;
+        });
         if let Some(pressed) = STATE.with(|s| s.borrow_mut().pressed.take()) {
             show_press(pressed, false, None);
             if let Control::Seek(_) = pressed {
@@ -1645,6 +1819,8 @@ pub fn action(name: &str) {
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
             return;
         }
+        "agents-install" => return agents_hooks(true),
+        "agents-uninstall" => return agents_hooks(false),
         "volume-up" => return volume_steps(1),
         "volume-down" => return volume_steps(-1),
         // The tray's Hide / Show island.

@@ -8,6 +8,7 @@ pub mod agent;
 pub mod alert;
 pub mod calendar;
 pub mod dev;
+pub mod brand;
 pub mod download;
 pub mod gesture;
 pub mod glass;

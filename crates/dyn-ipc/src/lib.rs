@@ -26,6 +26,8 @@ pub mod client;
 pub mod hook;
 pub mod install;
 pub mod server;
+#[cfg(windows)]
+pub mod winsec;
 
 /// Protocol version.
 pub const VERSION: u32 = 1;
@@ -45,6 +47,13 @@ pub struct Hello {
     pub msg: AgentMsg,
 }
 
+/// The first line to an asking client: how long the island waits for the
+/// user (seconds; the client waits a little longer, within its own cap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ack {
+    pub wait: u64,
+}
+
 /// The app's answer to a waiting client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
@@ -57,15 +66,16 @@ pub struct Endpoint(pub PathBuf);
 
 impl Endpoint {
     /// [`ENDPOINT_ENV`] when set, else the per-user default:
-    /// `<data dir>/ipc/agent.sock` (Unix), `\\.\pipe\22nd-dynamic-<user>` (Windows).
+    /// `<data dir>/ipc/agent.sock` (Unix), `\\.\pipe\22nd-dynamic-<user SID>` (Windows).
     pub fn default_for_user() -> Option<Endpoint> {
         if let Some(p) = std::env::var_os(ENDPOINT_ENV).filter(|p| !p.is_empty()) {
             return Some(Endpoint(PathBuf::from(p)));
         }
         #[cfg(windows)]
         {
-            let user = std::env::var("USERNAME").unwrap_or_default();
-            Some(Endpoint(PathBuf::from(pipe_name(&user))))
+            // The SID, not the user name (names can be reused or spoofed by environment).
+            let sid = winsec::current_user_sid().ok()?;
+            Some(Endpoint(PathBuf::from(pipe_name(&sid))))
         }
         #[cfg(not(windows))]
         {
@@ -74,7 +84,7 @@ impl Endpoint {
     }
 }
 
-/// `\\.\pipe\22nd-dynamic-<user>` with the user name reduced to safe characters.
+/// `\\.\pipe\22nd-dynamic-<id>` with the id (the user's SID) reduced to safe characters.
 pub fn pipe_name(user: &str) -> String {
     let u: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(64).collect();
     format!(r"\\.\pipe\22nd-dynamic-{}", if u.is_empty() { "user" } else { &u })
@@ -137,13 +147,13 @@ mod tests {
         assert_eq!(parse_hello(old.trim_end()), None);
         assert_eq!(parse_hello("not json"), None);
         // The message is sanitised on the way in.
-        let dirty = Hello { msg: AgentMsg { detail: "a\n\nb".into(), ..Default::default() }, ..h };
-        assert_eq!(parse_hello(to_line(&dirty).trim_end()).unwrap().msg.detail, "a b");
+        let dirty = Hello { msg: AgentMsg { detail: "a\u{7}b\u{202E}\nc".into(), ..Default::default() }, ..h };
+        assert_eq!(parse_hello(to_line(&dirty).trim_end()).unwrap().msg.detail, "ab\nc");
     }
 
     #[test]
     fn pipe_names_are_safe() {
-        assert_eq!(pipe_name("Dat"), r"\\.\pipe\22nd-dynamic-Dat");
+        assert_eq!(pipe_name("S-1-5-21-1-2-3-1001"), r"\\.\pipe\22nd-dynamic-S-1-5-21-1-2-3-1001");
         assert_eq!(pipe_name(r"a\b c"), r"\\.\pipe\22nd-dynamic-abc");
         assert_eq!(pipe_name(""), r"\\.\pipe\22nd-dynamic-user");
     }

@@ -41,6 +41,13 @@ fn toggle() {
     if hidden {
         return;
     }
+    // An agent's ask card is up: the hotkey only lends the island the
+    // keyboard (Esc then passes the request to the terminal); no button is
+    // the default.
+    if with_island(|i| i.ask_key().is_some()).unwrap_or(false) {
+        keys::take(hit);
+        return;
+    }
     if mode == Mode::Expanded {
         close(true);
         return;
@@ -56,6 +63,15 @@ fn close(restore: bool) {
 }
 
 fn on_key(e: KeyEvent) {
+    // Over an ask card only Esc counts (no decision); everything else, Return
+    // included, answers nothing.
+    if let Some((key, ask_id)) = with_island(|i| i.ask_key()).flatten() {
+        if matches!(e, KeyEvent::Command(KeyCommand::Close)) {
+            controller::answer_agent(key, ask_id, dyn_core::agent::Decision::Pass);
+            keys::release(true);
+        }
+        return;
+    }
     match e {
         KeyEvent::Command(KeyCommand::Seek(delta)) => {
             if let Some(to) = controller::media_position().and_then(|(pos, dur)| seek_target(pos, dur, delta)) {

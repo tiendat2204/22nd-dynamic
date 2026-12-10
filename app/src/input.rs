@@ -126,6 +126,13 @@ fn toggle() {
     if hidden {
         return;
     }
+    // An agent's ask card is up: the hotkey only lends the island the
+    // keyboard (Esc then dismisses the card); the card stays, no button is
+    // the default.
+    if island::with(|i| i.ask_key().is_some()).unwrap_or(false) {
+        take_keyboard();
+        return;
+    }
     match pure::hotkey_step(expanded, pinned, KEYED.with(Cell::get)) {
         HotkeyStep::Open => {
             take_keyboard();
@@ -199,6 +206,15 @@ fn close() {
 }
 
 fn key(e: &NSEvent) {
+    // Over an agent's ask card only Esc counts: no decision, the agent asks
+    // in its terminal. Return (or anything else) answers nothing.
+    if island::with(|i| i.ask_key().is_some()).unwrap_or(false) {
+        if e.keyCode() == crate::glance::KC_ESCAPE {
+            island::with(|i| i.dismiss_ask());
+            give_back_keyboard();
+        }
+        return;
+    }
     // Closed some other way meanwhile: the keys go back where they belong (this one is
     // dropped rather than typed into the wrong place).
     if island::with(|i| i.mode() != Mode::Expanded).unwrap_or(true) {

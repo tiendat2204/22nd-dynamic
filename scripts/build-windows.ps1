@@ -3,7 +3,7 @@
     Build 22nd Dynamic for Windows and package it as a zip.
 
 .DESCRIPTION
-    1. cargo build -p app-win --release
+    1. cargo build -p app-win -p dyn-notify --release
     2. dist\22nd Dynamic\22nd Dynamic.exe  (+ LICENSE, THIRD_PARTY_NOTICES.md, README.md)
     3. dist\22nd-Dynamic-windows-x64-<version>.zip  (the folder above, one top-level directory)
 
@@ -34,7 +34,7 @@ function Invoke-Native {
 
 # ---- build
 if (-not $SkipBuild) {
-    Invoke-Native 'cargo build' { cargo build -p app-win --release }
+    Invoke-Native 'cargo build' { cargo build -p app-win -p dyn-notify --release }
 }
 
 # ---- version + target dir (respects CARGO_TARGET_DIR)
@@ -57,6 +57,9 @@ $zip = Join-Path $dist "22nd-Dynamic-windows-x64-$version.zip"
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage '22nd Dynamic.exe')
+# The AI-agent hook / script bridge (Studio > Agents > Install Hooks points at it).
+$notify = Join-Path $targetDir 'release\22nd-notify.exe'
+if (Test-Path -LiteralPath $notify) { Copy-Item -LiteralPath $notify -Destination $stage }
 foreach ($doc in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md') {
     Copy-Item -LiteralPath (Join-Path $root $doc) -Destination $stage
 }

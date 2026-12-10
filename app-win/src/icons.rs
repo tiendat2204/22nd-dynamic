@@ -57,6 +57,10 @@ pub fn glyph(symbol: &str) -> Option<char> {
         // The next meeting: the pill / badge, the card's Join.
         "calendar" => 0xE787,   // Calendar
         "video.fill" => 0xE714, // Video
+        // AI agents without a brand mark (`dyn_style::agent::icon`), scripts.
+        "sparkle" => 0xE735,                                  // FavoriteStarFill
+        "chevron.left.forwardslash.chevron.right" => 0xE943, // Code
+        "hammer.fill" => 0xE90F,                              // Repair
         "xmark" => 0xE711,     // Cancel
         // Downloads, system notices, Keep Awake, the banner's Copy code.
         "arrow.down.circle" => 0xE896,  // Download
@@ -85,6 +89,10 @@ pub fn glyph(symbol: &str) -> Option<char> {
 /// Glyph for `symbol` as a string; an unknown name falls back to the music
 /// note so the slot never renders as an empty box.
 pub fn glyph_str(symbol: &str) -> String {
+    // A brand mark's token passes through: the text surface draws its path.
+    if dyn_style::brand::Brand::from_token(symbol).is_some() {
+        return symbol.to_string();
+    }
     glyph(symbol).or_else(|| glyph("music.note")).map(String::from).unwrap_or_default()
 }
 

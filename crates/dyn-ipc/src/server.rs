@@ -7,7 +7,7 @@
 //! line within [`HELLO_TIMEOUT`] (Unix).
 
 use std::io::{self, BufReader, Write};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,17 +25,23 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Receives every accepted message (on a listener thread: hop to the main thread).
 pub type Handler = Arc<dyn Fn(AgentEvent) + Send + Sync + 'static>;
 
+/// Seconds the app waits for an answer (`agents.timeout_s`), told to each
+/// asking client first ([`crate::Ack`]) so the bridge waits exactly as long.
+/// The app updates it when the setting changes.
+pub type WaitSecs = Arc<AtomicU64>;
+
 /// Shared per-listener state.
 struct Shared {
     handler: Handler,
+    wait: WaitSecs,
     clients: AtomicUsize,
     asks: AtomicU64,
     rate: Mutex<(Instant, u32)>,
 }
 
 impl Shared {
-    fn new(handler: Handler) -> Arc<Shared> {
-        Arc::new(Shared { handler, clients: AtomicUsize::new(0), asks: AtomicU64::new(0), rate: Mutex::new((Instant::now(), 0)) })
+    fn new(handler: Handler, wait: WaitSecs) -> Arc<Shared> {
+        Arc::new(Shared { handler, wait, clients: AtomicUsize::new(0), asks: AtomicU64::new(0), rate: Mutex::new((Instant::now(), 0)) })
     }
 
     /// Count a message against the per-second budget.
@@ -87,6 +93,11 @@ fn serve<R: io::Read, W: Write + Send + 'static>(shared: &Shared, reader: R, wri
         return;
     }
     msg.ask_id = shared.asks.fetch_add(1, Ordering::SeqCst) + 1;
+    // Tell the client how long the island waits (it waits as long, plus a margin).
+    let mut writer = writer;
+    if writer.write_all(to_line(&crate::Ack { wait: shared.wait.load(Ordering::SeqCst) }).as_bytes()).and_then(|_| writer.flush()).is_err() {
+        return;
+    }
     let writer = Mutex::new(Some(writer));
     let reply = Responder::new(move |d: Decision| {
         if let Some(mut w) = writer.lock().ok().and_then(|mut g| g.take()) {
@@ -107,23 +118,34 @@ fn serve<R: io::Read, W: Write + Send + 'static>(shared: &Shared, reader: R, wri
     }
 }
 
-/// A running listener. Dropping it does not stop the accept thread (the app
-/// keeps one for its lifetime); on Unix it removes the socket file.
+/// A running listener. Dropping it stops accepting (the accept thread is
+/// woken and ends; clients already connected finish) and, on Unix, removes
+/// the socket file.
 pub struct Listener {
     pub endpoint: Endpoint,
+    stop: Arc<AtomicBool>,
 }
 
-#[cfg(unix)]
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.endpoint.0);
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the blocked accept so the thread sees the flag.
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::net::UnixStream::connect(&self.endpoint.0);
+            let _ = std::fs::remove_file(&self.endpoint.0);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&self.endpoint.0);
+        }
     }
 }
 
 // ---------------------------------------------------------------- unix
 
 #[cfg(unix)]
-pub fn listen(endpoint: Endpoint, handler: Handler) -> io::Result<Listener> {
+pub fn listen(endpoint: Endpoint, handler: Handler, wait: WaitSecs) -> io::Result<Listener> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -144,10 +166,19 @@ pub fn listen(endpoint: Endpoint, handler: Handler) -> io::Result<Listener> {
     }
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    let shared = Shared::new(handler);
+    let shared = Shared::new(handler, wait);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     std::thread::Builder::new().name("dyn-ipc-accept".into()).spawn(move || {
         for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(stream) = stream else {
+                // EMFILE and friends: back off instead of spinning.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
             if !same_user(&stream) {
                 continue;
             }
@@ -173,7 +204,7 @@ pub fn listen(endpoint: Endpoint, handler: Handler) -> io::Result<Listener> {
             });
         }
     })?;
-    Ok(Listener { endpoint })
+    Ok(Listener { endpoint, stop })
 }
 
 /// Closes the write half once the answer is written, so the client sees the end.
@@ -211,16 +242,21 @@ fn same_user(s: &std::os::unix::net::UnixStream) -> bool {
 // ---------------------------------------------------------------- windows
 
 #[cfg(windows)]
-pub fn listen(endpoint: Endpoint, handler: Handler) -> io::Result<Listener> {
+pub fn listen(endpoint: Endpoint, handler: Handler, wait: WaitSecs) -> io::Result<Listener> {
     use std::os::windows::io::FromRawHandle;
 
     let name = endpoint.0.clone();
     // The first instance must be ours (FILE_FLAG_FIRST_PIPE_INSTANCE): fails if the name is taken.
     let first = pipe::create(&name, true)?;
-    let shared = Shared::new(handler);
+    let shared = Shared::new(handler, wait);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
     std::thread::Builder::new().name("dyn-ipc-accept".into()).spawn(move || {
         let mut next = Some(first);
         loop {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
             let h = match next.take() {
                 Some(h) => h,
                 None => match pipe::create(&name, false) {
@@ -231,7 +267,7 @@ pub fn listen(endpoint: Endpoint, handler: Handler) -> io::Result<Listener> {
                     }
                 },
             };
-            if !pipe::accept(h) {
+            if !pipe::accept(h) || stopped.load(Ordering::SeqCst) {
                 pipe::close(h);
                 continue;
             }
@@ -251,7 +287,7 @@ pub fn listen(endpoint: Endpoint, handler: Handler) -> io::Result<Listener> {
             });
         }
     })?;
-    Ok(Listener { endpoint })
+    Ok(Listener { endpoint, stop })
 }
 
 #[cfg(windows)]
@@ -259,40 +295,19 @@ mod pipe {
     use std::io;
     use std::path::Path;
 
-    use windows::core::{HSTRING, PCWSTR, PWSTR};
+    use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    };
-    use windows::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     const BUF: u32 = crate::MAX_LINE as u32;
 
-    /// The current user's SID as text (`S-1-5-21-…`).
-    fn user_sid() -> io::Result<String> {
-        // SAFETY: plain Win32 calls with owned out-buffers; handles closed below.
-        unsafe {
-            let mut token = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(io::Error::other)?;
-            let mut len = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-            let mut buf = vec![0u8; len as usize];
-            let r = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len);
-            let _ = CloseHandle(token);
-            r.map_err(io::Error::other)?;
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut s = PWSTR::null();
-            ConvertSidToStringSidW(user.User.Sid, &mut s).map_err(io::Error::other)?;
-            let out = s.to_string().map_err(io::Error::other);
-            let _ = LocalFree(Some(HLOCAL(s.0.cast())));
-            out
-        }
-    }
+    pub use crate::winsec::current_user_sid as user_sid;
+
 
     /// A new pipe instance: full access for the current user only (protected
     /// DACL), local clients only.
@@ -353,6 +368,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
 
+    fn w(secs: u64) -> WaitSecs {
+        Arc::new(AtomicU64::new(secs))
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("dyn-ipc-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -368,7 +387,7 @@ mod tests {
         let path = scratch("status");
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
-        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap())).unwrap();
+        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
@@ -378,9 +397,12 @@ mod tests {
         assert_eq!(ev.msg.phase, Phase::Working);
         assert!(ev.reply.is_none());
         // A second listener on the same path refuses.
-        assert_eq!(listen(Endpoint(path.clone()), Arc::new(|_| {})).err().map(|e| e.kind()), Some(io::ErrorKind::AddrInUse));
+        assert_eq!(listen(Endpoint(path.clone()), Arc::new(|_| {}), w(60)).err().map(|e| e.kind()), Some(io::ErrorKind::AddrInUse));
         drop(l);
         assert!(!path.exists(), "socket removed");
+        // Listening again after a stop works (the old thread ended).
+        let again = listen(Endpoint(path.clone()), Arc::new(|_| {}), w(60)).unwrap();
+        drop(again);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
@@ -395,6 +417,7 @@ mod tests {
                     std::thread::spawn(move || r.respond(Decision::Allow));
                 }
             }),
+            w(60),
         )
         .unwrap();
         let got = client::post(&l.endpoint, &hello(Phase::Ask, true), Duration::from_secs(3)).unwrap();
@@ -407,7 +430,7 @@ mod tests {
         let path = scratch("pass");
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
-        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap())).unwrap();
+        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
         // The app passes: the client sees the end without a decision.
         let ep = l.endpoint.clone();
         let t = std::thread::spawn(move || client::post(&ep, &hello(Phase::Ask, true), Duration::from_secs(3)).unwrap());
@@ -426,11 +449,25 @@ mod tests {
     }
 
     #[test]
+    fn the_client_waits_as_long_as_the_island_says() {
+        let path = scratch("ack");
+        // The island waits 1 s; the client's own cap is a minute: it gives up
+        // after the island's wait plus the margin, not the cap.
+        let l = listen(Endpoint(path.clone()), Arc::new(|_| {}), w(1)).unwrap();
+        let t = std::time::Instant::now();
+        let got = client::post(&l.endpoint, &hello(Phase::Ask, true), Duration::from_secs(60)).unwrap();
+        assert_eq!(got, None);
+        let took = t.elapsed();
+        assert!(took >= Duration::from_secs(1 + client::WAIT_MARGIN - 1) && took < Duration::from_secs(20), "{took:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn junk_and_client_withdrawals_are_ignored() {
         let path = scratch("junk");
         let (tx, rx) = mpsc::channel::<AgentEvent>();
         let tx = Mutex::new(tx);
-        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap())).unwrap();
+        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
         {
             use std::io::Write;
             let mut s = std::os::unix::net::UnixStream::connect(&l.endpoint.0).unwrap();

@@ -44,6 +44,23 @@ pub fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// An agent message as an activity: the working pill shows the tool's mark
+/// and "Claude · project"; the cards (`polish::alert_for`) read
+/// "title · subtitle" under a status glyph; the ask card is drawn from
+/// [`crate::island::AgentAskView`] instead.
+pub fn agent_activity(kind: Kind, msg: &dyn_core::agent::AgentMsg, lang: Language, logos: bool) -> Activity {
+    use dyn_style::agent as tok;
+    let status = tok::status(msg.phase);
+    let (r, g, b, _) = status.tint();
+    let sub = tok::subtitle(msg).unwrap_or_else(|k| t_in(lang, k).to_string());
+    let sub = sub.lines().next().unwrap_or("").to_string();
+    let text = match kind {
+        Kind::Agent | Kind::AgentAsk => tok::title(msg),
+        _ => format!("{} · {}", tok::title(msg), sub),
+    };
+    Activity { icon: tok::glyph(msg, logos).to_string(), text, level: None, tint: (r, g, b), id: 0 }
+}
+
 /// Volume steps of scroll-volume (1/16 of the range, like macOS).
 const VOLUME_STEP: f32 = 1.0 / 16.0;
 
@@ -83,6 +100,14 @@ pub struct Settings {
     /// `developer.long_commands`: the "long command finished" card (its rules:
     /// [`SystemState::set_dev_rules`]).
     pub long_commands: bool,
+    /// `agents.enabled`: AI-agent sessions and script messages.
+    pub agents: bool,
+    /// `agents.approvals`: answer permission requests from the island.
+    pub approvals: bool,
+    /// `agents.timeout_s`: how long a request waits.
+    pub agent_timeout_s: u32,
+    /// `agents.brand_logos`: the tools' marks (else plain glyphs).
+    pub brand_logos: bool,
 }
 
 impl Settings {
@@ -126,6 +151,10 @@ impl Settings {
             quota_warn: c.ai_quota.warn_percent,
             quota_critical: c.ai_quota.critical_percent,
             long_commands: c.developer.long_commands,
+            agents: c.agents.enabled,
+            approvals: c.agents.approvals,
+            agent_timeout_s: c.agents.timeout_s,
+            brand_logos: c.agents.brand_logos,
         }
     }
 }
@@ -201,11 +230,17 @@ pub struct SystemState {
     weather: Option<dyn_core::weather::WeatherNow>,
     /// The latest AI quota reading per provider (Claude, Codex; `ai_quota.*`).
     quota: [Option<dyn_core::quota::QuotaReading>; 2],
+    /// AI-agent sessions' open permission requests (`dyn_core::agent`).
+    agents: dyn_core::agent::AgentBoard,
+    /// The ask cards' content, by arbiter entry id (pruned as entries go).
+    asks: Vec<crate::island::AgentAskView>,
 }
 
 impl SystemState {
     pub fn new(settings: Settings) -> SystemState {
-        SystemState { settings, ..Default::default() }
+        // A request the card cannot show in full can never be allowed.
+        let agents = dyn_core::agent::AgentBoard::new().with_fit(|d, t| dyn_style::agent::rows(d, t).full);
+        SystemState { settings, agents, ..Default::default() }
     }
 
     #[cfg(test)]
@@ -264,6 +299,10 @@ impl SystemState {
             if q.as_ref().is_some_and(|r| !s.quota_wants(r.provider)) {
                 *q = None;
             }
+        }
+        if !s.agents {
+            self.agents.pass_all();
+            self.asks.clear();
         }
         if !s.downloads && !self.downloads.is_empty() {
             self.downloads.clear();
@@ -341,6 +380,7 @@ impl SystemState {
                 *slot = next;
                 Reaction { refresh, ..Default::default() }
             }
+            Event::Agent(a) => self.on_agent(a.clone()),
             Event::NowPlaying(_)
             | Event::Calendar(_)
             | Event::Lyrics(_)
@@ -550,7 +590,101 @@ impl SystemState {
         let secs = self.settings.banner_secs();
         let ch = self.banners.due(now, secs, self.hovered);
         let r = self.sync_banner(ch);
-        self.arbiter.expire(now) | r.refresh
+        let gone = self.arbiter.expire(now) | r.refresh;
+        let next = self.sweep_agents();
+        gone | next.refresh
+    }
+
+    // ------------------------------------------------------------ agents
+
+    fn on_agent(&mut self, ev: dyn_core::agent::AgentEvent) -> Reaction {
+        use dyn_core::agent::Decision;
+        if !self.settings.agents {
+            if let Some(r) = ev.reply {
+                r.respond(Decision::Pass);
+            }
+            return Reaction::default();
+        }
+        let secs = dyn_settings::config::Agents { timeout_s: self.settings.agent_timeout_s, ..Default::default() }.timeout_secs();
+        let step = self.agents.apply(ev, self.settings.approvals, secs);
+        self.agent_step(step)
+    }
+
+    /// Show what the board says.
+    fn agent_step(&mut self, step: dyn_core::agent::Step) -> Reaction {
+        use dyn_core::agent::Step;
+        match step {
+            Step::None => Reaction::default(),
+            Step::Remove { key } => self.remove_agent(key),
+            Step::Push { kind, key, secs, msg } => {
+                let a = agent_activity(kind, &msg, self.settings.language, self.settings.brand_logos);
+                let p = self.arbiter.push_keyed_for(kind, key, a, self.now, secs);
+                if p.arrival {
+                    self.arrival = Some(p.id);
+                }
+                self.asks.retain(|q| q.key != key);
+                if kind == Kind::AgentAsk {
+                    use dyn_style::agent as tok;
+                    let rows = tok::rows(&msg.detail, msg.truncated);
+                    self.asks.push(crate::island::AgentAskView {
+                        id: p.id,
+                        key,
+                        icon: tok::glyph(&msg, self.settings.brand_logos).to_string(),
+                        title: tok::ask_title(&msg),
+                        ask_id: msg.ask_id,
+                        always_rule: (msg.can_always && rows.full).then(|| msg.always_rule.clone()),
+                        full: rows.full,
+                        rows: rows.lines,
+                    });
+                }
+                Reaction { refresh: true, rearm: true, ..Default::default() }
+            }
+        }
+    }
+
+    fn remove_agent(&mut self, key: u64) -> Reaction {
+        let id = self.arbiter.agent_entry(key).map(|e| e.id);
+        self.asks.retain(|q| q.key != key);
+        match id {
+            Some(id) if self.arbiter.remove(id) => Reaction { refresh: true, rearm: true, ..Default::default() },
+            _ => Reaction::default(),
+        }
+    }
+
+    /// Request `ask_id` of session `key` still has its card.
+    fn ask_live(arbiter: &Arbiter<Activity>, asks: &[crate::island::AgentAskView], key: u64, ask_id: u64) -> bool {
+        arbiter.agent_entry(key).is_some_and(|e| e.kind == Kind::AgentAsk && asks.iter().any(|q| q.id == e.id && q.ask_id == ask_id))
+    }
+
+    /// Pass requests whose card went (timed out, swiped away); the next
+    /// request of the session shows; forget gone views.
+    fn sweep_agents(&mut self) -> Reaction {
+        let steps = {
+            let (arb, asks) = (&self.arbiter, &self.asks);
+            self.agents.sweep(|k, id| Self::ask_live(arb, asks, k, id))
+        };
+        let arb = &self.arbiter;
+        self.asks.retain(|q| arb.get(q.id).is_some());
+        steps.into_iter().fold(Reaction::default(), |r, st| r.or(self.agent_step(st)))
+    }
+
+    /// Allow / Deny / Always (a button) or Pass (Esc) for request `ask_id`
+    /// of session `key`: only the request on the card can be answered; its
+    /// card goes or the session's next request takes it.
+    pub fn answer_agent(&mut self, key: u64, ask_id: u64, d: dyn_core::agent::Decision) -> Reaction {
+        let live = Self::ask_live(&self.arbiter, &self.asks, key, ask_id);
+        match self.agents.answer(key, ask_id, d) {
+            None => Reaction::default(),
+            Some(dyn_core::agent::Step::Remove { key }) if live => self.remove_agent(key),
+            Some(dyn_core::agent::Step::Remove { .. }) => Reaction::default(),
+            Some(step) => self.agent_step(step),
+        }
+    }
+
+    /// The ask card attached now, if any.
+    pub fn agent_ask(&self) -> Option<&crate::island::AgentAskView> {
+        let id = self.split().activity.map(|a| a.id)?;
+        self.asks.iter().find(|q| q.id == id)
     }
 
     // ------------------------------------------------------------ banners
@@ -589,6 +723,7 @@ impl SystemState {
         if self.alert.is_some_and(|(a, _)| a == id) {
             self.alert = None;
         }
+        let _ = self.sweep_agents();
         Reaction { refresh: true, rearm: true, ..Default::default() }
     }
 
@@ -704,6 +839,7 @@ impl SystemState {
         d.bubble = s.bubble;
         d.arrival = self.arrival;
         d.banner = self.banner().cloned();
+        d.agent_ask = self.agent_ask().cloned();
         d.status = self.status_text();
         d.privacy = self.privacy_dots();
         d.monitor = self.monitor();

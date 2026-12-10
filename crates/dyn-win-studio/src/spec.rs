@@ -13,11 +13,12 @@ pub enum Section {
     Lyrics,
     Media,
     System,
+    Agents,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [Self::Glass, Self::Island, Self::Lyrics, Self::Media, Self::System, Self::About];
+    pub const ALL: [Section; 7] = [Self::Glass, Self::Island, Self::Lyrics, Self::Media, Self::System, Self::Agents, Self::About];
 
     /// i18n key of the section's title.
     pub fn title_key(self) -> &'static str {
@@ -27,6 +28,7 @@ impl Section {
             Self::Lyrics => "section.lyrics",
             Self::Media => "section.media",
             Self::System => "section.system",
+            Self::Agents => "section.agents",
             Self::About => "section.about",
         }
     }

@@ -189,6 +189,7 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 pub fn on_settings(cfg: &crate::settings::Config) {
     crate::backends::apply(cfg);
     crate::dev::on_settings(cfg);
+    crate::agents::apply(cfg);
     if !cfg.system.downloads {
         clear_downloads();
     }
@@ -352,6 +353,7 @@ fn handle(ev: Event) {
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
         Event::Hotkey(h) => crate::input::hotkey(h),
         Event::Dev(d) => crate::dev::on_dev(d),
+        Event::Agent(a) => crate::agents::on_event(a),
     }
 }
 
@@ -840,6 +842,32 @@ pub(crate) fn show_activity_keyed(kind: Kind, key: u64, a: Activity, secs: f64) 
     id
 }
 
+/// An agent session's activity (`crate::agents`): its own keyed slot, so
+/// several sessions coexist.
+pub(crate) fn show_agent(kind: Kind, key: u64, a: Activity, secs: f64) -> u64 {
+    show_activity_keyed(kind, key, a, secs)
+}
+
+/// The agent session `key` ended: its entry goes.
+pub(crate) fn remove_agent(key: u64) {
+    let removed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let id = s.arbiter.agent_entry(key).map(|e| e.id);
+        id.is_some_and(|id| s.arbiter.remove(id))
+    });
+    if removed {
+        arm_expiry();
+        refresh();
+    }
+}
+
+/// Request `ask_id` of session `key` still has its card (not timed out or swiped away).
+pub(crate) fn agent_ask_live(key: u64, ask_id: u64) -> bool {
+    STATE.with(|s| {
+        s.borrow().arbiter.agent_entry(key).is_some_and(|e| e.kind == Kind::AgentAsk && e.payload.ask.as_ref().is_some_and(|a| a.ask_id == ask_id))
+    })
+}
+
 /// One one-shot timer at the arbiter's next deadline; after every expiry it
 /// re-arms (an entry pushed since, or a timer that fired early, must not be
 /// left without one). A newer arm cancels an older one.
@@ -1004,6 +1032,12 @@ fn nudge_volume(up: bool) {
 
 /// Push current state into the island.
 pub fn refresh() {
+    refresh_island();
+    // A request whose card went (timed out, swiped away) asks in the terminal.
+    crate::agents::sweep();
+}
+
+fn refresh_island() {
     let timer_active = crate::widgets::timer::is_active();
     let mut translation = (None, false);
     let mut area = (None, None, None, None);
@@ -1251,6 +1285,7 @@ pub fn action(name: &str) {
         // The mixer's cue was clicked: the picker's Apps view.
         "mixer-apps" => return island::with(|i| i.show_mixer_apps()).unwrap_or(()),
         "reveal-download" => return reveal_download(),
+        a if crate::agents::action(a) => return,
         "shuffle" | "repeat" => return play_mode(name == "shuffle"),
         "lyrics-earlier" => return nudge_lyrics(Some(-crate::settings::config::Lyrics::NUDGE_STEP_S)),
         "lyrics-later" => return nudge_lyrics(Some(crate::settings::config::Lyrics::NUDGE_STEP_S)),

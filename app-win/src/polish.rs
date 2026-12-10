@@ -218,7 +218,7 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
     match icon {
         // The focus timer's "done" (`pages::focus_done_activity`) wiggles: the
         // timer ended; "Downloaded · report.pdf" (`glance::download_done`) bounces.
-        "checkmark.circle.fill" => match text.split_once(" · ") {
+        "checkmark.circle.fill" => match text.rsplit_once(" · ") {
             Some((title, sub)) => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
             None => Some(card(text, "", Status::Done, SymbolEffect::Wiggle)),
         },
@@ -253,7 +253,11 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
                 None => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
             }
         }
-        _ => status.map(|s| card(text, "", s, s.effect())),
+        // Rex status glyphs (agents: "Claude · proj · Waiting for you").
+        _ => status.map(|s| {
+            let (title, sub) = text.rsplit_once(" · ").unwrap_or((text, ""));
+            card(title, sub, s, s.effect())
+        }),
     }
 }
 

@@ -91,6 +91,9 @@ pub struct Activity {
     /// What VoiceOver says instead of the text (the meeting pill shows
     /// "in 5 min" but says "Standup, in 5 min").
     pub speech: Option<String>,
+    /// An AI agent's permission request: the card is the ask card
+    /// (`dyn_style::agent`) with Allow / Deny, and stays until answered.
+    pub ask: Option<AgentAsk>,
 }
 
 impl Activity {
@@ -112,6 +115,21 @@ pub struct CardButtons {
     pub close_label: String,
     /// Action fired by the ×.
     pub on_close: String,
+}
+
+/// The permission request an ask card answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentAsk {
+    /// The session's arbiter key (`dyn_core::agent::session_key`).
+    pub key: u64,
+    /// The request on the card: every answer names it.
+    pub ask_id: u64,
+    /// The command as rows (`dyn_style::agent::rows`).
+    pub rows: Vec<String>,
+    /// Every character is on the card: Allow is offered.
+    pub full: bool,
+    /// The rule "Always Allow" saves (offered only with one).
+    pub always_rule: Option<String>,
 }
 
 /// What the detached bubble beside the island shows (the arbiter's second
@@ -388,6 +406,11 @@ pub struct Island {
     alert_view: AlertView,
     /// An alert just replaced another in place: its content materializes.
     alert_arrived: Cell<bool>,
+    /// When the ask card's request (content) last changed: its buttons arm
+    /// `dyn_style::agent::ARM_SECS` later.
+    ask_since: Cell<f64>,
+    /// The command laid out in more lines than rows (Allow hidden).
+    ask_overflow: Cell<bool>,
     /// `--glass-merge` (macOS 26): island and bubble glass merged by an
     /// `NSGlassEffectContainerView` instead of the metaball mask.
     glass_merge: Option<GlassMerge>,
@@ -413,6 +436,13 @@ struct AlertView {
     close: Retained<NSButton>,
     /// The glyph shown (re-set only on change: setting it ends an effect).
     shown_icon: RefCell<String>,
+    /// The ask card's command rows (monospaced) and its Always caption.
+    command: Retained<NSTextField>,
+    caption: Retained<NSTextField>,
+    /// The ask card's buttons (`dyn_style::agent`): hidden on other cards.
+    allow: Retained<NSButton>,
+    deny: Retained<NSButton>,
+    always: Retained<NSButton>,
 }
 
 /// The `--glass-merge` experiment's views (see `GlassMerge::build`).
@@ -656,12 +686,40 @@ define_class!(
             with(|i| i.close_card(None));
         }
 
+        /// The ask card's buttons (`dyn_style::agent`): the card's session answers.
+        #[unsafe(method(actionAgentAllow:))]
+        fn action_agent_allow(&self, _s: Option<&AnyObject>) { self.answer_ask(dyn_style::agent::AskButton::Allow.action()); }
+        #[unsafe(method(actionAgentDeny:))]
+        fn action_agent_deny(&self, _s: Option<&AnyObject>) { self.answer_ask(dyn_style::agent::AskButton::Deny.action()); }
+        #[unsafe(method(actionAgentAlways:))]
+        fn action_agent_always(&self, _s: Option<&AnyObject>) { self.answer_ask(dyn_style::agent::AskButton::Always.action()); }
+
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool { true }
     }
 );
 
 impl HostView {
+    /// Fire `<verb>:<session key>:<request>` for the ask card on screen —
+    /// only for a press that began on this same request, after the card had
+    /// been up `ARM_SECS` (a click aimed at a card that just changed counts
+    /// for nothing).
+    fn answer_ask(&self, verb: &str) {
+        let Some((ask, since)) = with(|i| i.ask_ref().map(|a| (a, i.ask_since.get()))).flatten() else { return };
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        // A click: the press must have begun on this request, once armed.
+        // VoiceOver / Full Keyboard Access (no mouse event): the card must
+        // have been up `ARM_SECS` when the press is performed.
+        let by_mouse = MainThreadMarker::new()
+            .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
+            .is_some_and(|e| matches!(e.r#type(), objc2_app_kit::NSEventType::LeftMouseUp | objc2_app_kit::NSEventType::LeftMouseDown));
+        let (pressed_at, pressed_on) = if by_mouse { LAST_PRESS.with(Cell::get) } else { (now, ask.ask_id) };
+        if pressed_on != ask.ask_id || !dyn_style::agent::armed(since, pressed_at) {
+            return;
+        }
+        self.fire(&dyn_style::agent::action(verb, ask.key, ask.ask_id));
+    }
+
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(HostIvars { on_action: RefCell::new(None) });
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -900,6 +958,12 @@ fn found(name: &str, img: Option<Retained<NSImage>>) -> Option<Retained<NSImage>
 
 /// A semibold SF Symbol at `points`, built once and then served from a cache.
 fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
+    // An AI tool's brand mark (`dyn_style::brand`): drawn, not an SF Symbol.
+    if let Some(brand) = dyn_style::brand::Brand::from_token(name) {
+        let hc = crate::accessibility::increase_contrast();
+        let key = (format!("{name}@{hc}"), points.to_bits(), 0);
+        return SYMBOLS.with(|cache| cache.borrow_mut().entry(key).or_insert_with(|| Some(brand_image(brand, points, hc))).clone());
+    }
     let weight = unsafe { NSFontWeightSemibold };
     let key = (name.to_owned(), points.to_bits(), weight.to_bits());
     SYMBOLS.with(|cache| {
@@ -913,6 +977,55 @@ fn symbol(name: &str, points: CGFloat) -> Option<Retained<NSImage>> {
             })
             .clone()
     })
+}
+
+/// A brand mark as a vector image `points` tall, in the brand colour; under
+/// Increase Contrast a template image (it takes the view's tint, monochrome).
+fn brand_image(brand: dyn_style::brand::Brand, points: CGFloat, high_contrast: bool) -> Retained<NSImage> {
+    use dyn_style::brand::{Seg, VIEW_BOX};
+    use objc2_app_kit::NSBezierPath;
+    let segs = brand.segments();
+    let (r, g, b) = brand.tint(high_contrast);
+    let draw = block2::RcBlock::new(move |rect: NSRect| -> objc2::runtime::Bool {
+        let k = rect.size.height / VIEW_BOX;
+        let p = |x: f64, y: f64| NSPoint::new(rect.origin.x + x * k, rect.origin.y + y * k);
+        let path = NSBezierPath::bezierPath();
+        let mut cur = NSPoint::ZERO;
+        for s in &segs {
+            match *s {
+                Seg::Move(x, y) => {
+                    cur = p(x, y);
+                    path.moveToPoint(cur);
+                }
+                Seg::Line(x, y) => {
+                    cur = p(x, y);
+                    path.lineToPoint(cur);
+                }
+                Seg::Cubic(a, b2, c, d, e, f) => {
+                    cur = p(e, f);
+                    path.curveToPoint_controlPoint1_controlPoint2(cur, p(a, b2), p(c, d));
+                }
+                Seg::Quad(qx, qy, e, f) => {
+                    // Quadratic → cubic: controls two thirds of the way to the control point.
+                    let (q, end) = (p(qx, qy), p(e, f));
+                    let c1 = NSPoint::new(cur.x + 2.0 / 3.0 * (q.x - cur.x), cur.y + 2.0 / 3.0 * (q.y - cur.y));
+                    let c2 = NSPoint::new(end.x + 2.0 / 3.0 * (q.x - end.x), end.y + 2.0 / 3.0 * (q.y - end.y));
+                    path.curveToPoint_controlPoint1_controlPoint2(end, c1, c2);
+                    cur = end;
+                }
+                Seg::Close => path.closePath(),
+            }
+        }
+        if brand.even_odd() {
+            path.setWindingRule(objc2_app_kit::NSWindingRule::EvenOdd);
+        }
+        color(r, g, b, 1.0).setFill();
+        path.fill();
+        objc2::runtime::Bool::YES
+    });
+    let img = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(points, points), true, &draw);
+    img.setTemplate(high_contrast);
+    img
 }
 
 /// A semibold SF Symbol at `points` drawn with `variableValue` (0..=1): the
@@ -938,6 +1051,11 @@ fn variable_symbol(name: &str, points: CGFloat, value: f64) -> Option<Retained<N
     })
 }
 
+thread_local! {
+    /// The last button press: (media time it began, the ask card's request then).
+    static LAST_PRESS: Cell<(f64, u64)> = const { Cell::new((f64::NEG_INFINITY, 0)) };
+}
+
 define_class!(
     /// Borderless symbol button with press feedback (`motion::press`).
     #[unsafe(super(NSButton, objc2_app_kit::NSControl, NSView, objc2_app_kit::NSResponder, objc2_foundation::NSObject))]
@@ -951,6 +1069,9 @@ define_class!(
         /// mouse-up, after firing the action), so down / up bracket it.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, e: &NSEvent) {
+            // When this press began and on which ask card (`answer_ask` arms on it).
+            let ask = with(|i| i.ask_ref().map(|a| a.ask_id)).flatten().unwrap_or(0);
+            LAST_PRESS.with(|p| p.set((objc2_quartz_core::CACurrentMediaTime(), ask)));
             let at = self.convertPoint_fromView(e.locationInWindow(), None);
             self.pressed(true, Some(at));
             unsafe {
@@ -1447,11 +1568,70 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         b.setHidden(true);
         root.addSubview(b);
     }
+    let command = role_label(mtm, TextRole::Artist);
+    command.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(CGFloat::from(dyn_style::agent::COMMAND_PT), unsafe { NSFontWeightRegular })));
+    command.setMaximumNumberOfLines(dyn_style::agent::MAX_ROWS as isize);
+    // Rows are pre-wrapped by display width; character wrapping shows any
+    // overflow as an extra line, which the render then counts.
+    command.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByCharWrapping);
+    command.setUsesSingleLineMode(false);
+    let caption = role_label(mtm, TextRole::Artist);
+    caption.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
+    for t in [&command, &caption] {
+        t.setHidden(true);
+        crate::accessibility::set_decorative(t);
+        root.addSubview(t);
+    }
+    let allow = ask_button(host, sel!(actionAgentAllow:), true);
+    let deny = ask_button(host, sel!(actionAgentDeny:), false);
+    let always = ask_button(host, sel!(actionAgentAlways:), false);
+    for b in [&allow, &deny, &always] {
+        b.setHidden(true);
+        root.addSubview(b);
+    }
     root.setAccessibilityElement(true);
     root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
     layer(&root).setOpacity(0.0);
     root.setHidden(true);
-    AlertView { root, tile, icon, title, subtitle, primary, close, shown_icon: RefCell::new(String::new()) }
+    AlertView { root, tile, icon, title, subtitle, primary, close, shown_icon: RefCell::new(String::new()), command, caption, allow, deny, always }
+}
+
+/// The command label shows its text in `rows` lines (no wrapped overflow):
+/// measured at the label's width.
+fn command_fits(label: &NSTextField, rows: usize) -> bool {
+    let Some(cell) = label.cell() else { return false };
+    let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(label.frame().size.width, 10_000.0));
+    let text = label.stringValue();
+    let need = cell.cellSizeForBounds(bounds).height;
+    // The same label holding exactly `rows` one-cell lines.
+    label.setStringValue(&NSString::from_str(&vec!["x"; rows.max(1)].join("\n")));
+    let room = cell.cellSizeForBounds(bounds).height;
+    label.setStringValue(&text);
+    need <= room + 0.5
+}
+
+/// A capsule button of the ask card: a quiet fill, the primary label; Allow
+/// is tinted attention blue. None is the default (Return does nothing).
+fn ask_button(host: &HostView, action: Sel, tinted: bool) -> Retained<NSButton> {
+    let b: Retained<PressButton> = unsafe {
+        msg_send![<PressButton as objc2::ClassType>::class(), buttonWithTitle: &*NSString::from_str(""), target: host, action: action]
+    };
+    let b: Retained<NSButton> = Retained::into_super(b);
+    b.setBordered(false);
+    b.setWantsLayer(true);
+    b.setFont(Some(&NSFont::systemFontOfSize_weight(CGFloat::from(dyn_style::agent::BUTTON_PT), unsafe { NSFontWeightMedium })));
+    b.setContentTintColor(Some(&ramp(Label::Primary)));
+    let l = layer(&b);
+    l.setCornerRadius(CGFloat::from(dyn_style::agent::BUTTON_H) / 2.0);
+    l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    let bg = if tinted {
+        let (r, g, bl) = dyn_style::status::ATTENTION_BLUE;
+        color(r, g, bl, 0.32)
+    } else {
+        ramp(Label::Quaternary)
+    };
+    l.setBackgroundColor(Some(&bg.CGColor()));
+    b
 }
 
 // ---------------------------------------------------------------- glass merge
@@ -2169,6 +2349,8 @@ impl Island {
             alert_gen: Cell::new(0),
             alert_view,
             alert_arrived: Cell::new(false),
+            ask_since: Cell::new(f64::INFINITY),
+            ask_overflow: Cell::new(false),
             glass_merge,
             page_language: Cell::new(None),
         }
@@ -2371,11 +2553,10 @@ impl Island {
             (Some(n), Mode::Compact) => NSSize::new(n.width + 2.0 * 46.0, n.height),
             (Some(n), Mode::Activity) if self.alert.borrow().is_some() => {
                 // Under the notch: the card hangs below the notch's own height.
-                NSSize::new(CGFloat::from(dyn_style::alert::SIZE.0).max(n.width + 2.0 * 78.0), n.height + CGFloat::from(dyn_style::alert::SIZE.1))
+                let card = self.card_size();
+                NSSize::new(card.width.max(n.width + 2.0 * 78.0), n.height + card.height)
             }
-            (None, Mode::Activity) if self.alert.borrow().is_some() => {
-                NSSize::new(CGFloat::from(dyn_style::alert::SIZE.0), CGFloat::from(dyn_style::alert::SIZE.1))
-            }
+            (None, Mode::Activity) if self.alert.borrow().is_some() => self.card_size(),
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
             (Some(_), Mode::Expanded) => NSSize::new(NOTCH_EXPANDED_W, NOTCH_EXPANDED_PAD + TAB_ROW + self.page_h()),
             (None, Mode::Compact) => self.floating_compact_size(),
@@ -2600,6 +2781,8 @@ impl Island {
             (true, _) => 10.0,
             // Apple's island: 44 at <= 160 tall; ours is taller (`EXPANDED_RADIUS`).
             (false, Mode::Expanded) => CGFloat::from(tok_layout::EXPANDED_RADIUS),
+            // The ask card is a rounded card, not a capsule (its buttons sit in the corners).
+            (false, Mode::Activity) if self.ask_key().is_some() => CGFloat::from(dyn_style::agent::RADIUS),
             (false, _) => size.height / 2.0,
         }
     }
@@ -2794,6 +2977,24 @@ impl Island {
         }
     }
 
+    /// The ask card on screen, if one is.
+    pub fn ask_ref(&self) -> Option<AgentAsk> {
+        self.alert.borrow().as_ref().and_then(|c| c.act.ask.clone())
+    }
+
+    /// The session key of the ask card on screen, if one is.
+    pub fn ask_key(&self) -> Option<u64> {
+        self.ask_ref().map(|a| a.key)
+    }
+
+    /// Esc over an ask card: no decision (the agent asks in its terminal).
+    /// Returns whether one was up.
+    pub fn dismiss_ask(&self) -> bool {
+        let Some(a) = self.ask_ref() else { return false };
+        self.host.fire(&dyn_style::agent::action(dyn_style::agent::DISMISS_ACTION, a.key, a.ask_id));
+        true
+    }
+
     /// The alert card or activity was swiped away: it goes now, not at its deadline.
     pub fn dismiss_activity(&self) {
         let id = self.alert.borrow().as_ref().map(|c| c.act.id).or_else(|| self.display.borrow().activity.as_ref().map(|a| a.id));
@@ -2841,6 +3042,11 @@ impl Island {
     /// `DWELL` seconds, held while the pointer is over it.
     fn show_alert(&self, act: Activity) {
         let replacing = self.alert.borrow().is_some();
+        // A new request (or new content) on the card: its buttons re-arm.
+        let before = self.ask_ref();
+        if act.ask.is_some() && act.ask != before {
+            self.ask_since.set(objc2_quartz_core::CACurrentMediaTime());
+        }
         let now = objc2_quartz_core::CACurrentMediaTime();
         let mut dwell = dyn_style::alert::Dwell::start(now, act.dwell.unwrap_or(dyn_style::alert::DWELL));
         if self.mouse_inside() {
@@ -2855,6 +3061,10 @@ impl Island {
     fn arm_alert(&self) {
         let gen = self.alert_gen.get() + 1;
         self.alert_gen.set(gen);
+        // An ask card stays until answered (its arbiter entry times it out).
+        if self.ask_key().is_some() {
+            return;
+        }
         let Some(deadline) = self.alert.borrow().as_ref().and_then(|c| c.dwell.deadline()) else { return };
         let wait = (deadline - objc2_quartz_core::CACurrentMediaTime()).max(0.0);
         dispatch_after(wait, move || {
@@ -2923,6 +3133,68 @@ impl Island {
         v.subtitle.setStringValue(&NSString::from_str(&subtitle));
         self.layout_card_buttons(a.buttons.as_ref());
         let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };
+        // The ask card: its own layout (`dyn_style::agent`) and the buttons.
+        let ask = a.ask.clone();
+        let h = self.card_size().height;
+        v.subtitle.setHidden(ask.is_some());
+        v.command.setHidden(ask.is_none());
+        v.caption.setHidden(ask.as_ref().is_none_or(|q| q.always_rule.is_none()));
+        let mut words = words;
+        let (tile_r, title_r, sub_r) = match &ask {
+            Some(q) => {
+                let r = dyn_style::agent::rects(q.rows.len(), q.full, q.always_rule.is_some());
+                let place = |b: &NSButton, rect: Option<tok_layout::Rect>, key: &'static str| {
+                    b.setHidden(rect.is_none());
+                    if let Some(rect) = rect {
+                        b.setFrame(flip(rect, h));
+                        b.setTitle(&NSString::from_str(crate::settings::t(key)));
+                    }
+                };
+                // The whole command, row by row; what Always Allow saves, spelled out.
+                v.command.setStringValue(&NSString::from_str(&q.rows.join("\n")));
+                v.command.setFrame(flip(r.detail, h));
+                // Laid out in more lines than rows (a glyph wider than its
+                // cells): not every character shows, so no Allow.
+                let fits = command_fits(&v.command, q.rows.len());
+                self.ask_overflow.set(!fits);
+                place(&v.allow, r.allow.filter(|_| fits), dyn_style::agent::ALLOW_KEY);
+                place(&v.deny, Some(r.deny), dyn_style::agent::DENY_KEY);
+                place(&v.always, r.always.filter(|_| fits), dyn_style::agent::ALWAYS_KEY);
+                let rule = q.always_rule.as_deref().filter(|_| fits).map(|rule| crate::settings::t(dyn_style::agent::ALWAYS_RULE_KEY).replace("{n}", rule));
+                v.caption.setHidden(rule.is_none());
+                if let (Some(c), Some(text)) = (r.caption, rule.as_ref()) {
+                    v.caption.setStringValue(&NSString::from_str(text));
+                    v.caption.setFrame(flip(c, h));
+                }
+                v.always.setToolTip(rule.as_deref().map(NSString::from_str).as_deref());
+                if let Some(text) = &rule {
+                    v.always.setAccessibilityLabel(Some(&NSString::from_str(text)));
+                }
+                words = format!("{}, {}", a.text, q.rows.join(" "));
+                if let Some(text) = &rule {
+                    words = format!("{words}. {text}");
+                }
+                layer(&v.tile).setCornerRadius(CGFloat::from(r.tile_radius));
+                (r.tile, r.title, r.detail)
+            }
+            None => {
+                for b in [&v.allow, &v.deny, &v.always] {
+                    b.setHidden(true);
+                }
+                let r = dyn_style::alert::rects();
+                layer(&v.tile).setCornerRadius(CGFloat::from(r.tile_radius));
+                (r.tile, r.title, r.subtitle)
+            }
+        };
+        v.tile.setFrame(flip(tile_r, h));
+        v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
+        // Other cards keep the text column `layout_card_buttons` fitted
+        // (narrower beside a meeting's Join / ×).
+        if ask.is_some() {
+            v.title.setFrame(flip(title_r, h));
+            v.subtitle.setFrame(flip(sub_r, h));
+        }
+        let words = if ask.is_some() { format!("{words}. {}", crate::settings::t(dyn_style::agent::HINT_KEY)) } else { words };
         crate::accessibility::set_label(&v.root, &words);
     }
 
@@ -2972,6 +3244,15 @@ impl Island {
         let card = self.alert.borrow();
         let b = card.as_ref()?.act.buttons.as_ref()?;
         Some(if primary { b.on_primary.clone() } else { b.on_close.clone() })
+    }
+
+    /// The card's size: the ask card's (it grows with the command), or the alert card's.
+    fn card_size(&self) -> NSSize {
+        let (w, h) = match self.ask_ref() {
+            Some(q) => dyn_style::agent::rects(q.rows.len(), q.full, q.always_rule.is_some()).size,
+            None => dyn_style::alert::SIZE,
+        };
+        NSSize::new(CGFloat::from(w), CGFloat::from(h))
     }
 
     /// A press on the resting island (not on a control): it swells on the
@@ -3042,6 +3323,12 @@ impl Island {
             let o = self.display.borrow();
             (o.activity.clone(), o.bubble.clone())
         };
+        // An ask card lives exactly as long as its request: answered, timed
+        // out or covered, it goes (a covered one comes back as an arrival).
+        let ask_id = self.alert.borrow().as_ref().filter(|c| c.act.ask.is_some()).map(|c| c.act.id);
+        if ask_id.is_some() && d.activity.as_ref().map(|a| a.id) != ask_id {
+            self.drop_alert();
+        }
         // A statused arrival is presented as the alert card; any other
         // arrival (a HUD) takes the island back from it.
         if let Some(a) = d.activity.as_ref().filter(|a| attention_fires(old.as_ref(), Some(a))) {
@@ -3054,7 +3341,10 @@ impl Island {
             // Another notice of the same kind (no arrival) while a card is
             // up: the card takes its content and dwells afresh.
             let card_id = self.alert.borrow().as_ref().map(|c| c.act.id);
-            if crate::polish::refreshes_card(card_id, a.status, a.id) {
+            // An ask card back from under a HUD (no arrival) is still a card:
+            // its buttons must be there.
+            let ask_back = a.ask.is_some() && card_id != Some(a.id);
+            if crate::polish::refreshes_card(card_id, a.status, a.id) || ask_back {
                 self.show_alert(a.clone());
             }
         }
@@ -3904,7 +4194,7 @@ impl Island {
             Mode::Activity if self.alert.borrow().is_some() => {
                 // The card's content sits under the notch (notch island) or
                 // fills the card (floating).
-                let card = NSSize::new(CGFloat::from(dyn_style::alert::SIZE.0), CGFloat::from(dyn_style::alert::SIZE.1));
+                let card = self.card_size();
                 let x = (size.width - card.width) / 2.0;
                 self.alert_view.root.setFrame(self.align(NSRect::new(NSPoint::new(x, 0.0), card)));
                 self.render_alert();

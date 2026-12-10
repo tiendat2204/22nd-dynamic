@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -94,6 +94,8 @@ pub enum Face {
     Text,
     /// Segoe Fluent Icons; Segoe MDL2 Assets when missing.
     Icons,
+    /// Cascadia Mono; Consolas when missing (an agent's command on the ask card).
+    Mono,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +236,7 @@ struct Fonts {
     text: PCWSTR,
     display: PCWSTR,
     icons: PCWSTR,
+    mono: PCWSTR,
 }
 
 struct Shared {
@@ -316,10 +319,12 @@ impl Renderer {
             let collection = collection.ok_or_else(windows::core::Error::empty)?;
             let variable = family_exists(&collection, w!("Segoe UI Variable Text"));
             let fluent = family_exists(&collection, w!("Segoe Fluent Icons"));
+            let cascadia = family_exists(&collection, w!("Cascadia Mono"));
             let fonts = Fonts {
                 text: if variable { w!("Segoe UI Variable Text") } else { w!("Segoe UI") },
                 display: if variable { w!("Segoe UI Variable Display") } else { w!("Segoe UI") },
                 icons: if fluent { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") },
+                mono: if cascadia { w!("Cascadia Mono") } else { w!("Consolas") },
             };
 
             // The event comes on the UI thread, but the handler type must be
@@ -420,6 +425,48 @@ impl Renderer {
         first_err
     }
 
+    /// A brand mark's path in its 24 × 24 view box (nonzero fill, as SVG).
+    fn brand_geometry(&self, brand: dyn_style::brand::Brand) -> Result<ID2D1PathGeometry> {
+        use dyn_style::brand::Seg;
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_FILL_MODE_WINDING,
+        };
+        use windows::Win32::Graphics::Direct2D::D2D1_QUADRATIC_BEZIER_SEGMENT;
+        let pt = |x: f64, y: f64| Vector2 { X: x as f32, Y: y as f32 };
+        unsafe {
+            let g = self.0.d2d_factory.CreatePathGeometry()?;
+            let sink = g.Open()?;
+            sink.SetFillMode(if brand.even_odd() { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING });
+            let mut open = false;
+            for seg in brand.segments() {
+                match seg {
+                    Seg::Move(x, y) => {
+                        if open {
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
+                        sink.BeginFigure(pt(x, y), D2D1_FIGURE_BEGIN_FILLED);
+                        open = true;
+                    }
+                    Seg::Line(x, y) if open => sink.AddLine(pt(x, y)),
+                    Seg::Cubic(a, b, c, d, e, f) if open => {
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(c, d), point3: pt(e, f) })
+                    }
+                    Seg::Quad(a, b, e, f) if open => sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt(a, b), point2: pt(e, f) }),
+                    Seg::Close if open => {
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open = false;
+                    }
+                    _ => {}
+                }
+            }
+            if open {
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink.Close()?;
+            g.cast()
+        }
+    }
+
     fn register(&self, s: Weak<dyn Redraw>) {
         self.0.live.borrow_mut().push(s);
     }
@@ -469,6 +516,7 @@ impl Renderer {
         let f = &self.0.fonts;
         let family = match style.face {
             Face::Icons => f.icons,
+            Face::Mono => f.mono,
             Face::Text if style.size >= 14.5 => f.display,
             Face::Text => f.text,
         };
@@ -694,6 +742,27 @@ impl Redraw for TextInner {
                 Look::Plain | Look::Fade => w,
             };
             fit_surface(&self.surface, &self.sprite, surface_w, h, scale, &self.pixels)?;
+            // An AI tool's brand mark (`dyn_style::brand` token): drawn as a path.
+            if let Some(brand) = dyn_style::brand::Brand::from_token(&state.text) {
+                let hc = self.renderer.high_contrast();
+                let (r, g, b) = if hc { (state.style.color.0 as f64, state.style.color.1 as f64, state.style.color.2 as f64) } else { brand.tint(false) };
+                let geometry = self.renderer.brand_geometry(brand)?;
+                let side = state.style.size.min(w).min(h);
+                let k = side / dyn_style::brand::VIEW_BOX as f32;
+                let (dx, dy) = ((w - side) / 2.0, (h - side) / 2.0);
+                let color = color_f((r as f32, g as f32, b as f32, 1.0));
+                self.renderer.draw(&self.interop, |ctx| unsafe {
+                    let mut base = Matrix3x2::default();
+                    ctx.GetTransform(&mut base);
+                    ctx.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy } * base));
+                    let brush = ctx.CreateSolidColorBrush(&color, None)?;
+                    ctx.FillGeometry(&geometry, &brush, None);
+                    ctx.SetTransform(&base);
+                    Ok(())
+                })?;
+                *self.drawn.borrow_mut() = Some((state, scale));
+                return Ok(());
+            }
             let runs = self.runs(&state, look)?;
             let (r, g, b, a) = state.style.color;
             let color = color_f((r, g, b, crate::contrast::alpha(a, self.renderer.high_contrast())));

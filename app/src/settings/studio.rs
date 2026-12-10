@@ -64,11 +64,12 @@ enum Section {
     Lyrics,
     Media,
     System,
+    Agents,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [Self::Glass, Self::Island, Self::Lyrics, Self::Media, Self::System, Self::About];
+    const ALL: [Section; 7] = [Self::Glass, Self::Island, Self::Lyrics, Self::Media, Self::System, Self::Agents, Self::About];
 
     fn title(self) -> &'static str {
         t(match self {
@@ -77,6 +78,7 @@ impl Section {
             Self::Lyrics => "section.lyrics",
             Self::Media => "section.media",
             Self::System => "section.system",
+            Self::Agents => "section.agents",
             Self::About => "section.about",
         })
     }
@@ -88,6 +90,7 @@ impl Section {
             Self::Lyrics => "quote.bubble.fill",
             Self::Media => "play.fill",
             Self::System => "gearshape.fill",
+            Self::Agents => "sparkles",
             Self::About => "info",
         }
     }
@@ -100,6 +103,7 @@ impl Section {
             Self::Lyrics => ((1.00, 0.42, 0.62), (0.93, 0.17, 0.42)),
             Self::Media => ((1.00, 0.55, 0.30), (0.98, 0.30, 0.22)),
             Self::System => ((0.66, 0.67, 0.71), (0.44, 0.45, 0.49)),
+            Self::Agents => ((0.78, 0.52, 1.00), (0.55, 0.28, 0.92)),
             Self::About => ((0.35, 0.62, 1.00), (0.10, 0.42, 0.96)),
         }
     }
@@ -356,6 +360,20 @@ define_class!(
             super::update(|c| c.lyrics.per_track_offsets.clear());
         }
 
+        /// Agents › Install hooks…: preview the change, apply on confirm.
+        #[unsafe(method(agentsInstall:))]
+        fn agents_install(&self, _sender: Option<&AnyObject>) {
+            agents_hooks(self.mtm(), true);
+            refresh_live();
+        }
+
+        /// Agents › Uninstall hooks…: preview the removal, apply on confirm.
+        #[unsafe(method(agentsUninstall:))]
+        fn agents_uninstall(&self, _sender: Option<&AnyObject>) {
+            agents_hooks(self.mtm(), false);
+            refresh_live();
+        }
+
         /// System › Reset to defaults: confirm, then every setting but the
         /// language goes back to its default.
         #[unsafe(method(resetDefaults:))]
@@ -508,6 +526,8 @@ thread_local! {
     static STUDIO: RefCell<Option<Rc<Studio>>> = const { RefCell::new(None) };
     /// Last launch-at-login error, shown under the switch until the next change.
     static LOGIN_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The last hook install / uninstall's outcome (Agents page).
+    static HOOKS_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Section shown when the window is first built.
     static INITIAL: Cell<Section> = const { Cell::new(Section::Glass) };
     /// The System page's city field (Look up reads it before it is committed).
@@ -726,6 +746,7 @@ impl Studio {
             Section::Lyrics => lyrics_page(&mut page),
             Section::Media => media_page(&mut page),
             Section::System => system_page(&mut page),
+            Section::Agents => agents_page(&mut page),
             Section::About => about_page(&mut page),
         }
         let doc = page.finish();
@@ -1985,6 +2006,118 @@ fn login_status_text() -> String {
         login::Status::Unavailable => "login.unavailable",
     })
     .to_string()
+}
+
+fn agents_page(p: &mut Page) {
+    p.header(t("section.agents"), t("agents.subtitle"));
+    p.card(None);
+    p.toggle(t("agents.enabled"), Some(t("agents.enabled.desc")), |c| c.agents.enabled, |c, v| c.agents.enabled = v);
+    let approvals = p.toggle(t("agents.approvals"), Some(t("agents.approvals.desc")), |c| c.agents.approvals, |c, v| {
+        c.agents.approvals = v
+    });
+    p.enable_when(|c| c.agents.enabled, vec![Retained::into_super(approvals)]);
+    let (lo, hi) = super::config::Agents::TIMEOUT_RANGE_S;
+    let timeout = p.number(
+        t("agents.timeout"),
+        None,
+        NumSpec { min: f64::from(lo), max: f64::from(hi), decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") },
+        |c| f64::from(c.agents.timeout_s),
+        |c, v| c.agents.timeout_s = v.round() as u32,
+    );
+    p.enable_when(|c| c.agents.enabled && c.agents.approvals, timeout);
+    let logos = p.toggle(t("agents.logos"), Some(t("agents.logos.desc")), |c| c.agents.brand_logos, |c, v| c.agents.brand_logos = v);
+    p.enable_when(|c| c.agents.enabled, vec![Retained::into_super(logos)]);
+
+    p.card(Some(t("agents.hooks")));
+    let mtm = p.mtm;
+    let button = |key: &'static str, action| {
+        let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(t(key)), Some(p.target()), Some(action), mtm) };
+        b.setControlSize(NSControlSize::Small);
+        b.setBezelStyle(NSBezelStyle::Push);
+        b.setFrameSize(b.fittingSize());
+        b
+    };
+    let install = button("agents.install", sel!(agentsInstall:));
+    let uninstall = button("agents.uninstall", sel!(agentsUninstall:));
+    let (is, us) = (install.frame().size, uninstall.frame().size);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(is.width + 8.0 + us.width, is.height.max(us.height))), Fill::Clear);
+    uninstall.setFrameOrigin(NSPoint::ZERO);
+    install.setFrameOrigin(NSPoint::new(us.width + 8.0, 0.0));
+    box_v.addSubview(&uninstall);
+    box_v.addSubview(&install);
+    p.row(t("agents.hooks"), Some(t("agents.hooks.desc")), Some(&box_v));
+    if let Some(desc) = p.row(t("agents.not_installed"), Some(""), None) {
+        p.studio.bind(Binding::Text { get: |_| agents_status_text(), view: desc });
+    }
+    p.row(t("agents.codex_trust"), None, None);
+    p.row(t("agents.cli"), None, None);
+}
+
+/// The hooks' state, the last result, or why the listener did not start.
+fn agents_status_text() -> String {
+    if let Some(r) = HOOKS_RESULT.with(|r| r.borrow().clone()) {
+        return r;
+    }
+    if let Some(e) = crate::agents::listener_error() {
+        return t("agents.failed").replace("{n}", &e);
+    }
+    let on = dyn_ipc::install::Paths::user().is_some_and(|p| dyn_ipc::install::installed(&p));
+    t(if on { "agents.installed" } else { "agents.not_installed" }).to_string()
+}
+
+/// Install (or uninstall) our hooks: show every file's diff, apply only on
+/// confirm (a timestamped backup beside each file). Never runs on its own.
+fn agents_hooks(mtm: MainThreadMarker, install: bool) {
+    let set = |s: String| HOOKS_RESULT.with(|r| *r.borrow_mut() = Some(s));
+    let Some(paths) = dyn_ipc::install::Paths::user() else { return set(t("agents.no_agents").into()) };
+    if paths.present().is_empty() {
+        return set(t("agents.no_agents").into());
+    }
+    let Some(bridge) = crate::agents::bridge_path() else {
+        return set(t("agents.failed").replace("{n}", "22nd-notify"));
+    };
+    let plans = match dyn_ipc::install::plan(&paths, &bridge, install) {
+        Ok(p) => p,
+        Err(e) => return set(t("agents.failed").replace("{n}", &e.to_string())),
+    };
+    if plans.is_empty() {
+        return set(t("agents.nothing").into());
+    }
+    let diff: String = plans.iter().map(|p| p.diff()).collect::<Vec<_>>().join("\n");
+    if !confirm_hooks(mtm, if install { "agents.install" } else { "agents.uninstall" }, &diff) {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    match dyn_ipc::install::apply(&plans, now) {
+        Ok(backups) => {
+            let names: Vec<String> = backups.iter().map(|b| b.display().to_string()).collect();
+            set(if names.is_empty() { t("agents.installed").into() } else { t("agents.done").replace("{n}", &names.join(", ")) })
+        }
+        Err(e) => set(t("agents.failed").replace("{n}", &e.to_string())),
+    }
+}
+
+/// The preview: the diff in a scrolling monospaced view; Cancel takes Return.
+fn confirm_hooks(mtm: MainThreadMarker, title_key: &'static str, diff: &str) -> bool {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(t(title_key).trim_end_matches('…')));
+    alert.setInformativeText(&NSString::from_str(t("agents.preview")));
+    let frame = NSRect::new(NSPoint::ZERO, NSSize::new(560.0, 320.0));
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+    scroll.setHasVerticalScroller(true);
+    scroll.setHasHorizontalScroller(true);
+    let text = objc2_app_kit::NSTextView::initWithFrame(objc2_app_kit::NSTextView::alloc(mtm), frame);
+    text.setEditable(false);
+    text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.0, unsafe { NSFontWeightRegular })));
+    text.setString(&NSString::from_str(diff));
+    text.setHorizontallyResizable(true);
+    scroll.setDocumentView(Some(&text));
+    alert.setAccessoryView(Some(&scroll));
+    let ok = alert.addButtonWithTitle(&NSString::from_str(t("agents.apply")));
+    let cancel = alert.addButtonWithTitle(&NSString::from_str(t("agents.cancel")));
+    ok.setKeyEquivalent(&NSString::from_str(""));
+    cancel.setKeyEquivalent(&NSString::from_str("\r"));
+    alert.runModal() == NSAlertFirstButtonReturn
 }
 
 fn about_page(p: &mut Page) {

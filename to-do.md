@@ -64,7 +64,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] Onboarding (explain each permission) + What's New after updates
 - [ ] Clipboard history (opt-in on macOS)
 - [ ] Screen-recording dot
-- [ ] AI-agent status (Claude Code / Codex), notify CLI for scripts
+- [x] AI-agent status (Claude Code / Codex), notify CLI for scripts — `dyn-ipc` + `22nd-notify`, ask card with Allow / Deny, brand marks, Studio › Agents install / uninstall hooks (macOS seen running with a scratch HOME; hand check pending on both, Windows type-checked only; see HANDOFF)
 - [x] Per-app volume mixer, both platforms (output picker › Apps; macOS 14.4+ process taps, Windows audio sessions); hand check pending — see HANDOFF "Per-app volume mixer"
   - [x] macOS levels remembered across restarts (`media.app_levels`, 50 apps, LRU) + Studio "Reset all"; Windows relies on its own session memory; hand check pending — HANDOFF "Per-app volume mixer › Remembered levels"
 - [ ] Focus/DND, call activity, multi-display follow

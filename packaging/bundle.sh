@@ -13,16 +13,20 @@ OUT="target/bundle/$NAME.app"
 IDENTITY="${CODESIGN_IDENTITY:--}"
 
 if [[ "${ARCH:-universal}" == "native" ]]; then
-  cargo build --release -p twentysecond-dynamic
+  cargo build --release -p twentysecond-dynamic -p dyn-notify
   EXE="target/release/$BIN"
+  NOTIFY="target/release/22nd-notify"
 else
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
-  cargo build --release -p twentysecond-dynamic --target aarch64-apple-darwin
-  cargo build --release -p twentysecond-dynamic --target x86_64-apple-darwin
+  cargo build --release -p twentysecond-dynamic -p dyn-notify --target aarch64-apple-darwin
+  cargo build --release -p twentysecond-dynamic -p dyn-notify --target x86_64-apple-darwin
   mkdir -p target/universal
   lipo -create -output "target/universal/$BIN" \
     "target/aarch64-apple-darwin/release/$BIN" "target/x86_64-apple-darwin/release/$BIN"
+  lipo -create -output "target/universal/22nd-notify" \
+    "target/aarch64-apple-darwin/release/22nd-notify" "target/x86_64-apple-darwin/release/22nd-notify"
   EXE="target/universal/$BIN"
+  NOTIFY="target/universal/22nd-notify"
 fi
 
 # Media helper built by dyn-media's build.rs (newest one wins).
@@ -32,6 +36,8 @@ HELPER="$(find target -path '*release/build/dyn-media*' -type d -name media-help
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$EXE" "$OUT/Contents/MacOS/$BIN"
+# The AI-agent hook / script bridge; the Studio's Install Hooks points at this path.
+cp "$NOTIFY" "$OUT/Contents/MacOS/22nd-notify"
 ditto "$HELPER" "$OUT/Contents/Resources/media-helper"
 [[ -f packaging/AppIcon.icns ]] && cp packaging/AppIcon.icns "$OUT/Contents/Resources/"
 cp LICENSE "$OUT/Contents/Resources/LICENSE"

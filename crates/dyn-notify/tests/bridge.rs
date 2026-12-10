@@ -43,6 +43,7 @@ fn listen(path: &std::path::Path, answer: Option<Decision>) -> (server::Listener
             }
             tx.lock().unwrap().send(e).unwrap();
         }),
+        Arc::new(std::sync::atomic::AtomicU64::new(60)),
     )
     .unwrap();
     (l, rx)
@@ -56,7 +57,7 @@ fn allow_always_prints_the_decision_json() {
     assert_eq!(code, 0);
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(v["hookSpecificOutput"]["decision"]["behavior"], "allow");
-    assert_eq!(v["hookSpecificOutput"]["decision"]["updatedPermissions"][0]["destination"], "session");
+    assert_eq!(v["hookSpecificOutput"]["decision"]["updatedPermissions"][0]["destination"], "localSettings", "saved like the terminal");
     let ev = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!((ev.msg.source, ev.msg.phase, ev.msg.detail.as_str()), (Source::Claude, Phase::Ask, "cargo test"));
     assert!(ev.msg.can_always);
@@ -89,6 +90,19 @@ fn no_island_means_no_output_and_success() {
     // A script's send reports the missing island.
     let (_, code) = run(&path, &["send", "--title", "Build"], "");
     assert_eq!(code, 1);
+}
+
+#[test]
+fn a_listener_others_can_reach_is_not_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = scratch("open");
+    let (_l, rx) = listen(&path, Some(Decision::Allow));
+    // Someone loosened (or planted) the folder: the bridge does not talk to it.
+    std::fs::set_permissions(path.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (out, code) = run(&path, &["hook"], ASK);
+    assert_eq!((out.as_str(), code), ("", 0), "no decision from an untrusted endpoint");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "nothing was sent");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
 
 #[test]

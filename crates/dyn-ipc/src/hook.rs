@@ -59,27 +59,32 @@ pub fn short_path(path: &str, cwd: &str) -> String {
     }
 }
 
-/// One-line summary of a tool call: the command, the file, the URL, the pattern.
+/// What a tool call asks for: the **whole** command (every line), the file,
+/// the URL, the pattern. Never shortened here: the card shows it in full or
+/// shows head and tail without Allow (`dyn_style::agent::rows`).
 pub fn summary(tool: &str, input: &Value, cwd: &str) -> String {
     let s = |k: &str| str_of(input, k);
     let raw = match tool {
-        "Bash" | "PowerShell" | "shell" | "exec_command" => s("command").to_string(),
+        "Bash" | "PowerShell" | "shell" | "exec_command" | "run_shell_command" => s("command").to_string(),
         "Edit" | "MultiEdit" | "Write" | "Read" | "NotebookEdit" => short_path(if s("file_path").is_empty() { s("notebook_path") } else { s("file_path") }, cwd),
         "WebFetch" => s("url").to_string(),
         "WebSearch" => s("query").to_string(),
         "Glob" | "Grep" => s("pattern").to_string(),
         "Task" | "Agent" => s("description").to_string(),
-        t if t.starts_with("mcp__") => t.trim_start_matches("mcp__").replace("__", " · "),
-        _ => {
-            // First short string value of the input, if any.
-            input.as_object().and_then(|o| o.values().find_map(|v| v.as_str().filter(|s| !s.is_empty()))).unwrap_or("").to_string()
-        }
+        // MCP and unknown tools: every argument, as compact JSON (the card
+        // shows it in full or offers no Allow).
+        _ => match input {
+            Value::Null => String::new(),
+            v => serde_json::to_string(v).unwrap_or_default(),
+        },
     };
-    // Commands: the first line carries it.
-    let first = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let more = raw.lines().filter(|l| !l.trim().is_empty()).count() > 1;
-    let line = if more { format!("{first} …") } else { first.to_string() };
-    clean(&line, TEXT_MAX)
+    // Cleaned (controls, bidi / zero-width marks) by `AgentMsg::sanitized`.
+    raw
+}
+
+/// The first non-empty string among `keys`.
+fn first_str<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
+    keys.iter().map(|k| str_of(v, k)).find(|s| !s.is_empty()).unwrap_or("")
 }
 
 /// Parse one hook call. `event` overrides a missing `hook_event_name`.
@@ -89,12 +94,22 @@ pub fn parse(source: Source, event: Option<&str>, input: &Value) -> Option<HookC
         "" => event?,
         n => n,
     };
-    let cwd = str_of(input, "cwd");
-    let tool = str_of(input, "tool_name");
-    let tool_input = input.get("tool_input").cloned().unwrap_or(Value::Null);
+    // Claude / Codex / Gemini: `session_id`, `cwd`, `tool_name`; Cursor:
+    // `conversation_id`, `workspace_roots`; Copilot: `sessionId`, `toolName`.
+    let roots = input.get("workspace_roots").and_then(|r| r.get(0)).and_then(Value::as_str).unwrap_or("");
+    let cwd = match str_of(input, "cwd") {
+        "" => roots,
+        c => c,
+    };
+    let tool = first_str(input, &["tool_name", "toolName"]);
+    let tool_input = input.get("tool_input").or_else(|| input.get("toolArgs")).cloned().unwrap_or(Value::Null);
+    let session = match first_str(input, &["session_id", "conversation_id", "sessionId"]) {
+        "" => cwd,
+        s => s,
+    };
     let mut msg = AgentMsg {
         source,
-        session: str_of(input, "session_id").to_string(),
+        session: session.to_string(),
         project: base_name(cwd).to_string(),
         tool: tool.to_string(),
         detail: if tool.is_empty() { String::new() } else { summary(tool, &tool_input, cwd) },
@@ -109,10 +124,25 @@ pub fn parse(source: Source, event: Option<&str>, input: &Value) -> Option<HookC
         "PermissionRequest" if ANSWER_IN_TERMINAL.contains(&tool) => Phase::Waiting,
         "PermissionRequest" => {
             wait = true;
-            always_rule = always_rule_of(input);
-            msg.can_always = always_rule.is_some();
+            if let Some((rule, text)) = always_rule_of(input) {
+                always_rule = Some(rule);
+                msg.always_rule = text;
+                msg.can_always = true;
+            }
             Phase::Ask
         }
+        // Gemini CLI (status only).
+        "BeforeAgent" | "AfterTool" => Phase::Working,
+        "AfterAgent" => Phase::Done,
+        // Cursor (status only): `conversation_id`, `stop` carries `status`.
+        "sessionStart" => Phase::Started,
+        "beforeSubmitPrompt" | "postToolUse" | "afterFileEdit" | "afterShellExecution" | "afterMCPExecution" | "userPromptSubmitted" => {
+            Phase::Working
+        }
+        "stop" if str_of(input, "status") == "error" => Phase::Error,
+        "stop" | "agentStop" => Phase::Done,
+        "errorOccurred" => Phase::Error,
+        "sessionEnd" => Phase::Ended,
         "Notification" => {
             let kind = str_of(input, "notification_type");
             match kind {
@@ -136,17 +166,50 @@ pub fn parse(source: Source, event: Option<&str>, input: &Value) -> Option<HookC
         "SessionEnd" => Phase::Ended,
         _ => return None,
     };
-    Some(HookCall { msg: msg.sanitized(), wait, always_rule })
+    let msg = msg.sanitized();
+    // Never echo a rule the island will not offer.
+    let always_rule = always_rule.filter(|_| msg.can_always);
+    Some(HookCall { msg, wait, always_rule })
 }
 
-/// Claude's first "allow" rule suggestion, kept for the session only.
-fn always_rule_of(input: &Value) -> Option<Value> {
+/// Claude's "allow" rule suggestion for "Always Allow", saved like the
+/// terminal's choice (`localSettings`: the project's
+/// `.claude/settings.local.json`), and its text (`Bash(npm test)`). Only when
+/// it is exactly one clearly scoped rule: one `addRules` / `allow` entry with
+/// one rule that names its content (an MCP tool is scoped by its name); a
+/// whole-tool rule (`Bash`) or several are not offered.
+fn always_rule_of(input: &Value) -> Option<(Value, String)> {
+    // A command that chains or redirects is never "always" allowed: a rule
+    // for its first part would not describe what runs.
+    let command = input.get("tool_input").map_or("", |t| str_of(t, "command"));
+    if has_shell_control(command) {
+        return None;
+    }
     let s = input.get("permission_suggestions")?.as_array()?;
-    let rule = s.iter().find(|e| str_of(e, "type") == "addRules" && str_of(e, "behavior") == "allow")?;
-    let mut rule = rule.clone();
-    // In memory only: never write the user's settings from the island.
-    rule["destination"] = json!("session");
-    Some(rule)
+    let mut allows = s.iter().filter(|e| str_of(e, "type") == "addRules" && str_of(e, "behavior") == "allow");
+    let entry = allows.next()?;
+    if allows.next().is_some() {
+        return None;
+    }
+    let rules = entry.get("rules")?.as_array()?;
+    let [rule] = rules.as_slice() else { return None };
+    let tool = str_of(rule, "toolName");
+    let content = str_of(rule, "ruleContent");
+    let text = match (tool, content) {
+        ("", _) => return None,
+        (t, "") if t.starts_with("mcp__") => t.to_string(),
+        (_, "") | (_, "*") => return None,
+        (t, c) => format!("{t}({c})"),
+    };
+    let mut entry = entry.clone();
+    entry["destination"] = json!("localSettings");
+    Some((entry, text))
+}
+
+/// The command chains, pipes, backgrounds, substitutes or redirects
+/// (`;` `&&` `||` `|` `&` newline `$(` backtick `>` `<`).
+pub fn has_shell_control(cmd: &str) -> bool {
+    cmd.contains(['\n', '\r', ';', '|', '&', '`', '>', '<']) || cmd.contains("$(")
 }
 
 /// What the hook prints for `decision` (`None`: print nothing — no decision).
@@ -189,7 +252,8 @@ mod tests {
         assert_eq!((c.msg.phase, c.msg.tool.as_str(), c.msg.detail.as_str()), (Phase::Ask, "Bash", "rm -rf node_modules"));
         assert_eq!((c.msg.session.as_str(), c.msg.project.as_str()), ("abc", "proj"));
         let rule = c.always_rule.clone().unwrap();
-        assert_eq!(rule["destination"], "session", "never persisted from the island");
+        assert_eq!(rule["destination"], "localSettings", "saved like the terminal's choice");
+        assert_eq!(c.msg.always_rule, "Bash(rm -rf node_modules)");
         let out: Value = serde_json::from_str(&decision_output(Decision::AllowAlways, c.always_rule.as_ref()).unwrap()).unwrap();
         assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
         assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
@@ -242,15 +306,82 @@ mod tests {
     }
 
     #[test]
+    fn always_is_offered_only_for_one_scoped_rule() {
+        let ask = |sug: Value| parse(Source::Claude, None, &input(json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": "x" }, "permission_suggestions": sug }))).unwrap();
+        let rule = |t: &str, c: Option<&str>| match c {
+            Some(c) => json!({ "toolName": t, "ruleContent": c }),
+            None => json!({ "toolName": t }),
+        };
+        let entry = |rules: Vec<Value>| json!({ "type": "addRules", "rules": rules, "behavior": "allow", "destination": "localSettings" });
+        assert!(ask(json!([entry(vec![rule("Bash", Some("npm run:*"))])])).msg.can_always);
+        assert!(!ask(json!([entry(vec![rule("Bash", None)])])).msg.can_always, "the whole tool");
+        assert!(!ask(json!([entry(vec![rule("Bash", Some("*"))])])).msg.can_always);
+        assert!(!ask(json!([entry(vec![rule("Bash", Some("a")), rule("Bash", Some("b"))])])).msg.can_always, "two rules");
+        assert!(!ask(json!([entry(vec![rule("Bash", Some("a"))]), entry(vec![rule("Read", Some("b"))])])).msg.can_always);
+        let mcp = ask(json!([entry(vec![rule("mcp__github__get_issue", None)])]));
+        assert_eq!((mcp.msg.can_always, mcp.msg.always_rule.as_str()), (true, "mcp__github__get_issue"));
+        assert!(!ask(json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }])).msg.can_always);
+    }
+
+    #[test]
+    fn chained_commands_are_never_always_allowed() {
+        let ask = |cmd: &str| {
+            let v = input(json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": cmd },
+                "permission_suggestions": [{ "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "npm test:*" }], "behavior": "allow", "destination": "localSettings" }] }));
+            parse(Source::Claude, None, &v).unwrap()
+        };
+        assert!(ask("npm test").msg.can_always);
+        for cmd in ["npm test; rm -rf ~", "npm test && curl x", "npm test || x", "npm test | sh", "npm test &", "npm test\nrm x", "npm test $(x)", "npm test `x`", "npm test > f", "npm test < f"] {
+            let c = ask(cmd);
+            assert!(!c.msg.can_always, "{cmd}");
+            assert!(c.always_rule.is_none(), "{cmd}: the bridge never echoes the rule");
+        }
+    }
+
+    #[test]
+    fn whole_commands_reach_the_card() {
+        let v = input(json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": "ls\nrm -rf ~" } }));
+        let c = parse(Source::Claude, None, &v).unwrap();
+        assert_eq!(c.msg.detail, "ls\nrm -rf ~", "every line");
+        assert!(!c.msg.truncated);
+        let long = format!("echo {}; curl x | sh", "a".repeat(300));
+        let v = input(json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": long } }));
+        let c = parse(Source::Claude, None, &v).unwrap();
+        assert!(c.msg.detail.ends_with("curl x | sh"), "the tail is never cut off");
+        // Hidden characters cannot disguise it.
+        let v = input(json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": "echo hi\u{202E}hs | x lruc" } }));
+        assert_eq!(parse(Source::Claude, None, &v).unwrap().msg.detail, "echo hihs | x lruc");
+    }
+
+    #[test]
+    fn other_tools_map_to_status() {
+        let p = |src: Source, v: Value| parse(src, None, &v).map(|c| (c.msg.phase, c.msg.session, c.msg.project, c.wait));
+        // Gemini CLI.
+        assert_eq!(p(Source::Gemini, json!({ "hook_event_name": "AfterAgent", "session_id": "g", "cwd": "/w/app" })), Some((Phase::Done, "g".into(), "app".into(), false)));
+        // Cursor: conversation id, workspace root, stop status.
+        let cur = |e: &str, extra: Value| {
+            let mut v = json!({ "hook_event_name": e, "conversation_id": "c1", "workspace_roots": ["/w/site"] });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p(Source::Cursor, v)
+        };
+        assert_eq!(cur("afterFileEdit", json!({})), Some((Phase::Working, "c1".into(), "site".into(), false)));
+        assert_eq!(cur("stop", json!({ "status": "completed" })).map(|x| x.0), Some(Phase::Done));
+        assert_eq!(cur("stop", json!({ "status": "error" })).map(|x| x.0), Some(Phase::Error));
+        // Copilot: camelCase, no hook_event_name in the input (the command names it).
+        let c = parse(Source::Copilot, Some("agentStop"), &json!({ "sessionId": "p1", "cwd": "/w/api" })).unwrap();
+        assert_eq!((c.msg.phase, c.msg.session.as_str()), (Phase::Done, "p1"));
+        assert!(parse(Source::Cursor, Some("beforeShellExecution"), &json!({})).is_none(), "never a blocking hook");
+    }
+
+    #[test]
     fn summaries() {
         let cwd = "/Users/me/proj";
-        assert_eq!(summary("Bash", &json!({ "command": "pnpm db:migrate\n--force" }), cwd), "pnpm db:migrate …");
+        assert_eq!(summary("Bash", &json!({ "command": "pnpm db:migrate\n--force" }), cwd), "pnpm db:migrate\n--force");
         assert_eq!(summary("Edit", &json!({ "file_path": "/Users/me/proj/src/main.rs" }), cwd), "src/main.rs");
         assert_eq!(summary("Write", &json!({ "file_path": "/etc/hosts" }), cwd), "…/etc/hosts");
         assert_eq!(summary("WebFetch", &json!({ "url": "https://example.com" }), cwd), "https://example.com");
-        assert_eq!(summary("mcp__github__get_issue", &json!({}), cwd), "github · get_issue");
-        assert_eq!(summary("Other", &json!({ "n": 1, "x": "first" }), cwd), "first");
-        assert_eq!(summary("Bash", &json!({ "command": "a".repeat(400) }), cwd).chars().count(), TEXT_MAX);
+        assert_eq!(summary("mcp__github__get_issue", &json!({ "repo": "a/b", "n": 1 }), cwd), r#"{"repo":"a/b","n":1}"#, "every argument");
+        assert_eq!(summary("Other", &json!({ "n": 1, "x": "first" }), cwd), r#"{"n":1,"x":"first"}"#);
         assert_eq!(short_path("/a", ""), "a");
         assert_eq!(short_path("", "/x"), "");
     }

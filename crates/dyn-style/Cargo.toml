@@ -8,3 +8,5 @@ description = "Shared design tokens for the 22nd Dynamic apps: springs, timings,
 [dependencies]
 dyn-core.workspace = true
 dyn-settings.workspace = true
+# Display width of the ask card's command rows (wide CJK / emoji = 2 cells).
+unicode-width = "=0.2.3"

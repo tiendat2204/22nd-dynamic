@@ -2,14 +2,15 @@
 //! script events over the local IPC listener (`dyn-ipc`).
 //!
 //! ```text
-//! 22nd-notify hook [<Event>] [--agent claude|codex] [--timeout <secs>]
+//! 22nd-notify hook [<Event>] [--agent claude|codex|gemini|cursor|copilot] [--timeout <secs>]
 //!     Reads the hook's JSON on stdin and forwards it. For a PermissionRequest
 //!     it waits for the island's Allow / Deny and prints the decision JSON.
 //!     When the island is not running, turned off, or does not answer in
 //!     time, it prints NOTHING and exits 0: the agent asks in its terminal.
 //! 22nd-notify send --title <text> [--body <text>] [--icon <symbol>]
 //!                  [--status info|working|waiting|done|error] [--id <key>]
-//!     Shows a message from a script. Exit 1 when the island is not listening.
+//!     Shows a message from a script. Exits 1 when the island is not running
+//!     (or Agents is off), 2 on a usage error, 0 when shown.
 //! ```
 //!
 //! It never runs anything it receives.
@@ -29,7 +30,7 @@ const WAIT_DEFAULT: u64 = 320;
 const WAIT_MAX: u64 = 3600;
 
 const USAGE: &str = "usage:
-  22nd-notify hook [<Event>] [--agent claude|codex] [--timeout <secs>]
+  22nd-notify hook [<Event>] [--agent claude|codex|gemini|cursor|copilot] [--timeout <secs>]
   22nd-notify send --title <text> [--body <text>] [--icon <symbol>] [--status info|working|waiting|done|error] [--id <key>]";
 
 fn main() -> ExitCode {
@@ -86,6 +87,9 @@ fn run_hook(args: &[String]) {
     let Ok(a) = parse_args(args) else { return };
     let source = match a.get("agent") {
         Some("codex") => Source::Codex,
+        Some("gemini") => Source::Gemini,
+        Some("cursor") => Source::Cursor,
+        Some("copilot") => Source::Copilot,
         _ => Source::Claude,
     };
     let wait = a.get("timeout").and_then(|t| t.parse::<u64>().ok()).unwrap_or(WAIT_DEFAULT).clamp(1, WAIT_MAX);

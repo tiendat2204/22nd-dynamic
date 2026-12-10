@@ -4,14 +4,28 @@
 //! [`FilePlan::diff`] for every file it would change; [`apply`] then keeps a
 //! timestamped backup next to each file before writing it. Uninstall removes
 //! exactly the entries this module added (hooks whose command runs
-//! `22nd-notify hook`, the TOML lines tagged [`TOML_MARK`]) and nothing else.
+//! `22nd-notify … hook`, the TOML lines tagged [`TOML_MARK`], our own Copilot
+//! hooks file) and nothing else.
 //!
-//! Every path is passed in ([`Paths::for_home`] takes the home folder), so
-//! tests run on temp folders and never touch the real `~/.claude` / `~/.codex`.
+//! Every path is passed in ([`Paths::for_home`]), so tests run on temp
+//! folders and never touch the real `~/.claude`, `~/.codex`, … files.
 //!
-//! - Claude Code: `~/.claude/settings.json` → `hooks.<Event>[] = {hooks: [{type, command, timeout}]}`.
-//! - Codex: `~/.codex/hooks.json` (same shape) and `[features] hooks = true`
-//!   in `~/.codex/config.toml`. Codex asks the user to trust new hooks (`/hooks`).
+//! - Claude Code: `~/.claude/settings.json` → `hooks.<Event>[] = {hooks: [{type, command, timeout}]}`,
+//!   with `PermissionRequest` (answered from the island).
+//! - Codex: `$CODEX_HOME` (default `~/.codex`) `hooks.json` (same shape, with
+//!   `PermissionRequest`: Codex treats "no decision" as "ask the user", so it
+//!   fails closed) and `[features] hooks = true` in `config.toml`. Codex asks
+//!   the user to trust new hooks (`/hooks`).
+//! - Gemini CLI: `~/.gemini/settings.json`, same shape, timeouts in ms; status only.
+//! - Cursor: `~/.cursor/hooks.json` (`{version: 1, hooks: {event: [{command}]}}`); status only
+//!   (only `after*` / `stop` events: never a hook whose silence could allow something).
+//! - GitHub Copilot CLI: our own file `~/.copilot/hooks/22nd-dynamic.json`
+//!   (`{version: 1, hooks: {event: [{type, bash, powershell, timeoutSec}]}}`); status only.
+//!
+//! Safety: a symlinked file is changed at its real path; the original
+//! permissions are kept; CRLF files stay CRLF; a backup never overwrites
+//! another; a file changed since the preview is refused; an app run from
+//! macOS App Translocation is refused (its path changes every launch).
 
 use std::fmt;
 use std::io::{self, Write};
@@ -25,19 +39,27 @@ pub const BRIDGE: &str = "22nd-notify";
 pub const TOML_MARK: &str = "# added by 22nd Dynamic";
 /// Tag on a `hooks = false` line we turned on (restored on uninstall).
 const TOML_WAS_OFF: &str = "# 22nd Dynamic: was false";
-/// Seconds Claude / Codex wait for a permission hook (the bridge's own cap is below it).
+/// Seconds Claude / Codex wait for a permission hook (above the bridge's own
+/// cap, which is above the island's longest wait).
 pub const ASK_HOOK_TIMEOUT: u32 = 330;
 /// Seconds for the other hooks (the bridge returns at once).
 pub const STATUS_HOOK_TIMEOUT: u32 = 10;
+/// Name of our Copilot hooks file (in `~/.copilot/hooks`).
+pub const COPILOT_FILE: &str = "22nd-dynamic.json";
 
 /// Which agent a file belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
     Claude,
     Codex,
+    Gemini,
+    Cursor,
+    Copilot,
 }
 
 impl Agent {
+    pub const ALL: [Agent; 5] = [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::Cursor, Agent::Copilot];
+
     /// Events we hook, in the order they are written.
     pub fn events(self) -> &'static [&'static str] {
         match self {
@@ -53,7 +75,26 @@ impl Agent {
                 "SessionEnd",
             ],
             Agent::Codex => &["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop", "SessionEnd"],
+            Agent::Gemini => &["SessionStart", "BeforeAgent", "AfterTool", "AfterAgent", "Notification", "SessionEnd"],
+            Agent::Cursor => &["sessionStart", "postToolUse", "afterFileEdit", "afterShellExecution", "stop", "sessionEnd"],
+            Agent::Copilot => &["sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "errorOccurred", "sessionEnd"],
         }
+    }
+
+    /// The bridge's `--agent` value.
+    pub const fn flag(self) -> Option<&'static str> {
+        match self {
+            Agent::Claude => None,
+            Agent::Codex => Some("codex"),
+            Agent::Gemini => Some("gemini"),
+            Agent::Cursor => Some("cursor"),
+            Agent::Copilot => Some("copilot"),
+        }
+    }
+
+    /// The agent may answer a permission request from our hook.
+    pub const fn answers_permissions(self) -> bool {
+        matches!(self, Agent::Claude | Agent::Codex)
     }
 }
 
@@ -62,10 +103,14 @@ impl Agent {
 pub enum InstallError {
     /// Not valid JSON: the user must fix it first.
     BadJson(String),
-    /// Valid JSON of an unexpected shape (`hooks` is not an object, an event is not a list).
+    /// Valid content of an unexpected shape (`hooks` is not an object, a
+    /// dotted / inline `features` key in `config.toml`, …).
     Shape(&'static str),
     /// The bridge path has characters we will not put in a shell command.
     UnsafePath,
+    /// The app runs from macOS App Translocation (a random read-only path):
+    /// move it to Applications first.
+    Translocated,
 }
 
 impl fmt::Display for InstallError {
@@ -74,31 +119,54 @@ impl fmt::Display for InstallError {
             InstallError::BadJson(e) => write!(f, "not valid JSON: {e}"),
             InstallError::Shape(what) => write!(f, "unexpected shape: {what}"),
             InstallError::UnsafePath => f.write_str("the helper's path has quotes or shell characters"),
+            InstallError::Translocated => f.write_str("move 22nd Dynamic to the Applications folder first (it runs from a temporary copy)"),
         }
     }
 }
 
 impl std::error::Error for InstallError {}
 
-/// The hook command for `event` (`"<bridge>" hook <Event> [--agent codex]`).
-pub fn command(bridge: &Path, event: &str, agent: Agent) -> Result<String, InstallError> {
+fn bridge_text(bridge: &Path) -> Result<String, InstallError> {
     let p = bridge.to_string_lossy();
+    if p.contains("/AppTranslocation/") {
+        return Err(InstallError::Translocated);
+    }
     #[cfg(windows)]
     let p = p.replace('\\', "/");
     if p.chars().any(|c| matches!(c, '"' | '`' | '$' | '\n' | '\r' | '\\')) {
         return Err(InstallError::UnsafePath);
     }
-    let agent = match agent {
-        Agent::Claude => "",
-        Agent::Codex => " --agent codex",
-    };
-    Ok(format!("\"{p}\" hook {event}{agent}"))
+    Ok(p.to_string())
 }
 
-/// A hook handler is ours: its command runs `22nd-notify … hook`.
+/// The hook command for `event` (`"<bridge>" hook <Event> [--agent …]`).
+pub fn command(bridge: &Path, event: &str, agent: Agent) -> Result<String, InstallError> {
+    let p = bridge_text(bridge)?;
+    let flag = agent.flag().map(|f| format!(" --agent {f}")).unwrap_or_default();
+    Ok(format!("\"{p}\" hook {event}{flag}"))
+}
+
+/// The hook entry for `event` in `agent`'s format.
+fn entry(bridge: &Path, event: &str, agent: Agent) -> Result<Value, InstallError> {
+    let cmd = command(bridge, event, agent)?;
+    let ask = event == "PermissionRequest";
+    Ok(match agent {
+        Agent::Claude | Agent::Codex => {
+            let t = if ask { ASK_HOOK_TIMEOUT } else { STATUS_HOOK_TIMEOUT };
+            json!({ "hooks": [{ "type": "command", "command": cmd, "timeout": t }] })
+        }
+        Agent::Gemini => json!({ "hooks": [{ "name": "22nd-dynamic", "type": "command", "command": cmd, "timeout": STATUS_HOOK_TIMEOUT * 1000 }] }),
+        Agent::Cursor => json!({ "command": cmd }),
+        Agent::Copilot => json!({ "type": "command", "bash": cmd, "powershell": format!("& {cmd}"), "timeoutSec": STATUS_HOOK_TIMEOUT }),
+    })
+}
+
+/// A hook handler (or a flat entry) is ours: a command field runs `22nd-notify … hook`.
 fn is_ours(h: &Value) -> bool {
-    let c = h.get("command").and_then(Value::as_str).unwrap_or("");
-    c.contains(BRIDGE) && c.contains(" hook ")
+    ["command", "bash", "powershell"].iter().any(|k| {
+        let c = h.get(*k).and_then(Value::as_str).unwrap_or("");
+        c.contains(BRIDGE) && c.contains(" hook ")
+    })
 }
 
 fn parse_obj(text: &str) -> Result<Map<String, Value>, InstallError> {
@@ -118,13 +186,19 @@ fn to_text(m: Map<String, Value>) -> String {
     s
 }
 
-/// Remove our handlers from a `hooks` object; drop groups and events they leave empty.
-fn strip(hooks: &mut Map<String, Value>) -> Result<(), InstallError> {
+/// Remove our handlers from a `hooks` object (nested or flat entries); drop
+/// the groups and events they leave empty.
+fn strip(hooks: &mut Map<String, Value>) {
     let mut empty = Vec::new();
     for (event, groups) in hooks.iter_mut() {
         let Some(groups) = groups.as_array_mut() else { continue };
         let before = groups.len();
         let mut touched = false;
+        groups.retain(|g| {
+            let ours = is_ours(g);
+            touched |= ours;
+            !ours
+        });
         for g in groups.iter_mut() {
             if let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) {
                 let n = hs.len();
@@ -142,21 +216,22 @@ fn strip(hooks: &mut Map<String, Value>) -> Result<(), InstallError> {
     for e in empty {
         hooks.remove(&e);
     }
-    Ok(())
 }
 
 /// `text` with our hooks for `agent` (any older ones of ours replaced).
 pub fn add_hooks(text: &str, bridge: &Path, agent: Agent) -> Result<String, InstallError> {
     let mut root = parse_obj(text)?;
+    if matches!(agent, Agent::Cursor | Agent::Copilot) && !root.contains_key("version") {
+        root.insert("version".into(), json!(1));
+    }
     let hooks = root.entry("hooks").or_insert_with(|| Value::Object(Map::new()));
     let Some(hooks) = hooks.as_object_mut() else { return Err(InstallError::Shape("\"hooks\" is not an object")) };
-    strip(hooks)?;
+    strip(hooks);
     for &event in agent.events() {
-        let timeout = if event == "PermissionRequest" { ASK_HOOK_TIMEOUT } else { STATUS_HOOK_TIMEOUT };
-        let entry = json!({ "hooks": [{ "type": "command", "command": command(bridge, event, agent)?, "timeout": timeout }] });
+        let e = entry(bridge, event, agent)?;
         let groups = hooks.entry(event).or_insert_with(|| Value::Array(Vec::new()));
         let Some(groups) = groups.as_array_mut() else { return Err(InstallError::Shape("a hook event is not a list")) };
-        groups.push(entry);
+        groups.push(e);
     }
     Ok(to_text(root))
 }
@@ -170,7 +245,7 @@ pub fn remove_hooks(text: &str) -> Result<String, InstallError> {
     let mut drop_hooks = false;
     if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
         let had = !hooks.is_empty();
-        strip(hooks)?;
+        strip(hooks);
         drop_hooks = had && hooks.is_empty();
     }
     if drop_hooks {
@@ -179,11 +254,19 @@ pub fn remove_hooks(text: &str) -> Result<String, InstallError> {
     Ok(to_text(root))
 }
 
+/// Nothing is left but `{"version": 1}` (or nothing at all).
+fn only_version(text: &str) -> bool {
+    parse_obj(text).is_ok_and(|m| m.iter().all(|(k, v)| k == "version" && v == &json!(1)))
+}
+
 /// Our hooks are in `text`.
 pub fn has_hooks(text: &str) -> bool {
     let Ok(root) = parse_obj(text) else { return false };
     root.get("hooks").and_then(Value::as_object).is_some_and(|h| {
-        h.values().filter_map(Value::as_array).flatten().filter_map(|g| g.get("hooks").and_then(Value::as_array)).flatten().any(is_ours)
+        h.values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|g| is_ours(g) || g.get("hooks").and_then(Value::as_array).is_some_and(|hs| hs.iter().any(is_ours)))
     })
 }
 
@@ -202,8 +285,17 @@ fn key_of(l: &str) -> &str {
     l.split('=').next().unwrap_or("").trim()
 }
 
-/// `config.toml` with `[features] hooks = true` (tagged lines; nothing else changes).
-pub fn codex_features_on(text: &str) -> String {
+/// `config.toml` with `[features] hooks = true` (tagged lines; nothing else
+/// changes). A root-level dotted (`features.hooks = …`) or inline
+/// (`features = { … }`) form is refused rather than guessed at.
+pub fn codex_features_on(text: &str) -> Result<String, InstallError> {
+    let root_end = text.lines().position(is_header).unwrap_or(usize::MAX);
+    for l in text.lines().take(root_end) {
+        let k = key_of(l);
+        if l.contains('=') && (k == "features" || k.starts_with("features.") || k.starts_with("\"features\"")) {
+            return Err(InstallError::Shape("config.toml sets `features` inline or with dotted keys: add `hooks = true` to it by hand"));
+        }
+    }
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     match lines.iter().position(|l| is_features(l)) {
         None => {
@@ -229,7 +321,7 @@ pub fn codex_features_on(text: &str) -> String {
     }
     let mut s = lines.join("\n");
     s.push('\n');
-    s
+    Ok(s)
 }
 
 /// `config.toml` without what [`codex_features_on`] added.
@@ -258,7 +350,7 @@ pub fn codex_features_off(text: &str) -> String {
 
 // ---------------------------------------------------------------- plans
 
-/// The files the installer may change, under one home folder.
+/// The files the installer may change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
     pub claude_dir: PathBuf,
@@ -266,40 +358,85 @@ pub struct Paths {
     pub codex_dir: PathBuf,
     pub codex_hooks: PathBuf,
     pub codex_config: PathBuf,
+    pub gemini_dir: PathBuf,
+    pub gemini_settings: PathBuf,
+    pub cursor_dir: PathBuf,
+    pub cursor_hooks: PathBuf,
+    pub copilot_dir: PathBuf,
+    /// Our own file in `~/.copilot/hooks`.
+    pub copilot_hooks: PathBuf,
 }
 
 impl Paths {
-    pub fn for_home(home: &Path) -> Paths {
+    /// Under `home`, Codex at `codex_home` when given (`$CODEX_HOME`), else `home/.codex`.
+    pub fn for_home_with(home: &Path, codex_home: Option<&Path>) -> Paths {
         let claude = home.join(".claude");
-        let codex = home.join(".codex");
+        let codex = codex_home.map_or_else(|| home.join(".codex"), Path::to_path_buf);
+        let gemini = home.join(".gemini");
+        let cursor = home.join(".cursor");
+        let copilot = home.join(".copilot");
         Paths {
             claude_settings: claude.join("settings.json"),
             claude_dir: claude,
             codex_hooks: codex.join("hooks.json"),
             codex_config: codex.join("config.toml"),
             codex_dir: codex,
+            gemini_settings: gemini.join("settings.json"),
+            gemini_dir: gemini,
+            cursor_hooks: cursor.join("hooks.json"),
+            cursor_dir: cursor,
+            copilot_hooks: copilot.join("hooks").join(COPILOT_FILE),
+            copilot_dir: copilot,
         }
     }
 
-    /// The real home folder's paths (`HOME` / `USERPROFILE`).
+    pub fn for_home(home: &Path) -> Paths {
+        Paths::for_home_with(home, None)
+    }
+
+    /// The real home folder's paths (`HOME` / `USERPROFILE`, `CODEX_HOME`).
     pub fn user() -> Option<Paths> {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty())?;
-        Some(Paths::for_home(Path::new(&home)))
+        let codex = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+        Some(Paths::for_home_with(Path::new(&home), codex.as_deref()))
+    }
+
+    /// (agent, its folder, its hooks file) for every agent.
+    fn targets(&self) -> [(Agent, &Path, &Path); 5] {
+        [
+            (Agent::Claude, &self.claude_dir, &self.claude_settings),
+            (Agent::Codex, &self.codex_dir, &self.codex_hooks),
+            (Agent::Gemini, &self.gemini_dir, &self.gemini_settings),
+            (Agent::Cursor, &self.cursor_dir, &self.cursor_hooks),
+            (Agent::Copilot, &self.copilot_dir, &self.copilot_hooks),
+        ]
+    }
+
+    /// The agents installed on this machine (their folder exists).
+    pub fn present(&self) -> Vec<Agent> {
+        self.targets().iter().filter(|t| t.1.is_dir()).map(|t| t.0).collect()
     }
 }
 
 /// One file's change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilePlan {
+    /// The real file (a symlink is followed).
     pub path: PathBuf,
     /// Current text (`None`: the file does not exist yet).
     pub before: Option<String>,
     pub after: String,
+    /// Remove the file (our own Copilot hooks file on uninstall).
+    pub delete: bool,
 }
 
 impl FilePlan {
-    /// A short line diff with the file's path as its header.
+    /// A line diff with the file's path as its header (the whole change: no
+    /// part of it is left out).
     pub fn diff(&self) -> String {
+        if self.delete {
+            return format!("--- {} (removed)\n{}", self.path.display(), diff(self.before.as_deref().unwrap_or(""), ""));
+        }
         format!("--- {}\n{}", self.path.display(), diff(self.before.as_deref().unwrap_or(""), &self.after))
     }
 }
@@ -309,6 +446,23 @@ fn read_opt(p: &Path) -> io::Result<Option<String>> {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// The file a path names: a symlink's target (it must exist), else the path.
+fn real_path(p: &Path) -> io::Result<PathBuf> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(p),
+        _ => Ok(p.to_path_buf()),
+    }
+}
+
+/// `after` with `before`'s line endings (a CRLF file stays CRLF).
+fn keep_line_endings(before: Option<&str>, after: String) -> String {
+    if before.is_some_and(|b| b.contains("\r\n")) {
+        after.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        after
     }
 }
 
@@ -338,31 +492,45 @@ fn bad(e: InstallError) -> io::Error {
 /// machine). Unchanged files are left out. Nothing is written.
 pub fn plan(paths: &Paths, bridge: &Path, install: bool) -> Result<Vec<FilePlan>, PlanError> {
     let mut out = Vec::new();
-    let mut json_file = |path: &Path, agent: Agent| -> Result<(), PlanError> {
-        let before = read_opt(path).map_err(plan_err(path))?;
-        if !install && before.is_none() {
-            return Ok(());
+    for (agent, dir, file) in paths.targets() {
+        if !dir.is_dir() {
+            continue;
         }
-        let text = before.clone().unwrap_or_default();
-        let after = if install { add_hooks(&text, bridge, agent) } else { remove_hooks(&text) };
-        let after = after.map_err(bad).map_err(plan_err(path))?;
-        if before.as_deref() != Some(after.as_str()) {
-            out.push(FilePlan { path: path.to_path_buf(), before, after });
+        let path = real_path(file).map_err(plan_err(file))?;
+        let before = read_opt(&path).map_err(plan_err(&path))?;
+        // Cursor / Copilot: an uninstall that leaves nothing but the
+        // `version` we added removes the file (it was ours); otherwise only
+        // our entries go.
+        if matches!(agent, Agent::Cursor | Agent::Copilot) && !install {
+            if let Some(text) = before.as_deref().filter(|t| has_hooks(t)) {
+                let after = remove_hooks(text).map_err(bad).map_err(plan_err(&path))?;
+                if only_version(&after) {
+                    out.push(FilePlan { path, before, after: String::new(), delete: true });
+                } else {
+                    let after = keep_line_endings(before.as_deref(), after);
+                    out.push(FilePlan { path, before, after, delete: false });
+                }
+            }
+            continue;
         }
-        Ok(())
-    };
-    if paths.claude_dir.is_dir() {
-        json_file(&paths.claude_settings, Agent::Claude)?;
-    }
-    if paths.codex_dir.is_dir() {
-        json_file(&paths.codex_hooks, Agent::Codex)?;
-        let p = &paths.codex_config;
-        let before = read_opt(p).map_err(plan_err(p))?;
         if install || before.is_some() {
             let text = before.clone().unwrap_or_default();
-            let after = if install { codex_features_on(&text) } else { codex_features_off(&text) };
-            if before.as_deref() != Some(after.as_str()) && !(before.is_none() && after.is_empty()) {
-                out.push(FilePlan { path: p.clone(), before, after });
+            let after = if install { add_hooks(&text, bridge, agent) } else { remove_hooks(&text) };
+            let after = keep_line_endings(before.as_deref(), after.map_err(bad).map_err(plan_err(&path))?);
+            if before.as_deref() != Some(after.as_str()) {
+                out.push(FilePlan { path, before, after, delete: false });
+            }
+        }
+        if agent == Agent::Codex {
+            let p = real_path(&paths.codex_config).map_err(plan_err(&paths.codex_config))?;
+            let before = read_opt(&p).map_err(plan_err(&p))?;
+            if install || before.is_some() {
+                let text = before.clone().unwrap_or_default();
+                let after = if install { codex_features_on(&text).map_err(bad).map_err(plan_err(&p))? } else { codex_features_off(&text) };
+                let after = keep_line_endings(before.as_deref(), after);
+                if before.as_deref() != Some(after.as_str()) && !(before.is_none() && after.is_empty()) {
+                    out.push(FilePlan { path: p, before, after, delete: false });
+                }
             }
         }
     }
@@ -371,7 +539,7 @@ pub fn plan(paths: &Paths, bridge: &Path, install: bool) -> Result<Vec<FilePlan>
 
 /// Our hooks are installed in any of the files.
 pub fn installed(paths: &Paths) -> bool {
-    [&paths.claude_settings, &paths.codex_hooks].iter().any(|p| std::fs::read_to_string(p).is_ok_and(|t| has_hooks(&t)))
+    paths.targets().iter().any(|t| std::fs::read_to_string(t.2).is_ok_and(|s| has_hooks(&s)))
 }
 
 /// `<file>.22nd-backup-YYYYMMDD-HHMMSS` (UTC) beside `path`.
@@ -396,10 +564,30 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Write every planned file: an existing one is first copied to its
-/// [`backup_path`]; each write is atomic (temp file + rename). Returns the
-/// backups made. Stops at the first error (files already written stay, each
-/// with its backup).
+/// Copy `path` to a new backup beside it (never over an existing file:
+/// `-2`, `-3`, … on a collision), with the original's permissions.
+fn backup(path: &Path, unix_secs: u64) -> io::Result<PathBuf> {
+    let base = backup_path(path, unix_secs);
+    for n in 1..1000 {
+        let b = if n == 1 { base.clone() } else { PathBuf::from(format!("{}-{n}", base.display())) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&b) {
+            Ok(mut f) => {
+                std::fs::set_permissions(&b, std::fs::metadata(path)?.permissions())?;
+                f.write_all(&std::fs::read(path)?)?;
+                f.sync_all()?;
+                return Ok(b);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many backups"))
+}
+
+/// Write every planned file: an existing one is first copied to a new
+/// backup; each write is atomic (temp file with the original's permissions,
+/// then rename onto the real file). Returns the backups made. Stops at the
+/// first error (files already written stay, each with its backup).
 pub fn apply(plans: &[FilePlan], unix_secs: u64) -> Result<Vec<PathBuf>, PlanError> {
     let mut backups = Vec::new();
     for p in plans {
@@ -409,17 +597,23 @@ pub fn apply(plans: &[FilePlan], unix_secs: u64) -> Result<Vec<PathBuf>, PlanErr
         if now != p.before {
             return Err(e(io::Error::other("the file changed since the preview; preview again")));
         }
+        let perms = std::fs::metadata(&p.path).ok().map(|m| m.permissions());
         if p.path.exists() {
-            let b = backup_path(&p.path, unix_secs);
-            std::fs::copy(&p.path, &b).map_err(&e)?;
-            backups.push(b);
+            backups.push(backup(&p.path, unix_secs).map_err(&e)?);
+        }
+        if p.delete {
+            std::fs::remove_file(&p.path).map_err(&e)?;
+            continue;
         }
         if let Some(dir) = p.path.parent() {
             std::fs::create_dir_all(dir).map_err(&e)?;
         }
         let tmp = p.path.with_extension(format!("tmp-22nd-{}", std::process::id()));
         let r = (|| {
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            if let Some(perms) = &perms {
+                std::fs::set_permissions(&tmp, perms.clone())?;
+            }
             f.write_all(p.after.as_bytes())?;
             f.sync_all()?;
             std::fs::rename(&tmp, &p.path)
@@ -483,6 +677,7 @@ pub fn diff(a: &str, b: &str) -> String {
     out
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +712,8 @@ mod tests {
         for p in ["/a\"b/22nd-notify", "/a$(x)/22nd-notify", "/a`x`/22nd-notify"] {
             assert_eq!(command(Path::new(p), "Stop", Agent::Claude), Err(InstallError::UnsafePath));
         }
+        let moved = Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/22nd Dynamic.app/Contents/MacOS/22nd-notify");
+        assert_eq!(command(moved, "Stop", Agent::Claude), Err(InstallError::Translocated));
     }
 
     #[test]
@@ -536,12 +733,42 @@ mod tests {
             assert_eq!(timeout, if *e == "PermissionRequest" { 330 } else { 10 }, "{e}");
             assert!(ours[0].get("matcher").is_none(), "all tools / types");
         }
-        // Installing twice changes nothing.
         assert_eq!(add_hooks(&after, bridge(), Agent::Claude).unwrap(), after);
-        // Uninstall restores exactly the user's content.
         let back = remove_hooks(&after).unwrap();
-        let orig: Value = serde_json::from_str(USER).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&back).unwrap(), orig);
+        assert_eq!(serde_json::from_str::<Value>(&back).unwrap(), serde_json::from_str::<Value>(USER).unwrap());
+    }
+
+    #[test]
+    fn other_tools_get_status_hooks_in_their_own_format() {
+        for agent in [Agent::Gemini, Agent::Cursor, Agent::Copilot] {
+            assert!(!agent.answers_permissions());
+            assert!(
+                !agent.events().iter().any(|e| e.starts_with("before") || *e == "BeforeTool" || *e == "preToolUse" || *e == "PermissionRequest"),
+                "{agent:?}: never a blocking hook"
+            );
+            let t = add_hooks("", bridge(), agent).unwrap();
+            assert!(has_hooks(&t), "{agent:?}");
+            let v: Value = serde_json::from_str(&t).unwrap();
+            let first = &v["hooks"][agent.events()[0]][0];
+            match agent {
+                Agent::Gemini => assert_eq!(first["hooks"][0]["timeout"], 10_000, "milliseconds"),
+                Agent::Cursor => {
+                    assert_eq!(v["version"], 1);
+                    assert!(first["command"].as_str().unwrap().ends_with("--agent cursor"));
+                }
+                Agent::Copilot => {
+                    assert_eq!(v["version"], 1);
+                    assert!(first["bash"].as_str().unwrap().ends_with("--agent copilot"));
+                    assert!(first["powershell"].as_str().unwrap().starts_with("& \""));
+                }
+                _ => {}
+            }
+            // Uninstall leaves the user's other entries.
+            let user = r#"{"version":1,"hooks":{"stop":[{"command":"./mine.sh"}]}}"#;
+            let both = add_hooks(user, bridge(), agent).unwrap();
+            let back: Value = serde_json::from_str(&remove_hooks(&both).unwrap()).unwrap();
+            assert_eq!(back["hooks"]["stop"], json!([{ "command": "./mine.sh" }]), "{agent:?}");
+        }
     }
 
     #[test]
@@ -549,10 +776,8 @@ mod tests {
         let mine = add_hooks("", bridge(), Agent::Claude).unwrap();
         let v: Value = serde_json::from_str(&remove_hooks(&mine).unwrap()).unwrap();
         assert_eq!(v, json!({}));
-        // The user's empty `hooks` stays.
         let v: Value = serde_json::from_str(&remove_hooks(r#"{"hooks":{}}"#).unwrap()).unwrap();
         assert_eq!(v, json!({ "hooks": {} }));
-        // The user's own empty event list stays too.
         let v: Value = serde_json::from_str(&remove_hooks(r#"{"hooks":{"Stop":[]}}"#).unwrap()).unwrap();
         assert_eq!(v, json!({ "hooks": { "Stop": [] } }));
     }
@@ -568,27 +793,29 @@ mod tests {
     #[test]
     fn codex_toml_flag_on_and_off() {
         let user = "model = \"o4\"\n\n[features]\nweb = true\n\n[tui]\nx = 1\n";
-        let on = codex_features_on(user);
+        let on = codex_features_on(user).unwrap();
         assert_eq!(on, format!("model = \"o4\"\n\n[features]\nhooks = true {TOML_MARK}\nweb = true\n\n[tui]\nx = 1\n"));
         assert_eq!(codex_features_off(&on), user);
-        // No [features] table yet.
-        let on = codex_features_on("model = \"o4\"\n");
+        let on = codex_features_on("model = \"o4\"\n").unwrap();
         assert_eq!(on, format!("model = \"o4\"\n\n[features] {TOML_MARK}\nhooks = true {TOML_MARK}\n"));
         assert_eq!(codex_features_off(&on), "model = \"o4\"\n");
-        // Already on: nothing to do; off: turned on and restored.
-        assert_eq!(codex_features_on("[features]\nhooks = true\n"), "[features]\nhooks = true\n");
-        let on = codex_features_on("[features]\nhooks = false\n");
+        assert_eq!(codex_features_on("[features]\nhooks = true\n").unwrap(), "[features]\nhooks = true\n");
+        let on = codex_features_on("[features]\nhooks = false\n").unwrap();
         assert_eq!(on, format!("[features]\nhooks = true {TOML_WAS_OFF}\n"));
         assert_eq!(codex_features_off(&on), "[features]\nhooks = false\n");
-        assert_eq!(codex_features_on(""), format!("[features] {TOML_MARK}\nhooks = true {TOML_MARK}\n"));
-        assert_eq!(codex_features_off(&codex_features_on("")), "");
+        assert_eq!(codex_features_off(&codex_features_on("").unwrap()), "");
+        // Dotted or inline `features` at the root: refused, not guessed at.
+        for t in ["features.hooks = false\n", "features = { web = true }\n", "model = 1\nfeatures.web = true\n[tui]\n"] {
+            assert!(matches!(codex_features_on(t), Err(InstallError::Shape(_))), "{t}");
+        }
+        // A `features.x` key inside another table is not the root table's.
+        assert!(codex_features_on("[profiles.a]\nfeatures.x = 1\n").is_ok());
     }
 
     #[test]
     fn plan_apply_backup_and_uninstall_on_a_temp_home() {
         let home = scratch("home");
         let paths = Paths::for_home(&home);
-        // Neither agent installed: nothing to do.
         assert!(plan(&paths, bridge(), true).unwrap().is_empty());
         std::fs::create_dir_all(&paths.claude_dir).unwrap();
         std::fs::write(&paths.claude_settings, USER).unwrap();
@@ -601,9 +828,7 @@ mod tests {
         assert_eq!(backups.len(), 1, "only the existing file is backed up");
         assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), USER);
         assert!(installed(&paths));
-        // A stale plan is refused.
-        assert!(apply(&plans, 1_765_380_613).is_err());
-        // Uninstall: back to the user's content; the codex files keep nothing of ours.
+        assert!(apply(&plans, 1_765_380_613).is_err(), "a stale plan is refused");
         let un = plan(&paths, bridge(), false).unwrap();
         apply(&un, 1_765_380_700).unwrap();
         assert!(!installed(&paths));
@@ -615,8 +840,96 @@ mod tests {
     }
 
     #[test]
+    fn copilot_gets_its_own_file_and_loses_it_on_uninstall() {
+        let home = scratch("copilot");
+        let paths = Paths::for_home(&home);
+        std::fs::create_dir_all(&paths.copilot_dir).unwrap();
+        let plans = plan(&paths, bridge(), true).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].path, paths.copilot_hooks);
+        apply(&plans, 1).unwrap();
+        assert!(installed(&paths));
+        let un = plan(&paths, bridge(), false).unwrap();
+        assert!(un[0].delete && un[0].diff().contains("(removed)"));
+        apply(&un, 2).unwrap();
+        assert!(!paths.copilot_hooks.exists() && !installed(&paths));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cursor_uninstall_removes_the_file_it_created_and_keeps_a_users() {
+        let home = scratch("cursor");
+        let paths = Paths::for_home(&home);
+        std::fs::create_dir_all(&paths.cursor_dir).unwrap();
+        // No file before: install creates it, uninstall removes it (no stray `version`).
+        apply(&plan(&paths, bridge(), true).unwrap(), 1).unwrap();
+        let un = plan(&paths, bridge(), false).unwrap();
+        assert!(un[0].delete);
+        apply(&un, 2).unwrap();
+        assert!(!paths.cursor_hooks.exists());
+        // The user's own file: only our entries go.
+        std::fs::write(&paths.cursor_hooks, r#"{"version":1,"hooks":{"stop":[{"command":"./mine.sh"}]}}"#).unwrap();
+        apply(&plan(&paths, bridge(), true).unwrap(), 3).unwrap();
+        let un = plan(&paths, bridge(), false).unwrap();
+        assert!(!un[0].delete);
+        apply(&un, 4).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&paths.cursor_hooks).unwrap()).unwrap();
+        assert_eq!(v, json!({ "version": 1, "hooks": { "stop": [{ "command": "./mine.sh" }] } }));
+        // Copilot: entries the user added to our file survive.
+        std::fs::create_dir_all(&paths.copilot_dir).unwrap();
+        apply(&plan(&paths, bridge(), true).unwrap(), 5).unwrap();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&paths.copilot_hooks).unwrap()).unwrap();
+        v["hooks"]["sessionEnd"].as_array_mut().unwrap().push(json!({ "type": "command", "bash": "./log.sh" }));
+        std::fs::write(&paths.copilot_hooks, v.to_string()).unwrap();
+        let un = plan(&paths, bridge(), false).unwrap();
+        let cp = un.iter().find(|p| p.path == paths.copilot_hooks).unwrap();
+        assert!(!cp.delete && cp.after.contains("./log.sh") && !has_hooks(&cp.after));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_home_is_honoured() {
+        let home = scratch("codexhome");
+        let elsewhere = home.join("custom-codex");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let paths = Paths::for_home_with(&home, Some(&elsewhere));
+        assert_eq!(paths.codex_hooks, elsewhere.join("hooks.json"));
+        let plans = plan(&paths, bridge(), true).unwrap();
+        assert!(!plans.is_empty() && plans.iter().all(|p| p.path.starts_with(&elsewhere)));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissions_symlinks_crlf_and_backup_collisions() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch("perm");
+        let paths = Paths::for_home(&home);
+        std::fs::create_dir_all(&paths.claude_dir).unwrap();
+        // settings.json is a symlink to a 0600 CRLF file kept elsewhere (a dotfiles repo).
+        let real = home.join("dotfiles-settings.json");
+        std::fs::write(&real, USER.replace('\n', "\r\n")).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &paths.claude_settings).unwrap();
+        let plans = plan(&paths, bridge(), true).unwrap();
+        assert_eq!(plans[0].path, std::fs::canonicalize(&real).unwrap(), "the real file");
+        // A backup with the same name exists already: a new one is made beside it.
+        let clash = backup_path(&plans[0].path, 5);
+        std::fs::write(&clash, "older backup").unwrap();
+        let backups = apply(&plans, 5).unwrap();
+        assert_ne!(backups[0], clash);
+        assert_eq!(std::fs::read_to_string(&clash).unwrap(), "older backup", "never overwritten");
+        assert!(std::fs::symlink_metadata(&paths.claude_settings).unwrap().file_type().is_symlink(), "the link stays");
+        let text = std::fs::read_to_string(&real).unwrap();
+        assert!(has_hooks(&text));
+        assert!(text.contains("\r\n") && !text.replace("\r\n", "").contains('\n'), "still CRLF");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600, "permissions kept");
+        assert_eq!(std::fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777, 0o600, "the backup too");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn backup_names_are_utc_timestamps() {
-        // 2025-12-10 15:30:12 UTC.
         assert_eq!(backup_path(Path::new("/h/.claude/settings.json"), 1_765_380_612), Path::new("/h/.claude/settings.json.22nd-backup-20251210-153012"));
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));

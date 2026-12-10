@@ -83,6 +83,8 @@ use crate::window::Panel;
 mod extras;
 #[path = "banner_view.rs"]
 mod banner_view;
+#[path = "ask_view.rs"]
+mod ask_view;
 
 /// A transient live activity.
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +177,37 @@ pub struct Display {
     pub peek: Option<String>,
     /// The shown banner's one-time code was just copied ("Copied").
     pub banner_copied: bool,
+    /// An AI agent's permission request, while its activity is attached:
+    /// drawn as the ask card (`dyn_style::agent`) with Allow / Deny.
+    pub agent_ask: Option<AgentAskView>,
+}
+
+/// What the ask card shows and answers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentAskView {
+    /// The arbiter entry it belongs to (the attached activity's id).
+    pub id: u64,
+    /// The session's key (`dyn_core::agent::session_key`).
+    pub key: u64,
+    /// Icon name (a brand token or an SF Symbol name).
+    pub icon: String,
+    /// "Claude · Bash".
+    pub title: String,
+    /// The request on the card: every answer names it.
+    pub ask_id: u64,
+    /// The command as rows (`dyn_style::agent::rows`).
+    pub rows: Vec<String>,
+    /// Every character is on the card: Allow is offered.
+    pub full: bool,
+    /// The rule "Always Allow" saves (offered only with one).
+    pub always_rule: Option<String>,
+}
+
+impl AgentAskView {
+    /// The card's parts (`dyn_style::agent::rects`).
+    pub fn rects(&self) -> dyn_style::agent::AskRects {
+        dyn_style::agent::rects(self.rows.len(), self.full, self.always_rule.is_some())
+    }
 }
 
 impl Display {
@@ -1729,6 +1762,8 @@ struct ActivityView {
     /// The notification banner (drawn instead of the parts above while the
     /// attached activity is a banner).
     banner: banner_view::BannerView,
+    /// An AI agent's permission request (drawn instead of the parts above).
+    ask: ask_view::AskView,
     /// The parts are laid out for a download (`Some(has a level)`), not the
     /// plain pill (`glance::download_rects`).
     labeled: Cell<Option<bool>>,
@@ -2051,6 +2086,7 @@ impl Views {
             fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
             let banner = banner_view::BannerView::build(r, &root)?;
             let alert = AlertView::build(r, &root)?;
+            let ask = ask_view::AskView::build(r, &root)?;
             ActivityView {
                 root,
                 icon_root,
@@ -2067,6 +2103,7 @@ impl Views {
                 spoken: RefCell::new(split::Spoken::default()),
                 banner,
                 alert,
+                ask,
                 labeled: Cell::new(None),
             }
         };
@@ -2157,6 +2194,10 @@ pub struct Island {
     artwork: RefCell<Option<Rc<[u8]>>>,
     /// Pointer over the island's hit zone (set by the input handling).
     hover_inside: Cell<bool>,
+    /// The ask card's request and when it came on the card (clock seconds).
+    ask_seen: Cell<(u64, f64)>,
+    /// The command was drawn wider than its rows: Allow / Always hidden.
+    ask_overflow: Cell<bool>,
     /// Window behaviour as last applied (Size, auto-hide, ghost, login); `None` before
     /// the first [`Island::apply_settings`].
     behaviour: Cell<Option<crate::input::Behaviour>>,
@@ -2235,6 +2276,8 @@ impl Island {
             cfg: RefCell::new(cfg),
             artwork: RefCell::new(None),
             hover_inside: Cell::new(false),
+            ask_seen: Cell::new((0, f64::INFINITY)),
+            ask_overflow: Cell::new(false),
             behaviour: Cell::new(None),
             suppressed: Cell::new(false),
             suppress_gen: Cell::new(0),
@@ -2582,6 +2625,9 @@ impl Island {
 
     fn size_for(&self, mode: Mode) -> Result<(f32, f32)> {
         if mode == Mode::Activity {
+            if let Some(q) = self.ask_on() {
+                return Ok(q.rects().size);
+            }
             if let Some(l) = self.banner_layout()? {
                 return Ok(l.size);
             }
@@ -2619,6 +2665,38 @@ impl Island {
     fn alert_on(&self) -> Option<polish::AlertContent> {
         let d = self.display.borrow();
         d.activity.as_ref().and_then(|a| polish::alert_for(&a.icon, &a.text))
+    }
+
+    /// An agent's permission request, while it is the attached activity.
+    fn ask_on(&self) -> Option<AgentAskView> {
+        let d = self.display.borrow();
+        let id = d.activity.as_ref()?.id;
+        d.agent_ask.clone().filter(|q| q.id == id)
+    }
+
+    /// The ask card on screen: (session key, request).
+    pub fn ask_key(&self) -> Option<(u64, u64)> {
+        (self.mode() == Mode::Activity).then(|| self.ask_on().map(|q| (q.key, q.ask_id))).flatten()
+    }
+
+    /// The ask card's button under `p` (island DIPs), with the session key
+    /// and request.
+    pub fn ask_hit(&self, p: (f32, f32)) -> Option<(dyn_style::agent::AskButton, u64, u64)> {
+        if self.mode() != Mode::Activity {
+            return None;
+        }
+        let q = self.ask_on()?;
+        // A command drawn wider than its row hides Allow / Always (no hit either).
+        let overflow = self.ask_overflow.get();
+        dyn_style::agent::hit(&q.rects(), p)
+            .filter(|b| !overflow || *b == dyn_style::agent::AskButton::Deny)
+            .map(|b| (b, q.key, q.ask_id))
+    }
+
+    /// When the ask card's request last changed (clock seconds, the
+    /// controller's `now_s`): its buttons arm `ARM_SECS` later.
+    pub fn ask_since(&self) -> f64 {
+        self.ask_seen.get().1
     }
 
     /// The island shows a notification banner (attached).
@@ -3843,6 +3921,11 @@ impl Island {
     fn render_activity(&self, cue: bool) -> Result<()> {
         let d = self.display.borrow();
         let a = &self.views.activity;
+        // No ask card on screen: the next one (or this one back from under
+        // a HUD) arms afresh.
+        if d.activity.as_ref().is_none_or(|act| d.agent_ask.as_ref().is_none_or(|q| q.id != act.id)) {
+            self.ask_seen.set((0, f64::INFINITY));
+        }
         let Some(act) = d.activity.as_ref() else {
             // None on screen: the next one arrives afresh.
             a.kind.borrow_mut().take();
@@ -3850,12 +3933,34 @@ impl Island {
             a.spoken.borrow_mut().clear();
             return Ok(());
         };
-        let banner = d.banner.as_ref().filter(|_| act.icon == crate::banner::ICON);
+        let ask = d.agent_ask.clone().filter(|q| q.id == act.id);
+        a.ask.set_visible(ask.is_some())?;
+        let banner = d.banner.as_ref().filter(|_| act.icon == crate::banner::ICON && ask.is_none());
         a.banner.set_visible(banner.is_some())?;
-        let alert = polish::alert_for(&act.icon, &act.text).filter(|_| banner.is_none());
+        let alert = polish::alert_for(&act.icon, &act.text).filter(|_| banner.is_none() && ask.is_none());
         a.alert.root.SetIsVisible(alert.is_some())?;
         for v in [a.icon_root.cast::<Visual>()?, a.text.visual().cast()?, a.value.root().cast()?] {
-            v.SetIsVisible(banner.is_none() && alert.is_none())?;
+            v.SetIsVisible(banner.is_none() && alert.is_none() && ask.is_none())?;
+        }
+        if let Some(q) = ask {
+            // A new request on the card: its buttons re-arm.
+            if self.ask_seen.get().0 != q.ask_id {
+                self.ask_seen.set((q.ask_id, crate::controller::clock_now()));
+            }
+            // The ask card replaces the pill's parts; it stays until answered.
+            a.track.SetIsVisible(false)?;
+            a.level.set(None);
+            let lang = self.cfg.borrow().system.language;
+            let fits = a.ask.render(&self.renderer, &q, lang)?;
+            self.ask_overflow.set(!fits);
+            *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
+            let words = ask_view::AskView::spoken(&q, lang);
+            let fresh = a.spoken.borrow_mut().should(cue, live::kind(&act.icon), &words);
+            drop(d);
+            if fresh {
+                crate::uia::announce(&words);
+            }
+            return Ok(());
         }
         if let Some(al) = alert {
             // The alert card replaces the icon / text / level parts.
