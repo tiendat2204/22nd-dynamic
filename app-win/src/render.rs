@@ -65,8 +65,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, IWICBitmapFrameDecode,
-    IWICBitmapSource, IWICImagingFactory, IWICPalette,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, IWICBitmap,
+    IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, IWICPalette, WICBitmapCacheOnLoad,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
     WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
 };
@@ -247,6 +247,8 @@ struct Shared {
     d2d: RefCell<ID2D1Device>,
     dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
+    /// Images decoded once for every surface showing them.
+    decoded: DecodeCache,
     fonts: Fonts,
     /// DIP → pixel factor surfaces are drawn for.
     scale: Cell<f32>,
@@ -350,6 +352,7 @@ impl Renderer {
                 d2d: RefCell::new(d2d),
                 dwrite,
                 wic,
+                decoded: DecodeCache::default(),
                 fonts,
                 scale: Cell::new(1.0),
                 high_contrast: Cell::new(false),
@@ -599,9 +602,11 @@ impl Renderer {
     /// Decode `bytes` (PNG, JPEG, …) and scale the whole image to
     /// `side × side` straight-alpha RGBA8 pixels (no aspect crop, like
     /// drawing into a small bitmap context) — for the album-art accent.
+    /// The decode is kept for the surfaces that draw the same bytes next.
     /// Fails for bytes WIC can't decode.
-    pub fn thumbnail_rgba(&self, bytes: &[u8], side: u32) -> Result<Vec<u8>> {
-        thumbnail_rgba(&self.0.wic, bytes, side)
+    pub fn thumbnail_rgba(&self, bytes: &Rc<[u8]>, side: u32) -> Result<Vec<u8>> {
+        let (decoded, _) = self.0.decoded.get(&self.0.wic, bytes, side)?;
+        scaled_rgba(&self.0.wic, &decoded.cast()?, side)
     }
 
     /// Width of `text` in DIPs on one line per `\n`-separated line (the
@@ -1070,12 +1075,18 @@ pub fn fill_crop(src: (u32, u32), dst: (i32, i32)) -> (u32, u32, f32, f32) {
 }
 
 /// See [`Renderer::thumbnail_rgba`].
+#[cfg(test)]
 fn thumbnail_rgba(wic: &IWICImagingFactory, bytes: &[u8], side: u32) -> Result<Vec<u8>> {
+    let (frame, _) = decode(wic, bytes)?;
+    scaled_rgba(wic, &frame.cast()?, side)
+}
+
+/// `source` scaled whole to `side × side` straight-alpha RGBA8 pixels.
+fn scaled_rgba(wic: &IWICImagingFactory, source: &IWICBitmapSource, side: u32) -> Result<Vec<u8>> {
     let side = side.max(1);
     unsafe {
-        let (frame, _) = decode(wic, bytes)?;
         let scaler = wic.CreateBitmapScaler()?;
-        scaler.Initialize(&frame, side, side, WICBitmapInterpolationModeFant)?;
+        scaler.Initialize(source, side, side, WICBitmapInterpolationModeFant)?;
         let converter = wic.CreateFormatConverter()?;
         converter.Initialize(
             &scaler,
@@ -1105,15 +1116,99 @@ fn decode(wic: &IWICImagingFactory, bytes: &[u8]) -> Result<(IWICBitmapFrameDeco
     }
 }
 
+/// The short side a decoded image is kept at (or its own, if smaller):
+/// the expanded art (64 DIPs) up to 400 % scale, so every tile scales
+/// down from it.
+const DECODED_SIDE: u32 = 256;
+/// Decoded images kept at once (artwork, and a few banner / shelf icons).
+const DECODED_KEEP: usize = 4;
+
+/// One image decoded, kept for every surface that shows the same bytes.
+struct Decoded {
+    bytes: Rc<[u8]>,
+    bitmap: IWICBitmap,
+    size: (u32, u32),
+    /// `bitmap` is the source's own size (nothing finer to decode).
+    full: bool,
+}
+
+/// Images decoded once and shared: a track change decodes its cover once
+/// for the compact tile, the expanded art, the bubble, the trailing side
+/// and the accent sample, instead of once each. Keyed by the bytes' `Rc`;
+/// an entry nobody else holds any more is dropped on the next lookup.
+#[derive(Default)]
+struct DecodeCache(RefCell<Vec<Decoded>>);
+
+impl DecodeCache {
+    /// `bytes` decoded to premultiplied BGRA, with a short side of at least
+    /// `need` pixels (or the source's own size) and its size; decoded only
+    /// on a miss. Fails for bytes WIC can't decode.
+    fn get(&self, wic: &IWICImagingFactory, bytes: &Rc<[u8]>, need: u32) -> Result<(IWICBitmap, (u32, u32))> {
+        let mut entries = self.0.borrow_mut();
+        // Gone everywhere else: nothing will ask for it again.
+        entries.retain(|e| Rc::strong_count(&e.bytes) > 1 || Rc::ptr_eq(&e.bytes, bytes));
+        if let Some(e) = entries.iter().find(|e| Rc::ptr_eq(&e.bytes, bytes) && (e.full || e.size.0.min(e.size.1) >= need)) {
+            return Ok((e.bitmap.clone(), e.size));
+        }
+        let (bitmap, size, full) = decode_scaled(wic, bytes, need.max(DECODED_SIDE))?;
+        entries.retain(|e| !Rc::ptr_eq(&e.bytes, bytes));
+        entries.insert(0, Decoded { bytes: bytes.clone(), bitmap: bitmap.clone(), size, full });
+        entries.truncate(DECODED_KEEP);
+        Ok((bitmap, size))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+}
+
+/// `bytes` decoded into memory as premultiplied BGRA, scaled down (Fant) so
+/// its short side is `side` when the source is larger. Returns the bitmap,
+/// its size and whether it is the source's own size.
+fn decode_scaled(wic: &IWICImagingFactory, bytes: &[u8], side: u32) -> Result<(IWICBitmap, (u32, u32), bool)> {
+    unsafe {
+        let (frame, (iw, ih)) = decode(wic, bytes)?;
+        let short = iw.min(ih).max(1);
+        let (w, h, full) = if short > side {
+            let k = side as f64 / short as f64;
+            (((iw as f64 * k).round() as u32).max(1), ((ih as f64 * k).round() as u32).max(1), false)
+        } else {
+            (iw.max(1), ih.max(1), true)
+        };
+        let source: IWICBitmapSource = if full {
+            frame.cast()?
+        } else {
+            let scaler = wic.CreateBitmapScaler()?;
+            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
+            scaler.cast()?
+        };
+        let converter = wic.CreateFormatConverter()?;
+        converter.Initialize(
+            &source,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )?;
+        // Cached on load: the decode happens here, once; the stream and
+        // decoder are released with this scope.
+        let bitmap = wic.CreateBitmapFromSource(&converter, WICBitmapCacheOnLoad)?;
+        Ok((bitmap, (w, h), full))
+    }
+}
+
 impl ImageInner {
-    fn paint(&self, bytes: &[u8], px: (i32, i32)) -> Result<()> {
+    fn paint(&self, bytes: &Rc<[u8]>, px: (i32, i32)) -> Result<()> {
         let wic = &self.renderer.0.wic;
+        let need = px.0.max(px.1).max(1) as u32;
         unsafe {
-            let (frame, (iw, ih)) = decode(wic, bytes)?;
+            let (decoded, (iw, ih)) = self.renderer.0.decoded.get(wic, bytes, need)?;
             let (sw, sh, cx, cy) = fill_crop((iw, ih), px);
             let scaler = wic.CreateBitmapScaler()?;
             let mode = if sw < iw { WICBitmapInterpolationModeFant } else { WICBitmapInterpolationModeHighQualityCubic };
-            scaler.Initialize(&frame, sw, sh, mode)?;
+            scaler.Initialize(&decoded, sw, sh, mode)?;
             let converter = wic.CreateFormatConverter()?;
             converter.Initialize(
                 &scaler,
@@ -1373,6 +1468,75 @@ mod tests {
         // The centre of the cover is opaque.
         assert_eq!(px[(12 * 24 + 12) * 4 + 3], 255);
         assert!(thumbnail_rgba(&wic(), b"nope", 24).is_err());
+    }
+
+    #[test]
+    fn the_same_bytes_decode_once() {
+        let wic = wic();
+        let cache = DecodeCache::default();
+        let art: Rc<[u8]> = Rc::from(&include_bytes!("../assets/demo-art.png")[..]);
+        let (a, size) = cache.get(&wic, &art, 24).unwrap();
+        // 160 px is below the kept side: the source's own size.
+        assert_eq!(size, (160, 160));
+        // Any tile size, and the accent sample, reuse that bitmap.
+        for need in [24, 64, 128, 320] {
+            let (b, _) = cache.get(&wic, &art, need).unwrap();
+            assert_eq!(a.as_raw(), b.as_raw(), "need {need}");
+        }
+        // The same bytes in another `Rc` (another track) decode anew.
+        let other: Rc<[u8]> = Rc::from(&include_bytes!("../assets/demo-art.png")[..]);
+        let (c, _) = cache.get(&wic, &other, 24).unwrap();
+        assert_ne!(a.as_raw(), c.as_raw());
+        assert_eq!(cache.len(), 2);
+        // Once nobody holds the old cover, the next lookup drops it.
+        drop(art);
+        cache.get(&wic, &other, 24).unwrap();
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&wic, &Rc::from(&b"nope"[..]), 24).is_err());
+    }
+
+    #[test]
+    fn a_large_cover_is_kept_at_the_kept_side() {
+        let wic = wic();
+        // A 600 × 400 cover: kept with its short side at DECODED_SIDE.
+        let (bitmap, size, full) = unsafe {
+            let b = wic.CreateBitmap(600, 400, &GUID_WICPixelFormat32bppPBGRA, windows::Win32::Graphics::Imaging::WICBitmapCacheOnLoad).unwrap();
+            let src: IWICBitmapSource = b.cast().unwrap();
+            let enc = encode_png(&wic, &src);
+            decode_scaled(&wic, &enc, DECODED_SIDE).unwrap()
+        };
+        assert_eq!(size, (384, 256));
+        assert!(!full);
+        let (mut w, mut h) = (0, 0);
+        unsafe { bitmap.GetSize(&mut w, &mut h).unwrap() };
+        assert_eq!((w, h), size);
+    }
+
+    /// `src` as PNG bytes.
+    fn encode_png(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Vec<u8> {
+        use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatPng, WICBitmapEncoderNoCache};
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        use windows::Win32::System::Com::{STATFLAG_NONAME, STREAM_SEEK_SET};
+        unsafe {
+            let stream = CreateStreamOnHGlobal(Default::default(), true).unwrap();
+            let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+            let mut frame = None;
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.WriteSource(src, std::ptr::null()).unwrap();
+            frame.Commit().unwrap();
+            enc.Commit().unwrap();
+            let mut stat = Default::default();
+            stream.Stat(&mut stat, STATFLAG_NONAME).unwrap();
+            stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+            let mut buf = vec![0u8; stat.cbSize as usize];
+            let mut read = 0u32;
+            stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)).ok().unwrap();
+            buf.truncate(read as usize);
+            buf
+        }
     }
 
     #[test]

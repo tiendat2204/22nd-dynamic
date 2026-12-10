@@ -19,36 +19,100 @@
 //! listening; the element is created on the first `WM_GETOBJECT` or the
 //! first announcement (the hit window is registered with [`init`]).
 //!
-//! COM: the provider is `ProviderOptions_UseComThreading` on the UI thread's
-//! STA, so UIA calls it there; its name sits behind a mutex anyway.
+//! Side by side (two activities in one island), the element has two
+//! children, one per side ([`set_sides`]): each a Button named after what
+//! that side shows, with its own screen rect and an **Invoke** that acts as
+//! a click on that side (`controller::invoke_side`). The island element is
+//! then a fragment root; with one activity it has no children.
+//!
+//! COM: the providers are `ProviderOptions_UseComThreading` on the UI
+//! thread's STA, so UIA calls them there; the names sit behind a mutex anyway.
 
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, Error, IUnknown, Result, BSTR};
+use dyn_core::pair::Side;
+use windows::core::{implement, Error, IUnknown, IUnknownImpl, Interface, Result, BSTR, HRESULT};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    IRawElementProviderSimple, IRawElementProviderSimple_Impl, NotificationKind_Other,
+    IInvokeProvider, IInvokeProvider_Impl, IRawElementProviderFragment, IRawElementProviderFragmentRoot,
+    IRawElementProviderFragmentRoot_Impl, IRawElementProviderFragment_Impl, IRawElementProviderSimple,
+    IRawElementProviderSimple_Impl, NavigateDirection, NavigateDirection_FirstChild, NavigateDirection_LastChild,
+    NavigateDirection_NextSibling, NavigateDirection_Parent, NavigateDirection_PreviousSibling, NotificationKind_Other,
     NotificationProcessing_MostRecent, Polite, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ProviderOptions_UseComThreading, UiaClientsAreListening, UiaDisconnectProvider, UiaHostProviderFromHwnd,
-    UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent, UiaRaiseNotificationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
-    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_GroupControlTypeId, UIA_IsContentElementPropertyId,
-    UIA_IsControlElementPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_LiveRegionChangedEventId,
-    UIA_LiveSettingPropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    ProviderOptions_UseComThreading, StructureChangeType_ChildrenInvalidated, UiaAppendRuntimeId,
+    UiaClientsAreListening, UiaDisconnectProvider, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
+    UiaRaiseAutomationPropertyChangedEvent, UiaRaiseNotificationEvent, UiaRaiseStructureChangedEvent, UiaRect,
+    UiaReturnRawElementProvider, UiaRootObjectId, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE, UIA_GroupControlTypeId, UIA_InvokePatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsKeyboardFocusablePropertyId,
+    UIA_LiveRegionChangedEventId, UIA_LiveSettingPropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_GETOBJECT};
 
 /// Groups the activity announcements, so a newer one replaces a pending one.
 const ACTIVITY_ID: &str = "22ndDynamic.Activity";
 
-/// The island's element: the hit window's host provider plus a name.
-#[implement(IRawElementProviderSimple)]
+/// The paired sides' names (leading, trailing), `None` with one activity.
+type SideNames = Arc<Mutex<Option<[String; 2]>>>;
+
+/// The paired sides' screen rects (physical pixels), from the island.
+type SideRects = Box<dyn Fn() -> Option<[UiaRect; 2]>>;
+
+/// The island's element: the hit window's host provider plus a name; the
+/// fragment root of the paired sides.
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot)]
 struct Provider {
     /// The hit window (as an integer: the provider must not hold a raw HWND type).
     hwnd: isize,
     name: Arc<Mutex<String>>,
+    sides: SideNames,
+}
+
+/// One side of a paired island ([`set_sides`]).
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IInvokeProvider)]
+struct SideElement {
+    side: Side,
+    root: IRawElementProviderFragmentRoot,
+    sides: SideNames,
+}
+
+fn index(side: Side) -> usize {
+    match side {
+        Side::Leading => 0,
+        Side::Trailing => 1,
+    }
+}
+
+/// The child element for `side`, while the island is paired.
+fn side_element(root: &IRawElementProviderFragmentRoot, sides: &SideNames, side: Side) -> Result<IRawElementProviderFragment> {
+    if side_name(sides, side).is_none() {
+        return Err(Error::empty());
+    }
+    Ok(SideElement { side, root: root.clone(), sides: sides.clone() }.into())
+}
+
+/// `side`'s name, while the island is paired.
+fn side_name(sides: &SideNames, side: Side) -> Option<String> {
+    sides.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|n| n[index(side)].clone())
+}
+
+/// The sides' screen rects (only on the UI thread, where the island is).
+fn side_rects() -> Option<[UiaRect; 2]> {
+    RECTS.with(|r| r.borrow().as_ref().and_then(|f| f()))
+}
+
+fn contains(r: &UiaRect, x: f64, y: f64) -> bool {
+    x >= r.left && y >= r.top && x < r.left + r.width && y < r.top + r.height
+}
+
+/// The element is gone (the island is no longer paired).
+fn gone() -> Error {
+    Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
 }
 
 impl IRawElementProviderSimple_Impl for Provider_Impl {
@@ -89,10 +153,163 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
     }
 }
 
-/// The provider handed out, and the name it reports.
+impl IRawElementProviderFragment_Impl for Provider_Impl {
+    /// The sides while paired; the window's host provider answers the rest.
+    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let root: IRawElementProviderFragmentRoot = self.to_interface();
+        if direction == NavigateDirection_FirstChild {
+            side_element(&root, &self.sides, Side::Leading)
+        } else if direction == NavigateDirection_LastChild {
+            side_element(&root, &self.sides, Side::Trailing)
+        } else {
+            Err(Error::empty())
+        }
+    }
+
+    /// None: the host window's element supplies it.
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+
+    /// Empty: the host window supplies it.
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        Ok(UiaRect::default())
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+
+    fn SetFocus(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        Ok(self.to_interface())
+    }
+}
+
+impl IRawElementProviderFragmentRoot_Impl for Provider_Impl {
+    fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
+        let root: IRawElementProviderFragmentRoot = self.to_interface();
+        if let Some(rects) = side_rects() {
+            for side in [Side::Leading, Side::Trailing] {
+                if contains(&rects[index(side)], x, y) {
+                    return side_element(&root, &self.sides, side);
+                }
+            }
+        }
+        Ok(self.to_interface())
+    }
+
+    /// Nothing on the island takes keyboard focus.
+    fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
+        Err(Error::empty())
+    }
+}
+
+impl IRawElementProviderSimple_Impl for SideElement_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+    }
+
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+        if pattern == UIA_InvokePatternId {
+            Ok(self.to_interface::<IInvokeProvider>().cast()?)
+        } else {
+            Err(Error::empty())
+        }
+    }
+
+    fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let p = property;
+        Ok(if p == UIA_NamePropertyId {
+            VARIANT::from(BSTR::from(side_name(&self.sides, self.side).ok_or_else(gone)?))
+        } else if p == UIA_ControlTypePropertyId {
+            VARIANT::from(UIA_ButtonControlTypeId.0)
+        } else if p == UIA_AutomationIdPropertyId {
+            VARIANT::from(match self.side {
+                Side::Leading => "DynamicIslandLeading",
+                Side::Trailing => "DynamicIslandTrailing",
+            })
+        } else if p == UIA_IsControlElementPropertyId || p == UIA_IsContentElementPropertyId {
+            VARIANT::from(true)
+        } else if p == UIA_IsKeyboardFocusablePropertyId {
+            VARIANT::from(false)
+        } else {
+            VARIANT::default()
+        })
+    }
+
+    /// Not a window of its own.
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        Err(Error::empty())
+    }
+}
+
+impl IRawElementProviderFragment_Impl for SideElement_Impl {
+    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        if direction == NavigateDirection_Parent {
+            self.root.cast()
+        } else if direction == NavigateDirection_NextSibling && self.side == Side::Leading {
+            side_element(&self.root, &self.sides, Side::Trailing)
+        } else if direction == NavigateDirection_PreviousSibling && self.side == Side::Trailing {
+            side_element(&self.root, &self.sides, Side::Leading)
+        } else {
+            Err(Error::empty())
+        }
+    }
+
+    /// `[UiaAppendRuntimeId, 1 | 2]`: unique under the island's element.
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        let ids = [UiaAppendRuntimeId as i32, index(self.side) as i32 + 1];
+        // SAFETY: a two-element VT_I4 vector, filled in bounds; UIA frees it.
+        unsafe {
+            let sa = SafeArrayCreateVector(VT_I4, 0, ids.len() as u32);
+            if sa.is_null() {
+                return Err(Error::from_hresult(HRESULT(0x8007_000E_u32 as i32))); // E_OUTOFMEMORY
+            }
+            for (i, v) in ids.iter().enumerate() {
+                let at = i as i32;
+                SafeArrayPutElement(sa, &at, std::ptr::from_ref(v).cast())?;
+            }
+            Ok(sa)
+        }
+    }
+
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        side_name(&self.sides, self.side).ok_or_else(gone)?;
+        Ok(side_rects().map(|r| r[index(self.side)]).unwrap_or_default())
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+
+    fn SetFocus(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        Ok(self.root.clone())
+    }
+}
+
+impl IInvokeProvider_Impl for SideElement_Impl {
+    /// A click on this side, after the call returns (Invoke must not block).
+    fn Invoke(&self) -> Result<()> {
+        side_name(&self.sides, self.side).ok_or_else(gone)?;
+        let side = self.side;
+        crate::ui::post_from_any(move || crate::controller::invoke_side(side));
+        Ok(())
+    }
+}
+
+/// The provider handed out, and the names it reports.
 struct Element {
     provider: IRawElementProviderSimple,
     name: Arc<Mutex<String>>,
+    sides: SideNames,
 }
 
 thread_local! {
@@ -101,6 +318,10 @@ thread_local! {
     static ELEMENT: RefCell<Option<Element>> = const { RefCell::new(None) };
     /// The name, also before the element exists.
     static NAME: RefCell<String> = const { RefCell::new(String::new()) };
+    /// The paired sides' names, also before the element exists.
+    static SIDES: RefCell<Option<[String; 2]>> = const { RefCell::new(None) };
+    /// Where the paired sides are on screen ([`set_side_rects`]).
+    static RECTS: RefCell<Option<SideRects>> = const { RefCell::new(None) };
     /// The hit window the element belongs to ([`init`]); 0 = none yet.
     static HIT: Cell<isize> = const { Cell::new(0) };
     /// When the last Name-changed event was raised ([`set_name`]).
@@ -120,8 +341,9 @@ fn element(hwnd: isize) -> IRawElementProviderSimple {
         let mut e = e.borrow_mut();
         let el = e.get_or_insert_with(|| {
             let name = Arc::new(Mutex::new(NAME.with(|n| n.borrow().clone())));
-            let provider: IRawElementProviderSimple = Provider { hwnd, name: name.clone() }.into();
-            Element { provider, name }
+            let sides = Arc::new(Mutex::new(SIDES.with(|s| s.borrow().clone())));
+            let provider: IRawElementProviderSimple = Provider { hwnd, name: name.clone(), sides: sides.clone() }.into();
+            Element { provider, name, sides }
         });
         el.provider.clone()
     })
@@ -187,6 +409,47 @@ pub fn set_name(name: &str) {
             let _ = UiaRaiseAutomationPropertyChangedEvent(&provider, UIA_NamePropertyId, &old, &new);
         }
     }
+}
+
+/// Side by side: the two sides' names (leading, trailing), each its own
+/// element with Invoke; `None` with one activity (no children). Listening
+/// clients get a children-invalidated event when the sides come or go.
+pub fn set_sides(sides: Option<[String; 2]>) {
+    let came_or_went = SIDES.with(|s| {
+        let mut s = s.borrow_mut();
+        if *s == sides {
+            return None;
+        }
+        let was = s.is_some();
+        *s = sides.clone();
+        Some(was != sides.is_some())
+    });
+    let Some(came_or_went) = came_or_went else { return };
+    let provider = ELEMENT.with(|e| {
+        e.borrow().as_ref().map(|el| {
+            *el.sides.lock().unwrap_or_else(|p| p.into_inner()) = sides;
+            el.provider.clone()
+        })
+    });
+    let Some(provider) = provider.filter(|_| came_or_went) else { return };
+    // SAFETY: plain UIA calls with our own provider.
+    unsafe {
+        if UiaClientsAreListening().as_bool() {
+            let _ = UiaRaiseStructureChangedEvent(&provider, StructureChangeType_ChildrenInvalidated, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// Where the paired sides are on screen (physical pixels), asked when a
+/// client reads a side's rect or hit-tests: `None` while not paired.
+pub fn set_side_rects(f: impl Fn() -> Option<[UiaRect; 2]> + 'static) {
+    RECTS.with(|r| *r.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Drop the rect source (and what it holds). Call at shutdown.
+pub fn clear_side_rects() {
+    let old = RECTS.with(|r| r.borrow_mut().take());
+    drop(old);
 }
 
 /// The least time between two Name-changed events for a change that only

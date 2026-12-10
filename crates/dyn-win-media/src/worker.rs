@@ -3,9 +3,10 @@
 //!
 //! Event-driven: it sleeps in `recv` until a session / media / playback /
 //! timeline event arrives. The only timers are one-shot and short-lived:
-//! a 5 s safety-net resync while the selected session is playing, a 1 s artwork
-//! re-read for a few seconds after a track change, and the 2.2 s "hold the
-//! previous track" grace while a browser swaps sessions.
+//! a safety-net resync while the selected session is playing (5 s, stretched
+//! to 15 s once that session's events have proven reliable: see [`Trust`]),
+//! a 1 s artwork re-read for a few seconds after a track change, and the
+//! 2.2 s "hold the previous track" grace while a browser swaps sessions.
 //!
 //! Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/media.rs, modified 2026-12-08
 
@@ -32,6 +33,63 @@ use windows::Media::Control::{
 /// Resync interval while the selected session is playing, in case an event was
 /// missed. A paused or stopped session sleeps until its next event.
 const SAFETY_NET: Duration = Duration::from_secs(5);
+/// The same once the session's events have proven reliable ([`Trust`]).
+const SAFETY_NET_TRUSTED: Duration = Duration::from_secs(15);
+/// Clean resyncs (each found nothing the events had not already reported) a
+/// session needs, after an event that reported a change, to be trusted.
+const TRUST_CLEAN_RESYNCS: u32 = 3;
+
+/// Whether the selected session's own events can be relied on, so its
+/// safety-net resync can stretch to [`SAFETY_NET_TRUSTED`]: an event has
+/// reported a change, and [`TRUST_CLEAN_RESYNCS`] resyncs found nothing the
+/// events had not. One resync that finds a change the events missed keeps
+/// the session on [`SAFETY_NET`] for as long as it stays selected.
+#[derive(Debug, Default)]
+struct Trust {
+    /// The session (AUMID) this is about; another one starts over.
+    id: String,
+    /// An event-driven pass published a change.
+    event_seen: bool,
+    clean: u32,
+    missed: bool,
+}
+
+impl Trust {
+    /// A pass over session `id` ended: woken `by_event` (else by the
+    /// safety net) and it `changed` what is shown.
+    fn observe(&mut self, id: &str, by_event: bool, changed: bool) {
+        if self.id != id {
+            *self = Trust { id: id.to_owned(), ..Trust::default() };
+        }
+        if by_event {
+            self.event_seen |= changed;
+        } else if changed {
+            self.missed = true;
+        } else {
+            self.clean = self.clean.saturating_add(1);
+        }
+    }
+
+    /// The safety-net interval for session `id`.
+    fn safety_net(&self, id: &str) -> Duration {
+        if self.id == id && self.event_seen && !self.missed && self.clean >= TRUST_CLEAN_RESYNCS {
+            SAFETY_NET_TRUSTED
+        } else {
+            SAFETY_NET
+        }
+    }
+}
+
+/// What woke the worker for this pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Woke {
+    /// An event (or a command's refresh).
+    Event,
+    /// The safety-net resync.
+    SafetyNet,
+    /// Another timer (artwork retry, stale window, grace) or the first pass.
+    Other,
+}
 /// Retry interval while the media service can't be reached.
 const MANAGER_RETRY: Duration = Duration::from_secs(5);
 /// How long the previous track is kept while a browser swaps its session or
@@ -49,13 +107,13 @@ pub(crate) fn run(shared: Arc<Shared>, rx: Receiver<Msg>) {
     init_mta();
     let mut worker = Worker::new(shared.clone());
     let mut props_changed = false;
-    let mut next = worker.step(false);
+    let mut next = worker.step(false, Woke::Other);
     loop {
         let msg = match next {
             Some(d) => rx.recv_timeout(d),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
-        match msg {
+        let woke = match msg {
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(Msg::Refresh { props }) => {
                 props_changed |= props;
@@ -67,13 +125,15 @@ pub(crate) fn run(shared: Arc<Shared>, rx: Receiver<Msg>) {
                         Err(RecvTimeoutError::Timeout) => break,
                     }
                 }
+                Woke::Event
             }
-            Err(RecvTimeoutError::Timeout) => {}
-        }
+            Err(RecvTimeoutError::Timeout) if worker.net_armed => Woke::SafetyNet,
+            Err(RecvTimeoutError::Timeout) => Woke::Other,
+        };
         if shared.stopped() {
             return;
         }
-        next = worker.step(std::mem::take(&mut props_changed));
+        next = worker.step(std::mem::take(&mut props_changed), woke);
     }
 }
 
@@ -194,6 +254,16 @@ struct Worker {
     /// When the session list went empty / the title went empty (grace timers).
     lost_since: Option<Instant>,
     empty_since: Option<Instant>,
+    /// The selected session's event reliability (its safety-net interval).
+    trust: Trust,
+    /// The pending timed wake-up is the safety net.
+    net_armed: bool,
+    /// What started the current pass.
+    woke: Woke,
+    /// The last [`Worker::publish`] changed what is shown (a mirror of the
+    /// shared deduper's verdict, kept by `probe`).
+    changed: bool,
+    probe: Deduper,
 }
 
 impl Worker {
@@ -215,6 +285,11 @@ impl Worker {
             stale_until: None,
             lost_since: None,
             empty_since: None,
+            trust: Trust::default(),
+            net_armed: false,
+            woke: Woke::Other,
+            changed: false,
+            probe: Deduper::new(),
         }
     }
 
@@ -253,13 +328,17 @@ impl Worker {
     }
 
     fn publish(&mut self, np: Option<NowPlaying>) {
+        self.changed = self.probe.filter(np.clone()).is_some();
         self.shared.publish(&mut self.dedup, np);
     }
 
     /// Re-reads everything and publishes. Returns how long until the next
-    /// timed wake-up is needed (`None` = sleep until an event).
-    fn step(&mut self, props_changed: bool) -> Option<Duration> {
+    /// timed wake-up is needed (`None` = sleep until an event); `woke` is
+    /// what started this pass.
+    fn step(&mut self, props_changed: bool, woke: Woke) -> Option<Duration> {
         let now = Instant::now();
+        self.woke = woke;
+        self.net_armed = false;
         let Some(mgr) = self.manager() else {
             // The media service is unreachable: show nothing, retry slowly.
             self.clear_track();
@@ -322,7 +401,14 @@ impl Worker {
         self.active = active.clone();
         self.shared.set_active_aumid(active);
         self.publish(None);
-        next_wake(playing, None, None)
+        self.wake_after(playing.then_some(SAFETY_NET), None, None)
+    }
+
+    /// [`next_wake`], noting whether the wake-up it picks is the safety net.
+    fn wake_after(&mut self, net: Option<Duration>, art_retry: Option<Duration>, stale: Option<Duration>) -> Option<Duration> {
+        let next = next_wake(net, art_retry, stale);
+        self.net_armed = net.is_some() && next == net.map(|n| n.max(MIN_WAIT));
+        next
     }
 
     fn on_session(
@@ -427,19 +513,23 @@ impl Worker {
             repeat,
         };
         self.publish(Some(np));
+        // The other timers' passes (artwork retry, stale window) prove nothing either way.
+        if self.woke != Woke::Other {
+            self.trust.observe(id, self.woke == Woke::Event, self.changed);
+        }
 
         let retry = self.thumbs.next_retry_in(now);
         let stale = self.stale_until.map(|u| u.saturating_duration_since(now));
-        next_wake(is_playing, retry, stale)
+        let net = is_playing.then(|| self.trust.safety_net(id));
+        self.wake_after(net, retry, stale)
     }
 }
 
 /// Time until the next timed wake-up (`None` = sleep until an event): the
-/// soonest of the safety-net resync, armed only while the selected session is
-/// `playing`, the artwork retry and the stale-timeline window, never below
+/// soonest of the safety-net resync (`Some` only while the selected session
+/// plays), the artwork retry and the stale-timeline window, never below
 /// [`MIN_WAIT`].
-fn next_wake(playing: bool, art_retry: Option<Duration>, stale_window: Option<Duration>) -> Option<Duration> {
-    let safety_net = playing.then_some(SAFETY_NET);
+fn next_wake(safety_net: Option<Duration>, art_retry: Option<Duration>, stale_window: Option<Duration>) -> Option<Duration> {
     [safety_net, art_retry, stale_window]
         .into_iter()
         .flatten()
@@ -451,32 +541,85 @@ fn next_wake(playing: bool, art_retry: Option<Duration>, stale_window: Option<Du
 mod tests {
     use super::*;
 
+    const NET: Option<Duration> = Some(SAFETY_NET);
+
     #[test]
     fn safety_net_runs_only_while_playing() {
-        assert_eq!(next_wake(true, None, None), Some(SAFETY_NET));
-        assert_eq!(next_wake(false, None, None), None);
+        assert_eq!(next_wake(NET, None, None), Some(SAFETY_NET));
+        assert_eq!(next_wake(None, None, None), None);
     }
 
     #[test]
     fn short_timers_still_run_when_not_playing() {
         let retry = Duration::from_secs(1);
-        assert_eq!(next_wake(false, Some(retry), None), Some(retry));
+        assert_eq!(next_wake(None, Some(retry), None), Some(retry));
         let window = Duration::from_millis(1500);
-        assert_eq!(next_wake(false, None, Some(window)), Some(window));
-        assert_eq!(next_wake(false, Some(retry), Some(window)), Some(retry));
+        assert_eq!(next_wake(None, None, Some(window)), Some(window));
+        assert_eq!(next_wake(None, Some(retry), Some(window)), Some(retry));
     }
 
     #[test]
     fn the_soonest_timer_wins_while_playing() {
         let retry = Duration::from_secs(1);
-        assert_eq!(next_wake(true, Some(retry), None), Some(retry));
+        assert_eq!(next_wake(NET, Some(retry), None), Some(retry));
         // A timer further out than the safety net does not delay it.
-        assert_eq!(next_wake(true, Some(Duration::from_secs(60)), None), Some(SAFETY_NET));
+        assert_eq!(next_wake(NET, Some(Duration::from_secs(60)), None), Some(SAFETY_NET));
     }
 
     #[test]
     fn a_due_timer_never_busy_loops() {
-        assert_eq!(next_wake(true, Some(Duration::ZERO), None), Some(MIN_WAIT));
-        assert_eq!(next_wake(false, None, Some(Duration::from_millis(5))), Some(MIN_WAIT));
+        assert_eq!(next_wake(NET, Some(Duration::ZERO), None), Some(MIN_WAIT));
+        assert_eq!(next_wake(None, None, Some(Duration::from_millis(5))), Some(MIN_WAIT));
+    }
+
+    #[test]
+    fn a_session_starts_on_the_short_safety_net() {
+        let t = Trust::default();
+        assert_eq!(t.safety_net("spotify"), SAFETY_NET);
+    }
+
+    #[test]
+    fn reliable_events_stretch_the_safety_net() {
+        let mut t = Trust::default();
+        // An event reported the track; resyncs then find nothing new.
+        t.observe("spotify", true, true);
+        for _ in 0..TRUST_CLEAN_RESYNCS - 1 {
+            t.observe("spotify", false, false);
+            assert_eq!(t.safety_net("spotify"), SAFETY_NET);
+        }
+        t.observe("spotify", false, false);
+        assert_eq!(t.safety_net("spotify"), SAFETY_NET_TRUSTED);
+        // Only for that session.
+        assert_eq!(t.safety_net("chrome"), SAFETY_NET);
+    }
+
+    #[test]
+    fn clean_resyncs_without_an_event_prove_nothing() {
+        let mut t = Trust::default();
+        // Events that changed nothing (a command's refresh) don't count.
+        t.observe("app", true, false);
+        for _ in 0..10 {
+            t.observe("app", false, false);
+        }
+        assert_eq!(t.safety_net("app"), SAFETY_NET);
+    }
+
+    #[test]
+    fn a_missed_event_keeps_the_short_safety_net() {
+        let mut t = Trust::default();
+        t.observe("chrome", true, true);
+        // A resync found a change no event had reported.
+        t.observe("chrome", false, true);
+        for _ in 0..10 {
+            t.observe("chrome", false, false);
+            t.observe("chrome", true, true);
+        }
+        assert_eq!(t.safety_net("chrome"), SAFETY_NET);
+        // Another session starts over.
+        t.observe("spotify", true, true);
+        for _ in 0..TRUST_CLEAN_RESYNCS {
+            t.observe("spotify", false, false);
+        }
+        assert_eq!(t.safety_net("spotify"), SAFETY_NET_TRUSTED);
     }
 }

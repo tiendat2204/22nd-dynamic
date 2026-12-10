@@ -376,6 +376,11 @@ fn run() -> windows::core::Result<()> {
     let glass = compose::Glass::new(panel.hwnd(), &dyn_style::GlassLook::from_settings(&cfg.glass), cfg.glass.shadow)?;
     let island = Rc::new(Island::new(panel, glass)?);
     island.apply_settings(&cfg)?;
+    // Screen readers: where each side of a paired island is.
+    {
+        let weak = Rc::downgrade(&island);
+        uia::set_side_rects(move || weak.upgrade()?.pair_side_rects());
+    }
     let started = Instant::now();
     // Demo song position: 84 s at launch, advancing in real time.
     let demo_pos = move || 84.0 + started.elapsed().as_secs_f64() % 150.0;
@@ -414,9 +419,8 @@ fn run() -> windows::core::Result<()> {
                 PanelEvent::Timer(timers::CLOCK) => {
                     let (clock, next_ms) = clock_now();
                     island.panel().start_timer(timers::CLOCK, next_ms);
-                    let mut d = island.display_snapshot();
-                    d.clock = clock;
-                    island.set_display(d)
+                    // The clock label only (and a paired agent's minutes).
+                    island.set_clock(clock)
                 }
                 PanelEvent::Timer(timers::ACTIVITY) => {
                     let mut d = island.display_snapshot();
@@ -469,8 +473,27 @@ fn run() -> windows::core::Result<()> {
                 },
                 PanelEvent::Timer(timers::LYRICS) => {
                     island.panel().start_timer(timers::LYRICS, timers::LYRICS_STEP_MS);
-                    let idx = island.display_snapshot().lyric_idx.map_or(0, |i| i + 1);
-                    island.set_display(demo_lyrics_display(island.display_snapshot(), idx))
+                    let base = island.display_snapshot();
+                    let idx = base.lyric_idx.map_or(0, |i| i + 1);
+                    let d = demo_lyrics_display(base, idx);
+                    // Like the controller's lyric one-shot: the lyric labels only,
+                    // the whole display when a line came or went.
+                    let step = island::LyricStep {
+                        lyric: d.lyric.clone(),
+                        next: d.lyric_next.clone(),
+                        prev: d.lyric_prev.clone(),
+                        after: d.lyric_after.clone(),
+                        idx: d.lyric_idx,
+                        karaoke: d.karaoke.clone(),
+                        translation: d.translation.clone(),
+                        has_lyrics: d.has_lyrics,
+                        has_translation: d.has_translation,
+                    };
+                    match island.set_lyric(step) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => island.set_display(d),
+                        Err(e) => Err(e),
+                    }
                 }
                 PanelEvent::Timer(timers::DEVICE) => island.renderer().recover(),
                 PanelEvent::Timer(timers::NECK) => {
@@ -578,6 +601,7 @@ fn run() -> windows::core::Result<()> {
     settings::clear_listeners();
     ui::shutdown();
     window::clear_handler();
+    uia::clear_side_rects();
     drop(a11y);
     debug_assert_eq!(Rc::strong_count(&island), 1);
     drop(island);

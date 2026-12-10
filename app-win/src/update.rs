@@ -22,9 +22,8 @@
 //!    swap the folders by rename, start the new exe, roll back if it does
 //!    not start, and only then remove the old folder's own files.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dyn_core::activity::Kind;
@@ -40,11 +39,10 @@ use crate::ui;
 
 /// The banner's target hint (its clicks are ours while it shows).
 const HINT: &str = "update:";
-/// How often the wall-clock schedule is looked at, and a pending check's answer.
+/// The longest wait before the wall-clock schedule is looked at again (a
+/// timer runs late across sleep; the wall clock doesn't). Only while
+/// automatic checks are on: off, nothing is armed.
 const TICK_SECS: f64 = 30.0 * 60.0;
-const POLL_SECS: f64 = 0.5;
-/// How often the install's progress is read while it runs.
-const INSTALL_POLL_SECS: f64 = 0.2;
 
 #[derive(Default)]
 struct State {
@@ -63,10 +61,9 @@ struct State {
 
 thread_local! {
     static S: RefCell<State> = RefCell::new(State::default());
+    /// The schedule's next look ([`arm`]); unarmed while automatic checks are off.
+    static TICK: ui::OneShot = const { ui::OneShot::new() };
 }
-
-/// A check's answer, handed from its thread to the UI thread's poll.
-static ANSWER: Mutex<Option<Result<Checked, NetError>>> = Mutex::new(None);
 
 /// What the install thread ended with.
 enum Done {
@@ -77,14 +74,6 @@ enum Done {
     Folder(PathBuf),
 }
 
-/// The install thread's progress and end, read by the UI thread's poll.
-struct Install {
-    progress: Option<(u64, u64)>,
-    done: Option<Result<Done, &'static str>>,
-}
-
-static INSTALL: Mutex<Install> = Mutex::new(Install { progress: None, done: None });
-
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
@@ -93,24 +82,48 @@ fn t(key: &'static str) -> &'static str {
     dyn_settings::i18n::t_in(settings::language(), key)
 }
 
-/// Launch: schedule the first automatic check, then look every half hour.
+/// Launch: schedule the first automatic check. The schedule is looked at
+/// only while automatic checks are on (switching them on or off re-arms).
 pub fn start() {
     S.with(|s| s.borrow_mut().due = now() + state::launch_delay(state::seed()));
-    tick(state::LAUNCH_DELAY_SECS + state::LAUNCH_JITTER_SECS + 1.0);
+    let on = Cell::new(settings::read(|c| c.updates.auto_check));
+    arm(on.get());
+    settings::subscribe(Box::new(move |c| {
+        if on.replace(c.updates.auto_check) != c.updates.auto_check {
+            arm(c.updates.auto_check);
+        }
+    }));
 }
 
-fn tick(after: f64) {
-    ui::dispatch_after(after, || {
-        let due = S.with(|s| s.borrow().due);
-        if settings::read(|c| c.updates.auto_check) && due > 0.0 && now() >= due {
-            S.with(|s| s.borrow_mut().due = now() + state::next_delay(state::seed()));
-            check(Trigger::Auto);
-        }
-        tick(TICK_SECS);
+/// Seconds until the schedule is looked at again: `None` while automatic
+/// checks are off (no timer at all); else at the due time (`due`, Unix
+/// seconds; 0 = none), never sooner than a second nor later than
+/// [`TICK_SECS`].
+fn tick_after(on: bool, due: f64, now: f64) -> Option<f64> {
+    on.then(|| if due > 0.0 { (due - now).clamp(1.0, TICK_SECS) } else { TICK_SECS })
+}
+
+/// (Re-)arm the schedule's next look, or drop it (`on` false).
+fn arm(on: bool) {
+    let due = S.with(|s| s.borrow().due);
+    TICK.with(|t| match tick_after(on, due, now()) {
+        Some(secs) => t.schedule(secs, tick),
+        None => t.cancel(),
     });
 }
 
-/// Ask GitHub now; one at a time.
+fn tick() {
+    let on = settings::read(|c| c.updates.auto_check);
+    let due = S.with(|s| s.borrow().due);
+    if on && due > 0.0 && now() >= due {
+        S.with(|s| s.borrow_mut().due = now() + state::next_delay(state::seed()));
+        check(Trigger::Auto);
+    }
+    arm(on);
+}
+
+/// Ask GitHub now; one at a time. The answer comes back to the UI thread
+/// as a posted message (no polling while it is out).
 pub fn check(trigger: Trigger) {
     let etag = S.with(|s| {
         let mut s = s.borrow_mut();
@@ -124,20 +137,7 @@ pub fn check(trigger: Trigger) {
     crate::controller::publish_live();
     std::thread::spawn(move || {
         let result = Client::new(Endpoint::from_env()).check(etag.as_deref());
-        if let Ok(mut a) = ANSWER.lock() {
-            *a = Some(result);
-        }
-    });
-    poll();
-}
-
-fn poll() {
-    ui::dispatch_after(POLL_SECS, || {
-        let answer = ANSWER.lock().ok().and_then(|mut a| a.take());
-        match answer {
-            Some(result) => checked(result),
-            None => poll(),
-        }
+        ui::post_from_any(move || checked(result));
     });
 }
 
@@ -292,36 +292,33 @@ fn install() {
         open_release(&release);
         return;
     };
-    if let Ok(mut i) = INSTALL.lock() {
-        *i = Install { progress: None, done: None };
-    }
     show_progress(&version, Some(0.0));
+    // The thread posts its progress (each new whole percent) and its end
+    // to the UI thread: nothing polls while it runs.
     std::thread::spawn(move || {
+        let mut posted: Option<u64> = None;
         let result = fetch_and_stage(&release, &download, &install_dir, &mut |got, total| {
-            if let Ok(mut i) = INSTALL.lock() {
-                i.progress = Some((got, total));
+            let step = progress_step(got, total);
+            if posted.replace(step) != Some(step) {
+                let v = version.clone();
+                ui::post_from_any(move || install_progress(&v, got, total));
             }
         });
-        if let Ok(mut i) = INSTALL.lock() {
-            i.done = Some(result);
-        }
+        ui::post_from_any(move || installed(result, &version));
     });
-    poll_install(version);
 }
 
-fn poll_install(version: String) {
-    ui::dispatch_after(INSTALL_POLL_SECS, move || {
-        let (progress, done) = INSTALL.lock().map(|mut i| (i.progress.take(), i.done.take())).unwrap_or((None, None));
-        if let Some((got, total)) = progress {
-            S.with(|s| s.borrow_mut().updater.progress(got, total));
-            show_progress(&version, (total > 0).then(|| got as f32 / total as f32));
-            crate::controller::publish_live();
-        }
-        match done {
-            Some(result) => installed(result, &version),
-            None => poll_install(version),
-        }
-    });
+/// What the download pill shows changes with: the whole percent, or each
+/// MiB while the size is unknown.
+fn progress_step(got: u64, total: u64) -> u64 {
+    got.saturating_mul(100).checked_div(total).unwrap_or(got >> 20)
+}
+
+/// The install thread's progress (UI thread).
+fn install_progress(version: &str, got: u64, total: u64) {
+    S.with(|s| s.borrow_mut().updater.progress(got, total));
+    show_progress(version, (total > 0).then(|| got as f32 / total as f32));
+    crate::controller::publish_live();
 }
 
 /// The background half: everything that touches the network or the disk.
@@ -762,4 +759,37 @@ fn demo_install(version: String, step: u32) {
     show_progress(&version, Some(step as f32 / 10.0));
     crate::controller::publish_live();
     ui::dispatch_after(0.4, move || demo_install(version, step + 1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_armed_while_automatic_checks_are_off() {
+        assert_eq!(tick_after(false, 1_000.0, 0.0), None);
+        assert_eq!(tick_after(false, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn the_schedule_is_looked_at_when_due_at_most_half_hourly() {
+        // Due in 25 s (launch): then.
+        assert_eq!(tick_after(true, 125.0, 100.0), Some(25.0));
+        // Due in a day: half an hour (the wall clock is read again).
+        assert_eq!(tick_after(true, 100.0 + 86_400.0, 100.0), Some(TICK_SECS));
+        // Overdue (switched back on): in a second, never a busy loop.
+        assert_eq!(tick_after(true, 50.0, 100.0), Some(1.0));
+        // Not scheduled.
+        assert_eq!(tick_after(true, 0.0, 100.0), Some(TICK_SECS));
+    }
+
+    #[test]
+    fn download_progress_posts_per_whole_percent() {
+        assert_eq!(progress_step(0, 1000), 0);
+        assert_eq!(progress_step(9, 1000), 0);
+        assert_eq!(progress_step(10, 1000), 1);
+        assert_eq!(progress_step(1000, 1000), 100);
+        // Unknown size: per MiB.
+        assert_eq!(progress_step((3 << 20) + 5, 0), 3);
+    }
 }

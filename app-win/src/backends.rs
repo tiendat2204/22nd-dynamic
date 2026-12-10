@@ -77,7 +77,8 @@ pub fn apply(cfg: &Config) {
         }
         let want = cfg.weather.active_city().map(|city| WeatherConfig { city: city.to_string(), unit: cfg.weather.units });
         if want.is_some() || b.weather.is_some() {
-            b.weather.get_or_insert_with(|| WeatherService::start(b.sink.clone())).set(want);
+            let on = b.shown.0 && b.shown.1;
+            b.weather.get_or_insert_with(|| { let w = WeatherService::start(b.sink.clone()); w.set_active(on); w }).set(want);
         }
         if cfg.calendar.enabled != b.calendar.is_some() {
             b.calendar = if cfg.calendar.enabled { CalendarWatch::start(b.sink.clone()) } else { None };
@@ -197,7 +198,7 @@ pub fn set_awake(awake: bool) {
     set_shown(|s| s.1 = awake);
 }
 
-/// The AI quota feeder and the notification monitor read only while the island is visible
+/// The AI quota feeder, the weather and the notification monitor read only while the island is visible
 /// and the display on.
 fn set_shown(f: impl FnOnce(&mut (bool, bool))) {
     B.with(|b| {
@@ -208,6 +209,9 @@ fn set_shown(f: impl FnOnce(&mut (bool, bool))) {
                 dyn_win_notify::set_active(b.shown.0 && b.shown.1);
                 if let Some(q) = b.quota.as_ref() {
                     q.set_active(b.shown.0 && b.shown.1);
+                }
+                if let Some(w) = b.weather.as_ref() {
+                    w.set_active(b.shown.0 && b.shown.1);
                 }
             }
         }
