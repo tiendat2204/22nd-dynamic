@@ -219,6 +219,23 @@ impl Materialize {
         spring.duration * self.opacity_portion
     }
 
+    /// The scale step of a surface that is now shown (`show`) and was shown
+    /// before (`was`): it grows from `scale_from` to 1 when it comes, shrinks
+    /// back to `scale_from` when it goes (fading meanwhile), keeps whatever
+    /// runs when nothing changed, and rests at 1 when the change doesn't
+    /// animate (`animate` false) or the motion budget has no scale.
+    pub fn step(&self, show: bool, was: bool, animate: bool) -> MaterializeStep {
+        if !animate || self.scale_from >= 1.0 || !self.scale_from.is_finite() {
+            MaterializeStep::Rest
+        } else if show == was {
+            MaterializeStep::Keep
+        } else if show {
+            MaterializeStep::Grow { from: self.scale_from }
+        } else {
+            MaterializeStep::Shrink { to: self.scale_from }
+        }
+    }
+
     /// Unit anchor point (0..1, top-left origin) of a surface `child` growing
     /// out of `island`: the point of `child` nearest the island's centre, so
     /// a bubble right of the island grows from its left edge and a card
@@ -231,6 +248,19 @@ impl Materialize {
         let (cx, cy) = (island.x + island.w / 2.0, island.y + island.h / 2.0);
         (unit(cx, child.x, child.w), unit(cy, child.y, child.h))
     }
+}
+
+/// What [`Materialize::step`] does with a surface's scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MaterializeStep {
+    /// Stop and sit at 1.
+    Rest,
+    /// Leave a running grow / shrink alone.
+    Keep,
+    /// Spring from `from` to 1.
+    Grow { from: f64 },
+    /// Spring from where it is to `to`.
+    Shrink { to: f64 },
 }
 
 /// Text transition length for a speed multiplier (1 = normal, higher = faster).
@@ -338,6 +368,16 @@ mod tests {
         // A card hanging under the island: from its top centre.
         assert_eq!(Materialize::anchor(Rect::new(55.0, 48.0, 380.0, 84.0), island), (0.5, 0.0));
         assert_eq!(Materialize::anchor(Rect::new(0.0, 0.0, 0.0, 0.0), island), (0.5, 0.5));
+        // Both ways: grows in, shrinks back out, nothing while it stays.
+        assert_eq!(MATERIALIZE.step(true, false, true), MaterializeStep::Grow { from: 0.6 });
+        assert_eq!(MATERIALIZE.step(false, true, true), MaterializeStep::Shrink { to: 0.6 });
+        for was in [false, true] {
+            assert_eq!(MATERIALIZE.step(was, was, true), MaterializeStep::Keep);
+        }
+        // Not animated, or the fade path (reduce motion): round at rest.
+        assert_eq!(MATERIALIZE.step(true, false, false), MaterializeStep::Rest);
+        assert_eq!(faded.step(true, false, true), MaterializeStep::Rest);
+        assert_eq!(faded.step(false, true, true), MaterializeStep::Rest);
     }
 
     #[test]

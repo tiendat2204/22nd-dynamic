@@ -1730,7 +1730,13 @@ struct ActivityView {
 }
 
 struct BubbleView {
+    /// Moves and fades (the neck's expressions read its `Offset` and
+    /// `Opacity` and squash-stretch its `Scale`).
     root: ContainerVisual,
+    /// The round glass and its content inside `root`: materializes
+    /// (`Island::materialize_bubble`) on its own `Scale`, so the grow never
+    /// fights the neck's.
+    body: ContainerVisual,
     _rim: ShapeVisual,
     /// 1 DIP border (none; the system-colour outline under High
     /// Contrast). The fill is the island's material either way.
@@ -2068,14 +2074,21 @@ impl Views {
             glass.root().Children()?.InsertBelow(&root, glass.shape.island())?;
             root.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
             root.SetOpacity(0.0)?;
-            round_clip(c, &root, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
             // Squash-stretch (`crate::split::stretch`) pulls toward the island:
             // about the right edge's middle.
             root.SetCenterPoint(Vector3 { X: BUBBLE, Y: BUBBLE / 2.0, Z: 0.0 })?;
+            // Clipped round itself, so the circle stays round while it scales.
+            let body = c.CreateContainerVisual()?;
+            body.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
+            add(&root, &body)?;
+            round_clip(c, &body, (BUBBLE, BUBBLE), BUBBLE / 2.0)?;
+            for p in ["Scale.X", "Scale.Y"] {
+                motion::rest(&body, p, 1.0)?;
+            }
             // The island's material: one piece of glass with it and the neck.
-            glass.add_material(&root)?;
+            glass.add_material(&body)?;
             // Framed for the current scale by `Island::layout_bubble_art`.
-            let art = Artwork::new(r, &root, label(Label::Quaternary))?;
+            let art = Artwork::new(r, &body, label(Label::Quaternary))?;
             // 1 DIP border (white 0.16), like the macOS layer border.
             let rim = c.CreateShapeVisual()?;
             rim.SetSize(Vector2 { X: BUBBLE, Y: BUBBLE })?;
@@ -2087,10 +2100,10 @@ impl Views {
             stroke.SetStrokeBrush(&rim_brush)?;
             stroke.SetStrokeThickness(1.0)?;
             rim.Shapes()?.Append(&stroke)?;
-            let glyph = text(TextStyle::icon(BUBBLE_GLYPH_PT, label(Label::Primary)), &root)?;
+            let glyph = text(TextStyle::icon(BUBBLE_GLYPH_PT, label(Label::Primary)), &body)?;
             glyph.set_frame(Rect::new(0.0, 0.0, BUBBLE, BUBBLE))?;
-            add(&root, &rim)?;
-            BubbleView { root, _rim: rim, rim_brush, art, glyph, out: Cell::new(false) }
+            add(&body, &rim)?;
+            BubbleView { root, body, _rim: rim, rim_brush, art, glyph, out: Cell::new(false) }
         };
         let neck = Neck::new(c, glass, &bubble.root)?;
 
@@ -3447,9 +3460,56 @@ impl Island {
         }
         let to = if show { 1.0 } else { 0.0 };
         match plan.fade {
-            Some((dur, delay)) => fade(self.compositor(), &b.root, to, dur, delay, true),
-            None => fade(self.compositor(), &b.root, to, 0.0, 0.0, false),
+            Some((dur, delay)) => fade(self.compositor(), &b.root, to, dur, delay, true)?,
+            None => fade(self.compositor(), &b.root, to, 0.0, 0.0, false)?,
         }
+        let delay = plan.fade.map_or(0.0, |(_, delay)| delay);
+        self.materialize_bubble(show, was_out, plan.fade.is_some(), delay, place.island)
+    }
+
+    /// The bubble's glass grows out of the island as it splits and shrinks
+    /// back into it as it merges (`timing::Materialize::step`: scale 0.6 ↔ 1
+    /// about the edge facing the island, on the pop spring, after the fade's
+    /// `delay`), like macOS. Its body scales, not its root, which the neck
+    /// reads and squash-stretches. Round at rest when the change doesn't
+    /// animate or on the fade path (reduce motion).
+    fn materialize_bubble(&self, show: bool, was_out: bool, animate: bool, delay: f64, island: Rect) -> Result<()> {
+        let body = &self.views.bubble.body;
+        let springs = self.springs.get();
+        let m = timing::Materialize::under(&springs);
+        let step = if springs.fade { timing::MaterializeStep::Rest } else { m.step(show, was_out, animate) };
+        let c = self.compositor();
+        match step {
+            timing::MaterializeStep::Keep => Ok(()),
+            timing::MaterializeStep::Rest => {
+                for p in ["Scale.X", "Scale.Y"] {
+                    motion::rest(body, p, 1.0)?;
+                }
+                body.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })
+            }
+            timing::MaterializeStep::Grow { from } => {
+                self.anchor_bubble_body(island)?;
+                for p in ["Scale.X", "Scale.Y"] {
+                    motion::spring_from(c, body, p, from as f32, 0.0, 1.0, springs.pop, delay)?;
+                }
+                Ok(())
+            }
+            timing::MaterializeStep::Shrink { to } => {
+                self.anchor_bubble_body(island)?;
+                for p in ["Scale.X", "Scale.Y"] {
+                    let (s, v) = motion::state(body, p)?.unwrap_or((1.0, 0.0));
+                    motion::spring_from(c, body, p, s as f32, v as f32, to as f32, springs.pop, delay)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The bubble body's centre point: the edge facing the island
+    /// (`timing::Materialize::anchor` of the split-out bubble).
+    fn anchor_bubble_body(&self, island: Rect) -> Result<()> {
+        let (ax, ay) = timing::Materialize::anchor(dyn_style::split::bubble_rect(island, 1.0), island);
+        self.views.bubble.body.SetCenterPoint(Vector3 { X: ax * BUBBLE, Y: ay * BUBBLE, Z: 0.0 })
     }
 
     /// [`NECK_TIMER`] fired: a merge has settled; release the neck's
