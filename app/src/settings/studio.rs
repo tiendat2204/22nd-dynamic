@@ -38,7 +38,8 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
 use super::config::{
-    Accent, Align, Config, Dock, GlassPreset, Language, MotionStyle, PillWidth, Position, Transition, VisualizerStyle,
+    Accent, Align, Config, Dock, GlassPreset, HudStyle, Language, MotionStyle, PillWidth, Position, Transition,
+    VisualizerStyle,
 };
 use super::t;
 use super::login;
@@ -1171,7 +1172,18 @@ fn glass_page(p: &mut Page, cfg: &Config) {
             }
         },
     );
-    p.number(t("glass.dim"), Some(t("glass.dim.desc")), PERCENT, |c| c.glass.dim, |c, v| c.glass.dim = v);
+    // macOS 27+ (Liquid Glass): the system's transparency slider can set how
+    // clear the island is; our darkening then stands aside.
+    let system_slider = crate::fx::system_glass_slider() && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+    if system_slider {
+        p.toggle(t("glass.follow_system"), Some(t("glass.follow_system.desc")), |c| c.glass.follow_system, |c, v| {
+            c.glass.follow_system = v
+        });
+    }
+    let dim = p.number(t("glass.dim"), Some(t("glass.dim.desc")), PERCENT, |c| c.glass.dim, |c, v| c.glass.dim = v);
+    if system_slider {
+        p.enable_when(|c| !c.glass.follow_system, dim);
+    }
     p.toggle(t("glass.shadow"), None, |c| c.glass.shadow, |c, v| c.glass.shadow = v);
 
     p.card(Some(t("glass.group.light")));
@@ -1539,6 +1551,14 @@ fn system_page(p: &mut Page) {
     p.toggle(t("system.replace_hud"), Some(t("system.replace_hud.desc")), |c| c.system.replace_system_hud, |c, v| {
         c.system.replace_system_hud = v
     });
+    let hud_styles: Vec<&str> = HudStyle::ALL.iter().map(|s| t(s.key())).collect();
+    p.popup(
+        t("system.hud_style"),
+        Some(t("system.hud_style.desc")),
+        &hud_styles,
+        |c| HudStyle::ALL.iter().position(|s| *s == c.system.hud_style).unwrap_or(0),
+        |c, i| c.system.hud_style = HudStyle::ALL[i.min(HudStyle::ALL.len() - 1)],
+    );
     p.toggle(t("system.charging"), Some(t("system.charging.desc")), |c| c.system.charging_activity, |c, v| {
         c.system.charging_activity = v
     });

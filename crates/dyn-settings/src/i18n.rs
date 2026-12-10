@@ -836,6 +836,14 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("focus.status.on", "Focus is on — island cards: {n}", "Tập trung đang bật — thẻ trên đảo: {n}", "专注已开启 — 灵动岛卡片：{n}"),
     ("focus.status.ignored", "Focus is on — the island is not quieted", "Tập trung đang bật — đảo không bị làm yên lặng", "专注已开启 — 灵动岛未静音"),
     ("focus.status.unknown", "This system does not report Focus", "Hệ thống này không báo trạng thái Tập trung", "此系统不报告专注状态"),
+    // ---- HUD style, system glass (macOS polish 2026-12-11)
+    ("system.hud_style", "HUD style", "Kiểu HUD", "提示样式"),
+    ("system.hud_style.desc", "Automatic matches macOS: segments on macOS 27.2 and later.", "Tự động theo macOS: dạng vạch từ macOS 27.2 trở đi.", "自动与 macOS 一致：macOS 27.2 及更高版本为分段样式。"),
+    ("system.hud_style.auto", "Automatic", "Tự động", "自动"),
+    ("system.hud_style.bar", "Bar", "Thanh", "条形"),
+    ("system.hud_style.segments", "Segments", "Vạch", "分段"),
+    ("glass.follow_system", "Follow system transparency", "Theo độ trong suốt của hệ thống", "跟随系统透明度"),
+    ("glass.follow_system.desc", "System Settings › Appearance › Liquid Glass sets how clear the island is.", "Cài đặt hệ thống › Giao diện › Liquid Glass quyết định độ trong của đảo.", "由“系统设置 › 外观 › Liquid Glass”决定岛的透明程度。"),
     // ---- two activities at once (`dyn_core::pair`, `island.multi_activity`)
     ("island.multi_activity", "Second activity", "Hoạt động thứ hai", "第二个活动"),
     (

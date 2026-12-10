@@ -82,8 +82,20 @@ fn arm_tick(after: f64) {
             STATE.with(|s| s.borrow_mut().due = now() + state::next_delay(state::seed()));
             check(Trigger::Auto);
         }
-        arm_tick(TICK_SECS);
+        // Automatic checks off: no tick at all until they are turned on
+        // (`on_settings`).
+        if demo || settings::read(|c| c.updates.auto_check) {
+            arm_tick(TICK_SECS);
+        }
     });
+}
+
+/// Studio settings changed: automatic checks turned on start the tick again
+/// (a no-op while it runs).
+pub fn on_settings(cfg: &settings::Config) {
+    if cfg.updates.auto_check {
+        arm_tick(TICK_SECS);
+    }
 }
 
 /// Ask GitHub now (`Trigger::Manual`: Studio's Check Now).

@@ -1577,6 +1577,75 @@ Windows (done live, `DYN_INSTANCE=onboard`, temp APPDATA; screenshots in the lea
 About › Getting started; tour reopened and skipped. Not checked by hand: clicking the card with the
 pointer (routed like the update card), the Floating layout's look.
 
+## Polish wave 2026-12-11 — mac
+
+Type-checked only (`scripts/check-macos.sh`, host tests of `app/src/polish.rs`); nothing here ran on a Mac.
+Run the app from a terminal with `DYN_DEBUG=1` for the first check so the HUD log lines show.
+
+### Hand checks (macOS 27.2+ first)
+
+1. **27.2 HUD: one HUD only.** Studio › System › Replace system HUD on, Accessibility granted. Start from a
+   terminal. The log shows `HUD tap up: macOS 27.2+ menu-bar OSD true, swallow requested true, can swallow true,
+   self-check on`. Press volume up once, wait a second, then brightness up once, keyboard light up once.
+   - Only the island HUD shows; **no** segmented bar under the menu-bar Sound / Display icon.
+   - The log says `HUD check (Volume): the system HUD stays hidden (key swallowed)` (same for Brightness,
+     KeyboardBacklight). Each press moved the level by exactly one segment.
+   - If instead it says `macOS acted on the swallowed key too … leaving this key to the system HUD`: from then on
+     only the system HUD shows for that key and the level steps once. Report the line (set / read values): the
+     tap position (`kCGSessionEventTap`, head insert) no longer reaches the 27.2 key path and needs a rethink.
+   - Replace system HUD **off**: the system HUD shows, and ours mirrors it (two HUDs, as before; by design).
+2. **Segmented HUD.** Studio › System › HUD style: Automatic (default) on 27.2+ draws 16 segments with 2 pt gaps,
+   empty ones white 18 %; each press fills one segment at once (no glide). ⌥⇧ + volume fills a quarter segment.
+   Bar: the old gliding bar. Segments on an older macOS also works. Battery levels keep the bar. Notch and floating.
+3. **Display hot-plug re-probe.** Plug / unplug an external display (or close / open the lid): brightness keys
+   keep working on the built-in display; with `DYN_DEBUG` the log says `displays changed: brightness …`. With
+   nothing happening, the HUD worker no longer wakes every 5 s (Activity Monitor › the app's idle wake-ups).
+4. **System glass (macOS 27).** Studio › Glass: "Follow system transparency" (on by default, shown on 27+ only)
+   greys out Glass Opacity. Move System Settings › Appearance › Liquid Glass between clear and opaque: the island
+   follows; no extra dark layer on top. Toggle it off: our opacity slider applies again. Reduce Transparency still
+   gives the solid fill; Increase Contrast keeps its darker floor.
+5. **SF Symbols 7 (macOS 26+).** An arriving SF Symbol glyph (an activity whose icon is not a Phosphor mark, e.g.
+   a notice card) draws on stroke by stroke instead of bouncing; status effects (Done wiggle, Working pulse) are
+   unchanged. After ~1 s the glyph is plainly visible (never left drawn off). Phosphor glyphs (volume, battery)
+   bounce as before.
+6. **Compact text swap.** Fade or Karaoke transition: on a track change, and between title and lyric, the old text
+   fades out before the new one fades in — never two legible lines on top of each other.
+7. **Collapse.** Expand on media with lyrics, then let it collapse: the compact lyric appears as the shape nears
+   the pill height, not at its final spot while the shape is still tall over the flying artwork.
+8. **Karaoke.** Lyrics › Transition Karaoke, a line with no word timing (or a long line): expanded current line
+   is full white, not stuck at 45 %. A timed line still waits dim, then fills.
+9. **Text-only HUD (floating pill).** Caps Lock HUD and other text-only activities: the label starts right after
+   the glyph (left-aligned), no wide gap. Under the notch the label still ends the right wing.
+10. **Timer.** At rest (Ready) the ring is the grey track only; it fills orange when started and drains.
+11. **Shelf overflow.** Put 6+ files on the shelf: the row fades at the right edge (and the left once scrolled);
+    no hard cut. All fit: no fade.
+12. **Expanded header and media (lane A follow-ups).** Pin, output and gear sit in one recessed track like the tabs
+    (2 slots without the output button, 3 with it); nothing overlaps after the shared 8 pt gear shift. The
+    equalizer trails the expanded title (the title stops before it; long titles still scroll). Active shuffle /
+    repeat show a small white dot under the glyph. Secondary / Tertiary labels (now 0.72 / 0.50) still recede
+    behind the title.
+13. **Glass density (macOS 26, Follow system off or before 27).** Crystal / Frosted over a white window: the
+    compact pill and the expanded card are dark enough to read (capsule ≥ 0.66, card ≥ 0.75 total darkening);
+    Liquid looks as before; the Glass Opacity slider still moves it.
+14. **Perf.** Idle (collapsed, paused): Activity Monitor shows ~0 % CPU and no 1 s wake-ups; expanded + playing,
+    the times still tick each second. Hidden island (fullscreen app, "Hide island") with CPU & RAM on: sampling
+    stops. Drag a window around for a while: no pasteboard work after the first moves (Instruments optional);
+    a Finder file drag still opens the shelf near the island. Display sleep pauses the hot-process sampler.
+    Automatic update checks off: no 30 min tick.
+
+### Audit items checked on macOS and left as they are
+
+- Stale HUD label on a kind change: the Mac hides the text label for level HUDs and re-sets it per render — not present.
+- Shuffle / repeat: Primary while on, Tertiary while off (`look::toggle_tint`) — the state reads.
+- Output picker: the accent well follows `dyn_core`'s default-output id — not the Windows mapping bug.
+- Dev tab: the Mac already fades the scroll edges; the bottom inset is shared `dyn_style::dev_page` (Windows lane).
+- Running timer while media plays: the shared arbiter gives it the bubble / attached slot.
+- Artwork: decoded once per track into one `NSImage` shared by compact, bubble and expanded views.
+- Not done: skipping `refresh_island` while hidden (the arbiter's deadlines run in it); Draw Off on dismiss (a glyph
+  could stay drawn off; the content root fades anyway); Variable Draw on the progress rings (they are CAShapeLayer
+  `strokeEnd`, already render-server; the HUD glyphs are Phosphor marks, so Variable Draw applies to SF Symbol
+  variable glyphs only); a "+N" shelf pill (the fade is the overflow cue).
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then
