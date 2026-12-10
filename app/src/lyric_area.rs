@@ -6,7 +6,7 @@
 //! spring up one row (the style's collapse spring, `position.y`) and the emphasis
 //! follows (`dyn_style::lyric_scroll`).
 //!
-//! Karaoke (`Transition::Karaoke`): an accent copy of the current line whose
+//! Karaoke (`Transition::Karaoke`): a white copy of the current line whose
 //! layer mask grows from the text's left edge to its right word by word
 //! (`dyn_core::karaoke`): one linear `CAKeyframeAnimation` of the mask's
 //! `bounds.size.width`, scheduled when the line starts (or the clock jumps)
@@ -45,7 +45,7 @@ fn num(v: f64) -> Retained<AnyObject> {
 pub(super) struct LyricArea {
     /// Above (the line leaving), previous, current, next.
     rows: [Retained<NSTextField>; 4],
-    /// The accent copy of the current line, seen through `mask`.
+    /// The white copy of the current line, seen through `mask`.
     fill: Retained<NSTextField>,
     mask: Retained<CALayer>,
     /// Off-screen label in the lyric font, for text widths.

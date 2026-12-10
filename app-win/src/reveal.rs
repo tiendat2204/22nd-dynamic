@@ -9,9 +9,11 @@
 //! - **tab row**: the top of the island down to just below the tab row
 //!   (tabs on the left, gear on the right);
 //! - **shelf header**: on the Shelf page, the header row (title on the left,
-//!   Clear on the right) with the same slack.
+//!   Clear on the right) with the same slack;
+//! - **media header**: on the Media page, the source line with the lyric
+//!   nudge at its end (`media::NUDGE`), with the same slack.
 
-use dyn_style::layout::{Page, Rect, TAB_ROW};
+use dyn_style::layout::{media, Page, Rect, TAB_ROW};
 use dyn_style::timing::REVEAL;
 
 /// How far beyond a band the pointer still reveals it, DIPs (`REVEAL.slack`,
@@ -23,6 +25,7 @@ pub const SLACK: f32 = REVEAL.slack as f32;
 pub struct Bands {
     pub tab_row: bool,
     pub shelf_header: bool,
+    pub media_header: bool,
 }
 
 /// The bands under `p` (island DIPs; `None` = the pointer left), for the
@@ -33,9 +36,25 @@ pub fn bands(p: Option<(f32, f32)>, pages: Rect, page: Page, clear: Rect) -> Ban
     let Some((_, y)) = p else { return Bands::default() };
     let row_bottom = pages.y + TAB_ROW;
     let header = (row_bottom + clear.y - SLACK, row_bottom + clear.bottom() + SLACK);
+    let nudge = (row_bottom + media::NUDGE.y - SLACK, row_bottom + media::NUDGE.bottom() + SLACK);
     Bands {
         tab_row: y < row_bottom + SLACK,
         shelf_header: page == Page::Shelf && y >= header.0 && y < header.1,
+        media_header: page == Page::Media && y >= nudge.0 && y < nudge.1,
+    }
+}
+
+/// The lyric nudge [− value +] (labels drawn at `REVEAL.shown`): shown while
+/// revealed or under High Contrast, otherwise hidden — but a set offset keeps
+/// its readout showing at the idle ratio, so a shifted track says so (macOS
+/// `style_nudge`).
+pub fn nudge_opacity(readout: bool, set: bool, revealed: bool, high_contrast: bool) -> f32 {
+    if revealed || high_contrast {
+        1.0
+    } else if readout && set {
+        opacity(false, false)
+    } else {
+        0.0
     }
 }
 
@@ -106,6 +125,24 @@ mod tests {
         assert!(!bands(Some((360.0, mid)), PAGES, Page::Media, CLEAR).shelf_header);
         assert!(!bands(Some((360.0, top + CLEAR.bottom() + SLACK)), PAGES, Page::Shelf, CLEAR).shelf_header);
         assert!(bands(Some((360.0, top + CLEAR.y - SLACK)), PAGES, Page::Shelf, CLEAR).shelf_header);
+    }
+
+    #[test]
+    fn media_header_band_holds_the_nudge_only_on_media() {
+        let top = 4.0 + TAB_ROW;
+        let mid = top + media::NUDGE.y + media::NUDGE.h / 2.0;
+        assert!(bands(Some((360.0, mid)), PAGES, Page::Media, CLEAR).media_header);
+        assert!(!bands(Some((360.0, mid)), PAGES, Page::Timer, CLEAR).media_header);
+        assert!(!bands(Some((360.0, top + media::NUDGE.bottom() + SLACK)), PAGES, Page::Media, CLEAR).media_header);
+    }
+
+    #[test]
+    fn nudge_hides_at_rest_but_a_set_offset_keeps_its_readout() {
+        assert_eq!(nudge_opacity(false, true, false, false), 0.0);
+        assert_eq!(nudge_opacity(true, false, false, false), 0.0);
+        assert_eq!(nudge_opacity(true, true, false, false), opacity(false, false));
+        assert_eq!(nudge_opacity(false, false, true, false), 1.0);
+        assert_eq!(nudge_opacity(false, false, false, true), 1.0);
     }
 
     #[test]

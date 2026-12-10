@@ -1176,6 +1176,7 @@ fn refresh_island() {
                 d.title = n.title.clone();
                 d.artist = n.artist.clone();
                 d.source = app_name(&n.bundle_id);
+                d.source_id.clone_from(&n.bundle_id);
                 d.playing = n.is_playing;
                 d.position = position;
                 d.duration = n.duration;
@@ -1189,6 +1190,7 @@ fn refresh_island() {
                 d.title.clear();
                 d.artist.clear();
                 d.source.clear();
+                d.source_id.clear();
                 d.position = 0.0;
                 d.duration = 0.0;
                 d.shuffle = None;

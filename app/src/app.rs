@@ -219,6 +219,7 @@ define_class!(
                         title: "Afterglow".into(),
                         artist: "Neon Atlas".into(),
                         source: "Music".into(),
+                        source_id: "com.apple.Music".into(),
                         playing: true,
                         has_media: true,
                         position: 84.0,
@@ -306,6 +307,12 @@ define_class!(
             if args.iter().any(|a| a == "--expanded") || demo_picker {
                 let i = island.clone();
                 island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));
+            }
+            // `--demo-reveal`: once expanded, the top band as under the pointer.
+            if args.iter().any(|a| a == "--demo-reveal") {
+                island::dispatch_after(1.2, || {
+                    island::with(|i| i.demo_reveal());
+                });
             }
             if demo_picker {
                 island::dispatch_after(1.4, move || {

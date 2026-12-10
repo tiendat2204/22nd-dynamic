@@ -316,7 +316,9 @@ pub fn accent_on_dark(rgb: (f64, f64, f64)) -> (f64, f64, f64) {
     hsl_to_rgb((h, s2, l2))
 }
 /// How much of the artwork accent the lyric line takes (the rest is white).
-pub const LYRIC_ACCENT_MIX: f64 = 0.35;
+/// None: the artwork colour stays in the artwork and the compact equalizer
+/// (ambient); text and controls are neutral white, as in Control Center.
+pub const LYRIC_ACCENT_MIX: f64 = 0.0;
 /// Opaque island fill when there is no blurred backdrop.
 pub const SOLID_FALLBACK: (f32, f32, f32) = (0.08, 0.08, 0.09);
 
@@ -335,31 +337,19 @@ pub const fn white(level: Label) -> (f64, f64, f64, f64) {
     (1.0, 1.0, 1.0, level.alpha())
 }
 
-/// Progress fill colour (sRGB + alpha): while playing, the artwork accent
-/// made legible on the dark glass (`accent_on_dark`) at full alpha, white
-/// Primary without one; Secondary white while paused. Both apps.
-pub fn progress_fill(accent: Option<(f64, f64, f64)>, playing: bool) -> (f64, f64, f64, f64) {
-    match (playing, accent) {
-        (false, _) => white(Label::Secondary),
-        (true, Some(a)) => {
-            let (r, g, b) = accent_on_dark(a);
-            (r, g, b, 1.0)
-        }
-        (true, None) => white(Label::Primary),
-    }
+/// Progress fill colour (sRGB + alpha): neutral white, as Control Center's
+/// Now Playing and the mixer's sliders — Primary while playing, Secondary
+/// while paused. The artwork accent never tints controls (it stays in the
+/// artwork and the compact equalizer, [`eq_tint`]). Both apps.
+pub fn progress_fill(_accent: Option<(f64, f64, f64)>, playing: bool) -> (f64, f64, f64, f64) {
+    white(if playing { Label::Primary } else { Label::Secondary })
 }
 
-/// Shuffle / repeat glyphs and the selected output row's glyph + checkmark:
-/// the legible accent (white without one) while on, Secondary white while off.
-pub fn toggle_tint(accent: Option<(f64, f64, f64)>, on: bool) -> (f64, f64, f64, f64) {
-    match (on, accent) {
-        (false, _) => white(Label::Secondary),
-        (true, Some(a)) => {
-            let (r, g, b) = accent_on_dark(a);
-            (r, g, b, 1.0)
-        }
-        (true, None) => white(Label::Primary),
-    }
+/// Shuffle / repeat glyphs: neutral like the rest of the controls —
+/// Primary white while on, Tertiary while off (the artwork accent is not a
+/// state colour).
+pub fn toggle_tint(_accent: Option<(f64, f64, f64)>, on: bool) -> (f64, f64, f64, f64) {
+    white(if on { Label::Primary } else { Label::Tertiary })
 }
 
 /// Per-app mixer slider fill (Control Center's volume slider): neutral white,
@@ -415,12 +405,17 @@ pub fn picker_sheet(high_contrast: bool) -> (f64, f64, f64, f64) {
     }
 }
 
-/// Equalizer bars: like the progress fill while playing, Tertiary at rest.
+/// Equalizer bars: the one ambient use of the artwork colour — the legible
+/// accent at full alpha while playing (white Primary without one), Tertiary
+/// at rest.
 pub fn eq_tint(accent: Option<(f64, f64, f64)>, playing: bool) -> (f64, f64, f64, f64) {
-    if playing {
-        progress_fill(accent, true)
-    } else {
-        white(Label::Tertiary)
+    match (playing, accent) {
+        (false, _) => white(Label::Tertiary),
+        (true, Some(a)) => {
+            let (r, g, b) = accent_on_dark(a);
+            (r, g, b, 1.0)
+        }
+        (true, None) => white(Label::Primary),
     }
 }
 
@@ -446,20 +441,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paused_fill_and_eq_are_neutral_playing_take_the_accent() {
+    fn fill_is_neutral_only_the_eq_takes_the_accent() {
         let accent = Some((1.0, 0.2, 0.4));
         assert_eq!(progress_fill(accent, false), white(Label::Secondary));
         assert_eq!(eq_tint(accent, false), white(Label::Tertiary));
-        // Accented: legible accent at full alpha (both apps).
-        let (r, g, b) = accent_on_dark((1.0, 0.2, 0.4));
-        assert_eq!(progress_fill(accent, true), (r, g, b, 1.0));
-        assert_eq!(eq_tint(accent, true), progress_fill(accent, true));
-        // No accent: white Primary.
+        // The fill stays white with or without an accent (both apps).
+        assert_eq!(progress_fill(accent, true), white(Label::Primary));
         assert_eq!(progress_fill(None, true), white(Label::Primary));
+        // The equalizer is the ambient accent.
+        let (r, g, b) = accent_on_dark((1.0, 0.2, 0.4));
+        assert_eq!(eq_tint(accent, true), (r, g, b, 1.0));
         assert_eq!(eq_tint(None, true), white(Label::Primary));
-        // A black cover still gives a visible fill.
-        let f = progress_fill(Some((0.0, 0.0, 0.0)), true);
+        // A black cover still gives visible bars.
+        let f = eq_tint(Some((0.0, 0.0, 0.0)), true);
         assert!(f.0.max(f.1).max(f.2) >= 0.6, "{f:?}");
+        assert_eq!(LYRIC_ACCENT_MIX, 0.0);
     }
 
     #[test]
@@ -538,11 +534,10 @@ mod tests {
         assert_eq!(SYSTEM_GREEN, (0.188, 0.82, 0.345));
         assert_eq!(SYSTEM_RED, (1.0, 0.271, 0.227));
         assert_eq!(TAB_CAPSULE_WHITE, 0.12);
-        assert_eq!(toggle_tint(None, false), white(Label::Secondary));
-        assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), false), white(Label::Secondary));
+        assert_eq!(toggle_tint(None, false), white(Label::Tertiary));
+        assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), false), white(Label::Tertiary));
         assert_eq!(toggle_tint(None, true), white(Label::Primary));
-        let (r, g, b) = accent_on_dark((0.2, 0.4, 0.9));
-        assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), true), (r, g, b, 1.0));
+        assert_eq!(toggle_tint(Some((0.2, 0.4, 0.9)), true), white(Label::Primary));
         assert_eq!(picker_sheet(true).3, 1.0);
     }
 

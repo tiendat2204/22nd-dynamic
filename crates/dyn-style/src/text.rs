@@ -66,8 +66,9 @@ pub const fn style(role: TextRole) -> TextStyle {
         TextRole::Compact => t(12.0, Weight::Medium, Label::Primary),
         TextRole::Title => t(15.0, Weight::Semibold, Label::Primary),
         TextRole::Artist => t(13.0, Weight::Medium, Label::Secondary),
-        // The eyebrow above the title.
-        TextRole::Source => CAPS,
+        // The player's name above the title: sentence case, muted (as
+        // Control Center names the app; no tracked caps eyebrow).
+        TextRole::Source => t(11.0, Weight::Medium, Label::Tertiary),
         TextRole::Times => mono(11.0, Label::Secondary),
         TextRole::Lyric => t(13.0, Weight::Semibold, Label::Primary),
         TextRole::Activity => t(12.0, Weight::Semibold, Label::Primary),
@@ -150,10 +151,10 @@ mod tests {
     }
 
     #[test]
-    fn source_is_a_caps_eyebrow() {
+    fn source_is_a_muted_sentence_case_line() {
         let s = style(TextRole::Source);
-        assert_eq!(s, CAPS);
-        assert_eq!((s.size, s.weight, s.caps, s.tracking), (11.0, Weight::Semibold, true, 0.5));
+        assert_eq!((s.size, s.weight, s.caps, s.tracking), (11.0, Weight::Medium, false, 0.0));
+        assert_eq!(s.alpha, Label::Tertiary.alpha());
     }
 
     #[test]

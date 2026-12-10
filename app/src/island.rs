@@ -218,6 +218,9 @@ pub struct Display {
     pub title: String,
     pub artist: String,
     pub source: String,
+    /// The player's bundle id (its app icon leads the source line; empty:
+    /// no icon).
+    pub source_id: String,
     pub playing: bool,
     pub has_media: bool,
     pub position: f64,
@@ -237,7 +240,8 @@ pub struct Display {
     pub track_offset: f64,
     pub clock: String,
     pub activity: Option<Activity>,
-    /// Accent for the progress bar and lyric highlight (album-art tint).
+    /// The artwork's accent: only the compact equalizer takes it (ambient);
+    /// the progress fill, lyrics and toggles stay neutral (`look::progress_fill`).
     pub accent: Option<(f64, f64, f64)>,
     /// Focus timer countdown ("24:59") while a timer is active.
     pub timer: Option<String>,
@@ -2019,6 +2023,9 @@ struct ExpandedView {
     title: Retained<NSTextField>,
     artist: Retained<NSTextField>,
     source: Retained<NSTextField>,
+    /// The player's app icon before `source`, and the bundle id it shows.
+    source_icon: Retained<NSImageView>,
+    source_id: RefCell<String>,
     elapsed: Retained<NSTextField>,
     remaining: Retained<NSTextField>,
     track: Retained<NSView>,
@@ -2286,6 +2293,10 @@ impl Island {
             let title = role_label(mtm, TextRole::Title);
             let artist = role_label(mtm, TextRole::Artist);
             let source = role_label(mtm, TextRole::Source);
+            let source_icon = NSImageView::new(mtm);
+            source_icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            source_icon.setHidden(true);
+            content.addSubview(&source_icon);
             // Times hug the track: elapsed ends, remaining starts `TIME_GAP` from it.
             let elapsed = role_label(mtm, TextRole::Times);
             elapsed.setAlignment(objc2_app_kit::NSTextAlignment::Right);
@@ -2312,11 +2323,18 @@ impl Island {
             let translation = role_label(mtm, TextRole::Artist);
             translation.setAlignment(objc2_app_kit::NSTextAlignment::Center);
             translation.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            // A compact stepper on the source line, shown with the tab glyphs
+            // (`style_secondary`).
+            let nudge_pt = CGFloat::from(tok_layout::media::NUDGE_GLYPH_PT);
             let nudge = [
-                symbol_button(mtm, "minus", 12.0, &host, sel!(actionLyricsEarlier:)),
+                symbol_button(mtm, "minus", nudge_pt, &host, sel!(actionLyricsEarlier:)),
                 title_button("0.0s", &host, sel!(actionLyricsReset:)),
-                symbol_button(mtm, "plus", 12.0, &host, sel!(actionLyricsLater:)),
+                symbol_button(mtm, "plus", nudge_pt, &host, sel!(actionLyricsLater:)),
             ];
+            for b in &nudge {
+                b.setWantsLayer(true);
+                layer(b).setOpacity(0.0);
+            }
 
             let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
             let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
@@ -2352,6 +2370,8 @@ impl Island {
             art.setFrame(r(m::ART));
             artist.setFrame(r(m::ARTIST));
             source.setFrame(r(m::SOURCE));
+            source_icon.setFrame(r(m::SOURCE_ICON));
+            crate::accessibility::set_decorative(&source_icon);
             elapsed.setFrame(r(m::ELAPSED));
             track.setFrame(track_frame(false));
             remaining.setFrame(r(m::REMAINING));
@@ -2374,7 +2394,7 @@ impl Island {
                 Retained::into_super(Retained::into_super(toggle.clone())),
                 Retained::into_super(Retained::into_super(next.clone())),
             ];
-            ExpandedView { root, content, art, title, artist, source, elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows }
+            ExpandedView { root, content, art, title, artist, source, source_icon, source_id: RefCell::new(String::new()), elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -2963,6 +2983,12 @@ impl Island {
     pub fn demo_picker_hover(&self) {
         self.extras.demo_hover();
         self.render_content();
+    }
+
+    /// `--demo-reveal`: the top band as under the pointer (tab glyphs, gear,
+    /// pin and the lyric nudge at full strength).
+    pub fn demo_reveal(&self) {
+        self.set_reveal(true);
     }
 
     /// Close the output picker if it is open (its "Sound Settings…" row).
@@ -5034,6 +5060,10 @@ impl Island {
                 r = union(r, self.shelf.convertRect_toView(h, Some(&self.host)));
             }
         }
+        if self.page.get() == Page::Media && !self.expanded.nudge[1].isHidden() {
+            let n = flip(tok_layout::media::NUDGE, crate::widgets::EXPANDED.height);
+            r = union(r, self.expanded.content.convertRect_toView(n, Some(&self.host)));
+        }
         let r = NSRect::new(
             NSPoint::new(r.origin.x - REVEAL_SLOP, r.origin.y - REVEAL_SLOP),
             NSSize::new(r.size.width + 2.0 * REVEAL_SLOP, r.size.height + 2.0 * REVEAL_SLOP),
@@ -5091,6 +5121,30 @@ impl Island {
         }
         self.shelf.style_header(secondary, fade, false);
         self.extras.style_output(secondary);
+        self.style_nudge(fade);
+    }
+
+    /// The lyric nudge [− value +]: with the tab glyphs while the pointer is
+    /// on the top band (or Increase Contrast is on); otherwise hidden, but a
+    /// set offset keeps its readout showing, muted, so a shifted track says so.
+    fn style_nudge(&self, fade: f64) {
+        let high = crate::accessibility::increase_contrast();
+        let shown = self.reveal.get() || high;
+        let set = self.display.borrow().track_offset.abs() >= 0.05;
+        let tint = color(1.0, 1.0, 1.0, reveal_alpha(self.reveal.get(), high));
+        for (n, b) in self.expanded.nudge.iter().enumerate() {
+            let on = shown || (n == 1 && set);
+            b.setContentTintColor(Some(&tint));
+            let l = layer(b);
+            let to = if on { 1.0 } else { 0.0 };
+            if (l.opacity() - to).abs() > 1e-3 {
+                if fade > 0.0 && !crate::accessibility::reduce_motion() {
+                    motion::fade(&l, to, fade, 0.0);
+                } else {
+                    motion::no_actions(|| l.setOpacity(to));
+                }
+            }
+        }
     }
 
     /// Increase Contrast switched (and once at launch): restyle everything
@@ -5197,12 +5251,10 @@ impl Island {
     fn sync_karaoke(&self) {
         let karaoke = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Karaoke);
         let on = karaoke && self.mode.get() == Mode::Expanded && self.page.get() == Page::Media;
-        let (fill, accent) = {
-            let d = self.display.borrow();
-            (d.karaoke.clone(), d.accent.map(dyn_style::look::accent_on_dark))
-        };
-        let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
-        let c = color(r, g, b, Label::Primary.alpha_for(crate::accessibility::increase_contrast()));
+        // The fill is white, as Apple Music's lyrics: the artwork accent
+        // stays ambient (`look::LYRIC_ACCENT_MIX`).
+        let fill = self.display.borrow().karaoke.clone();
+        let c = color(1.0, 1.0, 1.0, Label::Primary.alpha_for(crate::accessibility::increase_contrast()));
         self.expanded.lyrics.set_karaoke(fill.as_ref().filter(|_| on), &c);
     }
 
@@ -5295,6 +5347,14 @@ impl Island {
         self.update_title();
         e.artist.setStringValue(&ns(&d.artist));
         set_role_text(&e.source, TextRole::Source, &d.source);
+        if *e.source_id.borrow() != d.source_id {
+            let icon = (!d.source_id.is_empty()).then(|| app_icon(&d.source_id)).flatten();
+            e.source_icon.setImage(icon.as_deref());
+            e.source_icon.setHidden(icon.is_none());
+            let rect = tok_layout::media::source_rect(icon.is_some());
+            e.source.setFrame(flip(rect, crate::widgets::EXPANDED.height));
+            *e.source_id.borrow_mut() = d.source_id.clone();
+        }
         // Blank labels (no artist / source) are nothing to read.
         for (t, s) in [(&e.artist, &d.artist), (&e.source, &d.source)] {
             crate::accessibility::set_text_readable(t, s);
@@ -5356,12 +5416,11 @@ impl Island {
             e.translation.setStringValue(&ns(&translation));
             *self.shown_translation.borrow_mut() = translation;
         }
-        // The nudge readout; a set offset reads brighter than the resting 0.0s.
+        // The nudge readout (its tint and visibility: `style_nudge`).
         let offset = dyn_settings::Lyrics::offset_label(d.track_offset);
-        if e.nudge[1].title().to_string() != offset {
+        let offset_changed = e.nudge[1].title().to_string() != offset;
+        if offset_changed {
             e.nudge[1].setTitle(&ns(&offset));
-            let set = d.track_offset.abs() >= 0.05;
-            e.nudge[1].setContentTintColor(Some(&ramp(if set { Label::Primary } else { Label::Secondary })));
             crate::accessibility::set_label(&e.nudge[1], &format!("{} {offset}", crate::settings::t("lyrics.nudge")));
         }
         motion::fade_background(&e.fill, &rgba(contrast_rgba(dyn_style::look::progress_fill(d.accent, d.playing), high)).CGColor(), timing::RIM_FADE);
@@ -5372,6 +5431,9 @@ impl Island {
         let current = if karaoke { color(1.0, 1.0, 1.0, KARAOKE_BASE_ALPHA) } else { color(mix(r), mix(g), mix(b), Label::Primary.alpha_for(high)) };
         e.lyrics.set_colors(&current, &ramp(Label::Primary));
         drop(d);
+        if offset_changed {
+            self.style_nudge(timing::REVEAL.fade);
+        }
         self.sync_karaoke();
         self.sync_progress();
         self.render_activity();
@@ -6480,6 +6542,13 @@ fn union(a: NSRect, b: NSRect) -> NSRect {
     NSRect::new(NSPoint::new(x0, y0), NSSize::new(x1 - x0, y1 - y0))
 }
 
+/// An installed app's icon by bundle id (`None`: not installed here).
+fn app_icon(bundle_id: &str) -> Option<Retained<NSImage>> {
+    let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    let path = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?.path()?;
+    Some(ws.iconForFile(&path))
+}
+
 /// The symbol an activity draws and its variable value: the speaker and
 /// brightness families are one variable symbol filled to the level, so a
 /// level tick changes the fill, not the glyph (and is not a new kind).
@@ -7191,8 +7260,11 @@ mod tests {
         let rest = dyn_style::look::eq_tint(None, false);
         assert_eq!(contrast_rgba(rest, true).3, Label::Tertiary.high_contrast());
         // An accent is not a ramp colour.
-        let accent = dyn_style::look::progress_fill(Some((0.9, 0.2, 0.4)), true);
+        let accent = dyn_style::look::eq_tint(Some((0.9, 0.2, 0.4)), true);
         assert_eq!(contrast_rgba(accent, true), accent);
+        // The fill is neutral: on the ramp even with an accent.
+        let playing = dyn_style::look::progress_fill(Some((0.9, 0.2, 0.4)), true);
+        assert_eq!(contrast_rgba(playing, true).3, Label::Primary.high_contrast());
     }
 
     #[test]

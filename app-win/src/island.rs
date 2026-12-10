@@ -291,8 +291,8 @@ const REMAINING: TextStyle = token(TextRole::Times).align(HAlign::Left);
 const LYRIC: TextStyle = token(TextRole::Lyric).align(HAlign::Center);
 /// The translation line under the expanded lyric.
 const TRANSLATION: TextStyle = token(TextRole::Artist).align(HAlign::Center);
-/// The nudge's − / + and its readout.
-const NUDGE_SIGN: TextStyle = token(TextRole::Title).align(HAlign::Center);
+/// The nudge's − / + and its readout: a compact stepper in the times style.
+const NUDGE_SIGN: TextStyle = token(TextRole::Times).align(HAlign::Center);
 const NUDGE_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Center);
 const ACTIVITY_TEXT: TextStyle = token(TextRole::Activity).align(HAlign::Right);
 /// Mono level value ("62") after the activity level bar.
@@ -358,10 +358,10 @@ fn lyric_tint(accent: Option<(f64, f64, f64)>) -> Rgba {
 /// Karaoke: the line before the fill reaches it (dimmed white).
 const KARAOKE_BASE: Rgba = (1.0, 1.0, 1.0, 0.45);
 
-/// Karaoke fill: the legible accent, white without one.
-fn karaoke_fill(accent: Option<(f64, f64, f64)>) -> Rgba {
-    let (r, g, b) = accent.map_or((1.0, 1.0, 1.0), accent_on_dark);
-    (r as f32, g as f32, b as f32, Label::Primary.alpha() as f32)
+/// Karaoke fill: white, as Apple Music's lyrics (the artwork accent stays
+/// in the artwork and the compact equalizer; `look::progress_fill`).
+fn karaoke_fill(_accent: Option<(f64, f64, f64)>) -> Rgba {
+    (1.0, 1.0, 1.0, Label::Primary.alpha() as f32)
 }
 
 /// Compact text alignment: a lyric pill follows the lyric setting, a title is left-aligned.
@@ -2215,6 +2215,8 @@ pub struct Island {
     shown_playing: Cell<Option<bool>>,
     /// Artwork scale last applied (paused media rests smaller).
     shown_art_scale: Cell<Option<f32>>,
+    /// The lyric nudge's offset was set when last painted.
+    shown_offset_set: Cell<Option<bool>>,
     /// Told when the mode or the expanded page changed ([`Island::on_mode_change`]).
     mode_listener: RefCell<Option<Box<dyn Fn()>>>,
     /// Windows animation effects are off ([`crate::accessibility`]): springs
@@ -2288,6 +2290,7 @@ impl Island {
             hidden_for: Cell::new((false, false)),
             shown_playing: Cell::new(None),
             shown_art_scale: Cell::new(None),
+            shown_offset_set: Cell::new(None),
             mode_listener: RefCell::new(None),
             reduce_motion: Cell::new(false),
             high_contrast: Cell::new(false),
@@ -3311,6 +3314,11 @@ impl Island {
         let pinned = self.cfg.borrow().island.keep_expanded;
         fade(c, e.pin.label.visual(), reveal::pin_opacity(pinned, b.tab_row, hc), d, 0.0, animate)?;
         self.views.extras.reveal(c, reveal::opacity(b.tab_row, hc), d, animate)?;
+        let set = self.display.borrow().track_offset.abs() >= 0.05;
+        let near = b.tab_row || b.media_header;
+        for (readout, n) in [(false, &e.nudge_earlier), (true, &e.nudge_value), (false, &e.nudge_later)] {
+            fade(c, n.label.visual(), reveal::nudge_opacity(readout, set, near, hc), d, 0.0, animate)?;
+        }
         self.views.pages.set_reveal(b.shelf_header, hc, animate)
     }
 
@@ -3888,9 +3896,13 @@ impl Island {
         v.pages.set_system(&d.monitor, &d.quota_rows, d.accent)?;
         e.translation.set_text(comp, d.translation.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         e.nudge_value.label.set_text(&dyn_settings::Lyrics::offset_label(d.track_offset))?;
-        // A set offset reads brighter than the resting 0.0s.
+        // Drawn at `REVEAL.shown`; the reveal sets each label's opacity
+        // (`reveal::nudge_opacity`), and a set offset keeps the readout up.
+        e.nudge_value.label.set_color(label(timing::REVEAL.shown))?;
         let set = d.track_offset.abs() >= 0.05;
-        e.nudge_value.label.set_color(label(if set { Label::Primary } else { Label::Secondary }))?;
+        if self.shown_offset_set.replace(Some(set)) != Some(set) {
+            self.paint_reveal(true)?;
+        }
         // Paused media's expanded artwork rests a little smaller (macOS
         // too); the compact tile stays full size.
         let scale = look::expanded_art_scale(d.has_media, d.playing) as f32;
@@ -4360,7 +4372,8 @@ mod tests {
         assert_eq!(ELAPSED.align, HAlign::Right);
         assert_eq!(REMAINING.align, HAlign::Left);
         assert_eq!(SOURCE.align, HAlign::Left);
-        const { assert!(SOURCE.caps && SOURCE.tracking > 0.0) };
+        // The player's name in sentence case (no tracked caps eyebrow).
+        const { assert!(!SOURCE.caps && SOURCE.tracking == 0.0) };
     }
 
     #[test]

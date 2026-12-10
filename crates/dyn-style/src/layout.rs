@@ -17,7 +17,7 @@ pub const TAB_ROW: f32 = 28.0;
 pub const LYRIC_ROW: f32 = 28.0;
 /// Extra height of the media page for its lyric area: the previous, current
 /// and next lines (`media::LYRIC_PREV` / `LYRIC` / `LYRIC_NEXT`).
-pub const LYRIC_AREA: f32 = 66.0;
+pub const LYRIC_AREA: f32 = 70.0;
 /// Extra height under the lyric row for its translation line
 /// (`lyrics.show_translation`, bilingual lyrics).
 pub const TRANSLATION_ROW: f32 = 18.0;
@@ -960,8 +960,26 @@ pub mod media {
     /// Title + artist block, centred on the art.
     pub const TITLE: Rect = Rect::new(100.0, 34.0, 290.0, 20.0);
     pub const ARTIST: Rect = Rect::new(100.0, 56.0, 290.0, 18.0);
-    /// Source eyebrow above the title (`text::CAPS`).
-    pub const SOURCE: Rect = Rect::new(100.0, 18.0, 290.0, 14.0);
+    /// Source line above the title: the player's name in sentence case
+    /// (`TextRole::Source`), after its app icon when one is known
+    /// ([`source_rect`]). It stops short of the lyric nudge on the same line.
+    pub const SOURCE: Rect = Rect::new(100.0, 18.0, 222.0, 14.0);
+    /// The player's app icon, leading the source line (as Control Center's
+    /// Now Playing names its app).
+    /// Its x is the title's glyph edge (the labels' 2 pt text inset).
+    pub const SOURCE_ICON: Rect = Rect::new(102.0, 17.0, 16.0, 16.0);
+    /// Gap between the source icon and its name's glyphs.
+    pub const SOURCE_ICON_GAP: f32 = 4.0;
+
+    /// The source name's rect: after the app icon when one shows.
+    pub fn source_rect(icon: bool) -> Rect {
+        if icon {
+            let dx = SOURCE_ICON.right() + SOURCE_ICON_GAP - SOURCE.x - 2.0;
+            Rect::new(SOURCE.x + dx, SOURCE.y, SOURCE.w - dx, SOURCE.h)
+        } else {
+            SOURCE
+        }
+    }
     /// Gap between each time label and the track.
     pub const TIME_GAP: f32 = 8.0;
     /// Elapsed time, right-aligned, ending `TIME_GAP` before the track.
@@ -970,25 +988,31 @@ pub mod media {
     pub const TRACK: Rect = Rect::new(70.0, 107.0, 280.0, 4.0);
     /// Remaining time, left-aligned, starting `TIME_GAP` after the track.
     pub const REMAINING: Rect = Rect::new(358.0, 102.0, 40.0, 14.0);
-    pub const PREV: Rect = Rect::new(150.0, 124.0, 36.0, 32.0);
+    /// Transport on a 48 pt pitch (an 8 pt grid) about the page centre
+    /// (210): previous, play / pause, next.
+    pub const TRANSPORT_PITCH: f32 = 48.0;
+    pub const PREV: Rect = Rect::new(144.0, 124.0, 36.0, 32.0);
     pub const TOGGLE: Rect = Rect::new(192.0, 120.0, 36.0, 40.0);
-    pub const NEXT: Rect = Rect::new(234.0, 124.0, 36.0, 32.0);
-    /// Shuffle / repeat, flanking the transport (shown only when the player
-    /// supports them).
-    pub const SHUFFLE: Rect = Rect::new(108.0, 124.0, 36.0, 32.0);
-    pub const REPEAT: Rect = Rect::new(276.0, 124.0, 36.0, 32.0);
+    pub const NEXT: Rect = Rect::new(240.0, 124.0, 36.0, 32.0);
+    /// Shuffle / repeat, flanking the transport on the same pitch (shown only
+    /// when the player supports them).
+    pub const SHUFFLE: Rect = Rect::new(96.0, 124.0, 36.0, 32.0);
+    pub const REPEAT: Rect = Rect::new(288.0, 124.0, 36.0, 32.0);
     /// Shuffle / repeat glyph point size.
     pub const MODE_GLYPH_PT: f32 = 14.0;
     /// The lyric area under the controls (only when the track has lyrics):
     /// the previous line (dimmed), the current line (emphasised; the karaoke
     /// fill runs on it) and the next line (dimmed). On a line change the
     /// lines scroll up one row ([`lyric_scroll_from`]).
-    pub const LYRIC_PREV: Rect = Rect::new(22.0, 176.0, 376.0, 20.0);
-    pub const LYRIC: Rect = Rect::new(22.0, 196.0, 376.0, 22.0);
-    pub const LYRIC_NEXT: Rect = Rect::new(22.0, 218.0, 376.0, 20.0);
+    /// The area starts 10 pt under the transport and ends 16 pt above the
+    /// page's bottom edge (`LYRIC_AREA`), so the next line clears the
+    /// island's rounded corners.
+    pub const LYRIC_PREV: Rect = Rect::new(22.0, 170.0, 376.0, 20.0);
+    pub const LYRIC: Rect = Rect::new(22.0, 190.0, 376.0, 22.0);
+    pub const LYRIC_NEXT: Rect = Rect::new(22.0, 212.0, 376.0, 20.0);
     /// The current line's translation, right under it (in the
     /// `TRANSLATION_ROW` the page grows by); the next line moves below it.
-    pub const TRANSLATION: Rect = Rect::new(22.0, 218.0, 376.0, 16.0);
+    pub const TRANSLATION: Rect = Rect::new(22.0, 212.0, 376.0, 16.0);
 
     /// The next line's rect, below the translation line when one shows.
     pub fn lyric_next(translation: bool) -> Rect {
@@ -1023,12 +1047,18 @@ pub mod media {
         let pitch = LYRIC.y - LYRIC_PREV.y;
         [r[1].y, r[2].y, r[3].y, r[4].y, r[4].y + pitch]
     }
-    /// Per-track lyric offset nudge [− value +], right of the transport and
-    /// centred on it (only when the track has lyrics): earlier, the readout
-    /// (a press resets it), later.
-    pub const NUDGE_EARLIER: Rect = Rect::new(322.0, 128.0, 22.0, 24.0);
-    pub const NUDGE_VALUE: Rect = Rect::new(344.0, 128.0, 32.0, 24.0);
-    pub const NUDGE_LATER: Rect = Rect::new(376.0, 128.0, 22.0, 24.0);
+    /// Per-track lyric offset nudge [− value +]: a compact stepper at the
+    /// trailing end of the source line, out of the transport row (only when
+    /// the track has lyrics): earlier, the readout (a press resets it),
+    /// later. Hidden at rest; the pointer on the top band shows it (with the
+    /// tab glyphs), and a set offset keeps its readout showing, muted.
+    pub const NUDGE_EARLIER: Rect = Rect::new(326.0, 15.0, 18.0, 20.0);
+    pub const NUDGE_VALUE: Rect = Rect::new(344.0, 15.0, 36.0, 20.0);
+    pub const NUDGE_LATER: Rect = Rect::new(380.0, 15.0, 18.0, 20.0);
+    /// The nudge's +/− glyph point size (the readout is `TextRole::Times`).
+    pub const NUDGE_GLYPH_PT: f32 = 10.0;
+    /// The whole stepper (its reveal hover zone).
+    pub const NUDGE: Rect = Rect::new(326.0, 15.0, 72.0, 20.0);
 
     /// A time label rect (`ELAPSED` / `REMAINING`) widened to `needed_w`
     /// (the text's measured width, each app's measuring slack included) when
@@ -1786,19 +1816,21 @@ mod tests {
     }
 
     #[test]
-    fn nudge_sits_right_of_the_transport() {
+    fn nudge_sits_at_the_end_of_the_source_line() {
         let (e, v, l) = (media::NUDGE_EARLIER, media::NUDGE_VALUE, media::NUDGE_LATER);
         // One row: [−][value][+], ending at the content inset.
         assert_eq!(e.right(), v.x);
         assert_eq!(v.right(), l.x);
         assert_eq!(l.right(), EXPANDED.0 - CONTENT_INSET);
+        assert_eq!(media::NUDGE, Rect::new(e.x, e.y, l.right() - e.x, e.h));
         for r in [e, v, l] {
-            // Centred on the prev / next buttons, clear of them and of the lyric row.
-            assert_eq!(r.y + r.h / 2.0, media::NEXT.y + media::NEXT.h / 2.0);
-            assert!(r.x >= media::NEXT.right() + 40.0, "room for a button beside next");
-            assert!(r.bottom() <= media::LYRIC.y);
-            assert!(r.h >= 24.0);
+            // Centred on the source line, after its text, out of the transport row.
+            assert_eq!(r.y + r.h / 2.0, media::SOURCE.y + media::SOURCE.h / 2.0);
+            assert!(r.x >= media::SOURCE.right());
+            assert!(r.bottom() <= media::TRACK.y);
+            assert!(r.h >= 20.0);
         }
+        assert!(media::REPEAT.right() <= EXPANDED.0 - CONTENT_INSET);
         let mid = |r: Rect| (r.x + r.w / 2.0, TAB_ROW + r.y + r.h / 2.0);
         let pages = Rect::new(0.0, 0.0, 420.0, 260.0);
         let at = |p| control_at(p, pages, Page::Media);
@@ -1829,7 +1861,9 @@ mod tests {
         assert!(media::LYRIC_PREV.y >= media::TOGGLE.bottom());
         assert_eq!(media::LYRIC_PREV.bottom(), media::LYRIC.y);
         assert_eq!(media::LYRIC.bottom(), media::LYRIC_NEXT.y);
-        const { assert!(media::LYRIC_PREV.y >= page_heights::MEDIA - 2.0) };
+        // 10 pt under the transport; 16 pt clear of the page bottom (the corners).
+        const { assert!(media::LYRIC_PREV.y >= media::TOGGLE.y + media::TOGGLE.h + 8.0) };
+        assert!(page_heights::MEDIA_LYRICS - media::LYRIC_NEXT.bottom() >= 16.0);
         assert!(media::LYRIC_NEXT.bottom() <= page_heights::MEDIA_LYRICS);
         const { assert!(media::LYRIC.h > media::LYRIC_PREV.h, "the current line is emphasised") };
     }
@@ -1994,9 +2028,19 @@ mod tests {
         assert_eq!(media::TITLE, Rect::new(100.0, 34.0, 290.0, 20.0));
         assert_eq!(media::ARTIST, Rect::new(100.0, 56.0, 290.0, 18.0));
         assert_eq!((media::TITLE.y + media::ARTIST.bottom()) / 2.0, art_mid);
-        // Source is an eyebrow above the title, on the title's left edge.
-        assert_eq!(media::SOURCE, Rect::new(100.0, 18.0, 290.0, 14.0));
+        // Source is a line above the title, on the title's left edge; its
+        // name follows the app icon when one shows.
+        assert_eq!(media::SOURCE, Rect::new(100.0, 18.0, 222.0, 14.0));
         assert!(media::SOURCE.bottom() <= media::TITLE.y);
+        assert_eq!(media::source_rect(false), media::SOURCE);
+        let named = media::source_rect(true);
+        // Glyphs (2 pt in from the label's edge) start the gap after the icon,
+        // which sits on the title's glyph edge.
+        assert_eq!(named.x + 2.0, media::SOURCE_ICON.right() + media::SOURCE_ICON_GAP);
+        assert_eq!(media::SOURCE_ICON.x, media::TITLE.x + 2.0);
+        assert_eq!(named.right(), media::SOURCE.right());
+        let icon_mid = media::SOURCE_ICON.y + media::SOURCE_ICON.h / 2.0;
+        assert_eq!(icon_mid, media::SOURCE.y + media::SOURCE.h / 2.0);
     }
 
     #[test]
