@@ -438,9 +438,19 @@ fn handle(ev: Event) {
             let audio = matches!(ev, Event::Audio(_));
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
-            // The output picker lists the devices: follow adds / removes / the default.
-            if audio && with_island(|i| i.display_snapshot().outputs) != Some(output_rows()) {
-                refresh();
+            // The output picker lists the devices and the volume: follow adds /
+            // removes / the default, and the level and mute (our own slider
+            // writes come back here too, so the slider shows what the system
+            // confirmed, e.g. unmuted by raising it).
+            if audio {
+                let shown = with_island(|i| {
+                    let d = i.display_snapshot();
+                    (d.outputs, d.volume)
+                });
+                let system = STATE.with(|s| s.borrow().sys.audio().map(|a| (a.volume, a.muted)));
+                if shown != Some((output_rows(), system)) {
+                    refresh();
+                }
             }
         }
         Event::Notification(_) => {
@@ -1274,6 +1284,16 @@ fn output_volume(f: f32, done: bool) {
     if changed || done {
         action(&format!("output-volume:{level:.2}"));
     }
+    // A refused write (no software volume): back to the system's level and
+    // mute once the drag lets go, not the level it was let go at.
+    if done && VOLUME_REFUSED.with(|r| r.replace(false)) {
+        refresh();
+    }
+}
+
+thread_local! {
+    /// The output slider's last write was refused by the device.
+    static VOLUME_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The key of shown mixer app `i`.
@@ -1828,9 +1848,8 @@ fn set_output_volume(v: f32) {
         eprintln!("22nd Dynamic: output picker (dry run): would set the volume to {v:.2}");
         return;
     }
-    if let Err(e) = dyn_win_system::set_volume(v) {
-        eprintln!("22nd Dynamic: output volume: {e}");
-    }
+    let refused = dyn_win_system::set_volume(v).map_err(|e| eprintln!("22nd Dynamic: output volume: {e}")).is_err();
+    VOLUME_REFUSED.with(|r| r.set(refused));
 }
 
 /// The picker's "Sound settings" row: Settings › System › Sound.
