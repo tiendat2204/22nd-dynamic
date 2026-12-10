@@ -14,7 +14,7 @@ use std::thread;
 
 use serde_json::Value;
 
-use super::{command, valid_id, Watcher, CALL_TIMEOUT};
+use super::{command, server_args, valid_id, Hub, Watcher, CALL_TIMEOUT};
 
 /// The read-only output requests. Nothing else is sent from here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,25 +90,26 @@ pub fn parse_pwd(json: &str) -> Option<String> {
     v.get("pwd").and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty())
 }
 
-fn run(bin: &Path, c: &ReadCall) -> Option<String> {
-    let out = command(bin, &c.args()?).output().ok()?;
+fn run(bin: &Path, server: Option<&str>, c: &ReadCall) -> Option<String> {
+    let out = command(bin, &server_args(server, c.args()?)?).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Read the last `bytes` of a block's output (and its directory when `pwd`).
-pub fn read(bin: &Path, session: &str, block: &str, bytes: u64, pwd: bool) -> Option<Output> {
+/// Read the last `bytes` of a block's output (and its directory when `pwd`)
+/// on `server` (a remote host's label; `None`: this machine's).
+pub fn read(bin: &Path, server: Option<&str>, session: &str, block: &str, bytes: u64, pwd: bool) -> Option<Output> {
     let (s, b) = (session.to_string(), block.to_string());
     let bytes = bytes.clamp(1, MAX_READ);
-    let (content, id, total) = parse_format(&run(bin, &ReadCall::Format { session: s.clone(), block: b.clone(), max_bytes: bytes })?)?;
+    let (content, id, total) = parse_format(&run(bin, server, &ReadCall::Format { session: s.clone(), block: b.clone(), max_bytes: bytes })?)?;
     let (tail, partial) = match id {
         None => (content, false),
         Some(id) => {
             let offset = total.saturating_sub(bytes);
-            let data = parse_blob(&run(bin, &ReadCall::BlobRead { session: s.clone(), block: b.clone(), id, offset, max_bytes: bytes })?)?;
+            let data = parse_blob(&run(bin, server, &ReadCall::BlobRead { session: s.clone(), block: b.clone(), id, offset, max_bytes: bytes })?)?;
             (data, offset > 0)
         }
     };
-    let pwd = if pwd { run(bin, &ReadCall::Pwd { session: s, block: b }).and_then(|j| parse_pwd(&j)) } else { None };
+    let pwd = if pwd { run(bin, server, &ReadCall::Pwd { session: s, block: b }).and_then(|j| parse_pwd(&j)) } else { None };
     Some(Output { tail, partial, total, pwd })
 }
 
@@ -122,8 +123,22 @@ impl Watcher {
             return false;
         }
         let Some(bin) = self.shared.bin.lock().ok().and_then(|b| b.clone()) else { return false };
+        let server = self.shared.server.clone();
         let (session, block) = (session.to_string(), block.to_string());
-        thread::Builder::new().name("rex-output".into()).spawn(move || done(read(&bin, &session, &block, bytes, pwd))).is_ok()
+        thread::Builder::new().name("rex-output".into()).spawn(move || done(read(&bin, server.as_deref(), &session, &block, bytes, pwd))).is_ok()
+    }
+}
+
+impl Hub {
+    /// [`Watcher::read_output`] on the server the block's session belongs
+    /// to. A remote host's block never reports a directory (`pwd` is not
+    /// asked): its paths are not this Mac's files.
+    pub fn read_output(&self, session: &str, block: &str, bytes: u64, pwd: bool, done: impl FnOnce(Option<Output>) + Send + 'static) -> bool {
+        let server = self.state.lock().ok().and_then(|s| s.sessions.get(session).cloned()).unwrap_or_default();
+        match self.remotes.get(&server) {
+            Some(w) => w.read_output(session, block, bytes, false, done),
+            None => self.local.as_ref().is_some_and(|w| w.read_output(session, block, bytes, pwd, done)),
+        }
     }
 }
 
@@ -188,9 +203,9 @@ esac
         let bin = dir.join("rex");
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = read(&bin, S, B, 1000, true).unwrap();
+        let out = read(&bin, None, S, B, 1000, true).unwrap();
         assert_eq!(out, Output { tail: "rtial\nlast line\n".into(), partial: true, total: 5000, pwd: Some("file:///tmp".into()) });
-        assert_eq!(read(&bin, S, "nope", 1000, true), None);
+        assert_eq!(read(&bin, None, S, "nope", 1000, true), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

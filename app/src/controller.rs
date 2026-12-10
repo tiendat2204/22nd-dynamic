@@ -803,6 +803,21 @@ pub(crate) fn remove_activity(id: u64) {
     }
 }
 
+/// New content for live activity `id`, in place (same recency and expiry:
+/// it never jumps ahead of what arrived since). Returns whether it was live.
+pub(crate) fn update_activity(id: u64, a: Activity) -> bool {
+    let live = STATE.with(|s| s.borrow_mut().arbiter.update_payload(id, a));
+    if live {
+        refresh();
+    }
+    live
+}
+
+/// Live activity `id`'s content.
+pub(crate) fn activity_payload(id: u64) -> Option<Activity> {
+    STATE.with(|s| s.borrow().arbiter.get(id).filter(|e| e.deadline > clock()).map(|e| e.payload.clone()))
+}
+
 /// Whether the arbiter still holds activity `id` (not expired or replaced).
 pub(crate) fn activity_live(id: u64) -> bool {
     STATE.with(|s| {

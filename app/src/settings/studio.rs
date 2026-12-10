@@ -1688,6 +1688,10 @@ fn developer_card(p: &mut Page) {
     }))];
     rex_rows.extend(hosts_row(p));
     p.enable_when(|c| c.developer.rex, rex_rows);
+    let output = p.toggle(t("dev.output"), Some(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v);
+    p.enable_when(|c| c.developer.rex, vec![Retained::into_super(output)]);
+    let vscode = p.toggle(t("dev.vscode"), Some(t("dev.vscode.desc")), |c| c.developer.open_in_vscode, |c, v| c.developer.open_in_vscode = v);
+    p.enable_when(|c| c.developer.rex && c.developer.rex_output, vec![Retained::into_super(vscode)]);
     p.toggle(t("dev.long"), Some(t("dev.long.desc")), |c| c.developer.long_commands, |c, v| c.developer.long_commands = v);
     let (lo, hi) = dyn_core::dev::THRESHOLD_RANGE;
     let mut rows = p.number(

@@ -49,14 +49,17 @@ define_class!(
             // `--demo-agent` / `--demo-command`: an AI agent's ask card / a
             // long command's "finished" card, built locally (no listener, no shell).
             let demo_agent = args.iter().any(|a| a == "--demo-agent");
-            // `--demo-command=fail`: the failed card instead.
-            let demo_command_fail = args.iter().any(|a| a == "--demo-command=fail");
-            let demo_command = demo_command_fail || args.iter().any(|a| a == "--demo-command");
             // `--demo-port[=remote]` / `--demo-remote`: a dev server's port card
             // (a remote host's, without Open) / a command finished on a remote
             // Rex host, built locally (no Rex).
             let demo_port = args.iter().find_map(|a| a.strip_prefix("--demo-port")).map(|r| r == "=remote");
             let demo_remote = args.iter().any(|a| a == "--demo-remote");
+            // `--demo-command=fail|progress|fail-error`: the failed card, the
+            // running card with Rex output, a failure with its first error.
+            let demo_command_kind: Option<String> = args.iter().find_map(|a| {
+                (a == "--demo-command").then(String::new).or_else(|| a.strip_prefix("--demo-command=").map(str::to_string))
+            });
+            let demo_command = demo_command_kind.is_some();
             let demo = demo_split
                 || demo_mixer
                 || demo_calendar.is_some()
@@ -143,7 +146,7 @@ define_class!(
                     if demo_agent {
                         crate::agents::demo();
                     } else {
-                        crate::dev::demo(demo_command_fail);
+                        crate::dev::demo(demo_command_kind.as_deref().unwrap_or(""));
                     }
                 });
             } else if let Some(secs) = demo_calendar {

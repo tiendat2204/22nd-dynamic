@@ -698,6 +698,12 @@ pub struct Developer {
     /// Rex remote hosts watched too (`rex -S <label>`), by label; opt-in,
     /// none by default.
     pub hosts: Vec<String>,
+    /// Rex: a long command's last output line and progress, and a failed
+    /// command's first error (read-only reads of the block's output).
+    pub rex_output: bool,
+    /// Open the file a first error names in VS Code (`vscode://file/…`)
+    /// instead of its default app.
+    pub open_in_vscode: bool,
 }
 
 impl Default for Developer {
@@ -710,6 +716,8 @@ impl Default for Developer {
             always_show: false,
             ports: true,
             hosts: Vec::new(),
+            rex_output: true,
+            open_in_vscode: false,
         }
     }
 }
@@ -1712,6 +1720,7 @@ mod tests {
     fn developer_defaults_on_and_clamps() {
         let d = Config::default().developer;
         assert!(d.rex && d.long_commands && !d.always_show);
+        assert!(d.rex_output && !d.open_in_vscode);
         assert_eq!(d.threshold_secs, 10);
         assert!(d.ignore.iter().any(|e| e == "vim"));
         let c = Config::from_json(r#"{"developer": {"rex": false, "threshold_secs": 0, "ignore": [" tail  -f ", "", "vim", "vim"]}}"#);

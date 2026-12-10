@@ -103,7 +103,7 @@ pub struct Activity {
 }
 
 /// The compact command card's parts besides the glyph and the command.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommandLook {
     /// Second row: the state and where it ran ("Failed · exit 101 · api").
     pub line: String,
@@ -111,6 +111,16 @@ pub struct CommandLook {
     pub trailing: String,
     /// A click jumps to the command's Rex block: show the hint glyph.
     pub hint: bool,
+    /// The hint opens the file an error names (`dyn_style::dev::OPEN_HINT_ICON`).
+    pub open_hint: bool,
+    /// `line` is program output (the last line, the first error): monospaced.
+    pub mono_line: bool,
+    /// The running card's progress bar (0..=1); `None`: no bar.
+    pub progress: Option<f32>,
+    /// A live card (`dyn_style::dev::live_rects`, fixed width): a later
+    /// activity with the same key updates the card in place (its dwell
+    /// runs on, nothing re-arrives) and the pill without a bounce.
+    pub live: Option<u64>,
 }
 
 impl Activity {
@@ -471,6 +481,11 @@ struct AlertView {
     cmd_title: Retained<NSTextField>,
     cmd_trailing: Retained<NSTextField>,
     cmd_hint: Retained<NSImageView>,
+    /// Program output on the second row (monospaced; the subtitle hides).
+    cmd_line: Retained<NSTextField>,
+    /// The running card's progress bar: the track and its fill.
+    cmd_bar: Retained<NSView>,
+    cmd_fill: Retained<NSView>,
 }
 
 /// The `--glass-merge` experiment's views (see `GlassMerge::build`).
@@ -1677,7 +1692,22 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     };
     cmd_hint.setImageScaling(NSImageScaling::ScaleNone);
     cmd_hint.setContentTintColor(Some(&ramp(Label::Tertiary)));
-    for v in [&*cmd_title as &NSView, &cmd_trailing, &cmd_hint] {
+    // Program output (a running command's last line, a failure's first
+    // error): the monospaced face, secondary, cut at the end.
+    let cmd_line = label(mtm, CGFloat::from(dyn_style::dev::layout::MONO_LINE_PT), unsafe { NSFontWeightRegular }, 1.0);
+    cmd_line.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(CGFloat::from(dyn_style::dev::layout::MONO_LINE_PT), unsafe { NSFontWeightRegular })));
+    cmd_line.setTextColor(Some(&ramp(Label::Secondary)));
+    // The progress bar: a quiet track, a neutral fill (working takes no colour).
+    let cmd_bar = NSView::new(mtm);
+    let cmd_fill = NSView::new(mtm);
+    for (v, alpha) in [(&cmd_bar, dyn_style::dev::layout::BAR_TRACK_ALPHA), (&cmd_fill, dyn_style::dev::layout::BAR_FILL_ALPHA)] {
+        v.setWantsLayer(true);
+        let l = layer(v);
+        l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, alpha).CGColor()));
+        l.setCornerRadius(CGFloat::from(dyn_style::dev::layout::BAR_H) / 2.0);
+    }
+    cmd_bar.addSubview(&cmd_fill);
+    for v in [&*cmd_title as &NSView, &cmd_trailing, &cmd_hint, &cmd_line, &cmd_bar] {
         v.setHidden(true);
         crate::accessibility::set_decorative(v);
         root.addSubview(v);
@@ -1705,6 +1735,9 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         cmd_title,
         cmd_trailing,
         cmd_hint,
+        cmd_line,
+        cmd_bar,
+        cmd_fill,
     }
 }
 
@@ -3223,8 +3256,35 @@ impl Island {
         };
         let title_w = width(&v.cmd_title, title);
         let trailing_w = width(&v.cmd_trailing, &c.trailing);
-        let line_w = width(&v.subtitle, &c.line);
+        if c.live.is_some() {
+            return dyn_style::dev::live_rects(title_w, trailing_w, c.hint, c.progress.is_some());
+        }
+        let line_w = width(if c.mono_line { &v.cmd_line } else { &v.subtitle }, &c.line);
         dyn_style::dev::command_rects(title_w, trailing_w, line_w, c.hint)
+    }
+
+    /// The live key of the card up, if it is a live card.
+    fn card_live_key(&self) -> Option<u64> {
+        live_key(self.alert.borrow().as_ref().map(|c| &c.act))
+    }
+
+    /// Whether a live card with `key` is up now (the running card shows:
+    /// its output is worth reading often).
+    pub fn live_card_showing(&self, key: u64) -> bool {
+        self.mode() == Mode::Activity && self.card_live_key() == Some(key)
+    }
+
+    /// A live card's update (same `CommandLook::live` key): new content in
+    /// place, the dwell running on. Returns whether its size changed.
+    fn update_live_card(&self, act: Activity) -> bool {
+        let before = self.card_size();
+        let cmd = act.command.as_ref().map(|c| self.measure_command(&act.text, c));
+        if let Some(card) = self.alert.borrow_mut().as_mut() {
+            card.act = act;
+            card.cmd = cmd;
+        }
+        self.render_alert();
+        self.card_size() != before
     }
 
     /// (Re-)arm the card's expiry for its dwell's deadline.
@@ -3392,7 +3452,30 @@ impl Island {
         v.cmd_title.setHidden(cmd.is_none());
         v.cmd_trailing.setHidden(cmd.is_none_or(|(_, l)| l.trailing.is_empty()));
         v.cmd_hint.setHidden(cmd.is_none_or(|(r, _)| r.hint.is_none()));
+        v.cmd_line.setHidden(cmd.is_none_or(|(_, l)| !l.mono_line));
+        v.cmd_bar.setHidden(cmd.is_none_or(|(r, l)| r.bar.is_none() || l.progress.is_none()));
         if let Some((r, look)) = cmd {
+            // Program output replaces the state line (VoiceOver still reads both).
+            if look.mono_line {
+                v.subtitle.setHidden(true);
+                v.cmd_line.setStringValue(&NSString::from_str(&look.line));
+                v.cmd_line.setFrame(flip(r.line, h));
+            }
+            if let (Some(bar), Some(p)) = (r.bar, look.progress) {
+                v.cmd_bar.setFrame(flip(bar, h));
+                let w = CGFloat::from(bar.w) * CGFloat::from(p.clamp(0.0, 1.0));
+                let fl = layer(&v.cmd_fill);
+                // SMOOTH: the fill glides to each new reading.
+                motion::spring_change(&fl, motion::springs().collapse, || {
+                    v.cmd_fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w, CGFloat::from(bar.h))));
+                });
+            }
+            let hint_icon = if look.open_hint { dyn_style::dev::OPEN_HINT_ICON } else { dyn_style::dev::FOCUS_HINT_ICON };
+            if let Some(img) = symbol(hint_icon, CGFloat::from(dyn_style::dev::layout::HINT_PT)) {
+                if v.cmd_hint.image().is_none_or(|on| !std::ptr::eq(&*on, &*img)) {
+                    v.cmd_hint.setImage(Some(&img));
+                }
+            }
             v.tile.setFrame(flip(r.disc, h));
             layer(&v.tile).setCornerRadius(CGFloat::from(r.disc.w / 2.0));
             v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
@@ -3543,6 +3626,7 @@ impl Island {
         if ask_id.is_some() && d.activity.as_ref().map(|a| a.id) != ask_id {
             self.drop_alert();
         }
+        let mut live_resized = false;
         // A statused arrival is presented as the alert card; any other
         // arrival (a HUD) takes the island back from it.
         if let Some(a) = d.activity.as_ref().filter(|a| attention_fires(old.as_ref(), Some(a))) {
@@ -3551,6 +3635,9 @@ impl Island {
             } else {
                 self.drop_alert();
             }
+        } else if let Some(a) = d.activity.as_ref().filter(|a| live_key(Some(a)).is_some() && live_key(Some(a)) == self.card_live_key()) {
+            // A live card's update (a running command's output): in place.
+            live_resized = self.update_live_card(a.clone());
         } else if let Some(a) = d.activity.as_ref() {
             // Another notice of the same kind (no arrival) while a card is
             // up: the card takes its content and dwells afresh.
@@ -3563,6 +3650,10 @@ impl Island {
             }
         }
         self.update_display(d);
+        if live_resized && self.mode() == Mode::Activity {
+            // The running card grew its progress bar (or lost it).
+            self.apply(Mode::Activity, true);
+        }
         let (new, new_bubble) = {
             let n = self.display.borrow();
             (n.activity.clone(), n.bubble.clone())
@@ -5899,8 +5990,21 @@ fn bubble_arrives(old: Option<&Bubble>, new: Option<&Bubble>) -> bool {
 
 /// The same activity, `arrival` aside (a spent arrival is no change to show).
 fn same_activity(a: Option<&Activity>, b: Option<&Activity>) -> bool {
+    // A live activity's update (a running command's output) is the same
+    // activity while its pill keeps its shape: no bounce every reading.
+    if let (Some(x), Some(y)) = (a, b) {
+        let same_live = live_key(a).is_some() && live_key(a) == live_key(b);
+        if same_live && x.text == y.text && x.icon == y.icon && x.ring.is_some() == y.ring.is_some() {
+            return true;
+        }
+    }
     let plain = |x: Option<&Activity>| x.map(|x| Activity { arrival: false, ..x.clone() });
     plain(a) == plain(b)
+}
+
+/// The live key of an activity's command card (`CommandLook::live`).
+fn live_key(a: Option<&Activity>) -> Option<u64> {
+    a.and_then(|a| a.command.as_ref()?.live)
 }
 
 /// The compact island shows media (not the timer holding it; Windows

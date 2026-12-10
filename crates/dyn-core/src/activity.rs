@@ -394,6 +394,19 @@ impl<T> Arbiter<T> {
         self.entries.len() != before
     }
 
+    /// Replace a live entry's payload in place: same id, recency and
+    /// deadline (a running command's output update must not jump ahead of
+    /// what arrived since). Returns whether it was live.
+    pub fn update_payload(&mut self, id: u64, payload: T) -> bool {
+        match self.entries.iter_mut().find(|e| e.id == id) {
+            Some(e) => {
+                e.payload = payload;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The live entry with this id.
     pub fn get(&self, id: u64) -> Option<&Entry<T>> {
         self.entries.iter().find(|e| e.id == id)
@@ -871,5 +884,18 @@ mod tests {
             [Kind::Agent.secs(), Kind::AgentWaiting.secs(), Kind::AgentAsk.secs(), Kind::AgentDone.secs()],
             [AGENT_WORKING_SECS, AGENT_WAITING_SECS, AGENT_ASK_SECS, AGENT_DONE_SECS]
         );
+    }
+
+    #[test]
+    fn payload_updates_keep_their_place() {
+        let mut a = A::new();
+        let run = a.push_keyed_for(Kind::DevStatus, 1, "run", 0.0, 100.0);
+        let done = a.push_keyed_for(Kind::DevStatus, 2, "done", 1.0, 10.0);
+        // An update of the older entry: in place, the newer one still shows.
+        assert!(a.update_payload(run.id, "run 2"));
+        assert_eq!(a.shown().attached, Some(Slot::Activity(done.id)));
+        assert_eq!(a.get(run.id).map(|e| (e.payload, e.deadline)), Some(("run 2", 100.0)));
+        assert!(a.remove(run.id));
+        assert!(!a.update_payload(run.id, "gone"));
     }
 }

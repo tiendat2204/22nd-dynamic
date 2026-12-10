@@ -97,6 +97,20 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Tắt: không hiện thẻ cho lệnh trong cửa sổ bạn đang xem.",
         "关闭：你正在查看的窗口中的命令不显示卡片。",
     ),
+    ("dev.output", "Show live output and errors from Rex", "Hiện đầu ra trực tiếp và lỗi từ Rex", "显示 Rex 的实时输出和错误"),
+    (
+        "dev.output.desc",
+        "A command running a while in Rex shows its last line and progress; a failed one shows its first error. Click the error to open its file.",
+        "Lệnh chạy lâu trong Rex hiện dòng cuối và tiến độ; lệnh lỗi hiện lỗi đầu tiên. Nhấn vào lỗi để mở tệp của nó.",
+        "在 Rex 中运行较久的命令会显示最后一行输出和进度；失败的命令会显示第一个错误。点按错误可打开对应文件。",
+    ),
+    ("dev.vscode", "Open error files in VS Code", "Mở tệp lỗi bằng VS Code", "在 VS Code 中打开出错的文件"),
+    (
+        "dev.vscode.desc",
+        "Off: the file opens in the app your Mac uses for it.",
+        "Tắt: tệp mở bằng ứng dụng mặc định của máy Mac cho loại tệp đó.",
+        "关闭：用 Mac 上该类文件的默认应用打开。",
+    ),
     ("dev.ignore", "Ignore", "Bỏ qua", "忽略"),
     (
         "dev.ignore.desc",

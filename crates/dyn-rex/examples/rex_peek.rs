@@ -15,7 +15,7 @@ fn main() {
         std::process::exit(1);
     };
     let t = std::time::Instant::now();
-    let Some(out) = dyn_rex::output::read(&bin, session, block, dyn_core::peek::TAIL_BYTES, true) else {
+    let Some(out) = dyn_rex::output::read(&bin, None, session, block, dyn_core::peek::TAIL_BYTES, true) else {
         eprintln!("read failed");
         std::process::exit(1);
     };
