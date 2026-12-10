@@ -3796,19 +3796,18 @@ impl Island {
     fn update_eq(&self) -> Result<()> {
         let d = self.display.borrow();
         let timer_only = d.timer_compact();
-        // Energy Saver pauses the equalizer (a decorative loop).
-        let playing = d.playing && d.has_media && self.springs.get().loops;
+        // Energy Saver and Reduce Motion (animation effects off) keep both
+        // equalizers still (a decorative loop).
+        let playing = d.playing && d.has_media && self.springs.get().loops && !self.reduce_motion.get();
         let style = self.cfg.borrow().media.visualizer_style;
         let c = self.compositor();
         let compact = &self.views.compact.eq;
         compact.set_style(c, style)?;
         compact.set_running(c, self.mode() == Mode::Compact && playing && !timer_only)?;
-        // The expanded one trails the title while the media page shows;
-        // stationary under Reduce Motion (animation effects off).
+        // The expanded one trails the title while the media page shows.
         let expanded = &self.views.expanded.eq;
         expanded.set_style(c, style)?;
-        let moves = playing && !self.reduce_motion.get();
-        expanded.set_running(c, self.mode() == Mode::Expanded && self.page.get() == Page::Media && moves)
+        expanded.set_running(c, self.mode() == Mode::Expanded && self.page.get() == Page::Media && playing)
     }
 
     /// The compact equalizer moves and the island is on screen: a live
