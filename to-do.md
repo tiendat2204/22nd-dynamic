@@ -1,8 +1,32 @@
 # To-do — 22nd Dynamic
 
-State on 2026-12-10: `main` @ `35c3835`, pushed. 1235 tests pass on Windows, clippy `-D warnings` clean,
-`bash scripts/check-macos.sh` clean. **The macOS app has only been type-checked — never run.**
+State on 2026-12-11: `main` @ `c2692ce`, pushed. 1774 tests pass on Windows, clippy `-D warnings` clean,
+`bash scripts/check-macos.sh` clean. **Everything from the 2026-12-11 polish wave on macOS is type-checked only.**
 Details and full hand-check lists: `docs/HANDOFF.md`.
+
+## 0. Polish wave 2026-12-11 — test first
+
+Research behind it: `docs/research/2026-12-11-{perf-audit,uiux-audit,rex-apple-next,two-activities-focus}.md`.
+
+- [ ] **Mac, first:** HANDOFF "Polish wave 2026-12-11 — mac" item 1 — macOS 27.2+ HUD: only one HUD shows (incl. switching output during the 250 ms self-check)
+- [ ] Mac: walk HANDOFF "Polish wave 2026-12-11" sections — mac, pairmac (`--demo-pair`; notch `12:04` overflow ~2 pt, timer tile → ring pop, art shifts ~4 pt), cards (Mac side), focus, onboard, pages (picker footer)
+- [ ] Mac: Focus filter spike (HANDOFF "— focus"): capture the real `appintentsmetadataprocessor` command from a throwaway Xcode build, check `perform()` reaches the app; else fall back to an App Intents extension
+- [ ] Windows: walk HANDOFF sections — island, cards, pages, pairwin, perf, focus, onboard
+- [ ] Windows: real pointer hover/click on each side of a pair (synthetic input couldn't drive it)
+- [ ] Windows: Do Not Disturb on → send a toast with `DYN_DEBUG=1`, note the logged `SHQueryUserNotificationState`; island must stay quiet
+- [ ] Windows: a Facebook banner was seen in a test instance that had notifications off — the worker code honours `notifications.enabled`, so check whether it reproduces with notifications off in Studio
+- [ ] Windows: fullscreen app hides the island (now via the shell's fullscreen signal); a real toast still shows within ~2.5 s (self-write window) or ≤ 30 s fallback
+- [ ] Rex (real server): Remote Control probe shows Later/Mute; refusal → Studio hint, re-probe after 30 s / 60 s …; `rex do -e` output peek; block → tab lookup (`parse_view_windows`)
+- [ ] Windows: Dev tab keyboard (↑/↓, ⌃P/⌃N, Return) with real focus; AirPods / battery alert cards (earbuds glyph, trailing %)
+- [ ] Windows: visualizer CPU while music really plays (not measured — nothing was playing)
+
+### Left from the wave
+
+- [ ] Windows Studio: no "Second activity" row yet (`island.multi_activity` only via config.json); Mac has the popup
+- [ ] Mac: port Windows' alert-card trailing slot, action cards (84 pt, trailing capsule, × on hover), empty shelf full-page drop zone, per-side VoiceOver press
+- [ ] Both: agents / Rex sides show no elapsed time (arbiter entries carry no start time)
+- [ ] Windows: UIA exposes the pair as one element ("leading, trailing"), no per-side press
+- [ ] Studio Remote Control hint on Mac appears only after Studio is reopened
 
 ## 1. Test on the Mac (first)
 
