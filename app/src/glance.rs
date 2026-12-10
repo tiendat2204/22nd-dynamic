@@ -262,6 +262,41 @@ pub fn idle_xs(width: f32, g: &IdleGlance, text_w: f32, temp_w: f32) -> IdleXs {
     IdleXs { cup: at[0], text: at[1], sky: at[2], temp: at[2] + IDLE_GLYPH + TEMP_GAP }
 }
 
+/// Notch display: the resting island is the hardware notch (pure black, no
+/// pixels in the middle), so the glance sits in two wings beside it, as the
+/// compact island's leading / trailing content does: the cup leads, the
+/// weather trails. The wings are as wide as the compact island's (so idle →
+/// compact does not change width), wider only for a long temperature.
+pub const NOTCH_WING: f32 = 46.0;
+/// Clearance kept from the island's outer edge and from the notch's edge.
+pub const NOTCH_WING_PAD: f32 = 8.0;
+
+/// Width of each wing beside the notch for `g` (0: nothing shows, the
+/// island is the bare notch). Both wings match so the island stays centred
+/// on the notch.
+pub fn notch_wing(g: &IdleGlance, temp_w: f32) -> f32 {
+    let lead = if g.awake { IDLE_GLYPH } else { 0.0 };
+    let trail = if g.weather.is_some() { IDLE_GLYPH + TEMP_GAP + temp_w.max(0.0) } else { 0.0 };
+    let need = lead.max(trail);
+    if need <= 0.0 {
+        return 0.0;
+    }
+    (need + 2.0 * NOTCH_WING_PAD).ceil().max(NOTCH_WING)
+}
+
+/// Where the glance's parts start on a notch island `width` wide around a
+/// notch `notch_w` wide: the cup centred in the left wing, the weather
+/// (glyph + temperature) centred in the right one. Nothing is placed over
+/// the notch itself; `text` is the notch's left edge (the clock stays under
+/// the camera housing, unseen, as it does on the bare notch).
+pub fn notch_xs(width: f32, notch_w: f32, temp_w: f32) -> IdleXs {
+    let wing = ((width - notch_w) / 2.0).max(0.0);
+    let trail_w = IDLE_GLYPH + TEMP_GAP + temp_w.max(0.0);
+    let cup = (wing - IDLE_GLYPH) / 2.0;
+    let sky = width - wing + (wing - trail_w) / 2.0;
+    IdleXs { cup, text: wing, sky, temp: sky + IDLE_GLYPH + TEMP_GAP }
+}
+
 // ---------------------------------------------------------------- keep awake
 
 /// The Keep Awake row's description: its i18n key, and whether `{n}` takes
@@ -479,6 +514,37 @@ mod tests {
         assert_eq!(idle_line_w(&cup_only, 0.0, 0.0), IDLE_GLYPH);
         let w = IdleGlance { awake: false, weather: Some(("x".into(), "1°".into())) };
         assert_eq!(idle_line_w(&w, 30.0, 10.0), 30.0 + IDLE_GAP + IDLE_GLYPH + TEMP_GAP + 10.0);
+    }
+
+    #[test]
+    fn notch_wings_only_when_the_glance_shows() {
+        assert_eq!(notch_wing(&IdleGlance::default(), 20.0), 0.0, "bare notch");
+        let cup = IdleGlance { awake: true, weather: None };
+        assert_eq!(notch_wing(&cup, 0.0), NOTCH_WING, "the compact island's wing");
+        let sky = IdleGlance { awake: false, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        // 13 + 3 + 20 + 2 × 8 = 52: wider than the compact wing.
+        assert_eq!(notch_wing(&sky, 20.0), 52.0);
+        assert_eq!(notch_wing(&sky, 5.0), NOTCH_WING);
+        assert_eq!(notch_wing(&sky, 20.4), 53.0, "whole points");
+    }
+
+    #[test]
+    fn notch_glance_sits_in_the_wings_never_over_the_notch() {
+        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        let (notch_w, temp_w) = (180.0, 20.0);
+        let wing = notch_wing(&all, temp_w);
+        let width = notch_w + 2.0 * wing;
+        let xs = notch_xs(width, notch_w, temp_w);
+        // Cup centred in the left wing, clear of the edge and the notch.
+        assert_eq!(xs.cup, (wing - IDLE_GLYPH) / 2.0);
+        assert!(xs.cup >= NOTCH_WING_PAD && xs.cup + IDLE_GLYPH <= wing - NOTCH_WING_PAD);
+        // Weather centred in the right wing, clear of the notch and the edge.
+        let notch_right = wing + notch_w;
+        assert!(xs.sky >= notch_right + NOTCH_WING_PAD, "{xs:?}");
+        assert!(xs.temp + temp_w <= width - NOTCH_WING_PAD, "{xs:?}");
+        assert_eq!(xs.temp, xs.sky + IDLE_GLYPH + TEMP_GAP);
+        assert_eq!(xs.sky - notch_right, width - (xs.temp + temp_w), "centred");
+        assert_eq!(xs.text, wing, "the clock stays under the notch");
     }
 
     #[test]

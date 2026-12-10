@@ -44,7 +44,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] Windows: drag-near zone is a heuristic (mouse capture + left button); no zone while auto-hidden
 - [ ] Windows: clock digits drawn per character (kerning lost); blurred content transition skipped
 - [ ] Windows: no YouTube search fallback for video id (only when the tab exposes it); Unison hits are sparse
-- [ ] macOS: Keep Awake cup and weather glance only on the floating pill, not on notch displays
+- [x] macOS: Keep Awake cup and weather glance only on the floating pill, not on notch displays — now in wings beside the notch (cup leads, weather trails; hand check pending)
 - [ ] macOS: bubble doesn't "materialize" yet (only HUD and alert)
 - [ ] Both: Rex status vocabulary not yet used for downloads on macOS
 - [ ] Deferred minors listed in HANDOFF (round 3, round 2, round 1)

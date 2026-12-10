@@ -2219,7 +2219,9 @@ impl Island {
 
     fn size_for(&self, mode: Mode) -> NSSize {
         match (self.geo.get().notch, mode) {
-            (Some(n), Mode::Idle) => n,
+            // The bare notch; the Keep Awake cup / weather glance adds a
+            // wing on each side (never content over the camera housing).
+            (Some(n), Mode::Idle) => NSSize::new(self.resting_idle_w(), n.height),
             (Some(n), Mode::Compact) if self.peek_shows() => {
                 // The peek's row is wider than the lyric's: a title and artist.
                 NSSize::new(n.width + 2.0 * 90.0, n.height + COMPACT_LYRIC_ROW)
@@ -2310,6 +2312,15 @@ impl Island {
     /// Floating idle pill width: fits clock + battery + CPU/RAM text.
     fn idle_width(&self) -> CGFloat {
         CGFloat::from(tok_layout::idle_width(self.idle_text_w()))
+    }
+
+    /// The idle island's width: the floating pill's, or the notch plus its
+    /// glance wings.
+    fn resting_idle_w(&self) -> CGFloat {
+        match self.geo.get().notch {
+            Some(n) => n.width + 2.0 * CGFloat::from(self.idle_glance.notch_wing()),
+            None => self.idle_width(),
+        }
     }
 
     /// Measured width of the idle line: the clock / status text and the
@@ -2826,22 +2837,19 @@ impl Island {
         let bubble_changed = old_bubble != d.bubble.is_some();
         let old_compact = self.size_for(Mode::Compact);
         let old_expanded = self.size_for(Mode::Expanded);
-        let old_idle_w = self.idle_width();
+        let old_idle_w = self.resting_idle_w();
         *self.display.borrow_mut() = d;
         self.render_content();
         self.update_rim_color();
         // Text changed but the pill keeps its width: the label update is enough.
-        let idle_changed = idle_changed && self.idle_width() != old_idle_w;
+        let idle_changed = idle_changed && self.resting_idle_w() != old_idle_w;
         if privacy_changed {
             let mode = self.mode();
             self.layout_dots(mode, self.rect_for(mode), motion::springs().collapse);
         }
-        if idle_changed
-            && self.mode() == Mode::Idle
-            && self.resting_mode() == Mode::Idle
-            && !self.geo.get().has_notch()
-        {
-            // The floating idle pill resizes to its text (clock, battery, CPU/RAM).
+        if idle_changed && self.mode() == Mode::Idle && self.resting_mode() == Mode::Idle {
+            // The floating idle pill resizes to its text (clock, battery,
+            // CPU/RAM); the notch island grows / drops its glance wings.
             self.apply(Mode::Idle, true);
             return;
         }
@@ -3480,7 +3488,8 @@ impl Island {
                 if let Some(c) = self.idle.viewWithTag(1) {
                     c.setFrame(self.align(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0))));
                     // The cup / weather glyphs, when shown, take their places beside it.
-                    self.idle_glance.layout(size, &c, self.idle_clock_w(), |r| self.align(r));
+                    let notch_w = self.geo.get().notch.map(|n| n.width);
+                    self.idle_glance.layout(size, notch_w, &c, self.idle_clock_w(), |r| self.align(r));
                 }
                 self.clock_roll.relayout(&ramp(Label::Primary));
             }
@@ -3916,9 +3925,10 @@ impl Island {
             let on_screen = self.mode() == Mode::Idle && !old.is_empty();
             let dir = (on_screen && old != text).then(|| dyn_style::roll::direction(&old, &text));
             self.clock_roll.set(&text, &ramp(Label::Primary), dir);
-            // Keep Awake cup / weather (floating pill only). A pill that keeps
-            // its width is laid out here; a resize lays out in `apply`.
-            if self.idle_glance.set(&d.idle_glance, !self.geo.get().has_notch()) && self.mode() == Mode::Idle {
+            // Keep Awake cup / weather (around the floating pill's line, or in
+            // the wings beside the notch). An island that keeps its width is
+            // laid out here; a resize lays out in `apply`.
+            if self.idle_glance.set(&d.idle_glance) && self.mode() == Mode::Idle {
                 self.layout_content(Mode::Idle, self.idle.frame().size);
             }
         }
