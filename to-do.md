@@ -45,11 +45,12 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] Windows: volume key at 0 % / 100 % still shows the native flyout when replacing it
 - [ ] Windows: opening the right-click menu / Share sheet may close an island opened by the hotkey
 - [ ] Windows: drag-near zone is a heuristic (mouse capture + left button); no zone while auto-hidden
-- [ ] Windows: clock digits drawn per character (kerning lost); blurred content transition skipped
+- [x] Windows: clock digits drawn per character (kerning lost) — each rolling glyph now sits at its pen position from one DirectWrite layout of the whole string (cluster metrics, `dyn_style::roll::cluster_advances`); tabular figures kept (hand check pending)
+- [x] ~~Windows: blurred content transition skipped~~ — won't do — ruling round 1 (fade + scale only): windows 0.62 has no ready blur effect; a compositor blur needs a hand-written `IGraphicsEffectD2D1Interop` Gaussian blur plus a `CompositionVisualSurface` redirect of each content root (an offscreen pass per frame while it runs, a swap back at rest for crisp text) — more GPU cost and risk than the ruling allows
 - [ ] Windows: no YouTube search fallback for video id (only when the tab exposes it); Unison hits are sparse
 - [x] macOS: Keep Awake cup and weather glance only on the floating pill, not on notch displays — now in wings beside the notch (cup leads, weather trails; hand check pending)
 - [x] ~~macOS: bubble doesn't "materialize" yet~~ — stale: macOS materializes the split bubble both ways since 9757031 (`island.rs` `layout_split` → `polish::materialize`, scale 0.6 → 1 + blur from the edge facing the island)
-- [ ] Windows: split bubble doesn't "materialize" (only HUD and alert do, `Island::materialize`); macOS has it
+- [x] Windows: split bubble doesn't "materialize" — now scale 0.6 ↔ 1 about the edge facing the island on split and merge (`Island::materialize_bubble`, its body visual, not the root the neck binds); round under reduce motion (hand check pending)
 - [x] Both: Rex status vocabulary not yet used for downloads on macOS — shared `dyn_style::download` (working in system blue, Done card "Downloaded" over the file); hand check pending
 - [ ] Deferred minors listed in HANDOFF (round 3, round 2, round 1)
 
