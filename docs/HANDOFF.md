@@ -1085,3 +1085,64 @@ haptic pacing, `HOVER_BULGE` 1.06, `COMMIT_PT` 56, `STRETCH_PT` 22, `DRAG_NEAR_P
 - Swipe stretch moves the host view's `sublayerTransform` (AppKit could reset it on a layer-backed content view).
 - Key focus: `NSApp.activate()` under macOS 14 cooperative activation from a Carbon hotkey; if it is refused the
   non-activating panel still becomes key, but Esc's hand-back to the previous app may then not restore its key window.
+
+## Per-app volume mixer — 2026-12-10, branch `feat-mixer`, needs a hand check
+
+To-do §4. The output picker gets a second view: with Studio › Media › Per-app volume on, its title row has two
+captions, **OUTPUT** and **APPS** (click to switch); Apps lists one row per app: icon, name, a level slider
+(the progress bar's track + fill; muted = grey fill) and a mute toggle. The media page grows to fit the list
+(`PageState::mixer` → `layout::mixer::content_height`, at most 6 rows, then the wheel scrolls).
+
+Shared (tested): `dyn_core::mixer` (MixerApp / MixerState, `Event::Mixer`, level ↔ fraction in whole percent,
+macOS tap amplitude = level² (≈ −12 dB at 50 %), `needs_tap`, helper bundle-id roll-up, `Recency` ordering:
+playing → last heard → name, `diff`, `Levels` (macOS, in memory only), `MixerAction` strings
+`mixer-level:<0.42>:<key>` / `mixer-mute:<0|1>:<key>`, `demo()`); `dyn_style::layout::{PickerView, mixer, picker::view_tab}`,
+`Control::{PickerView, MixerLevel, MixerMute}` in the shared hit test; config `media.per_app_volume` (off by default
+on macOS, on on Windows); i18n `media.per_app_volume*`, `media.group.mixer`, `island.apps`, `island.mixer.*`.
+
+macOS (`dyn_mac_system::mixer`, 14.4+, the Studio row is hidden below): its own thread only while on. Apps =
+`kAudioHardwarePropertyProcessObjectList` grouped by bundle id (helpers rolled up to the running app), listed while
+playing, heard this session, or adjusted. Only an app moved off 100 % or muted gets a tap: a private `CATapDescription`
+(`mutedWhenTapped`) + private stacked aggregate (tap + default output), IO proc scales samples with a per-buffer ramp
+(atomics only, no allocation, no lock). Listeners (process list, each process's running-output, default output; no
+polling); output change rebuilds every tap. Teardown: turning it off, quit (`applicationWillTerminate`), panic hook
+(release is `panic = abort`); at launch `destroy_orphans` removes aggregates / taps whose name or UID starts with
+`io.github.tiendat2204.22nd-dynamic.mixer`. Turning it on asks for the audio-capture permission (TCC SPI, dlopen);
+a refused tap shows "Allow 22nd Dynamic in Privacy & Security › Screen & System Audio Recording" in the sheet.
+`packaging/bundle.sh`: `NSAudioCaptureUsageDescription` + `packaging/entitlements.plist` (audio-input).
+
+Windows (`dyn_win_system::AudioMixer`): its own COM thread only while on; default output's
+`IAudioSessionManager2` sessions grouped by executable (name = session display name → FileDescription → exe),
+`ISimpleAudioVolume` level / mute on every session of the app, `IAudioSessionNotification` +
+`IAudioSessionEvents` + default-device change, coalesced, emits on change. Type-checked only.
+
+Dev: `--demo-mixer` (both apps) opens the picker on fake apps, no audio touched. Screenshot (macOS):
+`.superpowers/sdd/2026-12-09-motion-glass-polish/feat-mixer-shots/mixer-demo-mac.png`.
+
+### Hand-check — macOS (owner, 14.4+)
+
+1. Studio › Media › Per-app volume on → the system asks to allow audio recording (once). Allow.
+2. Play music (Music / Spotify) and a YouTube tab. Expand, output button → OUTPUT / APPS captions; APPS lists both
+   apps with icons, playing ones first. Drag Spotify's slider to ~30 % → only Spotify gets quieter, no click / pop,
+   system volume unchanged. Mute → silent, glyph turns slashed + accent; unmute → back at 30 %.
+3. Back to 100 % unmuted → Audio MIDI Setup shows no extra device (no tap left). Switch output (AirPods ↔ speakers)
+   while Spotify is at 30 % → it stays at 30 % on the new output.
+4. Quit from the menu with an app at 30 % → it plays at full volume at once. `kill -9` the app with an app at 30 %
+   → relaunch → the app plays normally (orphan cleanup).
+5. Deny the permission → moving a slider shows the Privacy hint row; allow it in System Settings → works.
+6. Off → APPS caption gone, every app back to its own volume.
+
+### Hand-check — Windows
+
+1. Media › Per-app volume is on by default. Play Spotify + a browser video; output button → APPS lists both with
+   their exe icons; the slider matches the Windows Volume Mixer and moves it live (and the other way round).
+2. Mute / unmute; a new app starting to play appears in the list; closing it removes it; switching the default
+   output rebinds (the list follows the new device).
+
+### Deferred
+
+- VoiceOver / UIA: the mixer row is one labelled element ("Spotify volume, 30%"); not an adjustable slider yet.
+- Levels are not persisted (macOS: by design, after a restart every app is at 100 %).
+- No crossfade on macOS output change (FineTune's `CrossfadeOrchestrator`): taps are torn down and rebuilt.
+- Pre-existing (not this lane): `--demo` with `island.keep_expanded = true` panics at launch in `render_content`
+  (`layer(&e.toggle)` on a view that has no layer yet).
