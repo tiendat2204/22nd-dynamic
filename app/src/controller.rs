@@ -197,9 +197,9 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             s.lyrics_key.clear();
         }
         let restart = s.sink.is_some() && cfg.system.replace_system_hud != s.hud_replace;
-        if !cfg.island.show_cpu_ram {
-            s.load = None;
-        }
+        // The last CPU / RAM sample stays even with the idle pill's CPU & RAM
+        // off: the System page opens on it instead of "—" (the idle status
+        // only shows it while `show_cpu_ram` is on, see `refresh`).
         (relyric, restart.then(|| s.sink.clone()).flatten(), refilter && s.sink.is_some())
     });
     if refilter {

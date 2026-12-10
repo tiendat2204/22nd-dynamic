@@ -7,7 +7,7 @@
 //!   notification and IOBluetooth connect/disconnect notifications.
 //! - **`dyn-mac-system-worker`** thread: receives CoreAudio / CoreMediaIO property-listener
 //!   pings, coalesces them, re-reads state and emits only on change. It also samples
-//!   CPU/RAM every 2 s, but only while [`SystemMonitor::set_load_sampling`] is on;
+//!   CPU/RAM every 2 s (the first 0.25 s after it turns on), but only while [`SystemMonitor::set_load_sampling`] is on;
 //!   otherwise it blocks, so idle CPU is ~0.
 //!
 //! Each observer emits its current state once at start, then on change.
@@ -82,7 +82,7 @@ impl SystemMonitor {
     }
 
     /// Turns periodic CPU/RAM sampling (every 2 s, `Event::Load`) on or off.
-    /// First sample arrives one interval after enabling.
+    /// The first sample arrives about 0.25 s after enabling.
     pub fn set_load_sampling(&self, on: bool) {
         let _ = self.tx.send(Msg::SetLoad(on));
     }

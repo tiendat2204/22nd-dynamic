@@ -17,6 +17,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 pub(crate) const LOAD_INTERVAL: Duration = Duration::from_secs(2);
+/// The first sample after sampling turns on comes this soon (a CPU delta over a
+/// quarter second is already meaningful), so the System page does not sit on "—"
+/// for a whole [`LOAD_INTERVAL`]; later samples follow every interval.
+pub(crate) const FIRST_LOAD: Duration = Duration::from_millis(250);
 const DEBOUNCE: Duration = Duration::from_millis(40);
 
 pub(crate) enum Msg {
@@ -248,6 +252,11 @@ impl Worker {
     }
 }
 
+/// When the first sample is due if sampling turns on at `now`.
+fn first_load_at(now: Instant) -> Instant {
+    now + FIRST_LOAD
+}
+
 /// Folds one message into `dirty`; returns `Err(())` on Stop.
 fn apply(
     m: Msg,
@@ -264,7 +273,7 @@ fn apply(
         Msg::SetLoad(true) => {
             if load.is_none() {
                 sampler.reset();
-                *load = Some(Instant::now() + LOAD_INTERVAL);
+                *load = Some(first_load_at(Instant::now()));
             }
         }
         Msg::SetLoad(false) => *load = None,
@@ -331,4 +340,16 @@ pub(crate) fn run(rx: Receiver<Msg>, sink: EventSink, ctx: &'static ListenerCtx)
         }
     }
     w.remove_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_load_sample_comes_quickly() {
+        let now = Instant::now();
+        assert_eq!(first_load_at(now) - now, FIRST_LOAD);
+        assert!(FIRST_LOAD < LOAD_INTERVAL / 4);
+    }
 }

@@ -857,13 +857,16 @@ impl<'a> Page<'a> {
         let mut desc_l = None;
         let row_h = match desc {
             Some(d) => {
-                // Descriptions wrap to two lines rather than truncate. An empty
-                // description is filled live later, so reserve both lines.
+                // Descriptions wrap (as many lines as they need) rather than
+                // truncate. An empty description is filled live later, so
+                // reserve two lines. Measured at the real width: `fittingSize`
+                // could come out a line short for text that just fits (longer
+                // Vietnamese descriptions lost their last words).
                 let dl = label(mtm, if d.is_empty() { "X\nX" } else { d }, 11.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor());
                 dl.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-                dl.setMaximumNumberOfLines(2);
+                dl.setMaximumNumberOfLines(0);
                 dl.setPreferredMaxLayoutWidth(text_w);
-                let dh = dl.fittingSize().height;
+                let dh = dl.sizeThatFits(NSSize::new(text_w, 10_000.0)).height.ceil();
                 if d.is_empty() {
                     dl.setStringValue(&NSString::from_str(""));
                 }
