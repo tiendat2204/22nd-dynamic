@@ -337,6 +337,18 @@ define_class!(
             }
         }
 
+        /// System › Developer › Remote hosts: a host's checkbox (tag = its
+        /// index in the list shown).
+        #[unsafe(method(toggleRexHost:))]
+        fn toggle_rex_host(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            let state: isize = unsafe { msg_send![sender, state] };
+            if let Some(label) = STUDIO_HOSTS.with(|h| h.borrow().get(tag as usize).cloned()) {
+                super::update(|c| set_host(c, &label, state != 0));
+            }
+        }
+
         /// Island › Keyboard shortcut: start (or stop) listening for a combination.
         #[unsafe(method(recordHotkey:))]
         fn record_hotkey(&self, _sender: Option<&AnyObject>) {
@@ -533,6 +545,8 @@ thread_local! {
     static INITIAL: Cell<Section> = const { Cell::new(Section::Glass) };
     /// The System page's city field (Look up reads it before it is committed).
     static CITY_FIELD: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
+    /// The Rex hosts Developer › Remote hosts lists (a checkbox's tag indexes it).
+    static STUDIO_HOSTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The shortcut recorder's key monitor while it listens.
     static RECORDER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     /// Why the last recorded combination was refused (an i18n key).
@@ -1669,6 +1683,11 @@ fn keep_awake_row(p: &mut Page) {
 fn developer_card(p: &mut Page) {
     p.card(Some(t("system.group.developer")));
     p.toggle(t("dev.rex"), Some(t("dev.rex.desc")), |c| c.developer.rex, |c, v| c.developer.rex = v);
+    let mut rex_rows = vec![Retained::into_super(p.toggle(t("dev.ports"), Some(t("dev.ports.desc")), |c| c.developer.ports, |c, v| {
+        c.developer.ports = v
+    }))];
+    rex_rows.extend(hosts_row(p));
+    p.enable_when(|c| c.developer.rex, rex_rows);
     p.toggle(t("dev.long"), Some(t("dev.long.desc")), |c| c.developer.long_commands, |c, v| c.developer.long_commands = v);
     let (lo, hi) = dyn_core::dev::THRESHOLD_RANGE;
     let mut rows = p.number(
@@ -1684,6 +1703,60 @@ fn developer_card(p: &mut Page) {
     rows.push(ignore_row(p));
     p.enable_when(|c| c.developer.long_commands, rows);
     snippet_row(p);
+}
+
+/// Check / uncheck a remote host (`developer.hosts`, opt-in).
+fn set_host(c: &mut Config, label: &str, on: bool) {
+    let hosts = &mut c.developer.hosts;
+    hosts.retain(|h| !h.eq_ignore_ascii_case(label));
+    if on {
+        hosts.push(label.to_string());
+    }
+}
+
+/// Developer › Remote hosts: a checkbox per Rex host (detected with
+/// `rex hosts --json`, plus any checked one Rex no longer lists), all off
+/// by default; without hosts, the description says how to add one.
+fn hosts_row(p: &mut Page) -> Vec<Retained<NSControl>> {
+    let mtm = p.mtm;
+    let detected = crate::dev::hosts_for_studio();
+    let enabled = super::read(|c| c.developer.hosts.clone());
+    let mut labels = detected.clone().unwrap_or_default();
+    for e in &enabled {
+        if !labels.iter().any(|l| l.eq_ignore_ascii_case(e)) {
+            labels.push(e.clone());
+        }
+    }
+    STUDIO_HOSTS.with(|h| *h.borrow_mut() = labels.clone());
+    if labels.is_empty() {
+        let why = t(if detected.is_some() { "dev.hosts.none" } else { "dev.hosts.unknown" });
+        p.row(t("dev.hosts"), Some(&format!("{} {why}", t("dev.hosts.desc"))), None);
+        return Vec::new();
+    }
+    let boxes: Vec<Retained<NSButton>> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let b = unsafe { NSButton::checkboxWithTitle_target_action(&NSString::from_str(l), Some(p.target()), Some(sel!(toggleRexHost:)), mtm) };
+            b.setControlSize(NSControlSize::Small);
+            b.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            b.setTag(i as isize);
+            let on = enabled.iter().any(|e| e.eq_ignore_ascii_case(l));
+            b.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            b.setFrameSize(b.fittingSize());
+            b
+        })
+        .collect();
+    let row_h = 20.0;
+    let w = boxes.iter().map(|b| b.frame().size.width).fold(0.0, f64::max).min(200.0);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(w, row_h * boxes.len() as f64)), Fill::Clear);
+    for (i, b) in boxes.iter().enumerate() {
+        let s = b.frame().size;
+        b.setFrame(NSRect::new(NSPoint::new(0.0, i as f64 * row_h + ((row_h - s.height) / 2.0).round()), NSSize::new(s.width.min(w), s.height)));
+        box_v.addSubview(b);
+    }
+    p.row(t("dev.hosts"), Some(t("dev.hosts.desc")), Some(&box_v));
+    boxes.into_iter().map(Retained::into_super).collect()
 }
 
 fn set_ignore(c: &mut Config, text: String) {

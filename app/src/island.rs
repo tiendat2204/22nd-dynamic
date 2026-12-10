@@ -97,6 +97,9 @@ pub struct Activity {
     /// A long command finished: the card is the compact command card
     /// (`dyn_style::dev::command_rects`), `text` in the monospaced face.
     pub command: Option<CommandLook>,
+    /// The alert card's title in a monospaced face (a dev server's
+    /// `localhost:5173`).
+    pub mono: bool,
 }
 
 /// The compact command card's parts besides the glyph and the command.
@@ -942,6 +945,19 @@ fn role_label(mtm: MainThreadMarker, role: TextRole) -> Retained<NSTextField> {
         mono_label(mtm, s.size, s.alpha)
     } else {
         label(mtm, s.size, ns_weight(s.weight), s.alpha)
+    }
+}
+
+/// The alert card's title font: the title role's (`role_label`), or
+/// monospaced throughout for `Activity::mono`.
+fn alert_title_font(mono: bool) -> Retained<NSFont> {
+    let s = tokens::style(TextRole::Title);
+    if mono {
+        NSFont::monospacedSystemFontOfSize_weight(s.size, ns_weight(s.weight))
+    } else if s.mono_digits {
+        NSFont::monospacedDigitSystemFontOfSize_weight(s.size, unsafe { NSFontWeightMedium })
+    } else {
+        NSFont::systemFontOfSize_weight(s.size, ns_weight(s.weight))
     }
 }
 
@@ -3288,6 +3304,7 @@ impl Island {
         layer(&v.tile).setBackgroundColor(Some(&color(r, g, b, fill).CGColor()));
         let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
         v.title.setStringValue(&NSString::from_str(&a.text));
+        v.title.setFont(Some(&alert_title_font(a.mono)));
         v.subtitle.setStringValue(&NSString::from_str(&subtitle));
         self.layout_card_buttons(a.buttons.as_ref());
         let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };

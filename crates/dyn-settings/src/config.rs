@@ -693,6 +693,11 @@ pub struct Developer {
     pub ignore: Vec<String>,
     /// Show the card even while the terminal that ran it is frontmost.
     pub always_show: bool,
+    /// Rex: a card when a dev server in a block starts listening on a port.
+    pub ports: bool,
+    /// Rex remote hosts watched too (`rex -S <label>`), by label; opt-in,
+    /// none by default.
+    pub hosts: Vec<String>,
 }
 
 impl Default for Developer {
@@ -703,6 +708,8 @@ impl Default for Developer {
             threshold_secs: dyn_core::dev::DEFAULT_THRESHOLD_SECS,
             ignore: dyn_core::dev::default_ignore(),
             always_show: false,
+            ports: true,
+            hosts: Vec::new(),
         }
     }
 }
@@ -1014,6 +1021,7 @@ impl Config {
         dv.threshold_secs = dv.threshold_secs.clamp(lo, hi);
         dv.ignore = dyn_core::dev::parse_ignore(&dv.ignore.join("\n"));
         dv.ignore.truncate(Developer::IGNORE_MAX);
+        dv.hosts = dyn_core::rex_hosts::watch_list(&dv.hosts);
 
         let n = &mut self.notifications;
         let (lo, hi) = Notifications::DURATION_RANGE_MS;
@@ -1712,5 +1720,9 @@ mod tests {
         assert_eq!(c.developer.ignore, ["tail -f", "vim"]);
         assert_eq!(Config::from_json(&c.to_json()).developer, c.developer);
         assert_eq!(c.developer.rules().threshold_secs, 2);
+        assert!(d.ports && d.hosts.is_empty(), "ports on, remote hosts opt-in");
+        let c = Config::from_json(r#"{"developer": {"ports": false, "hosts": ["studio-win", "-oProxyCommand=x", "a b", "STUDIO-WIN", "attic"]}}"#);
+        assert!(!c.developer.ports);
+        assert_eq!(c.developer.hosts, ["studio-win", "attic"]);
     }
 }

@@ -52,11 +52,18 @@ define_class!(
             // `--demo-command=fail`: the failed card instead.
             let demo_command_fail = args.iter().any(|a| a == "--demo-command=fail");
             let demo_command = demo_command_fail || args.iter().any(|a| a == "--demo-command");
+            // `--demo-port[=remote]` / `--demo-remote`: a dev server's port card
+            // (a remote host's, without Open) / a command finished on a remote
+            // Rex host, built locally (no Rex).
+            let demo_port = args.iter().find_map(|a| a.strip_prefix("--demo-port")).map(|r| r == "=remote");
+            let demo_remote = args.iter().any(|a| a == "--demo-remote");
             let demo = demo_split
                 || demo_mixer
                 || demo_calendar.is_some()
                 || demo_agent
                 || demo_command
+                || demo_port.is_some()
+                || demo_remote
                 || args.iter().any(|a| a == "--demo");
 
             // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
@@ -124,7 +131,13 @@ define_class!(
                 let idle_glance = crate::glance::IdleGlance { quota, ..Default::default() };
                 island.set_display(Display { clock: clock_string(), idle_glance, ..Default::default() });
             }
-            if demo_agent || demo_command {
+            if let Some(remote) = demo_port.filter(|_| !demo_agent && !demo_command) {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                island::dispatch_after(0.5, move || crate::dev::demo_port(remote));
+            } else if demo_remote && !demo_agent && !demo_command {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                island::dispatch_after(0.5, crate::dev::demo_remote);
+            } else if demo_agent || demo_command {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
                 island::dispatch_after(0.5, move || {
                     if demo_agent {

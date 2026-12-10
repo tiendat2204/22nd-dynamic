@@ -5,14 +5,23 @@
 //! `dyn_style::dev`; this module adapts: it runs the read-only Rex watcher
 //! (`dyn_rex`) while `developer.rex` is on, pushes arbiter entries
 //! (`Kind::DevRunning`, keyed `Kind::DevStatus`), and handles their clicks.
+//!
+//! Dev server ports (`developer.ports`): a short card per (block, port)
+//! appearance, `localhost:5173` in monospace over "program · block", with
+//! Open (the link is built from the port number: `dyn_core::rex_ports`).
+//! Remote hosts (`developer.hosts`, opt-in): one `rex -S <label> events`
+//! per checked host (`dyn_rex::Hub`); their cards carry the host's label,
+//! and their ports show without Open.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use dyn_core::activity::{Kind, DEV_DONE_SECS, DEV_RUNNING_SECS, DEV_WAITING_SECS};
 use dyn_core::dev::{key_of, terminal_is_frontmost, CommandEvent, CommandSource, DevEvent, DoneMerger, REX_BUNDLE};
 use dyn_core::rex::{RexState, RunningBlock, StatusChange};
+use dyn_core::rex_ports::{self, PortCard};
 use dyn_core::EventSink;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -23,18 +32,28 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSObjectProtocol, NSString};
 
 use crate::controller;
-use crate::island::{self, Activity};
+use crate::island::{self, Activity, CardButtons};
 use crate::settings::{self, t};
 
 /// Click actions of developer cards.
 const FOCUS_PREFIX: &str = "rex-focus:";
 const ACTIVATE_PREFIX: &str = "app-activate:";
+/// A port card's Open / × (`rex-port-open:5173`, `rex-port-dismiss:5173`).
+const PORT_OPEN_PREFIX: &str = "rex-port-open:";
+const PORT_DISMISS_PREFIX: &str = "rex-port-dismiss:";
+/// A port card's glyph and how long it stays (card and arbiter entry).
+const PORT_ICON: &str = "globe";
+const PORT_SECS: f64 = 8.0;
 
 #[derive(Default)]
 struct Dev {
     sink: Option<EventSink>,
-    watcher: Option<dyn_rex::Watcher>,
+    /// This machine's watcher and one per checked remote host.
+    watcher: Option<dyn_rex::Hub>,
     rex_on: bool,
+    ports_on: bool,
+    /// Port cards by (block, port): their arbiter ids.
+    ports: HashMap<(String, u16), u64>,
     long_on: bool,
     rules: dyn_core::dev::DevRules,
     /// The "running" pill: its arbiter id and text.
@@ -57,6 +76,35 @@ thread_local! {
     static EPOCH: Instant = Instant::now();
 }
 
+/// The owner's Rex hosts (`rex hosts --json`): `None` until read, or when
+/// Rex did not answer.
+static HOSTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Read the hosts again, off the main thread (Studio shows them).
+pub fn refresh_hosts() {
+    let _ = std::thread::Builder::new().name("rex-hosts".into()).spawn(|| {
+        if let Some(h) = dyn_rex::list_hosts() {
+            if let Ok(mut g) = HOSTS.lock() {
+                *g = Some(h);
+            }
+        }
+    });
+}
+
+/// The hosts for Studio's list: the last read, or (never read yet) one read
+/// now, bounded by the CLI's timeout. `None`: Rex did not answer.
+pub fn hosts_for_studio() -> Option<Vec<String>> {
+    if let Some(h) = HOSTS.lock().ok().and_then(|g| g.clone()) {
+        refresh_hosts();
+        return Some(h);
+    }
+    let h = dyn_rex::list_hosts();
+    if let (Some(h), Ok(mut g)) = (&h, HOSTS.lock()) {
+        *g = Some(h.clone());
+    }
+    h
+}
+
 fn now() -> f64 {
     EPOCH.with(|e| e.elapsed().as_secs_f64())
 }
@@ -74,6 +122,9 @@ fn sync_rex_running() {
             w.set_rex_running(on);
         }
     });
+    if on {
+        refresh_hosts();
+    }
 }
 
 /// Follow app launches / quits (event-driven: no polling while Rex is closed).
@@ -87,7 +138,7 @@ fn observe_rex() -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
 /// The app quits: stop the watcher (and its `rex events` child) now.
 pub fn shutdown() {
     let w = DEV.with(|d| d.borrow_mut().watcher.take());
-    if let Some(w) = w {
+    if let Some(mut w) = w {
         w.stop();
     }
 }
@@ -111,6 +162,7 @@ pub fn on_settings(cfg: &settings::Config) {
         let mut d = d.borrow_mut();
         d.rules = dv.rules();
         d.long_on = dv.long_commands;
+        d.ports_on = dv.ports;
         let was = d.rex_on;
         d.rex_on = dv.rex;
         let start = dv.rex && d.watcher.is_none() && d.sink.is_some();
@@ -126,7 +178,8 @@ pub fn on_settings(cfg: &settings::Config) {
         (start.then(|| d.sink.clone()).flatten(), stopped)
     });
     if let Some(sink) = start {
-        let w = dyn_rex::start(sink);
+        let mut w = dyn_rex::Hub::new(sink);
+        w.start_local();
         let observers = observe_rex();
         DEV.with(|d| {
             let mut d = d.borrow_mut();
@@ -137,6 +190,15 @@ pub fn on_settings(cfg: &settings::Config) {
     }
     if stopped {
         clear_rex();
+    }
+    // The checked remote hosts (none while Rex is off; Drop kills a host's child).
+    DEV.with(|d| {
+        if let Some(w) = d.borrow_mut().watcher.as_mut() {
+            w.set_remotes(&dv.hosts);
+        }
+    });
+    if !dv.ports {
+        clear_ports();
     }
 }
 
@@ -159,7 +221,12 @@ pub fn on_dev(ev: DevEvent) {
             DEV.with(|d| d.borrow_mut().on_screen = None);
             clear_rex();
         }
-        DevEvent::PortOpened(_) | DevEvent::PortClosed { .. } => {}
+        DevEvent::PortOpened(card) => on_port(&card),
+        DevEvent::PortClosed { block_id, port } => {
+            if let Some(id) = DEV.with(|d| d.borrow_mut().ports.remove(&(block_id, port))) {
+                take_card(id);
+            }
+        }
     }
 }
 
@@ -202,6 +269,139 @@ fn clear_rex() {
     for id in running.map(|(id, _)| id).into_iter().chain(cards.into_values()) {
         controller::remove_activity(id);
     }
+    clear_ports();
+}
+
+/// Take a card's entry away, and the card if it still shows.
+fn take_card(id: u64) {
+    controller::remove_activity(id);
+    island::with(|i| i.close_card(Some(id)));
+}
+
+fn clear_ports() {
+    let ids: Vec<u64> = DEV.with(|d| d.borrow_mut().ports.drain().map(|(_, id)| id).collect());
+    for id in ids {
+        take_card(id);
+    }
+}
+
+/// A dev server port opened: its card, once (`dyn_core::rex_ports`).
+fn on_port(card: &PortCard) {
+    let on = DEV.with(|d| {
+        let d = d.borrow();
+        d.rex_on && d.ports_on
+    });
+    if on {
+        let id = show_port(card);
+        DEV.with(|d| d.borrow_mut().ports.insert((card.block_id.clone(), card.port), id));
+    }
+}
+
+/// The port card: globe tile, `localhost:5173` (monospace) over
+/// "vite · web", Open and ×; a remote host's port reads
+/// `studio-win:5173` and has only the × (localhost would be this Mac).
+fn show_port(card: &PortCard) -> u64 {
+    let open = card.openable().then(|| format!("{PORT_OPEN_PREFIX}{}", card.port));
+    // Attention blue, as the meeting card: news to act on, not a result.
+    let status = dyn_style::status::Status::Blocked;
+    let (r, g, b, _) = status.tint();
+    let title = card.title();
+    let subtitle = card.subtitle();
+    let speech = if subtitle.is_empty() { title.clone() } else { format!("{title}, {subtitle}") };
+    controller::show_activity_keyed(
+        Kind::DevStatus,
+        card.key(),
+        Activity {
+            icon: PORT_ICON.into(),
+            text: title,
+            tint: (r, g, b),
+            status: Some(status),
+            detail: Some(subtitle),
+            click: open.clone(),
+            buttons: Some(CardButtons {
+                primary: open.as_ref().map(|_| t("dev.ports.open").to_string()),
+                on_primary: open.unwrap_or_default(),
+                close_label: t("dev.ports.dismiss").into(),
+                on_close: format!("{PORT_DISMISS_PREFIX}{}", card.port),
+            }),
+            dwell: Some(PORT_SECS),
+            speech: Some(speech),
+            mono: true,
+            ..Default::default()
+        },
+        PORT_SECS,
+    )
+}
+
+/// Open `http://localhost:<port>/` in the default browser: the link is
+/// built from the validated number only, never from text Rex sent.
+fn open_port(port: &str) {
+    let Some(url) = rex_ports::parse_port(port).and_then(rex_ports::open_url) else { return };
+    if std::env::var_os("DYN_OPEN_DRY_RUN").is_some() {
+        eprintln!("22nd Dynamic: (dry run) would open {url}");
+        return;
+    }
+    if let Some(u) = objc2_foundation::NSURL::URLWithString(&NSString::from_str(&url)) {
+        NSWorkspace::sharedWorkspace().openURL(&u);
+    }
+}
+
+/// The port card for `port` goes (opened or dismissed).
+fn dismiss_port(port: &str) {
+    let Some(port) = rex_ports::parse_port(port) else { return };
+    let ids: Vec<u64> = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        let keys: Vec<(String, u16)> = d.ports.keys().filter(|(_, p)| *p == port).cloned().collect();
+        keys.iter().filter_map(|k| d.ports.remove(k)).collect()
+    });
+    if ids.is_empty() {
+        // A demo card is not tracked: the card showing goes.
+        island::with(|i| i.close_card(None));
+    }
+    for id in ids {
+        take_card(id);
+    }
+}
+
+/// `--demo-port[=remote]`: a dev server's port card (no Rex).
+pub fn demo_port(remote: bool) {
+    show_port(&PortCard {
+        session_id: String::new(),
+        block_id: "demo".into(),
+        port: if remote { 3000 } else { 5173 },
+        program: "vite".into(),
+        label: "web".into(),
+        host: remote.then(|| "studio-win".into()),
+    });
+}
+
+/// `--demo-remote`: a long build finished in a Rex block on a remote host.
+pub fn demo_remote() {
+    let ev = CommandEvent {
+        name: "cargo build --release".into(),
+        exit: None,
+        duration_ms: Some(214_000),
+        source: CommandSource::Rex {
+            session_id: String::new(),
+            block_id: String::new(),
+            label: dyn_core::rex_hosts::with_host("api", "studio-win"),
+        },
+    };
+    let card = dyn_style::dev::command_card(&ev, t);
+    let (r, g, b, _) = card.status.tint();
+    controller::show_activity_keyed(
+        Kind::DevStatus,
+        key_of(&ev.name),
+        Activity {
+            icon: card.icon.into(),
+            text: card.title,
+            tint: (r, g, b),
+            status: Some(card.status),
+            detail: Some(card.subtitle),
+            ..Default::default()
+        },
+        600.0,
+    );
 }
 
 fn focus_click(session: &str, block: &str) -> Option<String> {
@@ -398,6 +598,15 @@ pub fn action(name: &str) -> bool {
             DEV.with(|d| d.borrow().watcher.as_ref().map(|w| w.focus(session, block)));
         }
         activate(REX_BUNDLE);
+        return true;
+    }
+    if let Some(port) = name.strip_prefix(PORT_OPEN_PREFIX) {
+        open_port(port);
+        dismiss_port(port);
+        return true;
+    }
+    if let Some(port) = name.strip_prefix(PORT_DISMISS_PREFIX) {
+        dismiss_port(port);
         return true;
     }
     if let Some(bundle) = name.strip_prefix(ACTIVATE_PREFIX) {
