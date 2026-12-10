@@ -6,12 +6,14 @@
 //!   size is unknown. Not the attention blue: a download never waits for
 //!   the user.
 //! - finished is [`Status::Done`]: the status's checkmark card, "Downloaded"
-//!   over the file name; a click shows the file.
+//!   over the file name and the click hint; a click shows the file.
 //! - cancelled just goes (the user did it: not an `Error`).
 
 use crate::status::Status;
 
-/// The status of a download in flight.
+/// The status a download in flight reads as. Documentation of the mapping
+/// only: the running pill is not given it (a statused arrival becomes the
+/// alert card); it is drawn with [`TINT`] and its progress instead.
 pub const RUNNING: Status = Status::Working;
 /// The status of a finished download.
 pub const FINISHED: Status = Status::Done;
@@ -28,6 +30,9 @@ pub const RING_ICON: &str = "arrow.down";
 pub const UNNAMED_KEY: &str = "island.download.unnamed";
 /// i18n key of the finished card's title.
 pub const FINISHED_KEY: &str = "island.download.finished";
+/// i18n key of the finished card's click hint (a `.win` row names the
+/// folder instead of Finder).
+pub const REVEAL_KEY: &str = "island.download.reveal";
 
 /// The finished card: [`FINISHED`]'s glyph and title; its subtitle is the
 /// file's [`name`].
@@ -46,6 +51,11 @@ pub fn name<'a>(name: &'a str, unnamed: &'a str) -> &'a str {
         "" => unnamed,
         n => n,
     }
+}
+
+/// The finished card's subtitle: the file's name, then the click hint.
+pub fn done_subtitle(name: &str, hint: &str) -> String {
+    format!("{name} \u{00B7} {hint}")
 }
 
 /// `0.456` → `"46%"`.
@@ -90,7 +100,7 @@ mod tests {
         assert_eq!(DONE_CARD.title_key, FINISHED_KEY);
         // Running is not the "needs you" blue.
         assert_ne!(TINT, crate::status::ATTENTION_BLUE);
-        for k in [UNNAMED_KEY, FINISHED_KEY] {
+        for k in [UNNAMED_KEY, FINISHED_KEY, REVEAL_KEY] {
             assert!(dyn_settings::i18n::has_key(k), "{k}");
         }
     }
@@ -99,6 +109,7 @@ mod tests {
     fn names_fall_back_while_unnamed() {
         assert_eq!(name(" a.zip ", "Download"), "a.zip");
         assert_eq!(name("  ", "Download"), "Download");
+        assert_eq!(done_subtitle("a.zip", "Click to show in Finder"), "a.zip · Click to show in Finder");
     }
 
     #[test]

@@ -146,7 +146,11 @@ pub fn download_done(ev: &DownloadEvent, lang: Language) -> Activity {
     let (r, g, b, _) = card.status.tint();
     Activity {
         icon: card.icon.into(),
-        text: format!("{}{SEP}{}", t_in(lang, card.title_key), download_name(ev, lang)),
+        text: format!(
+            "{}{SEP}{}",
+            t_in(lang, card.title_key),
+            dyn_style::download::done_subtitle(&download_name(ev, lang), t_in(lang, dyn_style::download::REVEAL_KEY))
+        ),
         level: None,
         tint: (r, g, b),
         id: 0,
@@ -318,9 +322,9 @@ mod tests {
     fn a_finished_download_is_a_done_card() {
         let a = download_done(&dl("report.pdf", Some(1.0), 9, DownloadState::Done), Language::En);
         assert_eq!(a.icon, "checkmark.circle.fill");
-        assert_eq!(a.text, "Downloaded · report.pdf");
+        assert_eq!(a.text, "Downloaded · report.pdf · Click to show in folder");
         let al = crate::polish::alert_for(&a.icon, &a.text).unwrap();
-        assert_eq!((al.title.as_str(), al.subtitle.as_str()), ("Downloaded", "report.pdf"));
+        assert_eq!((al.title.as_str(), al.subtitle.as_str()), ("Downloaded", "report.pdf · Click to show in folder"));
         assert_eq!(al.status, dyn_style::status::Status::Done);
     }
 

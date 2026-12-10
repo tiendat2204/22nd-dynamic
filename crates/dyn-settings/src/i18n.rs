@@ -325,6 +325,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.up_next", "Up Next", "Tiếp theo", "接下来"),
     ("island.download.unnamed", "Download", "Tệp tải xuống", "下载"),
     ("island.download.finished", "Downloaded", "Đã tải xong", "下载完成"),
+    ("island.download.reveal", "Click to show in Finder", "Nhấn để xem trong Finder", "点按在访达中显示"),
+    ("island.download.reveal.win", "Click to show in folder", "Nhấn để xem trong thư mục", "单击在文件夹中显示"),
     ("island.notice.output", "Sound output", "Đầu ra âm thanh", "声音输出"),
     ("island.notice.mic_muted", "Microphone muted", "Đã tắt micro", "麦克风已静音"),
     ("island.notice.mic_on", "Microphone on", "Đã bật micro", "麦克风已开启"),

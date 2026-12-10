@@ -45,8 +45,7 @@ impl IdleGlanceView {
 
     /// Show `g`. Whether anything changed.
     pub fn set(&self, g: &IdleGlance) -> bool {
-        let g = g.clone();
-        if *self.shown.borrow() == g {
+        if *self.shown.borrow() == *g {
             return false;
         }
         self.cup.setHidden(!g.awake);
@@ -67,7 +66,7 @@ impl IdleGlanceView {
                 self.temp.setHidden(true);
             }
         }
-        *self.shown.borrow_mut() = g;
+        *self.shown.borrow_mut() = g.clone();
         true
     }
 

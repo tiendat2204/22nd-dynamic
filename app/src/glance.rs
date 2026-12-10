@@ -177,11 +177,12 @@ pub fn download_title(shown: &DownloadShown, unnamed: &str) -> String {
 }
 
 /// The finished download's card (`download::DONE_CARD`, as on Windows):
-/// its title ("Downloaded") and subtitle (the file), `tr` looking the
-/// i18n keys up.
+/// its title ("Downloaded") and subtitle (the file and the click hint),
+/// `tr` looking the i18n keys up.
 pub fn download_done_text(name: &str, tr: impl Fn(&'static str) -> String) -> (String, String) {
     let unnamed = tr(download::UNNAMED_KEY);
-    (tr(download::DONE_CARD.title_key), download::name(name, &unnamed).to_string())
+    let sub = download::done_subtitle(download::name(name, &unnamed), &tr(download::REVEAL_KEY));
+    (tr(download::DONE_CARD.title_key), sub)
 }
 
 /// The finished file to select in Finder: `dir/name` for a plain file name
@@ -288,6 +289,14 @@ pub fn notch_xs(width: f32, notch_w: f32, temp_w: f32) -> IdleXs {
     let cup = (wing - IDLE_GLYPH) / 2.0;
     let sky = width - wing + (wing - trail_w) / 2.0;
     IdleXs { cup, text: wing, sky, temp: sky + IDLE_GLYPH + TEMP_GAP }
+}
+
+/// The idle clock / status label's span (x, width) on a notch island
+/// `width` wide: the notch itself, as on the bare notch, so a long line
+/// ("10:42  85%  CPU 12% · RAM 48%") never runs into the glance wings.
+pub fn notch_label_span(width: f32, notch_w: f32) -> (f32, f32) {
+    let wing = ((width - notch_w) / 2.0).max(0.0);
+    (wing, notch_w.min(width))
 }
 
 // ---------------------------------------------------------------- keep awake
@@ -541,6 +550,20 @@ mod tests {
     }
 
     #[test]
+    fn notch_label_keeps_to_the_notch() {
+        // Bare notch: the label spans the island, as before the wings.
+        assert_eq!(notch_label_span(180.0, 180.0), (0.0, 180.0));
+        // With wings: still exactly the notch, clear of cup and weather.
+        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        let (notch_w, temp_w) = (180.0, 20.0);
+        let width = notch_w + 2.0 * notch_wing(&all, temp_w);
+        let (x, w) = notch_label_span(width, notch_w);
+        assert_eq!((x, w), ((width - notch_w) / 2.0, notch_w));
+        let xs = notch_xs(width, notch_w, temp_w);
+        assert!(xs.cup + IDLE_GLYPH <= x && x + w <= xs.sky, "{xs:?} {x} {w}");
+    }
+
+    #[test]
     fn keep_awake_reads_off_on_and_until() {
         assert_eq!(awake_key(false, true), "system.keep_awake.desc");
         assert_eq!(awake_key(true, false), "system.keep_awake.on");
@@ -622,10 +645,10 @@ mod tests {
     #[test]
     fn a_finished_download_reads_as_on_windows() {
         let tr = |k: &'static str| dyn_settings::i18n::t_in(dyn_settings::Language::En, k).to_string();
-        assert_eq!(download_done_text("report.pdf", tr), ("Downloaded".to_string(), "report.pdf".to_string()));
-        assert_eq!(download_done_text("", tr), ("Downloaded".to_string(), "Download".to_string()));
+        assert_eq!(download_done_text("report.pdf", tr), ("Downloaded".to_string(), "report.pdf · Click to show in Finder".to_string()));
+        assert_eq!(download_done_text("", tr).1, "Download · Click to show in Finder");
         let vi = |k: &'static str| dyn_settings::i18n::t_in(dyn_settings::Language::Vi, k).to_string();
-        assert_eq!(download_done_text(" ", vi).1, "Tệp tải xuống");
+        assert_eq!(download_done_text(" ", vi).1, "Tệp tải xuống · Nhấn để xem trong Finder");
     }
 
     #[test]

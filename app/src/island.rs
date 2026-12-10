@@ -3486,9 +3486,15 @@ impl Island {
             Mode::Idle => {
                 self.idle.setFrame(full);
                 if let Some(c) = self.idle.viewWithTag(1) {
-                    c.setFrame(self.align(NSRect::new(NSPoint::new(0.0, (size.height - 16.0) / 2.0), NSSize::new(size.width, 16.0))));
-                    // The cup / weather glyphs, when shown, take their places beside it.
                     let notch_w = self.geo.get().notch.map(|n| n.width);
+                    // Floating: the full pill. Notch: the notch itself, never the
+                    // glance wings (`glance::notch_label_span`).
+                    let (x, w) = match notch_w {
+                        Some(n) => crate::glance::notch_label_span(size.width as f32, n as f32),
+                        None => (0.0, size.width as f32),
+                    };
+                    c.setFrame(self.align(NSRect::new(NSPoint::new(CGFloat::from(x), (size.height - 16.0) / 2.0), NSSize::new(CGFloat::from(w), 16.0))));
+                    // The cup / weather glyphs, when shown, take their places beside it.
                     self.idle_glance.layout(size, notch_w, &c, self.idle_clock_w(), |r| self.align(r));
                 }
                 self.clock_roll.relayout(&ramp(Label::Primary));
@@ -3928,7 +3934,12 @@ impl Island {
             // Keep Awake cup / weather (around the floating pill's line, or in
             // the wings beside the notch). An island that keeps its width is
             // laid out here; a resize lays out in `apply`.
-            if self.idle_glance.set(&d.idle_glance) && self.mode() == Mode::Idle {
+            // New notch wings resize the island: `update_display`'s `apply`
+            // lays it out at the new size (no pass at the old one).
+            let wing = self.idle_glance.notch_wing();
+            let changed = self.idle_glance.set(&d.idle_glance);
+            let resized = self.geo.get().has_notch() && self.idle_glance.notch_wing() != wing;
+            if changed && !resized && self.mode() == Mode::Idle {
                 self.layout_content(Mode::Idle, self.idle.frame().size);
             }
         }
