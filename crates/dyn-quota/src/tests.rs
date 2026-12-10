@@ -261,24 +261,29 @@ fn token_stores_read_fixtures_only() {
     {
         use std::os::unix::fs::PermissionsExt;
         // A fake `security`: prints the item hex-encoded for one service, exits 44 (not
-        // found) for "Missing", 51 (denied) for "Denied", and hangs for "Hang".
+        // found) for "Missing", 51 (denied) for "Denied", and hangs for "Hang"
+        // (`exec`, so killing it ends the sleep too).
         let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
         let tool = dir.path().join("fake-security");
         write(
             &tool,
             &format!(
-                "#!/bin/sh\n[ \"$1\" = find-generic-password ] || exit 1\ncase \"$3\" in\n  Fake-credentials) echo {hex} ;;\n  Missing) exit 44 ;;\n  Hang) sleep 5 ;;\n  *) exit 51 ;;\nesac\n"
+                "#!/bin/sh\n[ \"$1\" = find-generic-password ] || exit 1\ncase \"$3\" in\n  Fake-credentials) echo {hex} ;;\n  Missing) exit 44 ;;\n  Hang) exec sleep 60 ;;\n  *) exit 51 ;;\nesac\n"
             ),
         );
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let k = |service: &str| KeychainToken { service: service.into(), tool: tool.clone(), timeout: Duration::from_millis(300) };
+        // Answers get a generous deadline (a loaded machine can take a while
+        // to start `sh`); only the hang uses a short one, and its bound is far
+        // below the 60 s it would otherwise wait.
+        let k = |service: &str| KeychainToken { service: service.into(), tool: tool.clone(), timeout: Duration::from_secs(30) };
         let TokenRead::Found(t) = k("Fake-credentials").read() else { panic!("keychain token") };
         assert_eq!(t.bearer().as_str(), "Bearer FILE-TOKEN");
         assert_eq!(k("Missing").read(), TokenRead::Missing, "exit 44: no item");
         assert_eq!(k("Denied").read(), TokenRead::Refused, "any other failure: refused");
         let started = Instant::now();
-        assert_eq!(k("Hang").read(), TokenRead::Refused, "a read left waiting is killed");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        let hang = KeychainToken { timeout: Duration::from_millis(300), ..k("Hang") };
+        assert_eq!(hang.read(), TokenRead::Refused, "a read left waiting is killed");
+        assert!(started.elapsed() < Duration::from_secs(30), "killed, not waited out");
         let missing = KeychainToken { tool: dir.path().join("no-such-tool"), ..k("x") };
         assert_eq!(missing.read(), TokenRead::Refused);
         // The chain: a refused Keychain still lets the file answer.
