@@ -25,6 +25,7 @@ dependencies = [
  "dyn-ipc",
  "dyn-lyrics",
  "dyn-media",
+ "dyn-onboard",
  "dyn-quota",
  "dyn-rex",
  "dyn-settings",
@@ -245,6 +246,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-onboard"
+version = "0.3.2"
+dependencies = [
+ "dyn-settings",
+ "dyn-update",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dyn-quota"
 version = "0.3.2"
 dependencies = [
@@ -334,6 +345,7 @@ name = "dyn-win-studio"
 version = "0.3.2"
 dependencies = [
  "dyn-core",
+ "dyn-onboard",
  "dyn-settings",
  "windows",
 ]
@@ -1259,6 +1271,7 @@ dependencies = [
  "dyn-mac-hud",
  "dyn-mac-system",
  "dyn-media",
+ "dyn-onboard",
  "dyn-quota",
  "dyn-rex",
  "dyn-settings",

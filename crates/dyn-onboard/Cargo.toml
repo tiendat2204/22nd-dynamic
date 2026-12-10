@@ -9,6 +9,6 @@ description = "First-run setup and What's New for 22nd Dynamic: launch rules, th
 [dependencies]
 dyn-settings.workspace = true
 # Only the version type and the release page (no HTTP client).
-dyn-update = { workspace = true, default-features = false }
+dyn-update = { path = "../dyn-update", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

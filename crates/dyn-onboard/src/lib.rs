@@ -24,7 +24,7 @@ pub use notes::Notes;
 /// The island card: how long it stays (seconds).
 pub const CARD_SECS: f64 = 3.5;
 /// The card's glyph (SF Symbol name; the Windows app maps it to its icon font).
-pub const CARD_GLYPH: &str = "sparkles";
+pub const CARD_GLYPH: &str = "sparkle";
 
 /// The island card's title and subtitle in `lang` ("Updated to 0.3.3",
 /// "What's new · Click to see").

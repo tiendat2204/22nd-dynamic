@@ -54,6 +54,18 @@ pub fn refresh() {
     }
 }
 
+/// Rebuild the current page after the current message, scrolled to the top.
+pub fn rebuild_page() {
+    if let Some(s) = studio() {
+        s.ui.borrow_mut().scroll = 0;
+        if !s.rebuild_pending.replace(true) {
+            unsafe {
+                let _ = PostMessageW(Some(s.hwnd.get()), WM_REBUILD, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 pub fn is_open() -> bool {
     studio().is_some_and(|s| !s.hwnd.get().0.is_null())
 }

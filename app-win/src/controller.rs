@@ -1258,6 +1258,9 @@ impl InputSink for Pointer {
                     // The update card: the body and Update install it, the × is Later.
                     crate::banner::Hit::Open | crate::banner::Hit::Copy if crate::update::card_shown() => action("update-install"),
                     crate::banner::Hit::Close if crate::update::card_shown() => action("update-later"),
+                    // What's New: the body opens Studio's page, the × dismisses it.
+                    crate::banner::Hit::Open | crate::banner::Hit::Copy if crate::onboarding::card_shown() => action("whats-new-open"),
+                    crate::banner::Hit::Close if crate::onboarding::card_shown() => action("whats-new-later"),
                     crate::banner::Hit::Open => open_banner(),
                     crate::banner::Hit::Close => dismiss_banner(),
                     crate::banner::Hit::Copy => copy_code(),
@@ -1952,7 +1955,7 @@ fn set_default_output(id: u32) {
 /// `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
-    if crate::backends::action(name) || crate::meeting::action(name) || crate::update::action(name) || crate::dev::action(name) {
+    if crate::backends::action(name) || crate::meeting::action(name) || crate::update::action(name) || crate::dev::action(name) || crate::onboarding::action(name) {
         return;
     }
     match name {

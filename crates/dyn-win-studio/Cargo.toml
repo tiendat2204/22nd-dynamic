@@ -10,6 +10,7 @@ build = "build.rs"
 [dependencies]
 dyn-core = { path = "../dyn-core" }
 dyn-settings = { path = "../dyn-settings" }
+dyn-onboard = { path = "../dyn-onboard" }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

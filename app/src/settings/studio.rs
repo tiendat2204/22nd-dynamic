@@ -2295,6 +2295,9 @@ fn about_page(p: &mut Page) {
 
     update_card(p);
 
+    p.card(Some(t("onboard.about.group")));
+    p.row(t("onboard.about.tour"), Some(t("onboard.about.tour.desc")), Some(&crate::onboarding::about_controls(mtm)));
+
     p.card(Some(t("about.group.credits")));
     p.row(t("about.mediaremote"), Some(t("about.mediaremote.desc")), None);
     p.row(t("about.lyrics_credit"), Some("lrclib.net · music.163.com"), None);

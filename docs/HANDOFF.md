@@ -1469,6 +1469,41 @@ lines); check the pipe refuses another user (`\\.\pipe\22nd-dynamic-<user>`).
 - Whether Claude Code shows its terminal prompt while the hook waits (or only after) was not tested
   live (no real Claude Code was run against the bridge, by instruction).
 
+## Polish wave 2026-12-11 — onboard
+
+What's New after an update and a first-run setup that explains each permission before asking.
+Rules in `crates/dyn-onboard` (tested): the setup on the first run (no `config.json`) and on later
+launches until finished or skipped; What's New once on the first launch of a newer version
+(`welcome.last_seen_version`), never on the first run, never with the setup, never after a downgrade;
+a pre-feature config counts as an existing user (no setup, What's New shown). Notes: the updater keeps
+`whats-new.json` next to `config.json` when a check finds a newer release and at download time
+(`dyn_update::release::notes` turns the release body into short items); no network at launch.
+On the first run the settings whose switch makes the system ask start off (macOS: Replace system HUD;
+Windows: notification banners) until the setup's button. Windows was checked live (fresh APPDATA and a
+faked older version); macOS is type-checked only.
+
+macOS hand checks:
+- Fresh user (`mv ~/Library/Application\ Support/22nd\ Dynamic ~/x`, relaunch): the setup window opens
+  after ~1 s; no Accessibility prompt before step 2. Step 2 › Accessibility › Allow…: macOS asks (or, if
+  refused before, System Settings › Accessibility opens); the row reads "On" and the button greys out once
+  trusted; the HUD replacement then works. Calendar › Turn On: EventKit asks. Automation › Open Settings
+  opens Privacy › Automation.
+- Step 3: Layout / Style / Animation pop-ups change the island live. Back, Continue, Skip on every step;
+  Done or Skip closes the window and it does not come back on the next launch; closing with the red
+  button brings it back next launch.
+- Window look: labels fit (vi / zh too), footer buttons don't overlap, Return presses Continue.
+- What's New: set `"welcome": {"last_seen_version": "0.3.1"}` in `config.json`, put a
+  `whats-new.json` for the running version next to it, relaunch: the card "Updated to x · What's new"
+  shows (See What's New / Later); See What's New opens the window with the items; Release Notes opens
+  GitHub; the checkbox writes `welcome.whats_new`. Without the cache: the "notes are on GitHub" line.
+- Studio › About › Getting started: What's New and Open (the tour from step 1).
+
+Windows (done live, `DYN_INSTANCE=onboard`, temp APPDATA; screenshots in the lead's scratchpad
+`polish2/onboard/`): setup steps 1–4, notification Allow → "Allowed.", Done closes Studio and sets
+`welcome.onboarded`; faked 0.3.1 → card, `whats-new-open` → Studio › What's New with the cached items;
+About › Getting started; tour reopened and skipped. Not checked by hand: clicking the card with the
+pointer (routed like the update card), the Floating layout's look.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then
