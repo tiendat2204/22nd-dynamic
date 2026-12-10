@@ -261,8 +261,8 @@ fn group(heading: Option<&'static str>, rows: Vec<Row>) -> Group {
 
 const PERCENT: NumSpec = NumSpec { min: 0.0, max: 1.0, decimals: 0, scale: 100.0, unit: Unit::Percent };
 /// Banner life in whole seconds (stored as milliseconds: `Notifications::DURATION_RANGE_MS`).
-/// Developer › Ran longer than (seconds; the trackbar's top is ten minutes).
-const DEV_THRESHOLD: NumSpec = NumSpec { min: 2.0, max: 600.0, decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") };
+/// Developer › Ran longer than (seconds; the whole `dyn_core::dev::THRESHOLD_RANGE`).
+const DEV_THRESHOLD: NumSpec = NumSpec { min: 2.0, max: 3600.0, decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") };
 /// The app action that copies the PowerShell snippet (`app-win` handles it).
 pub const DEV_SNIPPET_ACTION: &str = "dev-copy-snippet";
 

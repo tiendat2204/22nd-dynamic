@@ -69,6 +69,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("dev.running", "{n} running", "{n} đang chạy", "{n} 个运行中"),
     ("dev.waiting", "Waiting for you", "Đang chờ bạn", "等待你处理"),
     ("dev.finished", "Finished", "Đã xong", "已完成"),
+    ("dev.command", "Command", "Lệnh", "命令"),
     ("dev.failed", "Failed · exit {n}", "Lỗi · mã {n}", "失败 · 退出码 {n}"),
     ("dev.unit.h", "h", "g", "小时"),
     ("dev.unit.m", "m", "ph", "分"),

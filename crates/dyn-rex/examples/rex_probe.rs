@@ -17,12 +17,14 @@ fn main() {
                 DevEvent::RexRunning(b) => println!("running: {} block(s)", b.len()),
                 DevEvent::RexStatus(ch) => println!("status: {:?}", ch.state),
                 DevEvent::CommandDone(c) => println!("done: duration_ms={:?} exit={:?}", c.duration_ms, c.exit),
+                DevEvent::RexOnScreen(b) => println!("on screen: {} block(s)", b.len()),
                 DevEvent::RexGone => println!("gone"),
             }
         }
     });
-    // Treat Rex as running for the probe (the app checks NSWorkspace).
-    let w = dyn_rex::start(sink, Arc::new(|| true));
+    // Treat Rex as running for the probe (the app follows NSWorkspace).
+    let w = dyn_rex::start(sink);
+    w.set_rex_running(true);
     std::thread::sleep(Duration::from_secs(secs));
     w.stop();
 }

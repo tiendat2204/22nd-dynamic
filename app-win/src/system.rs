@@ -504,11 +504,16 @@ impl SystemState {
     /// card, unless it was short, ignored, or ran in the terminal that is in
     /// front (`frontmost`: its exe name). One keyed slot per command name.
     pub fn on_command(&mut self, ev: &dyn_core::dev::CommandEvent, frontmost: Option<&str>) -> Reaction {
-        let front = dyn_core::dev::terminal_is_frontmost(&ev.source, frontmost);
-        if !self.settings.long_commands || !self.dev_rules.should_show(ev, front) {
+        // The full line is checked against the ignore list, then only the short name kept.
+        let Some(ev) = self.dev_rules.admit(ev.clone()).filter(|_| self.settings.long_commands) else {
+            return Reaction::default();
+        };
+        // No Rex watcher on Windows: a Rex block counts as on screen.
+        let front = dyn_core::dev::terminal_is_frontmost(&ev.source, frontmost, None);
+        if !self.dev_rules.should_show(&ev, front) {
             return Reaction::default();
         }
-        let a = crate::glance::command_activity(ev, self.settings.language);
+        let a = crate::glance::command_activity(&ev, self.settings.language);
         let key = dyn_core::dev::key_of(ev.rex_block().unwrap_or(&ev.name));
         self.push_keyed(Kind::DevStatus, key, a)
     }

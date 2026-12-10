@@ -317,10 +317,18 @@ define_class!(
         fn copy_snippet(&self, sender: Option<&AnyObject>) {
             let Some(sender) = sender else { return };
             let tag: isize = unsafe { msg_send![sender, tag] };
-            if let Some(shell) = crate::dev::Shell::ALL.get(tag as usize) {
-                crate::dev::copy_snippet(*shell);
-                let title = NSString::from_str(t("dev.snippet.copied"));
-                let _: () = unsafe { msg_send![sender, setTitle: &*title] };
+            if let Some(shell) = crate::dev::Shell::ALL.get(tag as usize).copied() {
+                crate::dev::copy_snippet(shell);
+                let set_title = |b: &AnyObject, text: &str| {
+                    let title = NSString::from_str(text);
+                    let _: () = unsafe { msg_send![b, setTitle: &*title] };
+                };
+                set_title(sender, t("dev.snippet.copied"));
+                // Back to the shell's name after a moment.
+                let button: Option<Retained<AnyObject>> = unsafe { Retained::retain(sender as *const AnyObject as *mut AnyObject) };
+                if let Some(button) = button {
+                    crate::island::dispatch_after(1.5, move || set_title(&button, shell.name()));
+                }
             }
         }
 
@@ -1635,7 +1643,6 @@ fn keep_awake_row(p: &mut Page) {
     }
 }
 
-/// `weather.city` from the field: trimmed, at most `CITY_MAX` characters.
 /// System › Developer: Rex, long command finished, its rules, the shell snippet.
 fn developer_card(p: &mut Page) {
     p.card(Some(t("system.group.developer")));
@@ -1707,6 +1714,7 @@ fn snippet_row(p: &mut Page) {
     p.row(t("dev.snippet"), Some(t("dev.snippet.desc")), Some(&box_v));
 }
 
+/// `weather.city` from the field: trimmed, at most `CITY_MAX` characters.
 fn set_city(c: &mut Config, text: String) {
     c.weather.city = text.trim().chars().take(super::config::Weather::CITY_MAX).collect();
 }

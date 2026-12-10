@@ -196,6 +196,10 @@ pub struct AlertContent {
 /// glyph wiggles: the timer ended), a USB device in / out, a Bluetooth
 /// device connecting / leaving. Indicators (volume, brightness, charging,
 /// lock keys) and notification banners stay on the pill. `None`: not an alert.
+/// Leads a developer card's text (invisible): [`alert_for`] splits only
+/// those at " · " whatever their status glyph.
+pub const DEV_MARK: char = '\u{2063}';
+
 pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
     let card = |title: &str, subtitle: &str, status: Status, effect: SymbolEffect| AlertContent {
         title: title.trim().to_string(),
@@ -204,6 +208,13 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
         effect,
     };
     let status = [Status::Working, Status::Blocked, Status::Done, Status::Error].into_iter().find(|s| s.symbol() == icon);
+    // Developer cards (`glance::command_activity`): marked, "title · subtitle"; the
+    // terminal glyph is a finished command without an exit code.
+    if let Some(rest) = text.strip_prefix(DEV_MARK) {
+        let s = status.or((icon == "terminal").then_some(Status::Done))?;
+        let (title, sub) = rest.split_once(" · ").unwrap_or((rest, ""));
+        return Some(card(title, sub, s, s.effect()));
+    }
     match icon {
         // The focus timer's "done" (`pages::focus_done_activity`) wiggles: the
         // timer ended; "Downloaded · report.pdf" (`glance::download_done`) bounces.
@@ -242,16 +253,7 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
                 None => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
             }
         }
-        // A status card "title · subtitle" (`glance::command_activity`), or a bare title;
-        // a Rex block's finished command without an exit code: the terminal glyph.
-        "terminal" => {
-            let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
-            Some(card(title, sub, Status::Done, Status::Done.effect()))
-        }
-        _ => status.map(|s| {
-            let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
-            card(title, sub, s, s.effect())
-        }),
+        _ => status.map(|s| card(text, "", s, s.effect())),
     }
 }
 
@@ -305,6 +307,13 @@ mod tests {
         let working = alert_for(Status::Working.symbol(), "Building").unwrap();
         assert_eq!((working.status, working.effect), (Status::Working, SymbolEffect::Pulse));
         assert_eq!(alert_for(Status::Blocked.symbol(), "Needs input").unwrap().effect, SymbolEffect::Bounce);
+        // Only developer cards split at " · " under any status glyph.
+        assert_eq!(alert_for(Status::Error.symbol(), "a · b").unwrap().title, "a · b");
+        let dev = alert_for(Status::Error.symbol(), &format!("{DEV_MARK}cargo test · Failed · exit 101")).unwrap();
+        assert_eq!((dev.title.as_str(), dev.subtitle.as_str(), dev.status), ("cargo test", "Failed · exit 101", Status::Error));
+        let rex = alert_for("terminal", &format!("{DEV_MARK}make · Finished")).unwrap();
+        assert_eq!((rex.title.as_str(), rex.status), ("make", Status::Done));
+        assert_eq!(alert_for("terminal", "make"), None, "unmarked terminal glyph");
         // Indicators and banners stay on the pill.
         for icon in ["speaker.wave.2.fill", "sun.max.fill", "battery.75.bolt", "capslock.fill", crate::banner::ICON] {
             assert_eq!(alert_for(icon, "x"), None, "{icon}");

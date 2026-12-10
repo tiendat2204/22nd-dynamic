@@ -32,6 +32,8 @@ pub const RUNNING_KEY: &str = "dev.running";
 pub const WAITING_KEY: &str = "dev.waiting";
 pub const FINISHED_KEY: &str = "dev.finished";
 pub const FAILED_KEY: &str = "dev.failed";
+/// The card's title when the command has no showable name.
+pub const COMMAND_KEY: &str = "dev.command";
 pub const UNIT_KEYS: [&str; 3] = ["dev.unit.h", "dev.unit.m", "dev.unit.s"];
 
 /// A Rex state's card status (`Idle` / `Working`: no card).
@@ -86,7 +88,11 @@ pub fn command_card<'a>(ev: &CommandEvent, t: impl Fn(&'static str) -> &'a str) 
             parts.push(label.clone());
         }
     }
-    Card { status, icon, title: ev.short_name(), subtitle: parts.join(DOT) }
+    let title = match ev.short_name() {
+        n if n.is_empty() => t(COMMAND_KEY).to_string(),
+        n => n,
+    };
+    Card { status, icon, title, subtitle: parts.join(DOT) }
 }
 
 /// A Rex block's status card (`None` for a change that ends the card).
@@ -133,6 +139,7 @@ mod tests {
         assert_eq!((c.status, c.subtitle.as_str()), (Status::Error, "Failed · exit 101 · 42s"));
         let c = command_card(&ev("make", None, Some(20_000), true), en);
         assert_eq!((c.status, c.icon, c.subtitle.as_str()), (Status::Done, FINISHED_ICON, "Finished · 20s · api"));
+        assert_eq!(command_card(&ev("'x'", Some(0), Some(20_000), false), en).title, "Command");
         let zh = |k| t_in(Language::Zh, k);
         assert_eq!(command_card(&ev("make", Some(0), Some(83_000), false), zh).subtitle, "已完成 · 1分23秒");
     }
@@ -167,7 +174,7 @@ mod tests {
 
     #[test]
     fn every_key_has_a_string() {
-        for k in [RUNNING_KEY, WAITING_KEY, FINISHED_KEY, FAILED_KEY].into_iter().chain(UNIT_KEYS) {
+        for k in [RUNNING_KEY, WAITING_KEY, FINISHED_KEY, FAILED_KEY, COMMAND_KEY].into_iter().chain(UNIT_KEYS) {
             assert!(dyn_settings::i18n::has_key(k), "{k}");
         }
     }

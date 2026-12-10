@@ -218,6 +218,8 @@ define_class!(
         fn will_terminate(&self, _n: &NSNotification) {
             // Tapped apps get their own path back before the process ends.
             crate::backends::shutdown_mixer();
+            // Thread-local destructors do not run on exit: stop the Rex stream's child now.
+            crate::dev::shutdown();
             settings::flush();
         }
     }

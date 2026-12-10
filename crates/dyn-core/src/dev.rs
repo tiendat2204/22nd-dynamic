@@ -64,7 +64,11 @@ pub enum CommandSource {
 /// A command finished.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEvent {
-    /// The command (any length; shortened with [`short_command`] for display).
+    /// The command. From the shell snippet (through `22nd-notify` and the
+    /// local IPC): the **full command line**, so multi-word ignore entries
+    /// (`tail -f`) can match; the app passes it through [`DevRules::admit`]
+    /// at once, which keeps only the [`short_command`] name; the full line
+    /// is never stored or logged. From Rex: the process name.
     pub name: String,
     /// Exit code; `None` when the source cannot tell (a Rex block's command).
     #[serde(default)]
@@ -107,6 +111,9 @@ pub enum DevEvent {
     RexStatus(crate::rex::StatusChange),
     /// A command finished (a Rex block or the shell snippet).
     CommandDone(CommandEvent),
+    /// The Rex blocks on screen (each shown session's focused block), after
+    /// every change: cards for them are hidden while Rex is in front.
+    RexOnScreen(Vec<String>),
     /// Rex quit, cannot be reached, or was turned off: drop every Rex activity.
     RexGone,
 }
@@ -130,14 +137,13 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
 /// Runners whose subcommand runs a named script (`npm run build`): keep both.
 const SCRIPT_RUNNERS: &[&str] = &["npm", "pnpm", "yarn", "bun"];
 
+/// `NAME=value` (POSIX) or `$env:NAME=value` / `$NAME=value` (PowerShell),
+/// the value possibly quoted (the tokenizer keeps quoted spans in the token).
 fn is_env_assignment(tok: &str) -> bool {
-    match tok.split_once('=') {
-        Some((k, _)) => {
-            let mut c = k.chars();
-            c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        }
-        None => false,
-    }
+    let Some((k, _)) = tok.split_once('=') else { return false };
+    let k = k.strip_prefix("$env:").or_else(|| k.strip_prefix('$')).unwrap_or(k);
+    let mut c = k.chars();
+    c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 fn basename(tok: &str) -> &str {
@@ -151,15 +157,66 @@ fn basename(tok: &str) -> &str {
 fn is_word(tok: &str) -> bool {
     !tok.is_empty()
         && !tok.starts_with('-')
-        && tok.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | '@'))
+        && tok.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | '@' | '…'))
         && !tok.contains("..")
 }
 
-/// The command's words after leading `NAME=value` assignments and wrappers
-/// (with a wrapper's own flags), the program as a basename. First line only.
-pub fn command_words(cmdline: &str) -> Vec<String> {
-    let line = cmdline.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let mut toks = line.split_whitespace().peekable();
+/// A program name we may show: its basename is a plain word (no `=`, `$`,
+/// quotes, `;`, backticks, parentheses: those are shell syntax and may carry
+/// a secret).
+fn is_program(tok: &str) -> bool {
+    let b = basename(tok);
+    !b.is_empty() && b.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '@' | ':' | '…')) && !tok.contains(['=', '$', '\'', '"', '`', ';', '(', ')'])
+}
+
+/// The command line as statements of words: split at whitespace and at
+/// `;`, `&&`, `||`, `|`, `&` and newlines, quoted spans (`'…'`, `"…"`) kept
+/// inside their word (so a quoted secret never becomes a word of its own).
+fn statements(cmdline: &str) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = vec![Vec::new()];
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let flush = |word: &mut String, out: &mut Vec<Vec<String>>| {
+        if !word.is_empty() {
+            if let Some(st) = out.last_mut() {
+                st.push(std::mem::take(word));
+            }
+        }
+    };
+    for c in cmdline.chars() {
+        match quote {
+            Some(q) => {
+                word.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    word.push(c);
+                    quote = Some(c);
+                }
+                ';' | '&' | '|' | '\n' => {
+                    flush(&mut word, &mut out);
+                    if !out.last().is_some_and(Vec::is_empty) {
+                        out.push(Vec::new());
+                    }
+                }
+                c if c.is_whitespace() => flush(&mut word, &mut out),
+                c => word.push(c),
+            },
+        }
+    }
+    flush(&mut word, &mut out);
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// One statement's words after leading assignments and wrappers (with a
+/// wrapper's own flags), the program as a basename; `None` when what is left
+/// does not start with a plain program name.
+fn statement_words(st: &[String]) -> Option<Vec<String>> {
+    let mut toks = st.iter().map(String::as_str).peekable();
     // Assignments and wrappers, in any order.
     loop {
         match toks.peek() {
@@ -178,11 +235,15 @@ pub fn command_words(cmdline: &str) -> Vec<String> {
             _ => break,
         }
     }
-    let mut out: Vec<String> = Vec::new();
-    for (i, t) in toks.enumerate() {
-        out.push(if i == 0 { basename(t).to_string() } else { t.to_string() });
-    }
-    out
+    let prog = toks.next().filter(|p| is_program(p))?;
+    Some(std::iter::once(basename(prog).to_string()).chain(toks.map(str::to_string)).collect())
+}
+
+/// The words of the command's first statement that runs a plain program
+/// (`TOKEN=x; cargo build` → `cargo build`), the program as a basename.
+/// Empty when there is none.
+pub fn command_words(cmdline: &str) -> Vec<String> {
+    statements(cmdline).iter().find_map(|st| statement_words(st)).unwrap_or_default()
 }
 
 /// Cap `s` at `max` characters with a trailing ellipsis.
@@ -295,8 +356,9 @@ pub fn join_ignore(list: &[String]) -> String {
     list.join(", ")
 }
 
-/// `cmdline` matches an ignore entry: same program (basename), and every
-/// further word of the entry appears among the command's words.
+/// `cmdline` (the full command line) matches an ignore entry: same program
+/// (basename), and every further word of the entry appears among the
+/// command's words. An empty command (nothing showable) is ignored.
 pub fn is_ignored(cmdline: &str, ignore: &[String]) -> bool {
     let w = command_words(cmdline);
     let Some(prog) = w.first() else { return true };
@@ -307,6 +369,17 @@ pub fn is_ignored(cmdline: &str, ignore: &[String]) -> bool {
 }
 
 impl DevRules {
+    /// A report as it arrives (full command line): `None` when it is on the
+    /// ignore list, else the event with only its [`short_command`] name kept.
+    /// Call this first; the full line is never kept or logged.
+    pub fn admit(&self, mut ev: CommandEvent) -> Option<CommandEvent> {
+        if is_ignored(&ev.name, &self.ignore) {
+            return None;
+        }
+        ev.name = short_command(&ev.name);
+        Some(ev)
+    }
+
     /// Show the card for `ev`? It ran at least the threshold (an unknown
     /// duration never counts), is not on the ignore list, and the terminal
     /// that ran it is not the frontmost app (unless "always show").
@@ -340,14 +413,19 @@ const TERM_APPS: &[(&str, &str)] = &[
 /// The terminal that ran `source` is the frontmost app. `frontmost` is the
 /// frontmost app's bundle id (macOS) or executable name (Windows). Unknown
 /// terminals are never frontmost (the card shows: better than missing it).
-pub fn terminal_is_frontmost(source: &CommandSource, frontmost: Option<&str>) -> bool {
+///
+/// Rex: the card is hidden only for the block on screen (`rex_on_screen`:
+/// the focused block of each session a Rex window shows; `None` when not
+/// known, then any Rex block counts as on screen).
+pub fn terminal_is_frontmost(source: &CommandSource, frontmost: Option<&str>, rex_on_screen: Option<&[String]>) -> bool {
     let Some(front) = frontmost.filter(|f| !f.is_empty()) else { return false };
     let same = |id: &str| !id.is_empty() && id.eq_ignore_ascii_case(front);
+    let rex_shown = |block: &str| same(REX_BUNDLE) && rex_on_screen.is_none_or(|on| on.iter().any(|b| b == block));
     match source {
-        CommandSource::Rex { .. } => same(REX_BUNDLE),
+        CommandSource::Rex { block_id, .. } => rex_shown(block_id),
         CommandSource::Shell { term, bundle, rex_block } => {
-            if !rex_block.is_empty() && same(REX_BUNDLE) {
-                return true;
+            if !rex_block.is_empty() {
+                return rex_shown(rex_block);
             }
             if same(bundle) {
                 return true;
@@ -470,6 +548,22 @@ mod tests {
         assert_eq!(short_command("TOKEN=hunter2 ./deploy.sh --key sk-123"), "deploy.sh");
         assert_eq!(short_command("git clone https://user:pw@example.com/r.git"), "git clone");
         assert_eq!(short_command("cargo /tmp/x"), "cargo");
+        // PowerShell assignment statement first.
+        assert_eq!(short_command("$env:TOKEN='hunter2'; cargo build"), "cargo build");
+        assert_eq!(short_command("$token = 'hunter2'; cargo build"), "cargo build");
+        // Quoted assignment values with spaces stay in their word.
+        assert_eq!(short_command(r#"API_KEY="sk-abc def" curl https://x"#), "curl");
+        assert_eq!(short_command("A='x y' B=\"p q\" make"), "make");
+        // Nothing showable: empty (the card shows a placeholder).
+        assert_eq!(short_command("'secret value'"), "");
+        assert_eq!(short_command("$(cat key)"), "");
+        assert_eq!(short_command("echo hi && make test"), "echo");
+        for cmd in ["$env:TOKEN='hunter2'; cargo build", r#"API_KEY="sk-abc def" curl x"#, "X=\"a;b c\" ls"] {
+            let out = short_command(cmd);
+            for bad in ["hunter2", "sk-abc", "def", "a;b", "=", "$", "'", "\""] {
+                assert!(!out.contains(bad), "{cmd:?} → {out:?}");
+            }
+        }
     }
 
     #[test]
@@ -520,6 +614,18 @@ mod tests {
     }
 
     #[test]
+    fn admit_checks_the_full_line_then_keeps_only_the_short_name() {
+        let r = DevRules::default();
+        // Multi-word entries match the full line (they would not after shortening).
+        assert_eq!(r.admit(shell("tail -n 50 -f app.log", 130, 60_000)), None);
+        assert_eq!(r.admit(shell("python -m http.server 8000", 0, 60_000)), None);
+        assert_eq!(r.admit(shell("journalctl -u x -f", 0, 60_000)), None);
+        let ev = r.admit(shell("TOKEN=hunter2 cargo build --release", 0, 60_000)).unwrap();
+        assert_eq!(ev.name, "cargo build");
+        assert_eq!(r.admit(shell("'only quoted'", 0, 60_000)), None, "nothing showable");
+    }
+
+    #[test]
     fn ignore_list_text_round_trips() {
         let l = parse_ignore(" vim,  tail   -f ,\n\ncargo watch, vim ;less");
         assert_eq!(l, ["vim", "tail -f", "cargo watch", "less"]);
@@ -531,16 +637,22 @@ mod tests {
     #[test]
     fn frontmost_terminal_detection() {
         let s = |term: &str, bundle: &str, rex: &str| CommandSource::Shell { term: term.into(), bundle: bundle.into(), rex_block: rex.into() };
-        assert!(terminal_is_frontmost(&s("Apple_Terminal", "", ""), Some("com.apple.Terminal")));
-        assert!(terminal_is_frontmost(&s("", "com.googlecode.iterm2", ""), Some("com.googlecode.iterm2")));
-        assert!(!terminal_is_frontmost(&s("Apple_Terminal", "", ""), Some("com.apple.Safari")));
-        assert!(!terminal_is_frontmost(&s("", "", ""), Some("com.apple.Terminal")), "unknown terminal");
-        assert!(terminal_is_frontmost(&s("", "", "block:1"), Some(REX_BUNDLE)), "inside Rex");
-        assert!(terminal_is_frontmost(&s("WindowsTerminal.exe", "", ""), Some("windowsterminal.exe")), "Windows exe");
-        assert!(!terminal_is_frontmost(&s("Apple_Terminal", "", ""), None));
+        assert!(terminal_is_frontmost(&s("Apple_Terminal", "", ""), Some("com.apple.Terminal"), None));
+        assert!(terminal_is_frontmost(&s("", "com.googlecode.iterm2", ""), Some("com.googlecode.iterm2"), None));
+        assert!(!terminal_is_frontmost(&s("Apple_Terminal", "", ""), Some("com.apple.Safari"), None));
+        assert!(!terminal_is_frontmost(&s("", "", ""), Some("com.apple.Terminal"), None), "unknown terminal");
+        assert!(terminal_is_frontmost(&s("", "", "block:1"), Some(REX_BUNDLE), None), "inside Rex");
+        assert!(terminal_is_frontmost(&s("WindowsTerminal.exe", "", ""), Some("windowsterminal.exe"), None), "Windows exe");
+        assert!(!terminal_is_frontmost(&s("Apple_Terminal", "", ""), None, None));
         let r = rex("block:1", "cargo", 1);
-        assert!(terminal_is_frontmost(&r.source, Some(REX_BUNDLE)));
-        assert!(!terminal_is_frontmost(&r.source, Some("com.apple.Terminal")));
+        assert!(terminal_is_frontmost(&r.source, Some(REX_BUNDLE), None));
+        assert!(!terminal_is_frontmost(&r.source, Some("com.apple.Terminal"), None));
+        // Rex in front: hidden only for the block on screen.
+        let on = ["block:9".to_string()];
+        assert!(!terminal_is_frontmost(&r.source, Some(REX_BUNDLE), Some(&on)), "another tab");
+        assert!(terminal_is_frontmost(&rex("block:9", "make", 1).source, Some(REX_BUNDLE), Some(&on)));
+        assert!(!terminal_is_frontmost(&s("rex", "", "block:1"), Some(REX_BUNDLE), Some(&on)), "shell in another tab");
+        assert!(terminal_is_frontmost(&s("rex", "", "block:9"), Some(REX_BUNDLE), Some(&on)));
     }
 
     #[test]

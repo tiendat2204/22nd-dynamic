@@ -109,6 +109,9 @@ pub enum RexMsg {
     ViewChanged { session_id: String },
     /// The session list changed (created / relabelled / moved).
     SessionsChanged,
+    /// A client changed (it may show another session now): re-read the
+    /// clients. Joins / leaves are not reported: every CLI call is one.
+    ClientsChanged,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -147,6 +150,7 @@ pub fn parse_event_line(line: &str) -> Option<RexMsg> {
         "session_event" => {}
         "session_destroyed" => return Some(RexMsg::SessionGone { session_id: s(payload, "session_id") }),
         "session_created" | "session_moved" | "session_label_changed" => return Some(RexMsg::SessionsChanged),
+        "client_changed" => return Some(RexMsg::ClientsChanged),
         _ => return None,
     }
     let session_id = s(payload, "session_id");
@@ -214,6 +218,33 @@ pub fn parse_blocks(json: &str) -> Vec<BlockInfo> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `session.view`: (session id, the active window's focused block).
+pub fn parse_view(json: &str) -> Option<(String, Option<String>)> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let session = s(&v, "session_id");
+    let active = s(&v, "active_window_id");
+    let focused = v
+        .get("windows")
+        .and_then(Value::as_array)
+        .and_then(|ws| ws.iter().find(|w| s(w, "window_id") == active))
+        .map(|w| s(w, "focused_block_id"))
+        .filter(|b| !b.is_empty());
+    (!session.is_empty()).then_some((session, focused))
+}
+
+/// `client.list`: every session some client attached to (the ones on screen).
+pub fn parse_clients(json: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let mut out: Vec<String> = v
+        .get("clients")
+        .and_then(Value::as_array)
+        .map(|cs| cs.iter().filter_map(|c| c.get("session_ids")?.as_array().cloned()).flatten().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// `com.superlogical.terminal.process`: the foreground process name.
@@ -312,11 +343,31 @@ pub enum RexOut {
     Done(CommandEvent),
 }
 
+/// "No longer waiting": the block's card goes.
+fn idle_change(session_id: String, block_id: String) -> StatusChange {
+    StatusChange {
+        session_id,
+        block_id,
+        label: String::new(),
+        state: RexState::Idle,
+        app: String::new(),
+        title: String::new(),
+        msg: String::new(),
+    }
+}
+
 /// Tracks every Rex block from the snapshot and the event stream.
 #[derive(Clone, Debug, Default)]
 pub struct RexBoard {
     sessions: BTreeMap<String, String>,
     blocks: BTreeMap<String, Block>,
+    /// Each session's focused block in its active window (`session.view`).
+    focused: BTreeMap<String, String>,
+    /// Sessions some Rex client shows (`client.list`); `None` until read.
+    attached: Option<Vec<String>>,
+    /// Changes found outside [`RexBoard::apply`] (a waiting block that went
+    /// away in a snapshot): [`RexBoard::drain`].
+    pending: Vec<RexOut>,
 }
 
 impl RexBoard {
@@ -327,8 +378,49 @@ impl RexBoard {
     /// The session list (`rex ls --json`): labels; sessions that went away are dropped.
     pub fn set_sessions(&mut self, sessions: Vec<(String, String)>) {
         self.sessions = sessions.into_iter().collect();
-        let live = &self.sessions;
-        self.blocks.retain(|_, b| live.contains_key(&b.session_id));
+        let live = self.sessions.clone();
+        self.drop_blocks(|_, b| !live.contains_key(&b.session_id));
+        self.focused.retain(|s, _| live.contains_key(s));
+    }
+
+    /// Remove the blocks `gone` matches; a waiting one's card goes ([`RexBoard::drain`]).
+    fn drop_blocks(&mut self, gone: impl Fn(&str, &Block) -> bool) {
+        let ids: Vec<String> = self.blocks.iter().filter(|(id, b)| gone(id, b)).map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            if let Some(b) = self.blocks.remove(&id) {
+                if b.state() == RexState::Blocked {
+                    self.pending.push(RexOut::Status(idle_change(b.session_id, id)));
+                }
+            }
+        }
+    }
+
+    /// Changes found while applying snapshots (a waiting block that went away).
+    pub fn drain(&mut self) -> Vec<RexOut> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// A session's view (`session.view`): its active window's focused block.
+    pub fn set_view(&mut self, session_id: &str, focused_block: Option<String>) {
+        match focused_block {
+            Some(b) => self.focused.insert(session_id.to_string(), b),
+            None => self.focused.remove(session_id),
+        };
+    }
+
+    /// The sessions Rex clients show (`client.list`).
+    pub fn set_attached(&mut self, sessions: Vec<String>) {
+        self.attached = Some(sessions);
+    }
+
+    /// The blocks on screen in Rex: the focused block of each session a
+    /// client shows (of every session until the clients are known).
+    pub fn on_screen(&self) -> Vec<String> {
+        self.focused
+            .iter()
+            .filter(|(s, _)| self.attached.as_ref().is_none_or(|a| a.contains(s)))
+            .map(|(_, b)| b.clone())
+            .collect()
     }
 
     /// A session's blocks (`session.list_blocks`): labels; terminals only;
@@ -336,7 +428,7 @@ impl RexBoard {
     /// (to read their process / status).
     pub fn set_blocks(&mut self, session_id: &str, blocks: Vec<BlockInfo>) -> Vec<String> {
         let terms: Vec<BlockInfo> = blocks.into_iter().filter(|b| b.creator == TERMINAL_CREATOR).collect();
-        self.blocks.retain(|id, b| b.session_id != session_id || terms.iter().any(|t| &t.block_id == id));
+        self.drop_blocks(|id, b| b.session_id == session_id && !terms.iter().any(|t| t.block_id == id));
         let mut fresh = Vec::new();
         for t in terms {
             let b = self.blocks.entry(t.block_id.clone()).or_insert_with(|| {
@@ -430,23 +522,17 @@ impl RexBoard {
             RexMsg::BlockClosed { block_id, .. } => {
                 if let Some(b) = self.blocks.remove(&block_id) {
                     if b.state() == RexState::Blocked {
-                        out.push(RexOut::Status(StatusChange {
-                            session_id: b.session_id,
-                            block_id,
-                            label: String::new(),
-                            state: RexState::Idle,
-                            app: String::new(),
-                            title: String::new(),
-                            msg: String::new(),
-                        }));
+                        out.push(RexOut::Status(idle_change(b.session_id, block_id)));
                     }
                 }
             }
             RexMsg::SessionGone { session_id } => {
                 self.sessions.remove(&session_id);
-                self.blocks.retain(|_, b| b.session_id != session_id);
+                self.focused.remove(&session_id);
+                self.drop_blocks(|_, b| b.session_id == session_id);
+                out.append(&mut self.pending);
             }
-            RexMsg::BlockCreated { .. } | RexMsg::ViewChanged { .. } | RexMsg::SessionsChanged => {}
+            RexMsg::BlockCreated { .. } | RexMsg::ViewChanged { .. } | RexMsg::SessionsChanged | RexMsg::ClientsChanged => {}
         }
         out
     }
@@ -685,5 +771,52 @@ mod tests {
         let mut b = RexBoard::new();
         assert!(b.set_blocks(S, vec![BlockInfo { block_id: "block:f".into(), label: String::new(), creator: "com.superlogical.fs".into() }]).is_empty());
         assert_eq!(b.len(), 0);
+    }
+
+    #[test]
+    fn parses_views_and_clients() {
+        let view = r#"{"revision":7,"session_id":"session:a","label":"work","active_window_id":"window:2","windows":[{"window_id":"window:1","focused_block_id":"block:1","layers":[]},{"window_id":"window:2","focused_block_id":"block:2","layers":[]}]}"#;
+        assert_eq!(parse_view(view), Some(("session:a".into(), Some("block:2".into()))));
+        assert_eq!(parse_view(r#"{"revision":1,"session_id":"session:a","windows":[]}"#), Some(("session:a".into(), None)));
+        let clients = r#"{"clients":[{"client_id":"c1","session_ids":["session:b","session:a"]},{"client_id":"c2"},{"client_id":"c3","session_ids":["session:a"]}]}"#;
+        assert_eq!(parse_clients(clients), ["session:a", "session:b"]);
+        assert_eq!(parse_event_line(r#"{"type":"client_changed","payload":{"client_id":"c1"}}"#), Some(RexMsg::ClientsChanged));
+        assert_eq!(parse_event_line(r#"{"type":"client_joined","payload":{"client_id":"c1"}}"#), None);
+    }
+
+    #[test]
+    fn on_screen_is_the_focused_block_of_shown_sessions() {
+        let mut b = board();
+        b.set_view(S, Some(B.into()));
+        b.set_view("session:other", Some("block:x".into()));
+        assert_eq!(b.on_screen(), [B.to_string(), "block:x".to_string()], "clients unknown: every session");
+        b.set_attached(vec![S.into()]);
+        assert_eq!(b.on_screen(), [B.to_string()]);
+        b.set_view(S, None);
+        assert!(b.on_screen().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_block_gone_from_a_snapshot_takes_its_card_away() {
+        for how in 0..3 {
+            let mut b = board();
+            apply(&mut b, &status("", "blocked"), 0.0);
+            let out = match how {
+                0 => {
+                    b.set_blocks(S, vec![]);
+                    b.drain()
+                }
+                1 => {
+                    b.set_sessions(vec![]);
+                    b.drain()
+                }
+                _ => {
+                    let gone = format!(r#"{{"type":"session_destroyed","payload":{{"session_id":"{S}"}}}}"#);
+                    apply(&mut b, &gone, 1.0)
+                }
+            };
+            assert!(matches!(out.as_slice(), [RexOut::Status(StatusChange { state: RexState::Idle, .. })]), "{how}: {out:?}");
+            assert!(b.drain().is_empty());
+        }
     }
 }

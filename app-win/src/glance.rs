@@ -160,11 +160,13 @@ pub fn download_done(ev: &DownloadEvent, lang: Language) -> Activity {
 // ---------------------------------------------------------------- developer
 
 /// The "long command finished" card (`dyn_style::dev::command_card`):
-/// "cargo build · Finished · 1m 23s" (`polish::alert_for` splits the title off).
+/// "cargo build · Finished · 1m 23s", marked as a developer card
+/// (`polish::DEV_MARK`: `polish::alert_for` splits the title off).
 pub fn command_activity(ev: &dyn_core::dev::CommandEvent, lang: Language) -> Activity {
     let card = dyn_style::dev::command_card(ev, |k| t_in(lang, k));
     let (r, g, b, _) = card.status.tint();
-    Activity { icon: card.icon.into(), text: format!("{}{SEP}{}", card.title, card.subtitle), level: None, tint: (r, g, b), id: 0 }
+    let text = format!("{}{}{SEP}{}", crate::polish::DEV_MARK, card.title, card.subtitle);
+    Activity { icon: card.icon.into(), text, level: None, tint: (r, g, b), id: 0 }
 }
 
 // ---------------------------------------------------------------- system notices

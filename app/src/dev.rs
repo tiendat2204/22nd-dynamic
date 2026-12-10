@@ -8,15 +8,19 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 
 use dyn_core::activity::{Kind, DEV_DONE_SECS, DEV_RUNNING_SECS, DEV_WAITING_SECS};
 use dyn_core::dev::{key_of, terminal_is_frontmost, CommandEvent, CommandSource, DevEvent, DoneMerger, REX_BUNDLE};
 use dyn_core::rex::{RexState, RunningBlock, StatusChange};
 use dyn_core::EventSink;
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
-use objc2_foundation::NSString;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification,
+};
+use objc2_foundation::{NSNotification, NSObjectProtocol, NSString};
 
 use crate::controller;
 use crate::island::{self, Activity};
@@ -38,6 +42,10 @@ struct Dev {
     /// Rex status cards by block key.
     rex_cards: HashMap<u64, u64>,
     merger: DoneMerger,
+    /// The Rex blocks on screen (`None`: not known; then every Rex block counts).
+    on_screen: Option<Vec<String>>,
+    /// App launch / quit observers (Rex started / quit).
+    observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
 thread_local! {
@@ -49,9 +57,35 @@ fn now() -> f64 {
     EPOCH.with(|e| e.elapsed().as_secs_f64())
 }
 
-/// Is an app with `bundle` running? Safe off the main thread.
+/// Is an app with `bundle` running?
 fn app_running(bundle: &str) -> bool {
-    objc2::rc::autoreleasepool(|_| !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle)).is_empty())
+    !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle)).is_empty()
+}
+
+/// Tell the watcher whether Rex runs (at start and on every app launch / quit).
+fn sync_rex_running() {
+    let on = app_running(REX_BUNDLE);
+    DEV.with(|d| {
+        if let Some(w) = d.borrow().watcher.as_ref() {
+            w.set_rex_running(on);
+        }
+    });
+}
+
+/// Follow app launches / quits (event-driven: no polling while Rex is closed).
+fn observe_rex() -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let block = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| sync_rex_running());
+    let names = unsafe { [NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification] };
+    names.iter().map(|name| unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }).collect()
+}
+
+/// The app quits: stop the watcher (and its `rex events` child) now.
+pub fn shutdown() {
+    let w = DEV.with(|d| d.borrow_mut().watcher.take());
+    if let Some(w) = w {
+        w.stop();
+    }
 }
 
 /// The frontmost app's bundle id.
@@ -79,12 +113,23 @@ pub fn on_settings(cfg: &settings::Config) {
         let stopped = !dv.rex && was;
         if stopped {
             d.watcher = None; // Drop stops it.
+            d.on_screen = None;
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            for o in d.observers.drain(..) {
+                unsafe { center.removeObserver(o.as_ref()) };
+            }
         }
         (start.then(|| d.sink.clone()).flatten(), stopped)
     });
     if let Some(sink) = start {
-        let w = dyn_rex::start(sink, Arc::new(|| app_running(REX_BUNDLE)));
-        DEV.with(|d| d.borrow_mut().watcher = Some(w));
+        let w = dyn_rex::start(sink);
+        let observers = observe_rex();
+        DEV.with(|d| {
+            let mut d = d.borrow_mut();
+            d.watcher = Some(w);
+            d.observers = observers;
+        });
+        sync_rex_running();
     }
     if stopped {
         clear_rex();
@@ -97,7 +142,11 @@ pub fn on_dev(ev: DevEvent) {
         DevEvent::RexRunning(blocks) => on_running(&blocks),
         DevEvent::RexStatus(ch) => on_status(&ch),
         DevEvent::CommandDone(ev) => on_done(ev),
-        DevEvent::RexGone => clear_rex(),
+        DevEvent::RexOnScreen(blocks) => DEV.with(|d| d.borrow_mut().on_screen = Some(blocks)),
+        DevEvent::RexGone => {
+            DEV.with(|d| d.borrow_mut().on_screen = None);
+            clear_rex();
+        }
     }
 }
 
@@ -170,9 +219,14 @@ fn on_status(ch: &StatusChange) {
         }
         return;
     };
-    // Apple: don't notify what the user is looking at.
-    let always = DEV.with(|d| d.borrow().rules.always_show);
-    if !always && frontmost().as_deref() == Some(REX_BUNDLE) {
+    // Apple: don't notify what the user is looking at (the block on screen
+    // while Rex is in front; other tabs and sessions still get their card).
+    let (always, on_screen) = DEV.with(|d| {
+        let d = d.borrow();
+        (d.rules.always_show, d.on_screen.clone())
+    });
+    let source = CommandSource::Rex { session_id: ch.session_id.clone(), block_id: ch.block_id.clone(), label: String::new() };
+    if !always && terminal_is_frontmost(&source, frontmost().as_deref(), on_screen.as_deref()) {
         return;
     }
     let (r, g, b, _) = card.status.tint();
@@ -193,15 +247,16 @@ fn on_status(ch: &StatusChange) {
     DEV.with(|d| d.borrow_mut().rex_cards.insert(key, id));
 }
 
-/// A command finished: merge Rex's and the shell's reports, then the card.
+/// A command finished: checked against the ignore list on its full line,
+/// then only its short name is kept (`DevRules::admit`); Rex's and the
+/// shell's reports are merged, then the card.
 pub fn on_done(ev: CommandEvent) {
-    let ok = DEV.with(|d| {
+    let admitted = DEV.with(|d| {
         let d = d.borrow();
-        d.long_on && (d.rex_on || !matches!(ev.source, CommandSource::Rex { .. }))
+        let ok = d.long_on && (d.rex_on || !matches!(ev.source, CommandSource::Rex { .. }));
+        ok.then(|| d.rules.admit(ev)).flatten()
     });
-    if !ok {
-        return;
-    }
+    let Some(ev) = admitted else { return };
     if let Some(e) = DEV.with(|d| d.borrow_mut().merger.offer(ev, now())) {
         show_command(&e);
     }
@@ -220,8 +275,11 @@ fn arm_merge() {
 }
 
 fn show_command(ev: &CommandEvent) {
-    let rules = DEV.with(|d| d.borrow().rules.clone());
-    if !rules.should_show(ev, terminal_is_frontmost(&ev.source, frontmost().as_deref())) {
+    let (rules, on_screen) = DEV.with(|d| {
+        let d = d.borrow();
+        (d.rules.clone(), d.on_screen.clone())
+    });
+    if !rules.should_show(ev, terminal_is_frontmost(&ev.source, frontmost().as_deref(), on_screen.as_deref())) {
         return;
     }
     let card = dyn_style::dev::command_card(ev, t);
