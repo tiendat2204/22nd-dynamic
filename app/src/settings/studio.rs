@@ -38,7 +38,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
 use super::config::{
-    Accent, Align, Config, Dock, GlassPreset, HudStyle, Language, MotionStyle, PillWidth, Position, Transition,
+    Accent, Align, Config, Dock, GlassPreset, HudStyle, Language, MotionStyle, MultiActivity, PillWidth, Position, Transition,
     VisualizerStyle,
 };
 use super::t;
@@ -1247,6 +1247,15 @@ fn island_page(p: &mut Page) {
     p.toggle(t("island.show_battery"), None, |c| c.island.show_battery, |c, v| c.island.show_battery = v);
     p.toggle(t("island.show_cpu_ram"), None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v);
     p.toggle(t("island.privacy_dots"), Some(t("island.privacy_dots.desc")), |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v);
+    // Two activities at once: side by side in the island, or the bubble.
+    let multi: Vec<&str> = MultiActivity::ALL.iter().map(|m| t(m.key())).collect();
+    p.popup(
+        t("island.multi_activity"),
+        Some(t("island.multi_activity.desc")),
+        &multi,
+        |c| MultiActivity::ALL.iter().position(|m| *m == c.island.multi_activity).unwrap_or(0),
+        |c, i| c.island.multi_activity = MultiActivity::ALL[i.min(MultiActivity::ALL.len() - 1)],
+    );
 
     p.card(Some(t("island.group.visibility")));
     p.toggle(t("island.fullscreen_autohide"), None, |c| c.island.fullscreen_autohide, |c, v| c.island.fullscreen_autohide = v);

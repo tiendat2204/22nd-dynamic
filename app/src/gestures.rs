@@ -18,6 +18,33 @@ pub mod vk {
     pub const ESCAPE: u16 = 53;
     pub const LEFT: u16 = 123;
     pub const RIGHT: u16 = 124;
+    pub const DOWN: u16 = 125;
+    pub const UP: u16 = 126;
+    pub const RETURN: u16 = 36;
+    pub const P: u16 = 35;
+    pub const N: u16 = 45;
+    pub const K: u16 = 40;
+    pub const J: u16 = 38;
+}
+
+/// A key on the Dev page (`dyn_style::dev_page::nav`, Rex's list keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevKey {
+    Up,
+    Down,
+    /// Return: the selected row's click.
+    Open,
+}
+
+/// ↑ / ↓ (plain), ⌃P / ⌃N and ⌃K / ⌃J select rows; Return opens the
+/// selected one. `control`: Control is held (and nothing but Shift else).
+pub fn dev_key(code: u16, control: bool, plain: bool) -> Option<DevKey> {
+    match (code, control, plain) {
+        (vk::UP, _, true) | (vk::P | vk::K, true, _) => Some(DevKey::Up),
+        (vk::DOWN, _, true) | (vk::N | vk::J, true, _) => Some(DevKey::Down),
+        (vk::RETURN, _, true) => Some(DevKey::Open),
+        _ => None,
+    }
 }
 
 /// A key while the hotkey-opened island has the keyboard.
@@ -239,6 +266,21 @@ mod tests {
         assert_eq!(key_command(vk::SPACE, false, true, true), None);
         assert_eq!(key_command(vk::TAB, false, true, true), None);
         assert_eq!(key_command(vk::ESCAPE, false, true, true), None);
+    }
+
+    #[test]
+    fn dev_page_keys_select_and_open_rows() {
+        assert_eq!(dev_key(vk::UP, false, true), Some(DevKey::Up));
+        assert_eq!(dev_key(vk::DOWN, false, true), Some(DevKey::Down));
+        assert_eq!(dev_key(vk::P, true, false), Some(DevKey::Up));
+        assert_eq!(dev_key(vk::N, true, false), Some(DevKey::Down));
+        assert_eq!(dev_key(vk::K, true, false), Some(DevKey::Up));
+        assert_eq!(dev_key(vk::J, true, false), Some(DevKey::Down));
+        assert_eq!(dev_key(vk::RETURN, false, true), Some(DevKey::Open));
+        // Letters without Control type nothing here; Return with a chord passes.
+        assert_eq!(dev_key(vk::N, false, true), None);
+        assert_eq!(dev_key(vk::RETURN, false, false), None);
+        assert_eq!(dev_key(vk::SPACE, false, true), None);
     }
 
     #[test]
