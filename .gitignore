@@ -28,3 +28,4 @@ rustc-ice-*.txt
 
 # Windows release packages (scripts/build-windows.ps1)
 /dist/
+.playwright-mcp/
