@@ -108,7 +108,7 @@ pub fn fmt_bytes(b: u64) -> String {
 
 fn download_name(ev: &DownloadEvent, lang: Language) -> String {
     let unnamed = t_in(lang, dyn_style::download::UNNAMED_KEY);
-    crate::system::short(dyn_style::download::name(&ev.name, unnamed), 40)
+    dyn_style::download::short_name(dyn_style::download::name(&ev.name, unnamed), dyn_style::download::NAME_MAX)
 }
 
 /// The pill of a running download: the name with a level bar while the

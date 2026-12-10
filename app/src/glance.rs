@@ -181,7 +181,8 @@ pub fn download_title(shown: &DownloadShown, unnamed: &str) -> String {
 /// `tr` looking the i18n keys up.
 pub fn download_done_text(name: &str, tr: impl Fn(&'static str) -> String) -> (String, String) {
     let unnamed = tr(download::UNNAMED_KEY);
-    let sub = download::done_subtitle(download::name(name, &unnamed), &tr(download::REVEAL_KEY));
+    let file = download::short_name(download::name(name, &unnamed), download::NAME_MAX);
+    let sub = download::done_subtitle(&file, &tr(download::REVEAL_KEY));
     (tr(download::DONE_CARD.title_key), sub)
 }
 
@@ -649,6 +650,10 @@ mod tests {
         assert_eq!(download_done_text("", tr).1, "Download · Click to show in Finder");
         let vi = |k: &'static str| dyn_settings::i18n::t_in(dyn_settings::Language::Vi, k).to_string();
         assert_eq!(download_done_text(" ", vi).1, "Tệp tải xuống · Nhấn để xem trong Finder");
+        // A long name is cut (as on Windows), the hint kept whole.
+        let long = format!("{}.zip", "a".repeat(80));
+        let sub = download_done_text(&long, tr).1;
+        assert_eq!(sub, format!("{}… · Click to show in Finder", "a".repeat(download::NAME_MAX - 1)));
     }
 
     #[test]

@@ -53,6 +53,19 @@ pub fn name<'a>(name: &'a str, unnamed: &'a str) -> &'a str {
     }
 }
 
+/// Characters of a file name a download shows before it is cut short.
+pub const NAME_MAX: usize = 40;
+
+/// `name` cut to `max` characters, ending in an ellipsis (so the Done
+/// card's click hint after it is never the part that gets truncated).
+pub fn short_name(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        name.to_string()
+    } else {
+        format!("{}…", name.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
+}
+
 /// The finished card's subtitle: the file's name, then the click hint.
 pub fn done_subtitle(name: &str, hint: &str) -> String {
     format!("{name} \u{00B7} {hint}")
@@ -110,6 +123,19 @@ mod tests {
         assert_eq!(name(" a.zip ", "Download"), "a.zip");
         assert_eq!(name("  ", "Download"), "Download");
         assert_eq!(done_subtitle("a.zip", "Click to show in Finder"), "a.zip · Click to show in Finder");
+    }
+
+    #[test]
+    fn long_names_are_cut_with_an_ellipsis() {
+        assert_eq!(short_name("a.zip", NAME_MAX), "a.zip");
+        let exact = "x".repeat(NAME_MAX);
+        assert_eq!(short_name(&exact, NAME_MAX), exact);
+        let long = format!("{}.dmg", "Tệp".repeat(20));
+        let s = short_name(&long, NAME_MAX);
+        assert_eq!(s.chars().count(), NAME_MAX);
+        assert!(s.ends_with('…') && long.starts_with(s.trim_end_matches('…')));
+        assert_eq!(short_name("abcd", 3), "ab…");
+        assert_eq!(short_name("x", 0), "…");
     }
 
     #[test]
