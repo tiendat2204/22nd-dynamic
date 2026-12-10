@@ -1769,3 +1769,68 @@ read), and nobody has looked at it on a Windows machine.
 4. Hover a row → soft highlight; "Sound Settings…" opens System Settings › Sound and closes the picker.
 5. Apps view: icons, names, sliders and mute line up with the Output view's columns.
 6. VoiceOver: rows read name, type, "Current output"; the slider reads "Output volume, NN%".
+
+## Dev tab (agents, Rex, ports, recent commands) — 2026-12-10, needs a hand check
+
+A fifth island tab (Phosphor `code`, `dyn_style::dev_page::TAB_ICON`) gathers what the developer features
+already know in one page, Apple-widget style with Rex's monospaced touches. macOS only (Windows: TODO below).
+
+- **Shared** (`crates/dyn-style/src/dev_page.rs`, tested): `Board` (agents ≤ 6, running ≤ 6, ports ≤ 6, recent 5,
+  memory only), `sections()` → rows, `layout` (picker grid: 34 pt rows, 26 pt well, 22 pt caps captions, page =
+  content clamped 120–272 pt, then the wheel scrolls a row per step). `Page::Dev` is last in `Page::ALL`;
+  `Page::tabs(dev)` lists the shown tabs, so the other four keep their places. `PageState::dev_rows`,
+  `MediaChrome::dev_tab`, `TAB_GLYPH_PT` has 5 entries. Config `developer.dev_tab` (default on);
+  `Config::dev_tab_shown()` = setting && (Rex || long commands || Agents).
+- **Sections** (each only when non-empty): **Agents** (waiting first: accent well + soft accent wash, then working with
+  the brand mark and a running clock, then done / error with the status glyph and "6m ago"); **Running** (Rex blocks
+  from `RexRunning`, ignored commands left out; the program in mono, block · progress label, clock in tabular digits,
+  and a short bar under the clock when the output peek found progress — only for the one block the peek follows);
+  **Servers** (`PortOpened` / `PortClosed`; `localhost:5173` over "vite · web", tool logo, **Open** for this Mac's ports
+  — action `rex-port-visit:<port>`, the same `rex_ports::parse_port` + `open_url` path, it does not dismiss a card;
+  remote `studio-win:3000` has no Open); **Recent** (every admitted, merged command-done ≥ 2 s, shown as a card or
+  not: ✓ / ✕ / terminal glyph, the short command in mono, duration trailing, "Finished · 4m ago · api", or the first
+  error line in mono when it was read for the card).
+- **Clicks** reuse the card paths: Running / Servers rows → `rex-focus:` (as their cards), Recent rows → the card's
+  click (`rex-focus:`, `app-activate:`, `dev-open:N` for an error's file). Agent rows have no click (the hooks never
+  say which terminal a session runs in) and no hover.
+- **Live, no polling**: hooks in `dev.rs` (`on_running`, peek read, `on_port`, `PortClosed`, `clear_rex` /
+  `clear_ports`, `show_command`, `finish_failure`) and `agents.rs` (`on_event`, Agents off). The only timer: one
+  `dispatch_after(1 s)` re-reading the clocks while the Dev page is on screen and something has a clock; it stops when
+  the page is left or the island closes.
+- **Badge**: a 6 pt accent dot on the Dev tab while an agent waits; the tab's VoiceOver label then reads "Dev, agent
+  waiting".
+- **A11y**: each row is one button labelled with its words ("website, Codex, Waiting for you, 0:42, agent waiting");
+  Open reads "Open localhost:5173"; the tab is a normal tab button (Tab / Shift-Tab and swipes cycle it via
+  `gestures::cycle_page(page, forward, dev)`).
+- **Studio** › System › Developer › **Dev tab on the island** (on; greyed while Rex, long commands and Agents are all
+  off). Hiding it while on the Dev page goes back to Media.
+- **Demo**: `--demo-dev` (fake agents incl. a waiting Codex, two running blocks one with 287/432, a local and a
+  remote port, three recent commands incl. a failure with `error[E0308]`), `=end` (scrolled to the bottom),
+  `=hover` (a running row hovered), `=empty` (the empty state: "Nothing running" / "Run something in Rex, or start
+  Claude Code"). Live events leave the demo board alone.
+- Known limits: ports already listening when the island starts are not listed (`PortBoard` seeds silently, as the
+  cards); recent commands are lost on quit (by design); progress only for the one block the peek follows.
+
+### Hand-check (macOS, owner)
+
+1. Rex + Agents on: the Dev tab shows after the System tab; Studio toggle off hides it (on the Dev page → Media).
+2. Start Claude Code in a project: an Agents row "project / Claude · Working" with a ticking clock; a permission
+   request → the row turns accent and moves to the top, the tab gets the dot; answer it → back to working, no dot.
+3. `cargo build --release` in a Rex tab: a Running row with `cargo`, the clock, and after ~10 s the bar (peek on);
+   click → Rex focuses that block. When it ends, a Recent row with ✓ / ✕ and its duration.
+4. With the shell snippet, a failing build in Rex: the Recent row shows the `error[E…]` line; click opens the file
+   (as the card).
+5. `npm run dev` in Rex: a Servers row `localhost:5173` with Open → the browser opens; Ctrl-C → the row goes.
+6. Many rows: the page grows to 272 pt, then the wheel scrolls; the edges fade while more is above / below.
+7. Idle CPU with the Dev page closed: 0 %; open on the page: one short redraw per second.
+8. VoiceOver: rows read their words; the Dev tab reads "Dev, agent waiting" while one waits.
+
+### Windows — TODO
+
+Model, wording and layout are shared (`dyn_style::dev_page`); app-win does not draw the page yet, so the tab never
+shows there (`interact::step_pages` uses `Page::tabs(false)`, `Island::set_page` maps `Page::Dev` to Media,
+`tab_at` stays on four tabs). To wire it: a `DevPage` visual in `app-win/src/pages/` drawing `sections()` with the
+picker's well / row drawing from `media_extras.rs`, a fifth `tabs` button (`TAB_GLYPH_PT[4]`, glyph via `icons.rs`),
+feed a `Board` from `SystemState` (agent board events, `on_command`), `PageState::dev_rows`, and the Studio row
+(`dev.page.setting.desc.win`, `dev.page.hint.win` already exist). Rex rows stay empty until the Rex watcher runs on
+Windows.
