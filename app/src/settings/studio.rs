@@ -2759,6 +2759,10 @@ fn export_settings(mtm: MainThreadMarker) {
         return;
     }
     let Some(path) = panel.URL().and_then(|u| u.path()).map(|p| std::path::PathBuf::from(p.to_string())) else { return };
+    // The copy leaves out this Mac's state: never write it over the settings in use.
+    if super::config_path().is_some_and(|config| portable::is_same_file(&path, &config)) {
+        return tell(mtm, t("port.export.live"));
+    }
     let line = match std::fs::write(&path, portable::export_json(&super::current())) {
         Ok(()) => t("port.exported").replace("{n}", &file_name(&path)),
         Err(e) => t("port.error").replace("{n}", &e.to_string()),
@@ -2767,8 +2771,9 @@ fn export_settings(mtm: MainThreadMarker) {
 }
 
 /// About › Settings file › Import…: read a settings file leniently, list what
-/// changes and ask; on Apply keep `config.before-import.json` next to the
-/// config, then take the new settings.
+/// changes and ask; on Apply read the settings in use again (asking again if
+/// the list changed meanwhile), keep them as `config.before-import.json` next
+/// to the config, then apply the file's values over them.
 fn import_settings(mtm: MainThreadMarker) {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
@@ -2782,34 +2787,48 @@ fn import_settings(mtm: MainThreadMarker) {
         Ok(text) => text,
         Err(e) => return set_port_status(1, t("port.error").replace("{n}", &e.to_string())),
     };
-    let current = super::current();
-    let Ok(got) = portable::import(&current, &text) else {
-        return tell(mtm, t("port.import.invalid"));
+    // Ask about the settings as they are; once confirmed, read them again (the
+    // island may have moved or a switch flipped while the question was open)
+    // and ask again if the file would now change something else.
+    let mut asked: Option<Vec<portable::Change>> = None;
+    let (live, got) = loop {
+        let live = super::current();
+        let Ok(got) = portable::import(&live, &text) else {
+            return tell(mtm, t("port.import.invalid"));
+        };
+        if got.changes.is_empty() {
+            return tell(mtm, t("port.import.same"));
+        }
+        if asked.as_ref() == Some(&got.changes) {
+            break (live, got);
+        }
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&t("port.import.confirm").replace("{n}", &got.changes.len().to_string())));
+        alert.setInformativeText(&NSString::from_str(&portable::summary(&got.changes, 12, t("port.import.more"))));
+        alert.addButtonWithTitle(&NSString::from_str(t("port.import.apply")));
+        alert.addButtonWithTitle(&NSString::from_str(t("system.reset.cancel")));
+        if alert.runModal() != NSAlertFirstButtonReturn {
+            return;
+        }
+        asked = Some(got.changes);
     };
-    if got.changes.is_empty() {
-        return tell(mtm, t("port.import.same"));
-    }
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(&t("port.import.confirm").replace("{n}", &got.changes.len().to_string())));
-    alert.setInformativeText(&NSString::from_str(&portable::summary(&got.changes, 12, t("port.import.more"))));
-    alert.addButtonWithTitle(&NSString::from_str(t("port.import.apply")));
-    alert.addButtonWithTitle(&NSString::from_str(t("system.reset.cancel")));
-    if alert.runModal() != NSAlertFirstButtonReturn {
-        return;
-    }
-    // Keep what is replaced: the file as it is on disk, else the settings in use.
+    // Keep what is replaced: the settings in use now (the file may lag a pending save).
     let backup = super::config_path().map(|config| {
         let to = portable::backup_path(&config);
-        let saved = if config.exists() { std::fs::copy(&config, &to).map(drop) } else { current.save_to(&to) };
+        let saved = live.save_to(&to);
         (to, saved)
     });
     if let Some((_, Err(e))) = &backup {
         return set_port_status(1, t("port.error").replace("{n}", &e.to_string()));
     }
     let login = got.config.system.launch_at_login;
-    let next = got.config;
-    super::update(move |c| *c = next);
-    if login != current.system.launch_at_login {
+    // Only the file's values, over the settings in use.
+    super::update(move |c| {
+        if let Ok(got) = portable::import(c, &text) {
+            *c = got.config;
+        }
+    });
+    if login != live.system.launch_at_login {
         // The login item follows the setting, as when its switch is flipped.
         apply_launch_at_login(login);
     }
