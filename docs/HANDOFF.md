@@ -1005,6 +1005,54 @@ Branch `feat-dev`. On by default (no permission); the Rex part is idle while the
 - **Snippets.** zsh: `preexec` / `precmd`. bash: bash-preexec hooks when loaded, else a DEBUG trap (`__dyn_notify_debug "$_"`, so `$_` survives) chained before any existing one (read through a `mktemp` file: bash 3.2 shows no traps in `$(…)`) and `PROMPT_COMMAND` that restores `$?` for the user's own prompt commands. fish: `fish_postexec`. PowerShell: wraps `prompt`, starts `22nd-notify` detached, omits empty arguments, restores `$?` / `$LASTEXITCODE` for the original prompt. `assets/shell/test-snippets.sh` (run by `cargo test`, `crates/dyn-core/tests/shell_snippets.rs`) checks zsh and bash 3.2 against a fake `22nd-notify`, including `$?`, `$_` and a chained DEBUG trap; fish and PowerShell untested.
 - **Hand check:** a command in a background Rex tab (no Rex window showing that session) → the pill clears and its Done card arrives when it ends (validates relying on pushed `process_changed`, no fallback poll); the pill count while commands run in Rex; a block that blocks / finishes (OSC 7501) shows its card unless it is the block on screen with Rex in front; click focuses the block; quitting Rex clears the pill; quitting the app leaves no `rex events` process; a 10 s+ command in Terminal.app shows the card when Terminal is in the background and not when it is in front; Studio rows; Windows card once the CLI lands.
 
+## Rex: dev server ports and remote hosts — 2026-12-10, needs a hand check
+
+Branch `worktree-agent-a0ec7cc51175fc160`. macOS only (Windows: see TODO below).
+
+### What Rex reports (captured live, Rex 1.0.1, API revision 31)
+
+- `com.superlogical.terminal.ports` (block method, read-only): `{"status":"ok"|"partial"|"unsupported", "ports":[{"port":5173,"address":"127.0.0.1","protocol":"tcp","first_seen_at":"…","pid":20076}], "processes":[{"pid":20076,"user_id":501,"user":"…","name":"Python","path":"…","invoked_path":"…","argv0":"…","script"?:"…","cwd":"…"}], "truncated"?:true, "id"?:n}`. Rex never returns other arguments.
+- `ports_changed` (block event in `rex events --json --all`): the same object as the event's `payload`, the whole list, at most one a second per terminal. Rex's own advice: "call it once and then follow the ports_changed event". Rex scans every second while any terminal has output or input, at most every 5 minutes otherwise.
+- Seen live: **every block running Claude Code lists `127.0.0.1:49xxx` (`claude`, its IDE bridge)**, so ports in the dynamic range (49152+) are never shown.
+- `rex hosts --json`: `{"home":{"label":"","endpoint":"unix:///…/server.sock","this_machine":true,"reached":true},"hosts":[],"warnings":[]}`; with hosts, each entry is `hosts.list`'s `{id?, label, endpoints[], host_id?, icon?, added_from?, source?, updated_at?}` (this Mac has no hosts, so that shape is from `rex api describe hosts.list`). Note `rex -S <name>` with a name that is not a host's label is taken as an **address** (it probes `https://<name>`), so only labels the owner checked are used.
+- Redacted samples: `crates/dyn-core/testdata/rex/` (`ports_reply.json`, `ports_idle.json`, `ports_changed.jsonl`, `hosts_none.json`, `hosts_doc.json`).
+
+### What changed
+
+- **`dyn_core::rex_ports`** (pure, tested): `parse_ports`, `parse_ports_event` (cheap prefilter on `"ports_changed"`), `program_label` (first of script / argv0 / name, base name, `.js`/`.py`… dropped), `is_dev_port` (TCP, 1–49151, bound to loopback or wildcard), `PortBoard` (seed silently; a port shows once per appearance; closed → `Closed`, no card; a `partial` reply only adds; `unsupported` changes nothing), `PortNudges` (after a program starts in a block: checks at +3 s, +10 s, +30 s, then none), `open_url(port)` / `parse_port` (the only link: `http://localhost:<u16>/`, never text from Rex).
+- **`dyn_core::rex_hosts`** (pure, tested): `parse_hosts`, `valid_label` (`[A-Za-z0-9._-]`, ≤ 64, never starting with `-` or `.`), `watch_list` (valid, case-insensitive unique, at most 8), `with_host` (`api · studio-win`).
+- **`dyn_core::dev::DevEvent`**: `PortOpened(PortCard)`, `PortClosed { block_id, port }` (additive).
+- **`dyn-rex`**: `Call::Ports`, `Call::Hosts`; each new terminal block's ports are read once with its process / status; `ports_changed` is followed; the nudges above are the only extra calls. `start_remote(sink, label)`: the same watcher with `-S <label>` before every argument, connected at once (no local app needed), same 3 s → 60 s back-off, child killed on stop. `tag_remote` adds the host to names and to `PortCard::host`. **`Hub`**: local watcher + one per checked host; merges running lists, forwards only this machine's on-screen blocks, routes a click's `rex focus` to the session's server; a remote host going away takes only its pill entries, waiting cards and port cards; this machine's Rex quitting still sends `RexGone` (every Rex card goes, as before), then re-sends the remote hosts' running blocks. `list_hosts()`.
+- **macOS** (`app/src/dev.rs`): port card = alert card (attention blue, `globe`, title `localhost:5173` in monospace via the new additive `Activity::mono`, subtitle `vite · web`, Open + ×, 8 s); Open / a click on the card opens the default browser (`DYN_OPEN_DRY_RUN=1` logs instead). A remote host's port reads `studio-win:3000` with only × (decision: shown, never opened — localhost would be this Mac). Remote cards carry ` · <host>` in the block name (Done card subtitle, waiting card title, pill). Studio › System › Developer: **Dev server ports** (on) and **Remote hosts** (a checkbox per host from `rex hosts --json`, plus any checked host Rex no longer lists; all off by default; no hosts → the description says "No Rex hosts yet. Add one with rex hosts add."; Rex not answering → "Rex did not answer…"). Both rows are disabled while "Rex terminal" is off. Hosts are read off the main thread when Rex launches and each time Studio opens (the first Studio open before any read waits for one `rex hosts` call, ≤ 5 s).
+- Config: `developer.ports` (default `true`), `developer.hosts` (default `[]`, sanitised by `watch_list`). i18n: `dev.ports*`, `dev.hosts*` in en / vi / zh.
+- Demo flags: `--demo-port` (local card with Open), `--demo-port=remote` (remote card, × only), `--demo-remote` (a build finished on `studio-win`).
+- Probe: `cargo run -p dyn-rex --example rex_probe 30 [host…]` also prints port numbers; `rex_probe --hosts` prints the host list.
+
+### Hand-check (macOS, owner)
+
+1. In a Rex tab run a dev server (`npm run dev`, `python3 -m http.server 8000`): within a few seconds a card `localhost:<port>` over "<program> · <tab>" with Open. Open → the default browser at `http://localhost:<port>/`; the card goes.
+2. Stop the server (Ctrl-C): no card, nothing else happens. Start it again: one new card.
+3. A tab already serving a port when the island starts (or when Rex is opened): no card for it.
+4. A block running Claude Code: never a card for its `127.0.0.1:49xxx` port.
+5. A server bound to a LAN address only (`--host 192.168.x.x`): no card (localhost would not reach it).
+6. Studio › Developer › Dev server ports off: no port cards; on again: new servers show again. Rex terminal off: both new rows are greyed.
+7. Remote hosts with no hosts: the row reads "No Rex hosts yet…". Add one (`rex hosts add studio <endpoint>`), reopen Studio: a `studio` checkbox, unchecked.
+8. Check it: `ps` shows one `rex -S studio --autostart=false events --json --all`; a command finishing / a block waiting on that host shows its card with "· studio"; a dev server there shows `studio:<port>` without Open. Uncheck it: the child is gone (`ps`), its cards go.
+9. Unreachable host checked: no cards, no CPU (one failed `rex -S` connect per back-off step, up to 60 s apart).
+10. Quit the app: no `rex events` child (local or remote) is left.
+11. Idle CPU with Rex open and nothing running: ~0 % (no polling; checks only after a program starts).
+12. Light and dark: card readable in both (`--demo-port`, `--demo-port=remote`, `--demo-remote`).
+
+### Windows — TODO
+
+The Rex watcher does not run on Windows yet (owner: hidden), so neither feature is wired there. `dyn_core::{rex_ports, rex_hosts}` and `dyn-rex` (incl. `Hub`) are portable; to wire: start `dyn_rex::Hub` in `app-win` like macOS `dev::on_settings`, handle `DevEvent::PortOpened` / `PortClosed` in `SystemState`, and show the card with an Open button (reuse the meeting banner's Join button in `app-win/src/banner_view.rs`, action `rex-port-open:<port>` validated with `rex_ports::parse_port`), plus the two Studio rows (`dev.ports*`, `dev.hosts*`; add `.win` variants only if the wording differs).
+
+### Risks
+
+- `Activity::mono` resets the alert title's font on every render (same font as before when false); watch for a size jump if the title role's size changes with the island scale.
+- The first Studio open before any host read blocks the main thread for one `rex hosts --json` (normally tens of ms).
+- Remote waiting / port cards are dropped when this Mac's Rex quits (the app's `RexGone` clears every Rex card); remote running blocks come back at once.
+
 ## Verified on a real Mac (2026-12-09)
 
 Real app, real Chrome/YouTube media, pointer driven with CGEvents (no clicks by hand yet):

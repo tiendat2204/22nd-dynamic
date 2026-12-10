@@ -15,8 +15,11 @@
 //!   event"). The server scans in the background (every second while any
 //!   terminal has output or input), at most one event a second per terminal.
 //!
-//! So nothing here polls: the watcher seeds each block once (silently: a
-//! port already open when watching began is not news) and follows the event.
+//! So nothing polls: the watcher seeds each block once (silently: a port
+//! already open when watching began is not news) and follows the event.
+//! Because a quiet terminal is scanned at most every 5 minutes, a program
+//! starting in a block also gets three checks ([`PortNudges`]: +3 s, +10 s,
+//! +30 s), then none until the next start.
 //!
 //! What counts as a dev server port ([`is_dev_port`]): TCP, bound to a
 //! loopback or wildcard address (so `localhost` reaches it), and below the
