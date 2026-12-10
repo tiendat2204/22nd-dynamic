@@ -799,6 +799,32 @@ impl Default for Agents {
     }
 }
 
+// ------------------------------------------------------------------ updates
+
+/// In-app updates (`dyn_update`): the automatic check and what the user
+/// already saw or skipped.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// Check GitHub for a newer release at launch and once a day.
+    pub auto_check: bool,
+    /// The version whose island card was shown (it is shown once per version).
+    pub announced: String,
+    /// "Skip This Version": no card for it (Studio still offers it).
+    pub skipped: String,
+}
+
+impl Updates {
+    /// Longest stored version string (a strict version is shorter).
+    pub const VERSION_MAX: usize = 64;
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Updates { auto_check: true, announced: String::new(), skipped: String::new() }
+    }
+}
+
 // ------------------------------------------------------------------ motion
 
 /// How the island moves (Rex's "Animation style"). Reduce Motion (macOS) /
@@ -935,6 +961,7 @@ pub struct Config {
     pub calendar: Calendar,
     pub developer: Developer,
     pub agents: Agents,
+    pub updates: Updates,
 }
 
 impl Default for Config {
@@ -955,6 +982,7 @@ impl Default for Config {
             calendar: Calendar::default(),
             developer: Developer::default(),
             agents: Agents::default(),
+            updates: Updates::default(),
         }
     }
 }
@@ -978,6 +1006,9 @@ impl Config {
     pub fn reset_keeping_language(&self) -> Config {
         let mut c = Config::default();
         c.system.language = self.system.language;
+        // What the updater announced / the user skipped is memory, not a setting.
+        c.updates.announced = self.updates.announced.clone();
+        c.updates.skipped = self.updates.skipped.clone();
         c
     }
 
@@ -1034,6 +1065,11 @@ impl Config {
         let n = &mut self.notifications;
         let (lo, hi) = Notifications::DURATION_RANGE_MS;
         n.duration_ms = n.duration_ms.clamp(lo, hi);
+
+        let u = &mut self.updates;
+        for v in [&mut u.announced, &mut u.skipped] {
+            *v = v.trim().chars().take(Updates::VERSION_MAX).collect();
+        }
 
         let a = &mut self.agents;
         let (lo, hi) = Agents::TIMEOUT_RANGE_S;
@@ -1733,5 +1769,22 @@ mod tests {
         let c = Config::from_json(r#"{"developer": {"ports": false, "hosts": ["studio-win", "-oProxyCommand=x", "a b", "STUDIO-WIN", "attic"]}}"#);
         assert!(!c.developer.ports);
         assert_eq!(c.developer.hosts, ["studio-win", "attic"]);
+    }
+
+    #[test]
+    fn updates_default_on_and_survive_reset() {
+        // A config from before the updater: the check is on.
+        let c = Config::from_json(r#"{"version": 1, "system": {}}"#);
+        assert!(c.updates.auto_check);
+        assert_eq!(c.updates.skipped, "");
+        let mut c = Config::from_json(r#"{"updates": {"auto_check": false, "skipped": " 0.3.0 ", "announced": "0.3.0"}}"#);
+        assert!(!c.updates.auto_check);
+        assert_eq!(c.updates.skipped, "0.3.0");
+        c.updates.skipped = "x".repeat(500);
+        c.clamp();
+        assert_eq!(c.updates.skipped.len(), Updates::VERSION_MAX);
+        let r = c.reset_keeping_language();
+        assert!(r.updates.auto_check);
+        assert_eq!(r.updates.announced, "0.3.0");
     }
 }
