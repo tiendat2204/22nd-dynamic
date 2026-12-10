@@ -23,6 +23,7 @@
 //! by a timer that exists only while it slides.
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -41,8 +42,11 @@ const SUBCLASS_ID: usize = 0x5453_5731; // "TSW1"
 const TIMER_ID: usize = 1;
 const FRAME_MS: u32 = 15;
 
-/// Per-control state, owned by the subclass (freed at `WM_NCDESTROY`).
+/// Per-control state, shared by the subclass (its reference dropped at `WM_NCDESTROY`) and
+/// every callback still running (a click can rebuild the page and destroy the switch under it).
 struct State {
+    /// `WM_NCDESTROY` ran: touch nothing after the default call.
+    gone: Cell<bool>,
     /// The pointer is over the track.
     hot: Cell<bool>,
     /// Knob slide position now / where the slide started / where it ends (`-1` = not yet painted).
@@ -56,7 +60,8 @@ struct State {
 
 /// Turn a freshly created `BS_AUTOCHECKBOX` button into a switch.
 pub fn attach(hwnd: HWND) {
-    let state = Box::into_raw(Box::new(State {
+    let state = Rc::into_raw(Rc::new(State {
+        gone: Cell::new(false),
         hot: Cell::new(false),
         pos: Cell::new(0.0),
         from: Cell::new(0.0),
@@ -67,7 +72,7 @@ pub fn attach(hwnd: HWND) {
     let ok = unsafe { SetWindowSubclass(hwnd, Some(proc), SUBCLASS_ID, state as usize) };
     if !ok.as_bool() {
         // SAFETY: the subclass did not take the pointer.
-        drop(unsafe { Box::from_raw(state) });
+        drop(unsafe { Rc::from_raw(state) });
     }
 }
 
@@ -216,8 +221,13 @@ fn draw(hwnd: HWND, st: &State, hdc: HDC, w: i32, h: i32) {
 // ------------------------------------------------------------------ subclass procedure
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
-    // SAFETY: `data` is the `State` box leaked by `attach`, alive until WM_NCDESTROY.
-    let st = unsafe { &*(data as *const State) };
+    // SAFETY: `data` is the subclass's `Rc` from `attach`, alive until WM_NCDESTROY drops
+    // it; this callback takes its own reference first, so `st` outlives a nested destroy.
+    let st: Rc<State> = unsafe {
+        Rc::increment_strong_count(data as *const State);
+        Rc::from_raw(data as *const State)
+    };
+    let st = &*st;
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
@@ -268,14 +278,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            refresh(hwnd, st);
+            if !st.gone.get() {
+                refresh(hwnd, st);
+            }
             r
         }
         WM_MOUSELEAVE => {
             st.hot.set(false);
             // Let the native button clear its own hot state too.
             let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            refresh(hwnd, st);
+            if !st.gone.get() {
+                refresh(hwnd, st);
+            }
             r
         }
         WM_TIMER if wparam.0 == TIMER_ID => {
@@ -284,17 +298,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_NCDESTROY => {
             unsafe {
+                st.gone.set(true);
                 let _ = KillTimer(Some(hwnd), TIMER_ID);
                 let _ = RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS_ID);
-                // SAFETY: the subclass is gone; nothing else holds the pointer.
-                drop(Box::from_raw(data as *mut State));
+                // SAFETY: the subclass is gone: drop its reference (callbacks still on the
+                // stack keep their own).
+                drop(Rc::from_raw(data as *const State));
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
         }
         _ => {
             let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            // Anything that can change the picture: the button's own state machine ran.
-            if matches!(
+            // Anything that can change the picture: the button's own state machine ran
+            // (unless that destroyed the switch).
+            if !st.gone.get() && matches!(
                 msg,
                 WM_LBUTTONDOWN
                     | WM_LBUTTONUP
