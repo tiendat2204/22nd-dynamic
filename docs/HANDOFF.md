@@ -1761,6 +1761,10 @@ Windows only (`app-win`), checked live on Windows. "Two activities in one island
   re-use their buffers. Only the current mode's size is measured, not all four. The timer second
   (`Island::set_timer`) and the media page's position tick (`Island::set_position`) redraw their labels only.
   While the island is hidden, nothing is drawn: the content is kept and diffed on show.
+  Measured on the UI thread over 90 s (debug build, own instance, timer running; before = `50f97c3`):
+  - Compact timer pill: 188 / 297 ms after, against 203 / 406 ms before.
+  - Expanded media page with fake media: 250 ms after, against 266 ms before.
+  Whole-process totals (15.6 ms ticks, background threads) stayed inside the run-to-run noise.
 
 Not done / to check by hand:
 - Studio has no "Second activity" row yet (`dyn-win-studio`, not this lane). The setting works from `config.json`.
