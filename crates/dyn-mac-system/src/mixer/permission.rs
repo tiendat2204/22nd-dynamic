@@ -29,10 +29,17 @@ fn spi() -> (Option<Preflight>, Option<Request>) {
         // SAFETY: dlopen / dlsym with NUL-terminated names; null on failure.
         unsafe {
             let h = dlopen(TCC.as_ptr(), RTLD_NOW);
-            if h.is_null() {
-                return (0, 0);
+            let found = if h.is_null() {
+                (0, 0)
+            } else {
+                (dlsym(h, c"TCCAccessPreflight".as_ptr()) as usize, dlsym(h, c"TCCAccessRequest".as_ptr()) as usize)
+            };
+            // Logged once: without it the permission reads as unknown, so the
+            // mixer lists apps but builds no taps.
+            if found.0 == 0 || found.1 == 0 {
+                eprintln!("22nd Dynamic: TCC SPI unavailable; the mixer cannot check the audio-capture permission and makes no taps");
             }
-            (dlsym(h, c"TCCAccessPreflight".as_ptr()) as usize, dlsym(h, c"TCCAccessRequest".as_ptr()) as usize)
+            found
         }
     });
     // SAFETY: non-null symbols of the documented-by-use signatures above.

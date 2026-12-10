@@ -1120,8 +1120,16 @@ Review fixes (macOS):
   speakers) onto the output's first two channels, interleaved or not; anything but Float32 → no tap.
 - No tap is built until the audio-capture permission is granted (a tap without it delivers silence while it mutes
   the app); the sheet shows the Allow hint for adjusted apps meanwhile, and the taps come after the grant.
-- A new tap ramps from 100 % to its level over the first buffer; before it is destroyed it ramps back to 100 %
-  (~40 ms). There can still be a short gap or doubling while the app's own path takes over from the tap.
+- A new tap ramps from 100 % to its level over the first buffer (from 0 when the aggregate came up slowly: the app
+  was silent meanwhile). Only a final removal (back to 100 % unmuted, feature off, quit) ramps back to 100 %
+  (~40 ms, `tap::retire`); a rebuild (a helper process spawned, output switched) makes the new tap at the app's
+  level first, then drops the old one without a ramp, so a turned-down app never blips at full volume. There can
+  still be a short gap or doubling at those hand-overs.
+- The tap stream is found fail-closed: the aggregate must have exactly the output device's own input streams + 1,
+  with the tap's channel count (`tfmt`), else no tap. The permission is cached (re-read every 5 s until granted,
+  and on the prompt's answer); a revoke while running is only seen after a restart.
+- Merge note: feat-calendar also adds `packaging/entitlements.plist` — whichever lands second merges both
+  entitlements into one file.
 - Helpers outside the app's bundle-id space (Safari's WebContent) roll up through the responsible PID (private
   `responsibility_get_pid_responsible_for_pid`, dlsym; skipped when missing).
 - `kAudioTapPropertyDescription` ownership is not documented (the UID is +1): read as +0 and retained, so at worst

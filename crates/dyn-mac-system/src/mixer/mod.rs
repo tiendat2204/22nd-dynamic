@@ -155,6 +155,35 @@ struct Mixer {
     blocked: bool,
     last: Option<MixerState>,
     start: Instant,
+    /// Cached audio-capture permission ([`Mixer::granted`]) and when it was read.
+    permission: Option<bool>,
+    permission_read: Option<Instant>,
+}
+
+/// What becomes of a live tap when the apps, levels or output change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TapFate {
+    Keep,
+    /// Same app and level, new process objects or output: a new tap replaces
+    /// it at the same level (no ramp through full volume).
+    Rebuild,
+    /// Back to 100 % unmuted: ramp out to full volume, where the app's own
+    /// path resumes.
+    Retire,
+    /// The app is gone: nothing to protect, just destroy it.
+    Drop,
+}
+
+fn tap_fate(adjusted: bool, app_present: bool, same_objects: bool, same_device: bool) -> TapFate {
+    if !app_present {
+        TapFate::Drop
+    } else if !adjusted {
+        TapFate::Retire
+    } else if same_objects && same_device {
+        TapFate::Keep
+    } else {
+        TapFate::Rebuild
+    }
 }
 
 /// Where the listeners post: the running mixer thread's sender (`None`
@@ -196,6 +225,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
         blocked: false,
         last: None,
         start: Instant::now(),
+        permission: None,
+        permission_read: None,
     };
     let _ = tx.send(Cmd::Refresh);
     while let Ok(cmd) = rx.recv() {
@@ -206,7 +237,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
             break;
         }
     }
-    m.taps.clear();
+    // Off / quit: every app ramps back to full volume on its own path.
+    tap::retire(m.taps.drain().map(|(_, t)| t));
     for o in watched {
         // SAFETY: same proc / client as the registration; fails harmlessly for gone objects.
         unsafe { AudioObjectRemovePropertyListener(o, &RUNNING, on_change, client) };
@@ -237,16 +269,16 @@ impl Mixer {
                 Cmd::Mute(key, muted) => m.levels.set_muted(&key, muted),
                 // Granted: the adjusted apps get their taps now (`sync_taps`).
                 Cmd::Permission(granted) => {
+                    m.permission = Some(granted);
+                    m.permission_read = Some(Instant::now());
                     m.blocked = !granted && m.apps.iter().any(|a| m.levels.adjusted(&a.key));
                     refresh |= granted;
                 }
             }
             next = rx.try_recv().ok();
         }
-        if device {
-            // Every aggregate is built around the old output.
-            m.taps.clear();
-        }
+        // A new output rebuilds every tap in `sync_taps` (their aggregates
+        // render to the old one).
         if refresh || device {
             m.apps = read_apps();
             // Each process's "running output" flips when it starts / stops.
@@ -269,25 +301,51 @@ impl Mixer {
     /// Bring the live taps in line with the levels and the apps: drop the
     /// unwanted / stale ones, make the missing ones, set every gain.
     fn sync_taps(&mut self) {
-        let device_uid = default_output().and_then(|d| get_string(d, PropertyAddress::new(DEVICE_UID, SCOPE_GLOBAL)));
-        let Some(uid) = device_uid.filter(|u| !tap::is_ours(u)) else {
-            self.taps.clear();
+        let device = default_output();
+        let device_uid = device.and_then(|d| get_string(d, PropertyAddress::new(DEVICE_UID, SCOPE_GLOBAL)));
+        let (Some(device), Some(uid)) = (device, device_uid.filter(|u| !tap::is_ours(u))) else {
+            tap::retire(self.taps.drain().map(|(_, t)| t));
             return;
         };
         // Without the audio-capture permission a tap delivers silence while it
         // mutes the app: build none until it is granted (the sheet says so).
-        let granted = permission::status() == Some(true);
-        if !granted {
-            self.taps.clear();
+        if !self.granted() {
+            tap::retire(self.taps.drain().map(|(_, t)| t));
             self.blocked = self.apps.iter().any(|a| self.levels.adjusted(&a.key));
             return;
         }
-        let apps = &self.apps;
-        let levels = &self.levels;
-        self.taps.retain(|key, t| {
-            let app = apps.iter().find(|a| &a.key == key);
-            levels.adjusted(key) && app.is_some_and(|a| a.objects == t.objects) && t.device_uid == uid
-        });
+        let fates: Vec<(String, TapFate)> = self
+            .taps
+            .iter()
+            .map(|(key, t)| {
+                let app = self.apps.iter().find(|a| &a.key == key);
+                let fate = tap_fate(self.levels.adjusted(key), app.is_some(), app.is_some_and(|a| a.objects == t.objects), t.device_uid == uid);
+                (key.clone(), fate)
+            })
+            .collect();
+        let mut retiring = Vec::new();
+        for (key, fate) in fates {
+            match fate {
+                TapFate::Keep => {}
+                TapFate::Drop => drop(self.taps.remove(&key)),
+                TapFate::Retire => retiring.extend(self.taps.remove(&key)),
+                TapFate::Rebuild => {
+                    let Some(a) = self.apps.iter().find(|a| a.key == key) else { continue };
+                    let (level, muted) = self.levels.get(&key);
+                    let gain = mixer::tap_amplitude(level, muted);
+                    // The new tap first, already at the app's level; then the
+                    // old one goes without a ramp (no blip at full volume).
+                    match Tap::new(&key, &a.objects, device, &uid, gain, gain) {
+                        Ok(new) => drop(self.taps.insert(key, new)),
+                        Err(e) => {
+                            eprintln!("22nd Dynamic: mixer tap rebuild for {key}: {e:?}");
+                            retiring.extend(self.taps.remove(&key));
+                        }
+                    }
+                }
+            }
+        }
+        tap::retire(retiring);
         for a in &self.apps {
             let (level, muted) = self.levels.get(&a.key);
             let gain = mixer::tap_amplitude(level, muted);
@@ -298,7 +356,8 @@ impl Mixer {
             if !self.levels.adjusted(&a.key) || a.objects.is_empty() {
                 continue;
             }
-            match Tap::new(&a.key, &a.objects, &uid, gain) {
+            // From full volume: the app was on its own path until now.
+            match Tap::new(&a.key, &a.objects, device, &uid, gain, 1.0) {
                 Ok(t) => {
                     self.taps.insert(a.key.clone(), t);
                     self.blocked = false;
@@ -311,6 +370,20 @@ impl Mixer {
                 Err(e) => eprintln!("22nd Dynamic: mixer tap for {}: {e:?}", a.key),
             }
         }
+    }
+
+    /// The audio-capture permission, cached: `TCCAccessPreflight` is an IPC,
+    /// too slow for every slider step. Re-read at most every 5 s until granted
+    /// (and on the prompt's answer, `Cmd::Permission`).
+    fn granted(&mut self) -> bool {
+        if self.permission == Some(true) {
+            return true;
+        }
+        if self.permission_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+            self.permission = permission::status();
+            self.permission_read = Some(Instant::now());
+        }
+        self.permission == Some(true)
     }
 
     /// The rows: apps playing, heard this session, or adjusted.
@@ -412,4 +485,23 @@ fn responsible_pid(pid: u32) -> Option<u32> {
     // SAFETY: a non-null symbol of this signature (pid_t → pid_t).
     let r = unsafe { std::mem::transmute::<usize, Responsible>(f)(pid as i32) };
     (r > 0).then_some(r as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taps_retire_only_when_the_app_goes_back_to_full_volume() {
+        // Still turned down, same processes and output: kept.
+        assert_eq!(tap_fate(true, true, true, true), TapFate::Keep);
+        // A helper spawned / the output switched: rebuilt at its level, no ramp.
+        assert_eq!(tap_fate(true, true, false, true), TapFate::Rebuild);
+        assert_eq!(tap_fate(true, true, true, false), TapFate::Rebuild);
+        // Back to 100 % unmuted: ramps out to full volume.
+        assert_eq!(tap_fate(false, true, true, true), TapFate::Retire);
+        assert_eq!(tap_fate(false, true, false, false), TapFate::Retire);
+        // The app quit: just destroyed.
+        assert_eq!(tap_fate(true, false, false, false), TapFate::Drop);
+    }
 }

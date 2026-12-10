@@ -32,6 +32,7 @@ const PROP_IS_ALIVE: u32 = fourcc(b"livn");
 const PROP_TAP_LIST: u32 = fourcc(b"tps#");
 const PROP_TAP_DESCRIPTION: u32 = fourcc(b"tdsc");
 const PROP_STREAM_FORMAT: u32 = fourcc(b"sfmt");
+const PROP_TAP_FORMAT: u32 = fourcc(b"tfmt");
 const FORMAT_LPCM: u32 = fourcc(b"lpcm");
 const FLAG_FLOAT: u32 = 1;
 const FLAG_NON_INTERLEAVED: u32 = 1 << 5;
@@ -127,6 +128,10 @@ fn destroy_tap(tap: AudioObjectID) -> OSStatus {
     }
 }
 
+/// Waits (10 ms each) for the aggregate after which the app has been silent
+/// long enough that the tap fades in from 0.
+const SLOW_ONSET: u32 = 5;
+
 /// Why a tap could not be made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TapError {
@@ -173,11 +178,19 @@ fn buffers_of(f: &StreamFormat) -> usize {
 }
 
 /// Where to read and write, from the aggregate's input and output streams.
-/// The tap's stream is the last input stream (the sub-device's own inputs,
-/// such as a headset microphone, come first and are never played). Everything
-/// must be Float32, else no plan (no tap is made).
-pub(crate) fn plan(inputs: &[StreamFormat], outputs: &[StreamFormat]) -> Option<Plan> {
+/// The tap's stream follows the output sub-device's own `sub_inputs` input
+/// streams (such as a headset microphone, never played): the aggregate must
+/// have exactly one more input stream than the sub-device, with the tap's
+/// channel count (`tap_channels`, when known), else no plan — failing closed
+/// rather than playing the wrong stream. Everything must be Float32.
+pub(crate) fn plan(inputs: &[StreamFormat], outputs: &[StreamFormat], sub_inputs: usize, tap_channels: Option<usize>) -> Option<Plan> {
+    if inputs.len() != sub_inputs + 1 {
+        return None;
+    }
     let tap = inputs.last().filter(|f| f.float32 && f.channels > 0)?;
+    if tap_channels.is_some_and(|c| c != tap.channels) {
+        return None;
+    }
     let out = outputs.first().filter(|f| f.float32 && f.channels > 0)?;
     let in_buf = inputs[..inputs.len() - 1].iter().map(buffers_of).sum();
     Some(Plan { in_buf, in_ch: tap.channels, in_interleaved: tap.interleaved, out_buf: 0, out_ch: out.channels, out_interleaved: out.interleaved })
@@ -250,9 +263,12 @@ fn set_live(tap: AudioObjectID, aggregate: AudioObjectID) {
 
 impl Tap {
     /// Tap `objects` (one app's process objects), out to the output device
-    /// `device_uid`, and start rendering. The first buffer ramps from full
-    /// volume (where the app was) to `gain`.
-    pub fn new(key: &str, objects: &[AudioObjectID], device_uid: &str, gain: f32) -> Result<Tap, TapError> {
+    /// `device` (`device_uid`), and start rendering at `gain`, ramping over the
+    /// first buffer from `from` (1.0: the app was at full volume on its own
+    /// path; `gain`: a rebuild that replaces a tap already at `gain`). When
+    /// the aggregate came up slowly the app was silent meanwhile: the ramp
+    /// starts from 0 instead.
+    pub fn new(key: &str, objects: &[AudioObjectID], device: AudioObjectID, device_uid: &str, gain: f32, from: f32) -> Result<Tap, TapError> {
         let (create, _) = tap_api().ok_or(TapError::Unsupported)?;
         let class = AnyClass::get(c"CATapDescription").ok_or(TapError::Unsupported)?;
         let numbers: Vec<Retained<NSNumber>> = objects.iter().map(|&o| NSNumber::new_u32(o)).collect();
@@ -283,7 +299,7 @@ impl Tap {
             io: std::ptr::null_mut(),
             shared: Box::new(Shared {
                 target: AtomicU32::new(gain.to_bits()),
-                applied: AtomicU32::new(1.0f32.to_bits()),
+                applied: AtomicU32::new(from.to_bits()),
                 plan: Plan { in_buf: 0, in_ch: 0, in_interleaved: true, out_buf: 0, out_ch: 0, out_interleaved: true },
             }),
             objects: objects.to_vec(),
@@ -316,15 +332,19 @@ impl Tap {
         // The aggregate brings its sub-devices up first; starting before it
         // is alive gives silent buffers (the app would drop out), and its
         // streams are only final then. Wait a little on this (non-realtime) thread.
-        for _ in 0..50 {
-            if get::<u32>(t.aggregate, PropertyAddress::new(PROP_IS_ALIVE, SCOPE_GLOBAL)) == Some(1) {
-                break;
-            }
+        let mut waited = 0;
+        while waited < 50 && get::<u32>(t.aggregate, PropertyAddress::new(PROP_IS_ALIVE, SCOPE_GLOBAL)) != Some(1) {
             std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        if waited >= SLOW_ONSET {
+            t.shared.applied.store(0f32.to_bits(), Relaxed);
         }
         let inputs = stream_formats(t.aggregate, SCOPE_INPUT);
         let outputs = stream_formats(t.aggregate, SCOPE_OUTPUT);
-        t.shared.plan = plan(&inputs, &outputs).ok_or(TapError::Format)?;
+        let sub_inputs = stream_formats(device, SCOPE_INPUT).len();
+        let tap_channels = get::<Asbd>(t.tap, PropertyAddress::new(PROP_TAP_FORMAT, SCOPE_GLOBAL)).map(|f| f.channels_per_frame as usize).filter(|&c| c > 0);
+        t.shared.plan = plan(&inputs, &outputs, sub_inputs, tap_channels).ok_or(TapError::Format)?;
         let client = (&*t.shared as *const Shared).cast_mut().cast::<c_void>();
         // SAFETY: `client` points into the boxed shared state, alive until the proc is destroyed in Drop.
         let st = unsafe { AudioDeviceCreateIOProcID(t.aggregate, render, client, &mut t.io) };
@@ -345,15 +365,27 @@ impl Tap {
     }
 }
 
+/// The tap goes for good (back to 100 % unmuted, feature off, quit): ramp
+/// every one to full volume — where the app's own path resumes — over the
+/// next buffers, then destroy them. A plain drop (a rebuild, whose new tap
+/// already plays; the app gone) skips the ramp.
+pub fn retire(taps: impl IntoIterator<Item = Tap>) {
+    let taps: Vec<Tap> = taps.into_iter().collect();
+    if taps.is_empty() {
+        return;
+    }
+    for t in &taps {
+        t.set_gain(1.0);
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    drop(taps);
+}
+
 impl Drop for Tap {
     fn drop(&mut self) {
         // SAFETY: tearing down exactly what `new` created, in reverse order.
         unsafe {
             if !self.io.is_null() {
-                // Ramp back to full volume (where the app's own path resumes)
-                // over the next buffers, then stop.
-                self.set_gain(1.0);
-                std::thread::sleep(Duration::from_millis(40));
                 AudioDeviceStop(self.aggregate, self.io);
                 AudioDeviceDestroyIOProcID(self.aggregate, self.io);
             }
@@ -545,22 +577,31 @@ mod tests {
     #[test]
     fn plan_reads_the_tap_stream_never_the_headset_mic() {
         // Output device with a mic (1 ch, non-interleaved: 1 buffer), then the tap.
-        let p = plan(&[fmt(1, false), fmt(2, true)], &[fmt(2, true)]).unwrap();
+        let p = plan(&[fmt(1, false), fmt(2, true)], &[fmt(2, true)], 1, Some(2)).unwrap();
         assert_eq!((p.in_buf, p.in_ch, p.in_interleaved), (1, 2, true));
         // A non-interleaved 2-ch input first takes two buffers.
-        let p = plan(&[fmt(2, false), fmt(2, false)], &[fmt(4, false)]).unwrap();
+        let p = plan(&[fmt(2, false), fmt(2, false)], &[fmt(4, false)], 1, None).unwrap();
         assert_eq!((p.in_buf, p.out_buf, p.out_ch, p.out_interleaved), (2, 0, 4, false));
         // Just the tap.
-        assert_eq!(plan(&[fmt(2, true)], &[fmt(2, true)]).unwrap().in_buf, 0);
+        assert_eq!(plan(&[fmt(2, true)], &[fmt(2, true)], 0, Some(2)).unwrap().in_buf, 0);
+    }
+
+    #[test]
+    fn plan_fails_closed_when_the_tap_stream_is_unclear() {
+        // One input more or less than the sub-device's own + the tap.
+        assert_eq!(plan(&[fmt(1, false), fmt(2, true)], &[fmt(2, true)], 0, None), None);
+        assert_eq!(plan(&[fmt(2, true)], &[fmt(2, true)], 1, None), None);
+        // The last stream is not the tap's channel count.
+        assert_eq!(plan(&[fmt(1, false), fmt(1, true)], &[fmt(2, true)], 1, Some(2)), None);
     }
 
     #[test]
     fn plan_needs_float32_a_tap_and_an_output() {
         let int16 = StreamFormat { channels: 2, interleaved: true, float32: false };
-        assert_eq!(plan(&[int16], &[fmt(2, true)]), None);
-        assert_eq!(plan(&[fmt(2, true)], &[int16]), None);
-        assert_eq!(plan(&[], &[fmt(2, true)]), None);
-        assert_eq!(plan(&[fmt(2, true)], &[]), None);
+        assert_eq!(plan(&[int16], &[fmt(2, true)], 0, None), None);
+        assert_eq!(plan(&[fmt(2, true)], &[int16], 0, None), None);
+        assert_eq!(plan(&[], &[fmt(2, true)], 0, None), None);
+        assert_eq!(plan(&[fmt(2, true)], &[], 0, None), None);
     }
 
     #[test]

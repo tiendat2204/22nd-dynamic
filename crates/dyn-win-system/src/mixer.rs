@@ -35,6 +35,9 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+/// Scans a queued change waits for its app's sessions before it is dropped.
+const QUEUE_SCANS: u8 = 5;
+
 /// Event context on our own `SetMasterVolume` / `SetMute` calls.
 const MIXER_EVENT_CONTEXT: GUID = GUID::from_u128(0x2b6f_0f4e_88a1_4d6c_9e57_61c2_0b3d_a917);
 
@@ -219,8 +222,9 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
     let mut names: HashMap<String, String> = HashMap::new();
     let mut last: Option<Vec<MixerApp>> = None;
     let mut bound = bind(&enumerator, &tx);
-    // Changes sent before their app's sessions were read: (level, mute) by key.
-    let mut queued: HashMap<String, (Option<f32>, Option<bool>)> = HashMap::new();
+    // Changes sent before their app's sessions were read: (level, mute, scans
+    // left) by key. Dropped after a few scans or on a rebind (another output).
+    let mut queued: HashMap<String, (Option<f32>, Option<bool>, u8)> = HashMap::new();
     let _ = tx.send(Cmd::Refresh);
     'run: while let Ok(cmd) = rx.recv() {
         let mut refresh = false;
@@ -235,6 +239,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
                     refresh = true;
                 }
                 Cmd::Rebind => {
+                    queued.clear();
                     drop(bound.take());
                     bound = bind(&enumerator, &tx);
                     refresh = true;
@@ -243,12 +248,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
                 // rebind), the change waits for them.
                 Cmd::Level(key, level) => {
                     if !set_level(&bound, &key, level) {
-                        queued.entry(key).or_default().0 = Some(level);
+                        let q = queued.entry(key).or_insert((None, None, QUEUE_SCANS));
+                        (q.0, q.2) = (Some(level), QUEUE_SCANS);
                     }
                 }
                 Cmd::Mute(key, muted) => {
                     if !set_muted(&bound, &key, muted) {
-                        queued.entry(key).or_default().1 = Some(muted);
+                        let q = queued.entry(key).or_insert((None, None, QUEUE_SCANS));
+                        (q.1, q.2) = (Some(muted), QUEUE_SCANS);
                     }
                 }
             }
@@ -262,7 +269,7 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
             None => Vec::new(),
         };
         // Queued changes whose app now has sessions.
-        queued.retain(|key, (level, muted)| {
+        queued.retain(|key, (level, muted, left)| {
             let mut applied = false;
             if let Some(l) = *level {
                 applied |= set_level(&bound, key, l);
@@ -276,7 +283,8 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
                     a.muted = muted.unwrap_or(a.muted);
                 }
             }
-            !applied
+            *left = left.saturating_sub(1);
+            !applied && *left > 0
         });
         recency.order(&mut apps, start.elapsed().as_millis() as u64);
         // Emit on any add / remove / change (`diff`) or a new order.
