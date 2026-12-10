@@ -1166,9 +1166,9 @@ Branch `worktree-agent-a0ec7cc51175fc160`. macOS only (Windows: see TODO below).
 11. Idle CPU with Rex open and nothing running: ~0 % (no polling; checks only after a program starts).
 12. Light and dark: card readable in both (`--demo-port`, `--demo-port=remote`, `--demo-remote`).
 
-### Windows — TODO
+### Windows — done
 
-The Rex watcher does not run on Windows yet (owner: hidden), so neither feature is wired there. `dyn_core::{rex_ports, rex_hosts}` and `dyn-rex` (incl. `Hub`) are portable; to wire: start `dyn_rex::Hub` in `app-win` like macOS `dev::on_settings`, handle `DevEvent::PortOpened` / `PortClosed` in `SystemState`, and show the card with an Open button (reuse the meeting banner's Join button in `app-win/src/banner_view.rs`, action `rex-port-open:<port>` validated with `rex_ports::parse_port`), plus the two Studio rows (`dev.ports*`, `dev.hosts*`; add `.win` variants only if the wording differs).
+Done on Windows (type-checked only): see "Windows: Rex, command cards, ports, peek and the Dev tab" below.
 
 ### Risks
 
@@ -1243,12 +1243,9 @@ Studio › System › Developer › **Show live output and errors from Rex** (on
 8. A remote Rex host's block: running card and error line work, the file never opens.
 9. `cargo run -p dyn-rex --example rex_peek <session> <block>` prints the read's shape (`--show` for text).
 
-### Windows TODO
+### Windows done
 
-`dyn_core::peek`, `dyn_style::dev::{running_card, with_error, live_rects}` and `dyn_rex::output` are
-portable; app-win has no Rex watcher, so nothing is wired and Studio has no row (owner: hide Rex there for
-now). When the watcher lands: follow `follow_peek` / `read_first_error` in `app/src/dev.rs`, and open files
-with `ShellExecuteW` "open" only after the same `peek::resolve` check.
+Done on Windows (type-checked only): see "Windows: Rex, command cards, ports, peek and the Dev tab" below.
 
 ## Verified on a real Mac (2026-12-09)
 
@@ -1892,15 +1889,89 @@ already know in one page, Apple-widget style with Rex's monospaced touches. macO
 7. Idle CPU with the Dev page closed: 0 %; open on the page: one short redraw per second.
 8. VoiceOver: rows read their words; the Dev tab reads "Dev, agent waiting" while one waits.
 
-### Windows — TODO
+### Windows — done
 
-Model, wording and layout are shared (`dyn_style::dev_page`); app-win does not draw the page yet, so the tab never
-shows there (`interact::step_pages` uses `Page::tabs(false)`, `Island::set_page` maps `Page::Dev` to Media,
-`tab_at` stays on four tabs). To wire it: a `DevPage` visual in `app-win/src/pages/` drawing `sections()` with the
-picker's well / row drawing from `media_extras.rs`, a fifth `tabs` button (`TAB_GLYPH_PT[4]`, glyph via `icons.rs`),
-feed a `Board` from `SystemState` (agent board events, `on_command`), `PageState::dev_rows`, and the Studio row
-(`dev.page.setting.desc.win`, `dev.page.hint.win` already exist). Rex rows stay empty until the Rex watcher runs on
-Windows.
+Done on Windows (type-checked only): see "Windows: Rex, command cards, ports, peek and the Dev tab" below.
+
+## Windows: Rex, command cards, ports, peek and the Dev tab — 2026-12-10, type-checked only
+
+Branch `worktree-agent-a809f71c3af6cb3fe`. Everything is checked with `bash scripts/check-windows.sh`
+(clippy, `x86_64-pc-windows-gnu`); **nothing has run on Windows yet**. Pure logic stays in the shared crates
+with tests on the Mac; app-win only adapts.
+
+- **Rex watcher** (`app-win/src/dev.rs`, the Windows half of `app/src/dev.rs`): `dyn_rex::Hub` while
+  `developer.rex` is on; the `rex` CLI (`%LOCALAPPDATA%\Programs\Rex\rex.exe` or on `PATH`, must answer
+  `rex version`) runs with `CREATE_NO_WINDOW`, never through a shell, always `--autostart=false`. Windows has
+  no launch notification for Rex here, so the watcher counts Rex as running from the start and waits out the
+  3 s → 60 s back-off while no server answers (one hidden `rex events` attempt per step); a Rex window
+  coming to the front (`EVENT_SYSTEM_FOREGROUND` hook on the UI thread) ends the back-off at once
+  (`Hub::reconnect_now`, new). `dyn_core::dev::is_rex_exe` / `frontmost_id` make a Rex window in front read
+  as Rex (cards hidden only for the block on screen). Running pill, waiting / done / failed cards, the shell
+  snippet's report merged with Rex's (`DoneMerger`). Clicks go through `dyn_rex::action::DevAction` (new,
+  tested: ids / ports / file tokens are checked when parsed); a click on a Rex card runs `rex focus -s
+  <session> <block>` after `AllowSetForegroundWindow` so Rex may come forward. Developer handling moved
+  out of `SystemState` (`on_command` is gone).
+- **Compact command card** (`app-win/src/command_view.rs`): `dyn_style::dev::command_rects` /
+  `live_rects` replace the 380 pt alert for long commands: status glyph, or the tool logo
+  (`dyn_style::logo::for_command`, shared mark lookup, only with Studio's "Show brand logos") with the
+  status as a badge on its corner, the command in Cascadia Mono, the duration in tabular digits, state and
+  place below (or program output in mono), the jump / open hint, the running card's bar. `Activity::command`
+  (`CommandLook`) is the new field. Rex status cards keep the alert card (as macOS). A live card's in-place
+  update neither bounces nor re-announces.
+- **Dev server ports**: the card is a banner (meeting card style) with **Open** on the attention blue
+  (`crate::dev::is_port_banner`, target hint `rex-port:<banner id>`), "localhost:5173" over "vite · web", 8 s.
+  Open = `ShellExecuteW("open", "http://localhost:<port>/")` with the URL built from the checked `u16` only
+  (`DYN_OPEN_DRY_RUN=1` logs instead). A remote host's port has no Open.
+- **Remote hosts**: Studio › Developer › Remote hosts is a text field ("studio, attic";
+  `rex_hosts::parse_list`, same `valid_label` rules); a host is watched only once `rex hosts --json` lists it
+  (`rex_hosts::known_only`: an unknown `-S` name would be probed as an address). Hosts are read off the UI
+  thread when the watcher starts and when Rex first connects; the row's description shows them.
+- **Peek / progress / first error**: as macOS (`follow_peek`, `read_first_error`), reads through
+  `Hub::read_output` on a worker (results hop back with the new `ui::post_from_any`). The running card rests
+  after 6 s (hover holds) as a pill whose level bar is the progress. File open: `peek::resolve` (canonical,
+  inside the block's pwd, regular file, `OPENABLE` extensions), re-checked on click, then `ShellExecuteW
+  "open"` on the path (verbatim `\\?\` prefix dropped: `peek::plain_path`) or `vscode://file/C:/…:line:col`
+  with the setting. `peek::pwd_dir` now reads `file:///C:/…`; this PC's name is `%COMPUTERNAME%`.
+- **Dev tab** (`app-win/src/dev_page.rs` model glue, `app-win/src/dev_page_view.rs` drawing): fifth tab
+  (Phosphor `code`) while `Config::dev_tab_shown()`; the track fits five tabs; a 6 DIP accent dot while an
+  agent waits. Sections / rows from `dyn_style::dev_page`; wheel scrolls a row per step; clocks re-read once a
+  second only while the page shows. Row clicks: Rex rows focus, ports Open, recent rows as their card.
+  Fed by `crate::dev` and the controller's agent events (`answer_agent` now says when a session's last
+  request was answered). The `.win` wording that said Rex is missing (`dev.page.hint.win`,
+  `dev.page.setting.desc.win`) is gone.
+- **Studio › System › Developer** (Windows): Rex terminal, Dev server ports, Remote hosts (text),
+  Show live output and errors, Open error files in VS Code (`dev.vscode.desc.win`), the existing long-command
+  rows, Dev tab on the island.
+- **Debug actions** (`22nd-dynamic-win --action=…`, debug builds): `demo-command[:fail|:progress|:fail-error]`,
+  `demo-port[:remote]`, `demo-dev[:empty]`.
+- **Known limits**: Narrator reads the island as one element, so Dev rows / Open have no per-row labels and
+  the tab's "agent waiting" is not announced; the remote hosts row is a text field, not checkboxes; Rex's
+  Windows process names are a guess (`rex.exe`, `rex server.exe`, `rex-server.exe`, `rexserver.exe`): if Rex
+  ships another name, only the foreground nudge misses (the back-off still finds it within 60 s).
+
+### Windows hand check (owner)
+
+1. Rex installed and running before the island starts: `tasklist` shows one `rex.exe` child of
+   `22nd-dynamic-win.exe` running `events --json --all`, no console window flashes. Rex closed: at most one
+   short hidden `rex.exe` per back-off step (≤ 1/min after a few minutes); opening a Rex window connects at once.
+2. `cargo build --release` in a Rex tab: the "cargo running" pill; after ~10 s the running card (logo, last
+   line, n/m and bar), after 6 s it rests as a pill with a level bar; when done the compact Finished card.
+   Hover holds the card. Click focuses the block (Rex comes forward).
+3. Shell snippet installed, a failing build in Rex: the Failed card's second line is the `error[E…]` line in
+   mono with the document hint; click opens `src\…rs` (VS Code at the line with the setting on). An error
+   naming a file outside the block's folder, or a `.ps1` / `.bat`, only focuses the block.
+4. A 10 s+ command in Windows Terminal (not Rex) in the background: compact card, no hint; Show brand logos
+   off: the status glyph instead of the logo.
+5. `npm run dev` in Rex: the port banner "localhost:5173" with Open → default browser at
+   `http://localhost:5173/`; Ctrl-C → no card. Studio Dev server ports off: no banner.
+6. Remote hosts: type a host Rex lists → one more `rex.exe -S <host> … events` child; a typo → no child; clear
+   the field → the child is gone and the host's cards go.
+7. A block waiting (OSC 7501 blocked) shows its card unless it is the block on screen with Rex in front.
+8. Dev tab: appears after System (Studio toggle hides it; on the Dev page → Media); agents, running, servers
+   and recent rows; Claude asking for permission → accent row and the tab dot; wheel scrolls; Open on a port
+   row; clicks as the cards. Idle CPU with the island closed: no timers (no clock ticks off the page).
+9. Quit the app: no `rex.exe` child left; turning Rex terminal off kills them too.
+10. Light / dark and High Contrast: card and page readable; DPI 100 % / 150 %: compact card text fits.
 
 ## Hot process alert + camera / mic naming — 2026-12-10, needs a hand check
 
