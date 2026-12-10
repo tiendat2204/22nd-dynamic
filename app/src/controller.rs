@@ -1563,6 +1563,43 @@ fn app_name(bundle_id: &str) -> String {
         .unwrap_or_else(|| bundle_id.rsplit('.').next().unwrap_or(bundle_id).to_string())
 }
 
+/// `--demo-track-change`: three made-up tracks (titles of different widths,
+/// Vietnamese diacritics) arrive through the real now-playing path every
+/// `DYN_DEMO_TICK` s (default 4), the way a browser source reports them: the
+/// title first, the artist 50 ms later, the artwork 120 ms after that, and
+/// every other change a duplicate of the last update. No player is touched.
+pub fn demo_track_change() {
+    const TRACKS: [(&str, &str); 3] = [("Có Đôi Điều", "Shiki"), ("Mùa Thu Và Lời Xin Lỗi", "Hà Anh Tuấn"), ("Em", "Bình")];
+    let tick = std::env::var("DYN_DEMO_TICK").ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(4.0);
+    let art: Arc<Vec<u8>> = Arc::new(include_bytes!("../../assets/demo/artwork.jpg").to_vec());
+    let np = |title: &str, artist: &str, art: Option<(Arc<Vec<u8>>, String)>| NowPlaying {
+        title: title.into(),
+        artist: artist.into(),
+        album: String::new(),
+        duration: 215.0,
+        elapsed: 3.0,
+        timestamp: std::time::SystemTime::now(),
+        playback_rate: 1.0,
+        is_playing: true,
+        bundle_id: "com.google.Chrome".into(),
+        artwork_id: art.as_ref().map(|(_, id)| id.clone()),
+        artwork: art.map(|(a, _)| a),
+        shuffle: None,
+        repeat: None,
+    };
+    for n in 0..12_usize {
+        let (title, artist) = TRACKS[n % 3];
+        let at = 0.5 + n as f64 * tick;
+        island::dispatch_after(at, move || on_now_playing(Some(np(title, "", None))));
+        island::dispatch_after(at + 0.05, move || on_now_playing(Some(np(title, artist, None))));
+        let full = np(title, artist, Some((art.clone(), format!("demo-art-{n}"))));
+        let dup = full.clone();
+        island::dispatch_after(at + 0.17, move || on_now_playing(Some(full)));
+        if n % 2 == 1 {
+            island::dispatch_after(at + 0.25, move || on_now_playing(Some(dup)));
+        }    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,6 +41,7 @@ define_class!(
             let cfg = settings::load();
             let fake_notch = args.iter().any(|a| a == "--fake-notch") || cfg.island.fake_notch;
             let demo_split = args.iter().any(|a| a == "--demo-split");
+            let demo_track = args.iter().any(|a| a == "--demo-track-change");
             // `--demo-mixer`: the demo with an output and fake mixer apps; the
             // picker opens on its Apps view (no audio is touched).
             let demo_mixer = args.iter().any(|a| a == "--demo-mixer");
@@ -84,6 +85,7 @@ define_class!(
                 || demo_command
                 || demo_port.is_some()
                 || demo_remote
+                || demo_track
                 || args.iter().any(|a| a == "--demo");
 
             // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
@@ -173,6 +175,9 @@ define_class!(
             } else if let Some(secs) = demo_calendar {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
                 island::dispatch_after(0.5, move || crate::meeting::demo(secs));
+            } else if demo_track {
+                // `--demo-track-change`: browser-style track changes (`controller::demo_track_change`).
+                crate::controller::demo_track_change();
             } else if demo {
                 // A made-up track with bundled abstract artwork (no real artist).
                 let show = move || island::with(|i| {

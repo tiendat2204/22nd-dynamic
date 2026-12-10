@@ -225,7 +225,7 @@ packaging/make-dmg.sh                         # universal .app + DMG → target/
 ```
 
 Set `CODESIGN_IDENTITY="Developer ID Application: …"` to sign with a real identity; the default is ad-hoc.
-Useful flags: `--demo`, `--fake-notch`, `--expanded`, `--page=shelf|timer|system`, `--demo-split`, `--demo-calendar`, `--demo-mixer`, `--demo-agent`, `--demo-command[=fail]`, `--demo-no-media --demo-quota`. The demo track is made up and its artwork is `assets/demo/artwork.jpg`.
+Useful flags: `--demo`, `--fake-notch`, `--expanded`, `--page=shelf|timer|system`, `--demo-split`, `--demo-track-change`, `--demo-calendar`, `--demo-mixer`, `--demo-agent`, `--demo-command[=fail]`, `--demo-no-media --demo-quota`. The demo track is made up and its artwork is `assets/demo/artwork.jpg`.
 
 **Windows**
 
