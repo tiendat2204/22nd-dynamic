@@ -85,6 +85,10 @@ pub struct LiveStatus {
     pub quota_lines: [Option<String>; 2],
     /// Agents page: the hooks' state or the last install / uninstall result.
     pub agents_line: String,
+    /// About › Software Update: "Checking…", "0.3.0 is available.", …
+    pub update_line: String,
+    /// A newer version is known: Update and Skip This Version are offered.
+    pub update_available: bool,
 }
 
 thread_local! {
@@ -997,7 +1001,19 @@ fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
             Row::new(t("about.notices"), text(t("about.notices.desc")), Control::None),
         ],
     );
-    (Some(hero), vec![credits])
+    // Software Update: the status with Check Now, the newer version's page
+    // and Skip, and the automatic check.
+    let updates = group(
+        Some(t("update.group")),
+        vec![
+            Row::new(t("update.status_row"), Desc::Live(|_, _| live_status().update_line), Control::Action { label: t("update.check_now"), action: "update-check" }),
+            Row::new(t("update.release_row"), text(t("update.release_row.desc")), Control::Action { label: t("update.update"), action: "update-install" })
+                .when(|_| live_status().update_available),
+            Row::new(t("update.skip.row"), Desc::None, Control::Action { label: t("update.skip"), action: "update-skip" }).when(|_| live_status().update_available),
+            Row::new(t("update.auto"), text(t("update.auto.desc")), Control::Toggle { get: |c| c.updates.auto_check, set: |c, v| c.updates.auto_check = v }),
+        ],
+    );
+    (Some(hero), vec![updates, credits])
 }
 
 #[cfg(test)]
@@ -1068,8 +1084,10 @@ mod tests {
         // provider rows; Developer (minus the macOS-only Rex row); then Keep Awake (switch,
         // for an hour).
         assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 5, 2, 3]);
-        // Lyrics source, licence, copyright, third-party notices.
-        assert_eq!(shape(Section::About), [4]);
+        // Software Update: status + Check Now, the new version, Skip, the automatic check
+        // (macOS folds the first three into one row); then the credits: lyrics source,
+        // licence, copyright, third-party notices.
+        assert_eq!(shape(Section::About), [4, 4]);
         assert_eq!(shape(Section::Agents), [4, 4]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -1189,8 +1207,8 @@ mod tests {
             }
         }
         // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: long commands, always show;
-        // + Agents: enabled, approvals, brand logos.
-        assert_eq!(n, 47);
+        // + Agents: enabled, approvals, brand logos; + About: check for updates automatically.
+        assert_eq!(n, 48);
     }
 
     #[test]

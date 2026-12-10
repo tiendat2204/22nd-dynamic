@@ -284,6 +284,7 @@ fn toast_banner(t: FreshToast, id: &mut u64) -> Banner {
     Banner {
         otp,
         join: None,
+        update: false,
         id: next(id),
         target: BannerTarget { window: 0, hint: app.clone() },
         app,
@@ -310,6 +311,7 @@ fn tab_banner(t: TabUnread, id: &mut u64) -> Banner {
         target: BannerTarget { window: t.window, hint: t.brand.to_string() },
         otp: None,
         join: None,
+        update: false,
     }
 }
 

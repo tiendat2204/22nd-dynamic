@@ -2712,8 +2712,13 @@ impl Island {
         let lang = self.cfg.borrow().system.language;
         let lines = banner_view::BannerView::lines_for(&self.renderer, &b, lang)?;
         let l = crate::banner::Layout::new(lines);
-        if b.otp.is_some() || b.join.is_some() {
-            let w = banner_view::BannerView::copy_width(&self.renderer, lang, b.otp.is_none())?;
+        if b.otp.is_some() || b.join.is_some() || b.update {
+            let key = match (&b.otp, b.update) {
+                (Some(_), _) => None,
+                (None, true) => Some("update.update"),
+                (None, false) => Some("calendar.join"),
+            };
+            let w = banner_view::BannerView::copy_width(&self.renderer, lang, key)?;
             return Ok(Some(l.with_copy(w)));
         }
         Ok(Some(l))

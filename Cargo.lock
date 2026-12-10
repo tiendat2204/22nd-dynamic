@@ -28,6 +28,7 @@ dependencies = [
  "dyn-quota",
  "dyn-settings",
  "dyn-style",
+ "dyn-update",
  "dyn-weather",
  "dyn-widgets",
  "dyn-win-media",

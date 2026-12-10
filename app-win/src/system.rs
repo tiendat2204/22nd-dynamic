@@ -1413,6 +1413,7 @@ mod tests {
             target: dyn_core::BannerTarget { window: 0, hint: app.into() },
             otp: None,
             join: None,
+            update: false,
         })
     }
 

@@ -125,10 +125,11 @@ impl BannerView {
     }
 
     /// The button's width for its label in `lang`: "Copy code" (and
-    /// "Copied"), or a meeting's "Join" (`join`).
-    pub(super) fn copy_width(r: &Renderer, lang: Language, join: bool) -> Result<f32> {
-        let label_w = if join {
-            r.measure(dyn_settings::i18n::t_in(lang, "calendar.join"), &COPY_TEXT)?
+    /// "Copied", `label` `None`), or a fixed label's key (a meeting's
+    /// "Join", the update card's "Update").
+    pub(super) fn copy_width(r: &Renderer, lang: Language, label: Option<&'static str>) -> Result<f32> {
+        let label_w = if let Some(key) = label {
+            r.measure(dyn_settings::i18n::t_in(lang, key), &COPY_TEXT)?
         } else {
             let copy = r.measure(dyn_settings::i18n::t_in(lang, "notification.copy_code"), &COPY_TEXT)?;
             copy.max(r.measure(dyn_settings::i18n::t_in(lang, "notification.copied"), &COPY_TEXT)?)
@@ -183,6 +184,14 @@ impl BannerView {
             self.copy_label.set_color(if copied { rgba(tint) } else { label(Label::Primary) })?;
             let fill = if copied { (tint.0, tint.1, tint.2, 0.22) } else { (1.0, 1.0, 1.0, CLOSE_DISC as f64) };
             self.copy_brush.SetColor(color(rgba(fill)))?;
+        } else if b.update {
+            // The update card's Update: the arrow and the word on the download blue.
+            self.copy_glyph.set_text(&glyph_str(dyn_style::update::GLYPH))?;
+            self.copy_glyph.set_color(label(Label::Primary))?;
+            self.copy_label.set_text(dyn_settings::i18n::t_in(lang, "update.update"))?;
+            self.copy_label.set_color(label(Label::Primary))?;
+            let (r, g, b) = dyn_style::download::TINT;
+            self.copy_brush.SetColor(color(rgba((r, g, b, 0.9))))?;
         } else if b.join.is_some() {
             // A meeting's Join: the camera and the word on a green capsule.
             self.copy_glyph.set_text(&glyph_str(dyn_style::calendar::JOIN_GLYPH))?;

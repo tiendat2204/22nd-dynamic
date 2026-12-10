@@ -737,6 +737,8 @@ pub(crate) fn publish_live() {
         calendar_line: crate::meeting::status_line(lang),
         quota_lines: quota,
         agents_line: agents_line(lang),
+        update_line: crate::update::status_line(lang),
+        update_available: crate::update::available(),
     };
     if dyn_win_studio::live_status() != live {
         dyn_win_studio::set_live_status(live);
@@ -1172,6 +1174,9 @@ impl InputSink for Pointer {
                         action("calendar-join")
                     }
                     crate::banner::Hit::Close if crate::meeting::card_shown() => action("calendar-dismiss"),
+                    // The update card: the body and Update open the release, the × is Later.
+                    crate::banner::Hit::Open | crate::banner::Hit::Copy if crate::update::card_shown() => action("update-install"),
+                    crate::banner::Hit::Close if crate::update::card_shown() => action("update-later"),
                     crate::banner::Hit::Open => open_banner(),
                     crate::banner::Hit::Close => dismiss_banner(),
                     crate::banner::Hit::Copy => copy_code(),
@@ -1816,7 +1821,7 @@ fn set_default_output(id: u32) {
 /// `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
-    if crate::backends::action(name) || crate::meeting::action(name) {
+    if crate::backends::action(name) || crate::meeting::action(name) || crate::update::action(name) {
         return;
     }
     match name {
@@ -1999,6 +2004,7 @@ fn dev_action(name: &str) -> bool {
             target: dyn_core::BannerTarget { window: 0, hint: "dev.otp".into() },
             otp: Some("482913".into()),
             join: None,
+            update: false,
         }));
         return true;
     }

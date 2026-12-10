@@ -203,6 +203,7 @@ fn card(m: &Meeting, texts: &style::Texts, lang: Language) -> Banner {
         target: BannerTarget { window: 0, hint: format!("{HINT}{}", m.id) },
         otp: None,
         join: m.join.clone(),
+        update: false,
     }
 }
 

@@ -74,6 +74,8 @@ mod marquee;
 #[cfg(windows)]
 mod meeting;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod menu;
 #[cfg(windows)]
 mod morph;
@@ -541,6 +543,12 @@ fn run() -> windows::core::Result<()> {
     controller::attach(island.clone());
     if !demo {
         controller::start();
+        // `--demo-update`: the update card for a made-up 0.3.0 (no network).
+        if has("--demo-update") {
+            ui::dispatch_after(1.0, update::demo);
+        } else {
+            update::start();
+        }
     }
 
     window::run_loop();
