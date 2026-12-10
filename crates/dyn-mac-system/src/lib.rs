@@ -8,7 +8,8 @@
 //! - **`dyn-mac-system-worker`** thread: receives CoreAudio / CoreMediaIO property-listener
 //!   pings, coalesces them, re-reads state and emits only on change. It also samples
 //!   CPU/RAM every 2 s (the first 0.25 s after it turns on), but only while [`SystemMonitor::set_load_sampling`] is on;
-//!   otherwise it blocks, so idle CPU is ~0.
+//!   otherwise it blocks, so idle CPU is ~0. With the hot process alert on it also wakes
+//!   every 10 s for a few `proc_pid_rusage` reads ([`SystemMonitor::set_hot_process`]).
 //!
 //! Each observer emits its current state once at start, then on change.
 
@@ -21,6 +22,7 @@ mod awake;
 mod bluetooth;
 mod calendar;
 mod camera;
+mod capture;
 mod cf;
 mod downloads;
 mod ffi;
@@ -29,6 +31,7 @@ mod hotkey;
 mod load;
 pub mod mixer;
 mod power;
+mod procs;
 mod runloop;
 mod worker;
 
@@ -38,6 +41,7 @@ pub use awake::KeepAwake;
 pub use bluetooth::BluetoothStatus;
 pub use calendar::CalendarWatch;
 pub use camera::camera_in_use;
+pub use capture::app_for_pid;
 pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::{is_fullscreen_app_active, is_fullscreen_for_pid};
 pub use hotkey::GlobalHotkey;
@@ -89,6 +93,14 @@ impl SystemMonitor {
     /// The first sample arrives about 0.25 s after enabling.
     pub fn set_load_sampling(&self, on: bool) {
         let _ = self.tx.send(Msg::SetLoad(on));
+    }
+
+    /// Turns the hot process alert (`Event::HotProcess`) on with these
+    /// thresholds, or off (`None`). While on, the worker wakes every
+    /// `dyn_core::hot::TICK_SECS` for a handful of `proc_pid_rusage` reads
+    /// (all processes every `SCAN_EVERY`-th tick); off, it does nothing.
+    pub fn set_hot_process(&self, cfg: Option<dyn_core::hot::HotConfig>) {
+        let _ = self.tx.send(Msg::SetHot(cfg));
     }
 
     /// Whether Bluetooth notifications are running, and why not if they aren't.

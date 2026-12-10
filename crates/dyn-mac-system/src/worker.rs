@@ -7,8 +7,11 @@
 
 use crate::audio;
 use crate::camera;
+use crate::capture;
 use crate::ffi::*;
 use crate::load::LoadSampler;
+use crate::procs::HotSampler;
+use dyn_core::hot::{HotConfig, TICK_SECS};
 use dyn_core::notice::SysNotice;
 use dyn_core::{AudioState, Event, EventSink, PrivacyState};
 use std::collections::HashSet;
@@ -34,6 +37,11 @@ pub(crate) enum Msg {
     Camera,
     CameraDevices,
     SetLoad(bool),
+    /// The hot process alert on (with its thresholds) or off.
+    SetHot(Option<HotConfig>),
+    /// Core Audio's process list changed: re-register the per-process
+    /// "running input" listeners (who is capturing).
+    AudioProcesses,
     Stop,
 }
 
@@ -65,8 +73,12 @@ extern "C" fn audio_listener(
     for a in addrs {
         let msg = if a.selector == kAudioHardwarePropertyDevices {
             Msg::AudioDevices
-        } else if a.selector == kAudioDevicePropertyDeviceIsRunningSomewhere {
+        } else if a.selector == kAudioDevicePropertyDeviceIsRunningSomewhere
+            || a.selector == capture::PROCESS_RUNNING_INPUT
+        {
             Msg::Mic
+        } else if a.selector == capture::PROCESS_LIST {
+            Msg::AudioProcesses
         } else if a.selector == kAudioHardwarePropertyDefaultInputDevice
             || (a.selector == kAudioDevicePropertyMute && a.scope == SCOPE_INPUT)
         {
@@ -106,6 +118,7 @@ struct Dirty {
     privacy: bool,
     camera_devices: bool,
     mic_mute: bool,
+    processes: bool,
 }
 
 struct Worker {
@@ -149,6 +162,15 @@ impl Worker {
             PropertyAddress::new(kAudioDevicePropertyDeviceIsRunningSomewhere, SCOPE_GLOBAL);
         for d in audio::input_device_ids() {
             want.insert((d, running));
+        }
+        // Who captures (macOS 14+; nothing to add where the list is missing).
+        let procs = PropertyAddress::new(capture::PROCESS_LIST, SCOPE_GLOBAL);
+        if audio::has(kAudioObjectSystemObject, procs) {
+            want.insert((kAudioObjectSystemObject, procs));
+            let input = PropertyAddress::new(capture::PROCESS_RUNNING_INPUT, SCOPE_GLOBAL);
+            for p in capture::process_objects() {
+                want.insert((p, input));
+            }
         }
         let ptr = self.ctx.ptr();
         for &(id, a) in self.audio_listeners.difference(&want) {
@@ -211,12 +233,16 @@ impl Worker {
     }
 
     fn emit_privacy(&mut self) {
+        let (mic_in_use, mic_apps) = capture::mic_state();
         let s = PrivacyState {
             camera_in_use: camera::camera_in_use(),
-            mic_in_use: audio::mic_in_use(),
+            mic_in_use,
+            // No public API names the camera's user on macOS.
+            camera_apps: Vec::new(),
+            mic_apps,
         };
-        if self.last_privacy != Some(s) {
-            self.last_privacy = Some(s);
+        if self.last_privacy.as_ref() != Some(&s) {
+            self.last_privacy = Some(s.clone());
             (self.sink)(Event::Privacy(s));
         }
     }
@@ -234,7 +260,7 @@ impl Worker {
 
     fn handle(&mut self, d: Dirty) {
         // A new default input needs its mute listener: re-sync with the device list.
-        if d.audio_devices || d.mic_mute {
+        if d.audio_devices || d.mic_mute || d.processes {
             self.sync_audio_listeners();
         }
         if d.mic_mute || d.audio_devices {
@@ -246,7 +272,7 @@ impl Worker {
         if d.audio || d.audio_devices {
             self.emit_audio();
         }
-        if d.privacy || d.audio_devices || d.camera_devices {
+        if d.privacy || d.audio_devices || d.camera_devices || d.processes {
             self.emit_privacy();
         }
     }
@@ -257,14 +283,36 @@ fn first_load_at(now: Instant) -> Instant {
     now + FIRST_LOAD
 }
 
+/// The hot process sampler and its next tick, while the alert is on.
+#[derive(Default)]
+struct Hot {
+    sampler: Option<HotSampler>,
+    next: Option<Instant>,
+}
+
+/// The first hot tick after the alert turns on (a baseline scan; rates
+/// come from the next one).
+const FIRST_HOT: Duration = Duration::from_secs(1);
+const HOT_INTERVAL: Duration = Duration::from_secs(TICK_SECS);
+
 /// Folds one message into `dirty`; returns `Err(())` on Stop.
 fn apply(
     m: Msg,
     dirty: &mut Dirty,
     load: &mut Option<Instant>,
     sampler: &mut LoadSampler,
+    hot: &mut Hot,
 ) -> Result<(), ()> {
     match m {
+        Msg::AudioProcesses => dirty.processes = true,
+        Msg::SetHot(Some(cfg)) => match hot.sampler.as_mut() {
+            Some(s) => s.set_config(cfg),
+            None => {
+                hot.sampler = Some(HotSampler::new(cfg));
+                hot.next = Some(Instant::now() + FIRST_HOT);
+            }
+        },
+        Msg::SetHot(None) => *hot = Hot::default(),
         Msg::Audio => dirty.audio = true,
         Msg::AudioDevices => dirty.audio_devices = true,
         Msg::Mic | Msg::Camera => dirty.privacy = true,
@@ -299,8 +347,14 @@ pub(crate) fn run(rx: Receiver<Msg>, sink: EventSink, ctx: &'static ListenerCtx)
     w.emit_privacy();
 
     let mut next_load: Option<Instant> = None;
+    let mut hot = Hot::default();
     'outer: loop {
-        let first = match next_load {
+        // Asleep in `recv` unless a sampler is due (idle CPU stays ~0).
+        let deadline = match (next_load, hot.next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let first = match deadline {
             None => match rx.recv() {
                 Ok(m) => Some(m),
                 Err(_) => break,
@@ -313,7 +367,7 @@ pub(crate) fn run(rx: Receiver<Msg>, sink: EventSink, ctx: &'static ListenerCtx)
         };
         if let Some(m) = first {
             let mut dirty = Dirty::default();
-            if apply(m, &mut dirty, &mut next_load, &mut w.sampler).is_err() {
+            if apply(m, &mut dirty, &mut next_load, &mut w.sampler, &mut hot).is_err() {
                 break;
             }
             // Coalesce bursts (device hot-plug fires many properties at once).
@@ -321,7 +375,7 @@ pub(crate) fn run(rx: Receiver<Msg>, sink: EventSink, ctx: &'static ListenerCtx)
             loop {
                 match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(m) => {
-                        if apply(m, &mut dirty, &mut next_load, &mut w.sampler).is_err() {
+                        if apply(m, &mut dirty, &mut next_load, &mut w.sampler, &mut hot).is_err() {
                             break 'outer;
                         }
                     }
@@ -336,6 +390,14 @@ pub(crate) fn run(rx: Receiver<Msg>, sink: EventSink, ctx: &'static ListenerCtx)
                 let s = w.sampler.sample();
                 (w.sink)(Event::Load(s));
                 next_load = Some(t + LOAD_INTERVAL).map(|n| n.max(Instant::now()));
+            }
+        }
+        if let (Some(t), Some(s)) = (hot.next, hot.sampler.as_mut()) {
+            if Instant::now() >= t {
+                for a in s.tick() {
+                    (w.sink)(Event::HotProcess(a));
+                }
+                hot.next = Some((t + HOT_INTERVAL).max(Instant::now()));
             }
         }
     }

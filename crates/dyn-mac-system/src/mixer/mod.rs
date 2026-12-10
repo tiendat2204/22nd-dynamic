@@ -509,7 +509,7 @@ fn read_apps() -> Vec<AudioApp> {
 /// The app responsible for `pid` (a helper's host app), from the private
 /// `responsibility_get_pid_responsible_for_pid` (looked up at run time; `None`
 /// where it is missing).
-fn responsible_pid(pid: u32) -> Option<u32> {
+pub(crate) fn responsible_pid(pid: u32) -> Option<u32> {
     use std::sync::OnceLock;
     extern "C" {
         fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
