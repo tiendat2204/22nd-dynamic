@@ -61,5 +61,18 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --options runtime --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$OUT"
+# Nested code first, with no entitlements of its own: the media helper's framework and
+# executables (signing the app with --deep would stamp the app's entitlements on them).
+H="$OUT/Contents/Resources/media-helper"
+find "$H" -name '*.framework' -type d -prune -print0 | while IFS= read -r -d '' fw; do
+  codesign --force --options runtime --sign "$IDENTITY" "$fw"
+done
+find "$H" -type f -not -path '*.framework/*' -print0 | while IFS= read -r -d '' f; do
+  if file -b "$f" | grep -q 'Mach-O'; then
+    codesign --force --options runtime --sign "$IDENTITY" "$f"
+  fi
+done
+# Then the app with the entitlements the hardened runtime needs (packaging/entitlements.plist:
+# audio input for the mixer, calendars, Apple Events for the browser / music-app scripts).
+codesign --force --options runtime --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$OUT"
 echo "built: $OUT"
