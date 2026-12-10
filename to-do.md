@@ -45,7 +45,8 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] Windows: clock digits drawn per character (kerning lost); blurred content transition skipped
 - [ ] Windows: no YouTube search fallback for video id (only when the tab exposes it); Unison hits are sparse
 - [x] macOS: Keep Awake cup and weather glance only on the floating pill, not on notch displays — now in wings beside the notch (cup leads, weather trails; hand check pending)
-- [ ] macOS: bubble doesn't "materialize" yet (only HUD and alert)
+- [x] ~~macOS: bubble doesn't "materialize" yet~~ — stale: macOS materializes the split bubble both ways since 9757031 (`island.rs` `layout_split` → `polish::materialize`, scale 0.6 → 1 + blur from the edge facing the island)
+- [ ] Windows: split bubble doesn't "materialize" (only HUD and alert do, `Island::materialize`); macOS has it
 - [x] Both: Rex status vocabulary not yet used for downloads on macOS — shared `dyn_style::download` (working in system blue, Done card "Downloaded" over the file); hand check pending
 - [ ] Deferred minors listed in HANDOFF (round 3, round 2, round 1)
 
