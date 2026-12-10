@@ -32,6 +32,7 @@ pub mod symbol;
 pub mod sysmon;
 pub mod text;
 pub mod timing;
+pub mod update;
 
 pub use glass::{darkening, GlassLook, TINT_ALPHA_SCALE};
 pub use spring::{motion, springs_for, Motion, MotionStyle, Spring, SpringTrack, Springs};
