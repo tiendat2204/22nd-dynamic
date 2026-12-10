@@ -3091,11 +3091,13 @@ impl Island {
                         return;
                     }
                     if out {
-                        // Split at rest: the material keeps covering the bubble.
-                        let reach = NSSize::new(bounds.size.width + split::REACH, bounds.size.height);
+                        // Split at rest: the material keeps covering the bubble
+                        // (`--glass-merge`: no split mask, so the island's glass
+                        // keeps its own shape; the bubble has its own glass).
+                        let (size, r) = settled_split_glass(merge, bounds.size, radius, corners == ALL_CORNERS);
                         motion::no_actions(|| {
-                            i.glass.setFrame(NSRect::new(NSPoint::ZERO, reach));
-                            i.set_glass_radius(0.0);
+                            i.glass.setFrame(NSRect::new(NSPoint::ZERO, size));
+                            i.set_glass_radius(r);
                         });
                         i.bubble_hairline(crate::accessibility::increase_contrast() && !i.geo.get().has_notch());
                     } else {
@@ -5041,6 +5043,19 @@ fn glass_corner_radius(at_rest: bool, radius: CGFloat, all_corners: bool) -> CGF
     if at_rest && all_corners { radius } else { 0.0 }
 }
 
+/// The island glass at rest while the bubble is out: normally it reaches
+/// past the island's right end under the bubble, square (the split mask
+/// trims and rounds it). With `--glass-merge` nothing masks it, so it must
+/// keep the island's own shape and corners — a square reach drew a grey
+/// rectangle behind the island and the bubble (macOS 27 hand pass).
+fn settled_split_glass(merge: bool, island: NSSize, radius: CGFloat, all_corners: bool) -> (NSSize, CGFloat) {
+    if merge {
+        (island, glass_corner_radius(true, radius, all_corners))
+    } else {
+        (NSSize::new(island.width + split::REACH, island.height), 0.0)
+    }
+}
+
 /// Opacity of the black layer: 1 in the notch-black state; otherwise the
 /// glass dim (at least `HC.dim` under Increase Contrast — more opaque glass
 /// behind fine text), or nothing over the solid (Reduce Transparency) fill.
@@ -5786,6 +5801,16 @@ mod tests {
         assert_eq!(glass_corner_radius(false, 36.0, true), 0.0);
         // Notch island: top corners square, so the glass can't round all four.
         assert_eq!(glass_corner_radius(true, 32.0, false), 0.0);
+    }
+
+    #[test]
+    fn merged_split_glass_keeps_the_island_shape() {
+        let island = NSSize::new(220.0, 36.0);
+        let (size, r) = settled_split_glass(true, island, 18.0, true);
+        assert_eq!((size.width, size.height, r), (220.0, 36.0, 18.0));
+        // Metaball path: reaches under the bubble, square (the mask rounds it).
+        let (size, r) = settled_split_glass(false, island, 18.0, true);
+        assert_eq!((size.width, size.height, r), (220.0 + split::REACH, 36.0, 0.0));
     }
 
     #[test]
