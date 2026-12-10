@@ -31,9 +31,10 @@ thread_local! {
     static ICONS: RefCell<HashMap<String, Retained<NSImage>>> = RefCell::new(HashMap::new());
 }
 
-/// An app bundle's icon for the card's well (cached).
-pub(crate) fn app_icon_image(path: &str) -> Retained<NSImage> {
-    ICONS.with(|c| {
+/// An app bundle's icon for the card's well, drawn at `size` (cached; the
+/// icon holds every resolution, so it stays crisp).
+pub(crate) fn app_icon_image(path: &str, size: objc2_foundation::NSSize) -> Retained<NSImage> {
+    let img = ICONS.with(|c| {
         c.borrow_mut()
             .entry(path.to_owned())
             .or_insert_with(|| {
@@ -42,7 +43,11 @@ pub(crate) fn app_icon_image(path: &str) -> Retained<NSImage> {
                 img
             })
             .clone()
-    })
+    });
+    if size.width > 0.0 {
+        img.setSize(size);
+    }
+    img
 }
 
 fn t(key: &'static str) -> String {

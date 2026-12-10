@@ -3666,7 +3666,8 @@ impl Island {
         };
         if *v.shown_icon.borrow() != shown {
             let img = match app_icon {
-                Some(path) => Some(crate::hot::app_icon_image(path)),
+                // The icon fills the well (it comes at 32 pt).
+                Some(path) => Some(crate::hot::app_icon_image(path, v.tile.frame().size)),
                 None => symbol(glyph, CGFloat::from(pt)),
             };
             if let Some(img) = img {
