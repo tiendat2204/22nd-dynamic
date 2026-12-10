@@ -46,6 +46,8 @@ mod controller;
 #[cfg(windows)]
 mod dev;
 #[cfg(windows)]
+mod dev_page;
+#[cfg(windows)]
 mod dock;
 #[cfg(windows)]
 mod dragnear;

@@ -116,8 +116,7 @@ fn step_pages(step: i32) {
     log_err(
         "page",
         with_island(|i| {
-            // The Dev page is not drawn on Windows yet (HANDOFF): its tab never shows.
-            let tabs = Page::tabs(false);
+            let tabs = Page::tabs(i.dev_tab());
             let at = tabs.iter().position(|&p| p == i.page()).unwrap_or(0);
             i.set_page(tabs[step_page(at, tabs.len(), step)])
         }),

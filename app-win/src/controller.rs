@@ -73,6 +73,8 @@ struct State {
     notify_on: bool,
     /// The banner part a left press went down on.
     banner_press: Option<crate::banner::Hit>,
+    /// The Dev page row a left press went down on (its click).
+    dev_press: Option<dyn_rex::action::DevAction>,
     /// The ask card button a left press went down on (with the session key
     /// and request), if the card was armed when it did.
     ask_press: Option<(dyn_style::agent::AskButton, u64, u64)>,
@@ -485,6 +487,11 @@ fn handle(ev: Event) {
         // snippet via `22nd-notify`): `crate::dev`.
         Event::Dev(d) => crate::dev::on_dev(d),
         Event::Agent(_) => {
+            if let Event::Agent(a) = &ev {
+                if settings::read(|c| c.agents.enabled) {
+                    crate::dev_page::on_agent(&a.msg);
+                }
+            }
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
         }
@@ -515,6 +522,9 @@ fn apply_agents(cfg: &Config) {
         s.agents.is_some()
     });
     // Also carries the Developer snippets' "command finished" reports.
+    if !cfg.agents.enabled {
+        crate::dev_page::clear_agents();
+    }
     let on = cfg.agents.enabled || cfg.developer.long_commands;
     if on && !running {
         let sink = ui::sink();
@@ -639,8 +649,27 @@ fn agents_hooks(install: bool) {
 /// Answer request `ask_id` of session `key` (a button, or Esc = pass); a
 /// stale request does nothing.
 pub fn answer_agent(key: u64, ask_id: u64, d: dyn_core::agent::Decision) {
-    let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).answer_agent(key, ask_id, d));
+    let (r, answered) = STATE.with(|s| s.borrow_mut().sys.at(now_s()).answer_agent(key, ask_id, d));
     apply_system(r);
+    if answered {
+        // No request of the session waits any more: the Dev tab stops
+        // showing it as waiting (and its dot goes).
+        crate::dev_page::on_answered(key);
+    }
+}
+
+/// The Dev page's model changed (`crate::dev_page`).
+pub(crate) fn dev_page_changed() {
+    log_err("dev page", with_island(|i| i.dev_page_changed()).unwrap_or(Ok(())));
+}
+
+/// A second passed on the Dev page: re-read its clocks. Whether it still shows.
+pub(crate) fn dev_page_tick() -> bool {
+    let on = with_island(|i| i.dev_page_visible()).unwrap_or(false);
+    if on {
+        log_err("dev page", with_island(|i| i.dev_page_tick()).unwrap_or(Ok(())));
+    }
+    on
 }
 
 // ---------------------------------------------------------------- system
@@ -1107,6 +1136,10 @@ impl InputSink for Pointer {
     }
 
     fn scroll_steps(&self, steps: i32) {
+        // Over the Dev page the wheel scrolls its rows (wheel up = list up).
+        if with_island(|i| i.scroll_dev_page(-steps)).and_then(Result::ok).unwrap_or(false) {
+            return;
+        }
         // Over the open output picker the wheel scrolls its rows (wheel up = list up).
         if with_island(|i| i.picker_open()).unwrap_or(false) {
             log_err("picker", with_island(|i| i.scroll_picker(-steps)).unwrap_or(Ok(())));
@@ -1122,6 +1155,11 @@ impl InputSink for Pointer {
         if let Some(hit) = with_island(|i| i.ask_hit(p)).flatten() {
             let armed = with_island(|i| dyn_style::agent::armed(i.ask_since(), now_s())).unwrap_or(false);
             STATE.with(|s| s.borrow_mut().ask_press = armed.then_some(hit));
+            return true;
+        }
+        // A Dev page row: its click on release over the same row.
+        if let Some(a) = with_island(|i| i.dev_page_hit(p)).flatten() {
+            STATE.with(|s| s.borrow_mut().dev_press = Some(a));
             return true;
         }
         // The banner takes every left press: open on release, or the ×.
@@ -1186,6 +1224,12 @@ impl InputSink for Pointer {
         if let Some((button, key, ask_id)) = STATE.with(|s| s.borrow_mut().ask_press.take()) {
             if with_island(|i| i.ask_hit(p)).flatten() == Some((button, key, ask_id)) {
                 answer_agent(key, ask_id, button.decision());
+            }
+            return;
+        }
+        if let Some(a) = STATE.with(|s| s.borrow_mut().dev_press.take()) {
+            if with_island(|i| i.dev_page_hit(p)).flatten().as_ref() == Some(&a) {
+                crate::dev::run_action(&a);
             }
             return;
         }
@@ -2059,6 +2103,10 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     // Wave C activities without a real download / device / network change.
+    if let Some(v) = name.strip_prefix("demo-dev") {
+        crate::dev_page::demo(v.strip_prefix(':').unwrap_or(""));
+        return true;
+    }
     if let Some(v) = name.strip_prefix("demo-port") {
         crate::dev::demo_port(v == ":remote");
         return true;

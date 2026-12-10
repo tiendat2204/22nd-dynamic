@@ -689,13 +689,14 @@ impl SystemState {
     /// Allow / Deny / Always (a button) or Pass (Esc) for request `ask_id`
     /// of session `key`: only the request on the card can be answered; its
     /// card goes or the session's next request takes it.
-    pub fn answer_agent(&mut self, key: u64, ask_id: u64, d: dyn_core::agent::Decision) -> Reaction {
+    /// Also returns whether no request of the session waits any more.
+    pub fn answer_agent(&mut self, key: u64, ask_id: u64, d: dyn_core::agent::Decision) -> (Reaction, bool) {
         let live = Self::ask_live(&self.arbiter, &self.asks, key, ask_id);
         match self.agents.answer(key, ask_id, d) {
-            None => Reaction::default(),
-            Some(dyn_core::agent::Step::Remove { key }) if live => self.remove_agent(key),
-            Some(dyn_core::agent::Step::Remove { .. }) => Reaction::default(),
-            Some(step) => self.agent_step(step),
+            None => (Reaction::default(), false),
+            Some(dyn_core::agent::Step::Remove { key }) if live => (self.remove_agent(key), true),
+            Some(dyn_core::agent::Step::Remove { .. }) => (Reaction::default(), true),
+            Some(step) => (self.agent_step(step), false),
         }
     }
 

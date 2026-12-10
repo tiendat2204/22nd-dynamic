@@ -922,6 +922,8 @@ fn system(lang: Language) -> Vec<Group> {
                 )
                 .when(|c| c.developer.long_commands),
                 Row::new(t("dev.snippet"), text(t("dev.snippet.desc")), Control::Action { label: "PowerShell", action: DEV_SNIPPET_ACTION }),
+                toggle(t("dev.page.setting"), text(t("dev.page.setting.desc")), |c| c.developer.dev_tab, |c, v| c.developer.dev_tab = v)
+                    .when(|c| c.developer.rex || c.developer.long_commands || c.agents.enabled),
             ],
         ),
         group(
@@ -1100,8 +1102,9 @@ mod tests {
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
         // provider rows; Developer (Rex, ports, remote hosts as a text field, live output, VS Code,
-        // long commands, threshold, always, ignore, snippet); then Keep Awake (switch, for an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 10, 2, 3]);
+        // long commands, threshold, always, ignore, snippet, Dev tab); then Keep Awake (switch, for
+        // an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 11, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices.
@@ -1225,9 +1228,9 @@ mod tests {
             }
         }
         // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: Rex, ports, live
-        // output, VS Code, long commands, always show; + Agents: enabled, approvals, brand logos;
-        // + About: check for updates automatically.
-        assert_eq!(n, 52);
+        // output, VS Code, long commands, always show, Dev tab; + Agents: enabled, approvals, brand
+        // logos; + About: check for updates automatically.
+        assert_eq!(n, 53);
     }
 
     #[test]

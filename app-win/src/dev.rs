@@ -379,6 +379,7 @@ pub fn on_dev(ev: DevEvent) {
         }
         DevEvent::PortOpened(card) => on_port(&card),
         DevEvent::PortClosed { block_id, port } => {
+            crate::dev_page::on_port_closed(&block_id, port);
             if let Some(id) = DEV.with(|d| d.borrow_mut().ports.remove(&(block_id, port))) {
                 take_port_card(id);
             }
@@ -456,6 +457,7 @@ fn live(id: u64) -> bool {
 
 /// Drop every Rex activity (Rex quit, turned off).
 fn clear_rex() {
+    crate::dev_page::clear_rex();
     end_peek();
     let (running, cards) = DEV.with(|d| {
         let mut d = d.borrow_mut();
@@ -483,6 +485,7 @@ pub fn is_port_banner(b: &Banner) -> bool {
 }
 
 fn clear_ports() {
+    crate::dev_page::clear_ports();
     let ids: Vec<u64> = DEV.with(|d| d.borrow_mut().ports.drain().map(|(_, id)| id).collect());
     for id in ids {
         take_port_card(id);
@@ -506,6 +509,7 @@ fn on_port(card: &PortCard) {
     if !on {
         return;
     }
+    crate::dev_page::on_port_opened(card);
     let b = port_banner(card);
     let id = b.id;
     with_system(|sys| (sys.offer_card(b, PORT_SECS), ()));
@@ -629,6 +633,7 @@ fn on_running(blocks: &[RunningBlock]) {
     });
     let shown: Vec<&RunningBlock> =
         blocks.iter().filter(|b| b.command.is_empty() || !dyn_core::dev::is_ignored(&b.command, &ignore)).collect();
+    crate::dev_page::on_running(&shown);
     follow_peek(&shown);
     let prev = DEV.with(|d| d.borrow().running.clone());
     // The running card / its pill stands for the one command: no second pill.
@@ -725,20 +730,23 @@ fn show_command(ev: &CommandEvent) {
     });
     let key = key_of(ev.rex_block().unwrap_or(&ev.name));
     let front = terminal_is_frontmost(&ev.source, frontmost().as_deref(), on_screen.as_deref());
-    if !rules.should_show(ev, front) {
-        return;
-    }
+    let shown = rules.should_show(ev, front);
     let resolved = in_known_block(ev);
     let ev = resolved.as_ref().unwrap_or(ev);
     let click = match &ev.source {
         CommandSource::Rex { session_id, block_id, .. } => focus_click(session_id, block_id),
         CommandSource::Shell { .. } => None,
     };
+    // The Dev page lists it whether or not a card shows.
+    let row = crate::dev_page::on_command_done(ev, click.as_ref());
+    if !shown {
+        return;
+    }
     // Its running card (if any) gives way: the finished card arrives afresh.
     if let Some(block) = ev.rex_block() {
         end_peek_of(block);
     }
-    if read_first_error(ev, key, click.clone()) {
+    if read_first_error(ev, key, click.clone(), row) {
         return;
     }
     let hint = click.as_ref().is_some_and(DevAction::is_focus);
@@ -880,6 +888,9 @@ fn on_peek_read(gen: u64, read: PeekRead) {
                 p.line = line.or(p.line.take());
                 p.progress = progress;
                 p.total = total;
+                // The Dev page's running row (after the borrow ends).
+                let (block, progress) = (p.block.clone(), p.progress.clone());
+                ui::post(move || crate::dev_page::on_progress(&block, progress));
             }
             None => p.misses += 1,
         }
@@ -982,7 +993,7 @@ fn local_host() -> &'static str {
 /// block's directory) and show the card with its first error; the card
 /// shows without it if the read takes longer than [`ERROR_WAIT`]. Returns
 /// whether the card is now pending here.
-fn read_first_error(ev: &CommandEvent, key: u64, click: Option<DevAction>) -> bool {
+fn read_first_error(ev: &CommandEvent, key: u64, click: Option<DevAction>, row: Option<u64>) -> bool {
     if !matches!(ev.exit, Some(code) if code != 0) || !peek_allowed() {
         return false;
     }
@@ -1006,7 +1017,7 @@ fn read_first_error(ev: &CommandEvent, key: u64, click: Option<DevAction>) -> bo
                     });
                     Some((e, file))
                 });
-                ui::post_from_any(move || finish_failure(token, key, &ev2, click2, found));
+                ui::post_from_any(move || finish_failure(token, key, &ev2, click2, found, row));
             })
         })
     });
@@ -1015,11 +1026,18 @@ fn read_first_error(ev: &CommandEvent, key: u64, click: Option<DevAction>) -> bo
     }
     DEV.with(|d| d.borrow_mut().pending.push(token));
     let ev = ev.clone();
-    ui::dispatch_after(ERROR_WAIT, move || finish_failure(token, key, &ev, click, None));
+    ui::dispatch_after(ERROR_WAIT, move || finish_failure(token, key, &ev, click, None, None));
     true
 }
 
-fn finish_failure(token: u64, key: u64, ev: &CommandEvent, click: Option<DevAction>, found: Option<(FirstError, Option<OpenFile>)>) {
+fn finish_failure(
+    token: u64,
+    key: u64,
+    ev: &CommandEvent,
+    click: Option<DevAction>,
+    found: Option<(FirstError, Option<OpenFile>)>,
+    row: Option<u64>,
+) {
     let pending = DEV.with(|d| {
         let mut d = d.borrow_mut();
         let i = d.pending.iter().position(|t| *t == token);
@@ -1044,6 +1062,9 @@ fn finish_failure(token: u64, key: u64, ev: &CommandEvent, click: Option<DevActi
                 tok
             });
             click = Some(DevAction::OpenFile(tok));
+        }
+        if let Some(row) = row {
+            crate::dev_page::on_first_error(row, &e.message, click.as_ref());
         }
     }
     let hints = crate::glance::CardHints {
@@ -1081,6 +1102,11 @@ pub fn click(id: u64) -> bool {
     let Some(a) = DEV.with(|d| d.borrow().clicks.get(&id).cloned()) else { return false };
     run(&a);
     true
+}
+
+/// A Dev page row's click (as its card's).
+pub fn run_action(a: &DevAction) {
+    run(a);
 }
 
 /// Carry out a developer click (ids / numbers were checked when parsed).

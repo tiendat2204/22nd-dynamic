@@ -163,7 +163,7 @@ impl AskView {
 
 /// Allow's fill: the system accent (`UISettings`), darkened if needed so
 /// white text reads (`dyn_style::agent::on_accent`).
-fn accent_fill() -> Rgba {
+pub(super) fn accent_fill() -> Rgba {
     use windows::UI::ViewManagement::{UIColorType, UISettings};
     let accent = UISettings::new()
         .and_then(|s| s.GetColorValue(UIColorType::Accent))

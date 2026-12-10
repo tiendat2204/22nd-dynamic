@@ -87,6 +87,8 @@ mod banner_view;
 mod ask_view;
 #[path = "command_view.rs"]
 mod command_view;
+#[path = "dev_page_view.rs"]
+mod dev_page_view;
 
 /// A transient live activity.
 #[derive(Clone, Debug, PartialEq)]
@@ -973,10 +975,18 @@ impl AlertView {
 
 // ---------------------------------------------------------------- tab track
 
-/// The tab under `local` (the tab row's coordinates), on the track's pitch.
-fn tab_at(local: (f32, f32)) -> Option<usize> {
+/// The tab under `local` (the tab row's coordinates) among the first `n`,
+/// on the track's pitch.
+fn tab_at(local: (f32, f32), n: usize) -> Option<usize> {
     let hit = |r: Rect| local.0 >= r.x && local.0 < r.x + r.w && local.1 >= r.y && local.1 < r.y + r.h;
-    (0..4).find(|&n| hit(layout::tab_track::tab(n)))
+    (0..n).find(|&i| hit(layout::tab_track::tab(i)))
+}
+
+/// The accent dot on the Dev tab while an agent waits (macOS `dev_badge_rect`).
+const DEV_BADGE: f32 = 6.0;
+fn dev_badge_rect() -> Rect {
+    let c = layout::tab_track::capsule(4);
+    Rect::new(c.x + c.w - DEV_BADGE - 5.0, c.y + 3.0, DEV_BADGE, DEV_BADGE)
 }
 
 /// Tab `n`'s glyph box: a 28 × 28 target centred on its capsule in the track.
@@ -985,15 +995,22 @@ fn tab_glyph_rect(n: usize) -> Rect {
     Rect::new(t.x, (layout::TAB_ROW - layout::TAB_TARGET) / 2.0, layout::TAB_TARGET, layout::TAB_TARGET)
 }
 
-/// The recessed track behind the four tabs (white `FILL_WHITE`, fully round).
-fn tab_track(c: &Compositor, parent: &ContainerVisual) -> Result<()> {
+/// The recessed track behind the tabs (white `FILL_WHITE`, fully round),
+/// sized for four ([`set_tab_track`] fits it to the tabs shown).
+fn tab_track(c: &Compositor, parent: &ContainerVisual) -> Result<(SpriteVisual, CompositionRoundedRectangleGeometry)> {
     use layout::tab_track as tt;
-    let r = tt::rect(4);
     let (track, _) = solid(c, parent, (1.0, 1.0, 1.0, tt::FILL_WHITE as f32))?;
+    let clip = round_clip(c, &track, (1.0, 1.0), tt::RADIUS)?;
+    set_tab_track(&track, &clip, 4)?;
+    Ok((track, clip))
+}
+
+/// The track around `n` tabs.
+fn set_tab_track(track: &SpriteVisual, clip: &CompositionRoundedRectangleGeometry, n: usize) -> Result<()> {
+    let r = layout::tab_track::rect(n);
     track.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
     track.SetSize(Vector2 { X: r.w, Y: r.h })?;
-    round_clip(c, &track, (r.w, r.h), tt::RADIUS)?;
-    Ok(())
+    set_round(clip, (r.w, r.h), layout::tab_track::RADIUS)
 }
 
 /// The raised capsule: a faint shadow onto the track (`CAPSULE_SHADOW`, as
@@ -1719,7 +1736,13 @@ struct ExpandedView {
     /// The raised capsule on the selected tab, inside the recessed track
     /// (Rex tab track, `layout::tab_track`).
     capsule: ContainerVisual,
-    tabs: [Button; 4],
+    /// The recessed track and its clip (four or five tabs wide).
+    track: (SpriteVisual, CompositionRoundedRectangleGeometry),
+    /// Media, Shelf, Timer, System, Dev (the last only while it shows).
+    tabs: [Button; 5],
+    /// The accent dot on the Dev tab while an agent waits.
+    dev_badge: SpriteVisual,
+    dev_badge_brush: CompositionColorBrush,
     gear: Button,
     /// Keep expanded (pin) and the neutral capsule behind it while pinned.
     pin: Button,
@@ -1747,6 +1770,8 @@ struct ExpandedView {
     shelf: ContainerVisual,
     timer: ContainerVisual,
     system: ContainerVisual,
+    /// The Dev page's container (`dev_page_view`).
+    dev: ContainerVisual,
 }
 
 /// Shared elements of the compact pill and the expanded Media page (W4,
@@ -1946,6 +1971,8 @@ struct Views {
     pages: crate::pages::Pages,
     /// Shuffle / repeat, the output button and picker ([`extras`]).
     extras: extras::MediaExtras,
+    /// The Dev page's rows, inside `expanded.dev`.
+    dev_page: dev_page_view::DevPageView,
 }
 
 impl Views {
@@ -1981,7 +2008,7 @@ impl Views {
             let tabbar = container(c, &root)?;
             // Below the glyphs: the recessed track, and the raised capsule
             // placed on the selected tab by `layout_content`.
-            tab_track(c, &tabbar)?;
+            let track = tab_track(c, &tabbar)?;
             let capsule = tab_capsule(c, &tabbar)?;
             let cap0 = layout::tab_track::capsule(0);
             capsule.SetOffset(Vector3 { X: cap0.x, Y: cap0.y, Z: 0.0 })?;
@@ -1998,7 +2025,16 @@ impl Views {
                 button("tray.full.fill", pt[1], on, &tabbar)?,
                 button("timer", pt[2], on, &tabbar)?,
                 button("cpu", pt[3], on, &tabbar)?,
+                button(dyn_style::dev_page::TAB_ICON, pt[4], on, &tabbar)?,
             ];
+            // The Dev tab shows once the settings say so (`Island::set_dev_tab`).
+            tabs[4].root.SetIsVisible(false)?;
+            let (dev_badge, dev_badge_brush) = solid(c, &tabbar, (1.0, 1.0, 1.0, 1.0))?;
+            let br = dev_badge_rect();
+            dev_badge.SetOffset(Vector3 { X: br.x, Y: br.y, Z: 0.0 })?;
+            dev_badge.SetSize(Vector2 { X: br.w, Y: br.h })?;
+            round_clip(c, &dev_badge, (br.w, br.h), br.w / 2.0)?;
+            dev_badge.SetIsVisible(false)?;
             for (n, t) in tabs.iter().enumerate() {
                 t.set_frame(tab_glyph_rect(n))?;
                 t.label.visual().SetOpacity(reveal::tab_opacity(n == 0, false, false))?;
@@ -2056,11 +2092,15 @@ impl Views {
             let shelf = page()?;
             let timer = page()?;
             let system = page()?;
+            let dev = page()?;
             ExpandedView {
                 root,
                 _tabbar: tabbar,
                 capsule,
+                track,
                 tabs,
+                dev_badge,
+                dev_badge_brush,
                 gear,
                 pin,
                 pin_capsule,
@@ -2082,10 +2122,12 @@ impl Views {
                 shelf,
                 timer,
                 system,
+                dev,
             }
         };
 
         let pages = crate::pages::Pages::new(r, &expanded.shelf, &expanded.timer, &expanded.system)?;
+        let dev_page = dev_page_view::DevPageView::build(r, &expanded.dev)?;
 
         // Above the compact and expanded roots, below the activity.
         let morph = {
@@ -2202,7 +2244,7 @@ impl Views {
             DotsView { root, cam, mic }
         };
 
-        Ok(Views { idle, compact, expanded, morph, activity, bubble, neck, dots, pages, extras })
+        Ok(Views { idle, compact, expanded, morph, activity, bubble, neck, dots, pages, extras, dev_page })
     }
 
     fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
@@ -2286,6 +2328,10 @@ pub struct Island {
     pointer: Cell<Option<(f32, f32)>>,
     /// Press swell, hover peek and swipe stretch on the shape ([`Island::reshape`]).
     deform: Cell<polish::Deform>,
+    /// The Dev tab shows (`Config::dev_tab_shown`).
+    dev_tab: Cell<bool>,
+    /// The Dev page's scroll (DIPs from the top).
+    dev_scroll: Cell<f32>,
 }
 
 impl Island {
@@ -2340,6 +2386,8 @@ impl Island {
             shown_size: Cell::new((0.0, 0.0)),
             spec_last: Cell::new(None),
             t0: Instant::now(),
+            dev_tab: Cell::new(false),
+            dev_scroll: Cell::new(0.0),
         };
         island.resolve_springs();
         island.apply_contrast(crate::accessibility::high_contrast())?;
@@ -2408,6 +2456,7 @@ impl Island {
         if prev.is_none() || old.system.language != cfg.system.language {
             self.views.pages.set_language(cfg.system.language)?;
         }
+        self.set_dev_tab(cfg.dev_tab_shown())?;
         self.render_content()?;
         // `media.visualizer_style`.
         self.update_eq()?;
@@ -2615,7 +2664,7 @@ impl Island {
         let pages = pages_rect(size);
         // The tabs sit in the track (`layout::tab_track`), not on the
         // shared layout's tab pitch.
-        if let Some(n) = tab_at((p.0 - pages.x, p.1 - pages.y)) {
+        if let Some(n) = tab_at((p.0 - pages.x, p.1 - pages.y), Page::tabs(self.dev_tab.get()).len()) {
             return Some(layout::Control::Tab(Page::ALL[n]));
         }
         let chrome = self.views.extras.chrome(&self.display.borrow(), self.media_page_h());
@@ -2892,7 +2941,7 @@ impl Island {
             battery: d.monitor.battery.is_some(),
             picker: self.views.extras.picker_rows(&d),
             quota_rows: d.quota_rows.len(),
-            dev_rows: [0; 4],
+            dev_rows: if self.dev_tab.get() { crate::dev_page::counts() } else { [0; 4] },
         }
     }
 
@@ -3016,17 +3065,132 @@ impl Island {
         self.render_artwork()
     }
 
+    /// Show or hide the Dev tab (the track fits the tabs); hiding it while
+    /// on the Dev page goes back to Media.
+    fn set_dev_tab(&self, on: bool) -> Result<()> {
+        if self.dev_tab.replace(on) == on {
+            return Ok(());
+        }
+        let e = &self.views.expanded;
+        e.tabs[4].root.SetIsVisible(on)?;
+        set_tab_track(&e.track.0, &e.track.1, Page::tabs(on).len())?;
+        self.restyle_dev_badge()?;
+        if !on && self.page.get() == Page::Dev {
+            self.set_page(Page::Media)?;
+        }
+        Ok(())
+    }
+
+    /// The Dev tab shows.
+    pub fn dev_tab(&self) -> bool {
+        self.dev_tab.get()
+    }
+
+    /// The Dev tab's dot: the accent while an agent waits.
+    fn restyle_dev_badge(&self) -> Result<()> {
+        let e = &self.views.expanded;
+        let waiting = self.dev_tab.get() && crate::dev_page::waiting();
+        e.dev_badge.SetIsVisible(waiting)?;
+        if waiting {
+            e.dev_badge_brush.SetColor(color(ask_view::accent_fill()))?;
+        }
+        Ok(())
+    }
+
+    /// The Dev page's height now (its rows, clamped).
+    fn dev_page_h(&self) -> f32 {
+        dyn_style::dev_page::layout::content_height(&self.page_state().dev_rows)
+    }
+
+    /// Draw the Dev page's rows (when it is the page; cheap when unchanged).
+    fn render_dev_page(&self) -> Result<()> {
+        let (lang, logos) = {
+            let c = self.cfg.borrow();
+            (c.system.language, c.agents.brand_logos)
+        };
+        let counts = self.page_state().dev_rows;
+        let offset = self.dev_scroll.get().clamp(0.0, dyn_style::dev_page::layout::max_scroll(&counts));
+        self.dev_scroll.set(offset);
+        let sections = crate::dev_page::sections(lang, logos);
+        self.views.dev_page.render(sections, self.dev_page_h(), offset, lang, self.high_contrast.get(), ask_view::accent_fill())
+    }
+
+    /// The Dev page's model changed: redraw it (and refit the island while
+    /// it shows), and the tab's dot.
+    pub fn dev_page_changed(&self) -> Result<()> {
+        self.restyle_dev_badge()?;
+        if self.page.get() != Page::Dev {
+            return Ok(());
+        }
+        let before = self.shown_size.get();
+        self.render_dev_page()?;
+        if self.mode() == Mode::Expanded {
+            if self.size_for(Mode::Expanded)? != before {
+                self.apply(Mode::Expanded, true)?;
+            }
+            crate::dev_page::kick();
+        }
+        Ok(())
+    }
+
+    /// The Dev page is on screen (its clocks tick).
+    pub fn dev_page_visible(&self) -> bool {
+        self.mode() == Mode::Expanded && self.page.get() == Page::Dev
+    }
+
+    /// Re-read the Dev page's clocks.
+    pub fn dev_page_tick(&self) -> Result<()> {
+        self.render_dev_page()
+    }
+
+    /// The wheel over the Dev page: a row per step (+ = down). Whether it took the wheel.
+    pub fn scroll_dev_page(&self, steps: i32) -> Result<bool> {
+        if !self.dev_page_visible() {
+            return Ok(false);
+        }
+        let counts = self.page_state().dev_rows;
+        self.dev_scroll.set(dyn_style::dev_page::layout::scrolled(self.dev_scroll.get(), steps, &counts));
+        self.render_dev_page()?;
+        Ok(true)
+    }
+
+    /// The Dev page's row under `p` (island DIPs): its click, or Open on a
+    /// port of this PC.
+    pub fn dev_page_hit(&self, p: (f32, f32)) -> Option<dyn_rex::action::DevAction> {
+        if !self.dev_page_visible() {
+            return None;
+        }
+        let size = self.size_for(Mode::Expanded).ok()?;
+        let pages = pages_rect(size);
+        let local = (p.0 - pages.x, p.1 - pages.y - TAB_ROW);
+        let (lang, logos) = {
+            let c = self.cfg.borrow();
+            (c.system.language, c.agents.brand_logos)
+        };
+        let sections = crate::dev_page::sections(lang, logos);
+        let (row, on_open) = dev_page_view::hit(&sections, self.dev_scroll.get(), self.dev_page_h(), local)?;
+        match (on_open, row.open) {
+            (true, Some(port)) => Some(dyn_rex::action::DevAction::PortVisit(port)),
+            _ => row.click.as_ref().and_then(crate::dev_page::action_of),
+        }
+    }
+
     /// Switch the expanded page (tab row).
     pub fn set_page(&self, page: Page) -> Result<()> {
-        // The Dev page is not drawn on Windows yet (HANDOFF TODO): no tab, no page.
-        let page = if page == Page::Dev { Page::Media } else { page };
+        // No Dev tab (the setting, or nothing feeds it): no Dev page.
+        let page = if page == Page::Dev && !self.dev_tab.get() { Page::Media } else { page };
         if page != Page::Media {
             self.views.extras.set_open(self.compositor(), false, true)?;
         }
         let prev = self.page.replace(page);
         let e = &self.views.expanded;
         let c = self.compositor();
-        for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer), (&e.system, Page::System)] {
+        if page == Page::Dev && prev != Page::Dev {
+            self.dev_scroll.set(0.0);
+            self.render_dev_page()?;
+            crate::dev_page::kick();
+        }
+        for (v, p) in [(&e.media, Page::Media), (&e.shelf, Page::Shelf), (&e.timer, Page::Timer), (&e.system, Page::System), (&e.dev, Page::Dev)] {
             let on = p == page;
             fade(c, v, if on { 1.0 } else { 0.0 }, if on { timing::PAGE_IN } else { timing::PAGE_OUT }, if on && prev != page { timing::PAGE_IN_DELAY } else { 0.0 }, true)?;
         }
@@ -4555,12 +4719,12 @@ mod tests {
         // Each glyph's centre (and its whole capsule) hits its own tab.
         for n in 0..4 {
             let cap = layout::tab_track::capsule(n);
-            assert_eq!(tab_at((cap.x + cap.w / 2.0, cap.y + cap.h / 2.0)), Some(n));
-            assert_eq!(tab_at((cap.x + 0.5, cap.y + 0.5)), Some(n));
-            assert_eq!(tab_at((cap.x + cap.w - 0.5, cap.y + cap.h - 0.5)), Some(n));
+            assert_eq!(tab_at((cap.x + cap.w / 2.0, cap.y + cap.h / 2.0), 4), Some(n));
+            assert_eq!(tab_at((cap.x + 0.5, cap.y + 0.5), 4), Some(n));
+            assert_eq!(tab_at((cap.x + cap.w - 0.5, cap.y + cap.h - 0.5), 4), Some(n));
         }
-        assert_eq!(tab_at((5.0, 14.0)), None, "the corner is not a tab");
-        assert_eq!(tab_at((layout::gear_rect().x + 4.0, 14.0)), None);
+        assert_eq!(tab_at((5.0, 14.0), 4), None, "the corner is not a tab");
+        assert_eq!(tab_at((layout::gear_rect().x + 4.0, 14.0), 4), None);
         // Clear of the expanded card's corner (Rex `left` = 28).
         assert_eq!(tab_glyph_rect(0).x, 30.0);
         let track = layout::tab_track::rect(4);
