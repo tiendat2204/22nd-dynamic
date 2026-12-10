@@ -425,6 +425,9 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("about.lyrics_credit", "Lyrics from LRCLIB and NetEase", "Lời bài hát từ LRCLIB và NetEase", "歌词来自 LRCLIB 与网易云"),
     ("about.license", "License", "Giấy phép", "许可证"),
     ("about.license.desc", "Free software under GPL-3.0.", "Phần mềm tự do theo GPL-3.0.", "基于 GPL-3.0 的自由软件。"),
+    ("about.copyright", "© 2026 Trieu Tien Dat", "© 2026 Triệu Tiến Đạt", "© 2026 Trieu Tien Dat"),
+    ("about.notices", "Third-party notices", "Thông báo bên thứ ba", "第三方声明"),
+    ("about.notices.desc", "THIRD_PARTY_NOTICES.md, in the app and on GitHub", "THIRD_PARTY_NOTICES.md, kèm ứng dụng và trên GitHub", "THIRD_PARTY_NOTICES.md，随应用附带，也可在 GitHub 查看"),
     // ---- units
     ("unit.ms", "ms", "ms", "毫秒"),
     ("unit.s", "s", "giây", "秒"),

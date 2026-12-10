@@ -993,6 +993,8 @@ fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
         vec![
             Row::new(t("about.lyrics_credit"), Desc::Text("lrclib.net · music.163.com"), Control::None),
             Row::new(t("about.license"), text(t("about.license.desc")), Control::None),
+            Row::new(t("about.copyright"), Desc::Text("tiendat.work"), Control::None),
+            Row::new(t("about.notices"), text(t("about.notices.desc")), Control::None),
         ],
     );
     (Some(hero), vec![credits])
@@ -1066,7 +1068,8 @@ mod tests {
         // provider rows; Developer (minus the macOS-only Rex row); then Keep Awake (switch,
         // for an hour).
         assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 5, 2, 3]);
-        assert_eq!(shape(Section::About), [2]);
+        // Lyrics source, licence, copyright, third-party notices.
+        assert_eq!(shape(Section::About), [4]);
         assert_eq!(shape(Section::Agents), [4, 4]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);

@@ -3,6 +3,7 @@ name = "dyn-settings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Persisted settings model and UI strings shared by the 22nd Dynamic apps"
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "dyn-ipc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Local IPC for 22nd Dynamic: AI-agent hook messages and script notifications (Unix socket / named pipe), hook parsing and the hook installer"
 
 [dependencies]

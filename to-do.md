@@ -75,4 +75,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 
 ## 5. Owner
 
-- [ ] Licences/credits: add entries to `THIRD_PARTY_NOTICES.md` from `docs/research/copied-sources.md` (DynamicRust, crest + Bloom, boring.notch, NotchDrop idea)
+- [x] Licences/credits: `NOTICE` (© 2026 Trieu Tien Dat, GPL-3.0), `THIRD_PARTY_NOTICES.md` rewritten (adapted code/data with upstream copyright lines + MIT / Apache-2.0 / BSD-3 / CC0 texts, acknowledgements, trademarks, crate licence table), README credits, Cargo `authors`, Info.plist `NSHumanReadableCopyright`, Windows VERSIONINFO, Studio About rows (2026-12-10). A/B classification in `docs/research/copied-sources.md`
+- [ ] Owner: review the items flagged in the licence-pass report (2026-12-10) and decide on attribution; optional legal review
+- [ ] Owner: trademark check for the OpenAI Codex mark (lobe-icons) before a public release
+- [ ] Per-file SPDX headers: skipped (no reliable way to tell wholly original files)

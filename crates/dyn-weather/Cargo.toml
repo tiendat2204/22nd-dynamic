@@ -3,6 +3,7 @@ name = "dyn-weather"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Weather glance for 22nd Dynamic: Open-Meteo geocoding + forecast (no API key)"
 
 [dependencies]

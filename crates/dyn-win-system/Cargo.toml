@@ -3,6 +3,7 @@ name = "dyn-win-system"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Windows system observers for 22nd Dynamic: audio, Bluetooth, power, privacy, load, fullscreen, system HUDs, USB devices, audio spectrum"
 
 # The whole crate is empty off Windows, so every dependency is Windows-only.

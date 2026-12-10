@@ -2167,6 +2167,8 @@ fn about_page(p: &mut Page) {
     p.row(t("about.mediaremote"), Some(t("about.mediaremote.desc")), None);
     p.row(t("about.lyrics_credit"), Some("lrclib.net · music.163.com"), None);
     p.row(t("about.license"), Some(t("about.license.desc")), None);
+    p.row(t("about.copyright"), Some("tiendat.work"), None);
+    p.row(t("about.notices"), Some(t("about.notices.desc")), None);
 }
 
 // ================================================================== preview

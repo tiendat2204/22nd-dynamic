@@ -3,6 +3,7 @@ name = "dyn-win-notify"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Windows notification backend for 22nd Dynamic: toasts and social browser tabs -> dyn_core::Event::Notification"
 
 # The whole crate is empty off Windows, so every dependency is Windows-only.

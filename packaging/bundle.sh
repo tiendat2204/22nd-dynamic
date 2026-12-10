@@ -42,6 +42,7 @@ ditto "$HELPER" "$OUT/Contents/Resources/media-helper"
 [[ -f packaging/AppIcon.icns ]] && cp packaging/AppIcon.icns "$OUT/Contents/Resources/"
 cp LICENSE "$OUT/Contents/Resources/LICENSE"
 [[ -f THIRD_PARTY_NOTICES.md ]] && cp THIRD_PARTY_NOTICES.md "$OUT/Contents/Resources/"
+[[ -f NOTICE ]] && cp NOTICE "$OUT/Contents/Resources/NOTICE"
 
 cat > "$OUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -56,6 +57,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 Trieu Tien Dat · GPL-3.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

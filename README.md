@@ -245,30 +245,31 @@ build is less tested; some paths, including agent approvals, have only been type
 
 ## Credits and licence
 
-22nd Dynamic is free software under the [GNU General Public License v3.0](LICENSE). Full third-party licence texts
-are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+22nd Dynamic — © 2026 Trieu Tien Dat. Original work, free software under the
+[GNU General Public License v3.0](LICENSE); see [NOTICE](NOTICE). Some parts adapt code or data from third-party
+projects, which remain under their own licences; their copyright lines and full licence texts are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-Code ported or adapted from:
+Code or data adapted from:
 
 | Project | Licence | Used for |
 |---|---|---|
-| [DynamicRust](https://github.com/AndrewQng/DynamicRust) | GPL-3.0 | Windows media, lyrics, system HUDs, notifications, many behaviours |
-| crest (with files adapted from Bloom) | GPL-3.0 | Windows banners, flyout handling, OTP detection, downloads, Keep Awake |
-| [boring.notch](https://github.com/TheBoredTeam/boring.notch) | GPL-3.0 | Drag detection that opens the Shelf |
+| [mediaremote-adapter](https://github.com/ungive/mediaremote-adapter) | BSD-3-Clause | Bundled macOS now-playing helper |
+| [MeetingBar](https://github.com/leits/MeetingBar) | Apache-2.0 | Meeting-link patterns and ranking (ported to Rust, modified) |
 | [Atoll](https://github.com/Ebullioscopic/Atoll) | GPL-3.0 | macOS per-app volume taps |
 | [FineTune](https://github.com/ronitsingh10/FineTune) | GPL-3.0 | Tap cleanup and audio-capture permission |
-| [MeetingBar](https://github.com/leits/MeetingBar) | Apache-2.0 | Meeting-link patterns and ranking (ported to Rust, modified) |
-| [CodexBar](https://github.com/steipete/CodexBar) | MIT | Claude usage request and response mapping |
-| [codex-island](https://github.com/ericjypark/codex-island) | MIT | Claude credentials and Codex rate-limit reading |
+| [codex-island](https://github.com/ericjypark/codex-island) | MIT | Reading Claude Code's stored credentials |
 | [ccusage](https://github.com/ccusage/ccusage) | MIT | 5-hour session blocks |
-| [mediaremote-adapter](https://github.com/ungive/mediaremote-adapter) | BSD-3-Clause | Bundled macOS now-playing helper |
 | [Simple Icons](https://github.com/simple-icons/simple-icons) | CC0-1.0 | Claude, Gemini, Cursor and Copilot marks |
 | [lobe-icons](https://github.com/lobehub/lobe-icons) | MIT | Codex mark |
 
-Design references, no code used: [claude-island](https://github.com/farouqaldori/claude-island) (Apache-2.0) and
-[CodeIsland](https://github.com/wxtsky/CodeIsland) (MIT) for the hook bridge; NotchDrop and deej for ideas;
-**Rex** for interface, motion and status vocabulary; Apple's Human Interface Guidelines for spring presets and
-geometry.
+Thanks also to the projects that informed the design: [DynamicRust](https://github.com/AndrewQng/DynamicRust),
+[Crest](https://github.com/andrealo20/crest) and [Bloom](https://github.com/SehajveerSingh2005/bloom),
+[boring.notch](https://github.com/TheBoredTeam/boring.notch), [NotchDrop](https://github.com/Lakr233/NotchDrop),
+[deej](https://github.com/omriharel/deej), [CodexBar](https://github.com/steipete/CodexBar),
+[claude-island](https://github.com/farouqaldori/claude-island), [CodeIsland](https://github.com/wxtsky/CodeIsland),
+[OpenAI Codex](https://github.com/openai/codex), **Rex** for interface, motion and status vocabulary, and Apple's
+Human Interface Guidelines for spring presets and geometry.
 
 **Trademarks.** Brand logos belong to their owners and are used only to identify the tools they represent. Turn
 them off in **Studio › Agents › Show brand logos**. Not affiliated with Apple, Anthropic, OpenAI, Google, Anysphere,

@@ -3,6 +3,7 @@ name = "dyn-mac-hud"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 description = "Volume / brightness / keyboard-backlight HUD replacement (CGEventTap)"
 
 # macOS only: on other targets the crate is empty (see the crate root).

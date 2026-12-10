@@ -3,6 +3,7 @@ name = "dyn-mac-system"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 
 # macOS only: on other targets the crate is empty (see the crate root).
 [target.'cfg(target_os = "macos")'.dependencies]

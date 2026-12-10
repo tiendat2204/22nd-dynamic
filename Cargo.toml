@@ -6,6 +6,7 @@ members = ["app", "app-win", "crates/*"]
 version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
+authors = ["Trieu Tien Dat <https://tiendat.work>"]
 
 [workspace.dependencies]
 dyn-core = { path = "crates/dyn-core" }
