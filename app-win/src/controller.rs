@@ -746,6 +746,7 @@ pub(crate) fn publish_live() {
         agents_line: agents_line(lang),
         update_line: crate::update::status_line(lang),
         update_available: crate::update::available(),
+        rex_hosts_line: crate::dev::hosts_line(lang),
     };
     if dyn_win_studio::live_status() != live {
         dyn_win_studio::set_live_status(live);
@@ -1197,6 +1198,11 @@ impl InputSink for Pointer {
                         action("calendar-join")
                     }
                     crate::banner::Hit::Close if crate::meeting::card_shown() => action("calendar-dismiss"),
+                    // A dev server's port card: the body and Open open it, the × dismisses it.
+                    crate::banner::Hit::Open | crate::banner::Hit::Copy if crate::dev::port_card_shown() => {
+                        crate::dev::port_clicked(true)
+                    }
+                    crate::banner::Hit::Close if crate::dev::port_card_shown() => crate::dev::port_clicked(false),
                     // The update card: the body and Update install it, the × is Later.
                     crate::banner::Hit::Open | crate::banner::Hit::Copy if crate::update::card_shown() => action("update-install"),
                     crate::banner::Hit::Close if crate::update::card_shown() => action("update-later"),
@@ -2053,6 +2059,10 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     // Wave C activities without a real download / device / network change.
+    if let Some(v) = name.strip_prefix("demo-port") {
+        crate::dev::demo_port(v == ":remote");
+        return true;
+    }
     if let Some(v) = name.strip_prefix("demo-command") {
         crate::dev::demo(v.strip_prefix(':').unwrap_or(""));
         return true;

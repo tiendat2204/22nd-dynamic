@@ -37,6 +37,8 @@ const CLASS: PCWSTR = w!("22ndDynamic.Main");
 const WM_EVENTS: u32 = WM_APP + 10;
 /// [`post`]ed closures are queued: run them.
 const WM_RUN: u32 = WM_APP + 11;
+/// [`post_from_any`] closures are queued: run them.
+const WM_RUN_SEND: u32 = WM_APP + 12;
 /// `COPYDATASTRUCT.dwData` of an action string.
 const ACTION_TAG: usize = 0x22D1_AC71;
 
@@ -60,6 +62,9 @@ thread_local! {
 /// The message-only window (as an integer: background threads post to it).
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+type SendJob = Box<dyn FnOnce() + Send>;
+/// Closures from background threads ([`post_from_any`]).
+static SEND_JOBS: Mutex<VecDeque<SendJob>> = Mutex::new(VecDeque::new());
 /// A `WM_EVENTS` is on its way (don't post another).
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -107,6 +112,8 @@ pub fn shutdown() {
     if let Ok(mut q) = QUEUE.lock() {
         q.clear();
     }
+    let sent = SEND_JOBS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+    drop(sent);
 }
 
 /// Milliseconds for a delay in seconds (rounded up; negative / NaN = now).
@@ -181,6 +188,30 @@ pub fn post(f: impl FnOnce() + 'static) {
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_RUN, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+/// Run `f` on the UI thread soon, from any thread (a worker's result).
+/// Dropped when the window is gone.
+pub fn post_from_any(f: impl FnOnce() + Send + 'static) {
+    let target = TARGET.load(Ordering::SeqCst);
+    if target == 0 {
+        return;
+    }
+    let Ok(mut q) = SEND_JOBS.lock() else { return };
+    let first = q.is_empty();
+    q.push_back(Box::new(f));
+    drop(q);
+    if first {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_RUN_SEND, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn run_sent() {
+    while let Some(job) = SEND_JOBS.lock().ok().and_then(|mut q| q.pop_front()) {
+        job();
     }
 }
 
@@ -283,6 +314,10 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_RUN => {
             run_posted();
+            LRESULT(0)
+        }
+        WM_RUN_SEND => {
+            run_sent();
             LRESULT(0)
         }
         WM_COPYDATA => {

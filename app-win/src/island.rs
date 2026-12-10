@@ -2766,6 +2766,7 @@ impl Island {
             let key = match (&b.otp, b.update) {
                 (Some(_), _) => None,
                 (None, true) => Some("update.update"),
+                (None, false) if crate::dev::is_port_banner(&b) => Some("dev.ports.open"),
                 (None, false) => Some("calendar.join"),
             };
             let w = banner_view::BannerView::copy_width(&self.renderer, lang, key)?;

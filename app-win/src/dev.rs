@@ -10,6 +10,14 @@
 //! and handles their clicks (`dyn_rex::action::DevAction`, checked again on
 //! the way back).
 //!
+//! Dev server ports (`developer.ports`): a card per (block, port)
+//! appearance — a banner with Open (the meeting card's button) over
+//! "vite · web"; Open runs `ShellExecuteW` "open" on `http://localhost:<port>/`
+//! built from the checked number only. Remote hosts (`developer.hosts`,
+//! opt-in): one `rex -S <label> events` per typed host that Rex itself lists
+//! (`dyn_core::rex_hosts::known_only`); their cards carry the host's label
+//! and their ports show without Open.
+//!
 //! Rex running: Windows has no app launch notification here, so the watcher
 //! is told Rex runs from the start and waits out its reconnect back-off
 //! (3 s → 60 s) while no Rex server answers; a Rex window coming to the
@@ -23,6 +31,8 @@ use std::time::Instant;
 use dyn_core::activity::{Kind, DEV_DONE_SECS, DEV_RUNNING_SECS, DEV_WAITING_SECS};
 use dyn_core::dev::{key_of, terminal_is_frontmost, CommandEvent, CommandSource, DevEvent, DoneMerger};
 use dyn_core::rex::{RexState, RunningBlock, StatusChange};
+use dyn_core::rex_ports::{self, PortCard};
+use dyn_core::{Banner, BannerTarget};
 use dyn_rex::action::DevAction;
 use dyn_settings::Language;
 use windows::Win32::Foundation::HWND;
@@ -60,6 +70,18 @@ struct Dev {
     last_running: Vec<RunningBlock>,
     /// What a click on an activity does, by arbiter id.
     clicks: HashMap<u64, DevAction>,
+    ports_on: bool,
+    /// Port cards by (block, port): their banner ids.
+    ports: HashMap<(String, u16), u64>,
+    /// Banner ids for port cards (a range clear of toasts' and meetings').
+    next_banner: u64,
+    /// `developer.hosts` as typed (watched once Rex lists them).
+    hosts_wanted: Vec<String>,
+    /// The owner's Rex hosts (`rex hosts --json`): `None` until read, or
+    /// when Rex did not answer.
+    hosts: Option<Vec<String>>,
+    /// A hosts read is running.
+    hosts_reading: bool,
 }
 
 thread_local! {
@@ -94,6 +116,8 @@ pub fn on_settings(cfg: &Config) {
         d.rules = dv.rules();
         d.long_on = dv.long_commands;
         d.lang = cfg.system.language;
+        d.ports_on = dv.ports;
+        d.hosts_wanted = dv.hosts.clone();
         let was = d.rex_on;
         d.rex_on = dv.rex;
         let start = dv.rex && d.hub.is_none();
@@ -116,6 +140,63 @@ pub fn on_settings(cfg: &Config) {
     if stopped {
         hook_foreground(false);
         clear_rex();
+    }
+    if start {
+        refresh_hosts();
+    }
+    sync_remotes();
+    if !dv.ports {
+        clear_ports();
+    }
+}
+
+/// Watch the typed hosts Rex lists (none while Rex is off; dropping a
+/// host's watcher kills its `rex events` child).
+fn sync_remotes() {
+    DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        let want = dyn_core::rex_hosts::known_only(&d.hosts_wanted, d.hosts.as_deref());
+        if let Some(h) = d.hub.as_mut() {
+            if h.remotes() != want {
+                h.set_remotes(&want);
+            }
+        }
+    });
+}
+
+/// Read the owner's Rex hosts off the UI thread (`rex hosts --json`, bounded
+/// by the CLI's timeout), then watch the typed ones it lists.
+pub fn refresh_hosts() {
+    let busy = DEV.with(|d| std::mem::replace(&mut d.borrow_mut().hosts_reading, true));
+    if busy {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("rex-hosts".into()).spawn(|| {
+        let hosts = dyn_rex::list_hosts();
+        ui::post_from_any(move || {
+            DEV.with(|d| {
+                let mut d = d.borrow_mut();
+                d.hosts_reading = false;
+                if hosts.is_some() {
+                    d.hosts = hosts;
+                }
+            });
+            sync_remotes();
+            crate::controller::publish_live();
+        });
+    });
+    if spawned.is_err() {
+        DEV.with(|d| d.borrow_mut().hosts_reading = false);
+    }
+}
+
+/// Studio's line under Remote hosts: the hosts Rex lists, none yet, or no answer.
+pub fn hosts_line(lang: Language) -> String {
+    let tr = t(lang);
+    match DEV.with(|d| d.borrow().hosts.clone()) {
+        None => tr("dev.hosts.unknown").to_string(),
+        Some(h) if h.is_empty() => tr("dev.hosts.none").to_string(),
+        Some(h) => tr("dev.hosts.known").replace("{list}", &h.join(", ")),
     }
 }
 
@@ -194,12 +275,18 @@ pub fn on_dev(ev: DevEvent) {
             on_status(&ch)
         }
         DevEvent::CommandDone(ev) => on_done(ev),
-        DevEvent::RexOnScreen(blocks) => DEV.with(|d| {
-            let mut d = d.borrow_mut();
-            // Only this machine's server reports what is on screen: connected.
-            d.connected = true;
-            d.on_screen = Some(blocks);
-        }),
+        DevEvent::RexOnScreen(blocks) => {
+            let first = DEV.with(|d| {
+                let mut d = d.borrow_mut();
+                // Only this machine's server reports what is on screen: connected.
+                d.on_screen = Some(blocks);
+                !std::mem::replace(&mut d.connected, true)
+            });
+            if first {
+                // Rex answers now: its hosts too.
+                refresh_hosts();
+            }
+        }
         DevEvent::RexGone => {
             DEV.with(|d| {
                 let mut d = d.borrow_mut();
@@ -208,7 +295,12 @@ pub fn on_dev(ev: DevEvent) {
             });
             clear_rex();
         }
-        DevEvent::PortOpened(_) | DevEvent::PortClosed { .. } => {}
+        DevEvent::PortOpened(card) => on_port(&card),
+        DevEvent::PortClosed { block_id, port } => {
+            if let Some(id) = DEV.with(|d| d.borrow_mut().ports.remove(&(block_id, port))) {
+                take_port_card(id);
+            }
+        }
     }
 }
 
@@ -290,6 +382,151 @@ fn clear_rex() {
     });
     for id in running.map(|(id, _)| id).into_iter().chain(cards.into_values()) {
         remove(id);
+    }
+    clear_ports();
+}
+
+// ---------------------------------------------------------------- ports
+
+/// A port card's banner hint: `rex-port:<banner id>` (the banner tells the
+/// clicks which card it is; nothing from Rex travels in it).
+const PORT_HINT: &str = "rex-port:";
+/// How long a port card stays.
+const PORT_SECS: f64 = 8.0;
+
+/// The banner is a port card (`crate::banner_view` labels its button Open).
+pub fn is_port_banner(b: &Banner) -> bool {
+    b.target.hint.starts_with(PORT_HINT)
+}
+
+fn clear_ports() {
+    let ids: Vec<u64> = DEV.with(|d| d.borrow_mut().ports.drain().map(|(_, id)| id).collect());
+    for id in ids {
+        take_port_card(id);
+    }
+}
+
+/// The port card with banner id `id` goes, if it is the one showing.
+fn take_port_card(id: u64) {
+    with_system(|sys| {
+        let shown = sys.banner().is_some_and(|b| b.id == id && is_port_banner(b));
+        (if shown { sys.dismiss_banner() } else { Reaction::default() }, ())
+    });
+}
+
+/// A dev server port opened: its card, once (`dyn_core::rex_ports`).
+fn on_port(card: &PortCard) {
+    let on = DEV.with(|d| {
+        let d = d.borrow();
+        d.rex_on && d.ports_on
+    });
+    if !on {
+        return;
+    }
+    let b = port_banner(card);
+    let id = b.id;
+    with_system(|sys| (sys.offer_card(b, PORT_SECS), ()));
+    DEV.with(|d| d.borrow_mut().ports.insert((card.block_id.clone(), card.port), id));
+}
+
+/// The port card as a banner: "localhost:5173" over "vite · web", the
+/// globe badge, Open (this machine's ports only) and ×.
+fn port_banner(card: &PortCard) -> Banner {
+    let id = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.next_banner == 0 {
+            d.next_banner = u64::MAX / 4 * 3;
+        }
+        d.next_banner += 1;
+        d.next_banner
+    });
+    let (r, g, b, _) = dyn_style::status::Status::Blocked.tint();
+    let rgb24 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    Banner {
+        id,
+        app: t(lang())("dev.page.ports").to_string(),
+        title: card.title(),
+        body: card.subtitle(),
+        icon: None,
+        accent: (rgb24(r) << 16) | (rgb24(g) << 8) | rgb24(b),
+        badge: globe_badge(),
+        unread: 0,
+        target: BannerTarget { window: 0, hint: format!("{PORT_HINT}{id}") },
+        otp: None,
+        // The only link: built from the port number (`rex_ports::open_url`).
+        join: card.openable().then(|| rex_ports::open_url(card.port)).flatten(),
+        update: false,
+    }
+}
+
+/// The port card's badge: the globe (`icons::glyph_str`, a vector mark).
+fn globe_badge() -> &'static str {
+    static BADGE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    BADGE.get_or_init(|| Box::leak(crate::icons::glyph_str("globe").into_boxed_str()))
+}
+
+/// The port the shown port card is for, if one shows: (port, openable).
+fn shown_port() -> Option<(u16, bool)> {
+    let b = with_system(|sys| (Reaction::default(), sys.banner().filter(|b| is_port_banner(b)).cloned()))?;
+    let port = DEV.with(|d| d.borrow().ports.iter().find(|(_, id)| **id == b.id).map(|((_, p), _)| *p));
+    // A demo card is not tracked: its link names the port.
+    let port = port.or_else(|| b.join.as_deref().and_then(port_of_url))?;
+    Some((port, b.join.is_some()))
+}
+
+/// The port of a link we built (`http://localhost:<port>/`).
+fn port_of_url(url: &str) -> Option<u16> {
+    url.strip_prefix("http://localhost:").and_then(|r| r.strip_suffix('/')).and_then(rex_ports::parse_port)
+}
+
+/// The island shows a port card (its clicks open / dismiss it).
+pub fn port_card_shown() -> bool {
+    with_system(|sys| (Reaction::default(), sys.banner().is_some_and(is_port_banner)))
+}
+
+/// A click on the shown port card: Open (`open`) or the ×.
+pub fn port_clicked(open: bool) {
+    let Some((port, openable)) = shown_port() else { return };
+    run(&if open && openable { DevAction::PortOpen(port) } else { DevAction::PortDismiss(port) });
+}
+
+/// Open `http://localhost:<port>/` in the default browser: the link is built
+/// from the checked number only, never from text Rex sent; `ShellExecuteW`
+/// "open" on that URL (no shell, nothing else passed).
+fn open_port(port: u16) {
+    let Some(url) = rex_ports::open_url(port) else { return };
+    shell_open(&url);
+}
+
+/// `ShellExecuteW(open)` on a URL or a path we built and checked.
+/// `DYN_OPEN_DRY_RUN` set: only log it.
+fn shell_open(target: &str) -> bool {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    if std::env::var_os("DYN_OPEN_DRY_RUN").is_some() {
+        eprintln!("22nd Dynamic: (dry run) would open {target}");
+        return true;
+    }
+    allow_foreground();
+    let h = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
+    // Success is a value above 32.
+    h.0 as isize > 32
+}
+
+/// The port card for `port` goes (opened or dismissed).
+fn dismiss_port(port: u16) {
+    let ids: Vec<u64> = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        let keys: Vec<(String, u16)> = d.ports.keys().filter(|(_, p)| *p == port).cloned().collect();
+        keys.iter().filter_map(|k| d.ports.remove(k)).collect()
+    });
+    if ids.is_empty() {
+        // A demo card is not tracked: the port card showing goes.
+        with_system(|sys| (if sys.banner().is_some_and(is_port_banner) { sys.dismiss_banner() } else { Reaction::default() }, ()));
+    }
+    for id in ids {
+        take_port_card(id);
     }
 }
 
@@ -434,6 +671,16 @@ fn run(a: &DevAction) {
         // Rex may bring its window forward.
         allow_foreground();
         DEV.with(|d| d.borrow().hub.as_ref().map(|h| h.focus(session, block)));
+        return;
+    }
+    match *a {
+        DevAction::PortOpen(p) => {
+            open_port(p);
+            dismiss_port(p);
+        }
+        DevAction::PortDismiss(p) => dismiss_port(p),
+        DevAction::PortVisit(p) => open_port(p),
+        DevAction::Focus { .. } | DevAction::OpenFile(_) => {}
     }
 }
 
@@ -454,6 +701,21 @@ pub fn action(name: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// `demo-port[:remote]` (debug action): a dev server's port card (no Rex).
+#[cfg(debug_assertions)]
+pub fn demo_port(remote: bool) {
+    let card = PortCard {
+        session_id: String::new(),
+        block_id: "demo".into(),
+        port: if remote { 3000 } else { 5173 },
+        program: "vite".into(),
+        label: "web".into(),
+        host: remote.then(|| "studio-win".into()),
+    };
+    let b = port_banner(&card);
+    with_system(|sys| (sys.offer_card(b, PORT_SECS), ()));
 }
 
 /// `demo-command[:fail]` (debug action): a long build finished in a Rex block, or

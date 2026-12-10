@@ -192,6 +192,14 @@ impl BannerView {
             self.copy_label.set_color(label(Label::Primary))?;
             let (r, g, b) = dyn_style::download::TINT;
             self.copy_brush.SetColor(color(rgba((r, g, b, 0.9))))?;
+        } else if b.join.is_some() && crate::dev::is_port_banner(b) {
+            // A dev server's Open: the arrow and the word on the attention blue.
+            self.copy_glyph.set_text(&glyph_str(dyn_style::dev::FOCUS_HINT_ICON))?;
+            self.copy_glyph.set_color(label(Label::Primary))?;
+            self.copy_label.set_text(dyn_settings::i18n::t_in(lang, "dev.ports.open"))?;
+            self.copy_label.set_color(label(Label::Primary))?;
+            let (r, g, b, _) = dyn_style::status::Status::Blocked.tint();
+            self.copy_brush.SetColor(color(rgba((r, g, b, 0.9))))?;
         } else if b.join.is_some() {
             // A meeting's Join: the camera and the word on a green capsule.
             self.copy_glyph.set_text(&glyph_str(dyn_style::calendar::JOIN_GLYPH))?;
