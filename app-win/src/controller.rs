@@ -1223,7 +1223,7 @@ fn request_lyrics(n: &NowPlaying) {
     };
     let known = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, id)| id.clone());
     if !dyn_win_media::is_browser_aumid(&n.bundle_id) {
-        lyrics.request(n);
+        lyrics.request_with_video_id(n, known.as_deref());
         return;
     }
     if known.is_some() {

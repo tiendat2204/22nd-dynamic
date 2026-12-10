@@ -95,7 +95,11 @@ impl Provider for Unison {
 /// Song and artist sent to Unison. Without a performer (an uploader channel
 /// was dropped) a dashed "Artist - Song" title is split the YouTube way, so
 /// the server's title / artist match gets real names instead of the whole
-/// upload title.
+/// upload title. Only one reading is sent: the lookup is keyed by the video
+/// id (the names are hints), there is no candidate list to score client
+/// side, and a second request per miss would double Unison traffic; a wrong
+/// guess costs nothing over sending the raw title, and LRCLIB / NetEase
+/// still score both readings.
 fn unison_song_artist(q: &Query) -> (String, String) {
     if q.primary_artist.is_empty() {
         if let [_, artist_first] = q.title_pair_variants().as_slice() {

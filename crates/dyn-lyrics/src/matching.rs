@@ -9,6 +9,9 @@ pub const MAX_DURATION_DIFF: f64 = 25.0;
 /// The same for a music video played in a browser (YouTube): intros, outros
 /// and skits make the video longer than the studio recording.
 pub const MAX_VIDEO_DURATION_DIFF: f64 = 60.0;
+/// With only an uploader channel to go on (no performer, undashed title):
+/// the title must match exactly and the duration this closely.
+pub const CHANNEL_ONLY_DURATION_DIFF: f64 = 10.0;
 
 /// Search query derived from what is playing.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,9 +29,15 @@ pub struct Query {
     pub speed_edit: Option<SpeedEdit>,
     /// YouTube video id of the playing item, if the player exposes one.
     pub video_id: Option<String>,
-    /// A video playing in a browser (YouTube), id known or not: wider
-    /// duration tolerance, uploader channels don't count as the artist.
+    /// A video playing in a browser (YouTube), id known or not: uploader
+    /// channels don't count as the artist.
     pub video: bool,
+    /// The uploader channel dropped from `artist` ([`Query::for_video`]): a
+    /// soft artist hint, scored when it matches, never required.
+    pub channel: String,
+    /// The video's title reads like a music video ("A - B", "Official
+    /// Video", "MV"): its length may differ by [`MAX_VIDEO_DURATION_DIFF`].
+    pub music_video_title: bool,
 }
 
 /// Direction of a speed edit.
@@ -148,28 +157,41 @@ impl Query {
             speed_edit,
             video_id: None,
             video: false,
+            channel: String::new(),
+            music_video_title: false,
         }
     }
 
     /// Query for a video playing in a browser (YouTube / YouTube Music tab),
     /// whose "artist" is often the uploader channel. The text-search fallback
     /// when the tab's video id can't be read: an uploader channel that isn't
-    /// named in the title is dropped (the dashed title's
-    /// [`title_pair_variants`](Self::title_pair_variants) supply the artist),
-    /// and durations may differ by up to [`MAX_VIDEO_DURATION_DIFF`].
+    /// named in the title becomes a soft hint ([`channel`](Self::channel);
+    /// the dashed title's [`title_pair_variants`](Self::title_pair_variants)
+    /// supply the artist), and a music video's length may differ by up to
+    /// [`MAX_VIDEO_DURATION_DIFF`] (a YouTube Music tab plays studio audio
+    /// and keeps [`MAX_DURATION_DIFF`]).
     pub fn for_video(title: &str, artist: &str, album: &str, duration: f64) -> Self {
         let mut q = Query::new(title, artist, album, duration);
         q.video = true;
+        q.music_video_title = looks_like_music_video(title);
         if is_uploader_channel(&q.artist, &q.title) {
-            q.artist.clear();
+            q.channel = std::mem::take(&mut q.artist);
             q.primary_artist.clear();
         }
         q
     }
 
-    /// Largest accepted |duration difference| for this query.
+    /// Only an uploader channel to go on: no performer, undashed title.
+    fn channel_only(&self) -> bool {
+        self.artist.is_empty() && !self.channel.is_empty() && split_dash(&self.title).is_none()
+    }
+
+    /// Largest accepted |duration difference| for this query: wide for a
+    /// music video (dashed / MV-tagged title, or a dropped channel with the
+    /// video id known), tight otherwise.
     pub fn max_duration_diff(&self) -> f64 {
-        if self.video {
+        let dropped_with_id = !self.channel.is_empty() && self.video_id.is_some();
+        if self.video && (self.music_video_title || dropped_with_id) {
             MAX_VIDEO_DURATION_DIFF
         } else {
             MAX_DURATION_DIFF
@@ -230,7 +252,20 @@ impl Query {
         if !speed_edit && diff.is_some_and(|d| d > max_diff) {
             return None;
         }
-        let artist_overlap = if self.artist.is_empty() || c.artist.is_empty() {
+        if self.channel_only()
+            && !(title_overlap >= 1.0 && diff.is_some_and(|d| d <= CHANNEL_ONLY_DURATION_DIFF))
+        {
+            return None;
+        }
+        let artist_overlap = if self.artist.is_empty() && !self.channel.is_empty() {
+            // Soft: a matching channel helps, a missing one costs the 0.5 an
+            // unknown artist gets, but never rejects.
+            if c.artist.is_empty() {
+                0.0
+            } else {
+                word_overlap(&self.channel, &clean_artist(&c.artist))
+            }
+        } else if self.artist.is_empty() || c.artist.is_empty() {
             0.5
         } else {
             let ca = clean_artist(&c.artist);
@@ -240,6 +275,7 @@ impl Query {
         };
         // A wrong artist is only tolerated for an exact title with a tight duration.
         if artist_overlap == 0.0
+            && self.channel.is_empty()
             && !(title_overlap >= 1.0 && diff.is_some_and(|d| d <= 3.0) && !speed_edit)
         {
             return None;
@@ -304,18 +340,39 @@ const CHANNEL_WORDS: &[&str] = &[
 
 /// The session's (cleaned) artist is the uploader channel of a video rather
 /// than its performer: it isn't named in the cleaned `title`, and either the
-/// title still carries its own "A - B" pair or the name reads like a channel
-/// ("… Entertainment", "… Records", "… TV"). " - Topic" / VEVO channels are
-/// the artist's own and were already cut to the name by [`clean_artist`].
+/// title still carries its own "A - B" pair or the name ends like a channel
+/// ("… Entertainment", "… Records", "… TV"; a leading word doesn't count:
+/// "TV Girl", "Studio Killers" are bands). " - Topic" / VEVO channels are the
+/// artist's own and were already cut to the name by [`clean_artist`].
 fn is_uploader_channel(artist: &str, title: &str) -> bool {
-    if normalize(artist).is_empty() || contains_words(title, artist) >= 1.0 {
+    let n = normalize(artist);
+    if n.is_empty() || contains_words(title, artist) >= 1.0 {
         return false;
     }
-    split_dash(title).is_some() || normalize(artist).split(' ').any(|w| CHANNEL_WORDS.contains(&w))
+    let words: Vec<&str> = n.split(' ').collect();
+    let channel_name = words.len() >= 2 && words.last().is_some_and(|w| CHANNEL_WORDS.contains(w));
+    split_dash(title).is_some() || channel_name
+}
+
+/// A raw video title that announces a music video: "A - B", "Official
+/// Video", "Music Video", "MV", "M/V".
+fn looks_like_music_video(title: &str) -> bool {
+    let folded = fold_text(title);
+    let padded = format!(" {} ", normalize(&folded));
+    split_dash(&folded).is_some()
+        || folded.to_lowercase().contains("m/v")
+        || [" mv ", " official video ", " music video "].iter().any(|m| padded.contains(m))
 }
 
 /// Fold Latin diacritics (Vietnamese tones, đ, accents) on lowercase text,
 /// so "Mot Bai Hat" typed in a video title matches "Một Bài Hát".
+///
+/// This merges distinct Vietnamese words (má / mà / mả / ma all become
+/// "ma"). Acceptable here: folding only feeds word overlap between a title
+/// and a search result for the same query, which must also clear the title
+/// overlap threshold, the artist check and the duration window, so a
+/// tone-only collision across a whole title is unlikely; never used to
+/// display or store text.
 fn fold_diacritics(c: char) -> char {
     const MAP: &[(&str, char)] = &[
         ("àáâãäåāăąạảấầẩẫậắằẳẵặǎ", 'a'),
@@ -921,9 +978,12 @@ mod tests {
         assert_eq!((q.title.as_str(), q.artist.as_str()), ("Thành Đô - GUrbane", ""));
         assert!(q.score_any(&cand("GUrbane", "Thành Đô", Some(200.0))).is_some());
         assert!(q.score(&cand("GUrbane", "Thành Đô", Some(200.0))).is_none(), "plain reading alone misses");
-        // A channel-looking name with no dash in the title.
+        // A channel-looking name with no dash in the title: kept as a soft hint.
         let q = Query::for_video("Chúng Ta Của Hiện Tại", "Kiều Records", "", 300.0);
-        assert_eq!(q.artist, "");
+        assert_eq!((q.artist.as_str(), q.channel.as_str()), ("", "Kiều Records"));
+        // Bands whose name starts with a channel word stay the artist.
+        assert_eq!(Query::for_video("Lovers Rock", "TV Girl", "", 213.0).artist, "TV Girl");
+        assert_eq!(Query::for_video("Eat Me Up", "Studio Killers", "", 200.0).artist, "Studio Killers");
         // The artist's own channels stay.
         let q = Query::for_video("Hello", "Adele - Topic", "", 295.0);
         assert_eq!(q.artist, "Adele");
@@ -936,17 +996,40 @@ mod tests {
     }
 
     #[test]
+    fn channel_only_is_strict() {
+        // Only a channel to go on: a same-named song by someone else 40 s off
+        // must not be taken (it would be cached as this video's lyrics).
+        let q = Query::for_video("Hello", "XYZ Music", "", 240.0);
+        assert!(q.score(&cand("Hello", "Lionel Richie", Some(200.0))).is_none());
+        assert!(q.score_any(&cand("Hello", "Lionel Richie", Some(200.0))).is_none());
+        assert!(q.score(&cand("Hello", "Lionel Richie", None)).is_none(), "duration unknown");
+        assert!(q.score(&cand("Hello World", "Someone", Some(240.0))).is_none(), "title must be exact");
+        let near = q.score(&cand("Hello", "Someone", Some(236.0))).unwrap();
+        let ours = q.score(&cand("Hello", "XYZ", Some(236.0))).unwrap();
+        assert!(ours > near, "a matching channel is a soft plus");
+        // Even with the video id known.
+        let q = q.with_video_id(Some("xTvyyoF_LZY"));
+        assert!(q.score(&cand("Hello", "Lionel Richie", Some(200.0))).is_none());
+    }
+
+    #[test]
     fn video_duration_tolerance() {
         // A music video runs ~40 s past the studio cut.
         let q = Query::for_video("Bad Guy (Official Music Video)", "Billie Eilish", "", 234.0);
+        assert!(q.music_video_title);
         assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(194.0))).is_some());
         assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(160.0))).is_none(), "beyond a minute");
         let near = q.score(&cand("Bad Guy", "Billie Eilish", Some(230.0))).unwrap();
         let far = q.score(&cand("Bad Guy", "Billie Eilish", Some(194.0))).unwrap();
         assert!(near > far);
-        // Audio players keep the tight limit.
+        // Audio players and YouTube Music tabs (studio audio) keep the tight limit.
         let q = Query::new("Bad Guy", "Billie Eilish", "", 234.0);
         assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(194.0))).is_none());
+        let q = Query::for_video("Bad Guy", "Billie Eilish", "", 234.0);
+        assert!(!q.music_video_title);
+        assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(194.0))).is_none());
+        assert!(looks_like_music_video("Ditto 【M/V】") && looks_like_music_video("Song [MV]"));
+        assert!(!looks_like_music_video("Mvula") && !looks_like_music_video("Hello (Live)"));
     }
 
     #[test]
