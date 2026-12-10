@@ -2,8 +2,10 @@
 //!
 //! One thread watches the folder's file names (not its subfolders) with an overlapped
 //! `ReadDirectoryChangesW` and feeds [`dyn_core::download::Tracker`]. Sizes are read every
-//! [`TICK_MS`] only while a partial file exists; otherwise the thread blocks in the kernel
-//! until a name changes or the watcher is dropped.
+//! [`TICK_MS`] only while a partial file exists and keeps changing; otherwise the thread
+//! blocks in the kernel until a name changes or the watcher is dropped. A partial file that
+//! stalled (paused or abandoned, [`dyn_core::download::STALL_MS`]) is not sampled: the watch
+//! then also listens for size / write changes in the folder and samples again on the next one.
 
 use dyn_core::download::{Sample, Tracker, STALE_SECS, TICK_MS};
 use dyn_core::{Event, EventSink};
@@ -15,7 +17,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOU
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME,
     FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -163,7 +166,17 @@ fn watch(dir: &Path, sink: &EventSink, stop: &Owned, tracker: &mut Tracker, epoc
     let mut buf = vec![0u32; 16 * 1024];
     let mut ov: OVERLAPPED;
     let mut next_tick = 0u64;
+    // Names always; sizes and writes only while every tracked download stalled.
+    let filter_for = |t: &Tracker| {
+        if t.stalled() {
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE
+        } else {
+            FILE_NOTIFY_CHANGE_FILE_NAME
+        }
+    };
+    let mut filter: FILE_NOTIFY_CHANGE;
     let retry = 'read: loop {
+        filter = filter_for(tracker);
         ov = OVERLAPPED { hEvent: ready.0, ..Default::default() };
         // SAFETY: `buf` and `ov` outlive the read (it is cancelled and waited for below).
         let armed = unsafe {
@@ -173,7 +186,7 @@ fn watch(dir: &Path, sink: &EventSink, stop: &Owned, tracker: &mut Tracker, epoc
                 buf.as_mut_ptr().cast(),
                 (buf.len() * 4) as u32,
                 false,
-                FILE_NOTIFY_CHANGE_FILE_NAME,
+                filter,
                 None,
                 Some(&mut ov),
                 None,
@@ -188,6 +201,17 @@ fn watch(dir: &Path, sink: &EventSink, stop: &Owned, tracker: &mut Tracker, epoc
                 emit_all(sink, tracker.sample(now, |f| read(dir, f)));
                 emit_all(sink, tracker.expire(now, |f| dir.join(f).exists()));
                 next_tick = now + TICK_MS;
+            }
+            if filter_for(tracker) != filter {
+                // Stalled now (or no longer): read again with the other filter.
+                // SAFETY: same handle / OVERLAPPED as the read; waited for before re-arming.
+                unsafe {
+                    if CancelIoEx(folder.0, Some(&ov)).is_ok() {
+                        let mut bytes = 0u32;
+                        let _ = GetOverlappedResult(folder.0, &ov, &mut bytes, true);
+                    }
+                }
+                continue 'read;
             }
             // Nothing running: wait for a change or the stop, with no timeout.
             let timeout = if tracker.busy() { next_tick.saturating_sub(ms_since(epoch)).max(1) as u32 } else { INFINITE };
@@ -206,6 +230,8 @@ fn watch(dir: &Path, sink: &EventSink, stop: &Owned, tracker: &mut Tracker, epoc
             }
             // 0 bytes: the buffer overflowed; sampling still notices a partial file that went away.
             let now = ms_since(epoch);
+            // A write (or any change) in the folder: stalled downloads are sampled again.
+            tracker.poke(now);
             let mut old: Option<String> = None;
             let mut at = 0usize;
             while (at as u32) < bytes {

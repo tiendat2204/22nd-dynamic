@@ -197,13 +197,15 @@ pub fn set_awake(awake: bool) {
     set_shown(|s| s.1 = awake);
 }
 
-/// The AI quota feeder polls only while the island is visible and the display on.
+/// The AI quota feeder and the notification monitor read only while the island is visible
+/// and the display on.
 fn set_shown(f: impl FnOnce(&mut (bool, bool))) {
     B.with(|b| {
         if let Some(b) = b.borrow_mut().as_mut() {
             let was = b.shown;
             f(&mut b.shown);
             if b.shown != was {
+                dyn_win_notify::set_active(b.shown.0 && b.shown.1);
                 if let Some(q) = b.quota.as_ref() {
                     q.set_active(b.shown.0 && b.shown.1);
                 }

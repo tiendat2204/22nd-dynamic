@@ -1733,6 +1733,37 @@ For the Mac lane (not edited here): `app/src/widgets/shelf.rs` still has the "Sh
 (check Clear on an empty shelf and the cut trailing tile too); `app/src/widgets/timer.rs` still draws the
 digits `NSFontWeightLight` (check the idle ring colour and the chips during a run).
 
+## Polish wave 2026-12-11 — perf
+
+Idle cost on Windows (numbers: `docs/research/2026-12-11-perf-audit.md`, "After lane P"). Shared changes:
+`dyn_core::download::Tracker` stops sampling a partial file that has not grown for 30 s
+(`STALL_MS`, `Tracker::poke` wakes it), and `dyn-rex` reads a running block's output with one
+`rex do -e` process (format + blob_read + pwd), falling back to the separate `rex api call`s for good
+if that fails where they work. Windows only: toast reads on Action Center database writes with a
+1 s -> 60 s fallback back-off, tab scans on browser title changes (60 s fallback), nothing while the
+island is hidden or the display is off, Rex server found by its named pipe (no `rex version` /
+`rex events` spawns while it is down), live visualizer glides built once, fullscreen location hook
+dropped once `ABN_FULLSCREENAPP` is seen.
+
+macOS hand check (type-checked only):
+- [ ] Safari or Chrome: start a big download, pause it. After ~30 s the app's idle wake-ups
+  (Activity Monitor > Energy) drop back to ~0; resume it: the download activity's progress moves
+  again within a second or two; let it finish: the Done card shows.
+- [ ] Rex running peek (a command running > 10 s in Rex): the running card's output tail and the
+  "open folder" directory still show and update. `ps` while it shows: one `rex do` per read, not
+  three `rex api call`s (on an older Rex the separate calls are used: still works).
+
+Windows hand check:
+- [ ] Notifications on, unpackaged: a toast (e.g. a chat message) shows on the island within ~1 s;
+  with nothing arriving, the `dyn-win-notify` thread is quiet (Process Explorer: no 1 Hz wake-ups).
+- [ ] A background browser window whose title becomes `(1) Messenger`: the banner shows within ~1 s.
+  A background *tab* of a foreground window changing its count: within 60 s (fallback scan).
+- [ ] Fullscreen auto-hide: F11 in a browser, then a YouTube fullscreen video, then a game: the
+  island hides and comes back, also after the first time (the location hook goes once the shell's
+  signal has been seen). Island on a second monitor: same.
+- [ ] Rex installed, server not running: no `rex.exe` children appear (Process Explorer); start
+  Rex: the island connects within a few seconds (at once if a Rex window comes to the front).
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then
