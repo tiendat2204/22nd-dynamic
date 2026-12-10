@@ -826,6 +826,10 @@ impl InputSink for Pointer {
     }
 
     fn collapse(&self) {
+        // Our menu / Share sheet took the pointer: its end decides (`keys::hold`).
+        if crate::keys::held() {
+            return;
+        }
         log_err("collapse", with_island(|i| i.apply(i.resting_mode(), true)).unwrap_or(Ok(())));
     }
 

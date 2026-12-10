@@ -10,6 +10,7 @@ pub mod activity;
 pub mod awake;
 pub mod clock;
 pub mod download;
+pub mod hold;
 pub mod hotkey;
 pub mod input;
 pub mod karaoke;

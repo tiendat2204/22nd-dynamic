@@ -2,10 +2,11 @@
 //! (`IDataTransferManagerInterop::ShowShareUIForWindow`, the files as
 //! storage items) and "Show in folder" (Explorer with the item selected).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use dyn_core::hold::{SheetWatch, SHEET_APPEAR_S};
 use dyn_settings::Language;
 use windows::core::{Interface, Ref, Result, HSTRING, PCWSTR};
 use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
@@ -15,11 +16,15 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{IDataTransferManagerInterop, SHOpenFolderAndSelectItems, SHParseDisplayName};
-use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowThreadProcessId, SetForegroundWindow, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+};
 use windows_collections::IIterable;
 
 use super::strings;
 use crate::menu::Item;
+use crate::ui::OneShot;
 
 /// Menu ids of the tile menu.
 pub const SHARE: u32 = 1;
@@ -94,21 +99,113 @@ pub fn share(hwnd: HWND, paths: &[PathBuf], title: &str) -> Result<()> {
         },
     ))?;
     REGISTERED.with(|r| *r.borrow_mut() = Some((manager, token)));
+    // The sheet takes the keyboard and the pointer: hold the island open
+    // (a hotkey-opened one included) until it is gone.
+    watch_sheet(hwnd);
     // The sheet opens for the active window: the menu just handed the focus
     // back, so take it again (the right click was ours, so Windows allows it).
     // SAFETY: as above.
-    unsafe {
+    let r = unsafe {
         let fg = SetForegroundWindow(hwnd).as_bool();
         let r = interop.ShowShareUIForWindow(hwnd);
         if cfg!(debug_assertions) {
             eprintln!("22nd Dynamic: share: foreground {fg}, sheet {r:?}");
         }
         r
+    };
+    if r.is_err() {
+        end_sheet();
+    }
+    r
+}
+
+/// The Share sheet's lifetime, as far as the foreground window tells it
+/// (`dyn_core::hold::SheetWatch`): a foreground WinEvent hook that lives only
+/// while the sheet is up.
+struct Sheet {
+    hook: HWINEVENTHOOK,
+    /// The island's hit window (the sheet's owner).
+    hit: HWND,
+    watch: SheetWatch,
+}
+
+thread_local! {
+    static SHEET: Cell<Option<Sheet>> = const { Cell::new(None) };
+    /// Gives up on a sheet that never took the foreground.
+    static SHEET_TIMEOUT: OneShot = const { OneShot::new() };
+}
+
+/// Hold the island while the sheet for `hit` is up (`crate::keys::hold`).
+fn watch_sheet(hit: HWND) {
+    end_sheet();
+    // SAFETY: an out-of-context hook; the callback runs on this (UI) thread.
+    let hook =
+        unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT) };
+    if hook.is_invalid() {
+        // No way to see the sheet end: no hold (the island behaves as before).
+        return;
+    }
+    crate::keys::hold();
+    SHEET.with(|s| s.set(Some(Sheet { hook, hit, watch: SheetWatch::default() })));
+    SHEET_TIMEOUT.with(|t| {
+        t.schedule(SHEET_APPEAR_S, || {
+            let never = SHEET.with(|s| {
+                let sheet = s.take();
+                let never = sheet.as_ref().is_some_and(|x| x.watch.timed_out());
+                s.set(sheet);
+                never
+            });
+            if never {
+                end_sheet();
+            }
+        })
+    });
+}
+
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // A switch passes through "no foreground window" now and then.
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: a plain query with a valid out-parameter.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let over = SHEET.with(|s| {
+        let mut sheet = s.take();
+        let over = sheet.as_mut().is_some_and(|x| x.watch.foreground(hwnd == x.hit, pid));
+        s.set(sheet);
+        over
+    });
+    if over {
+        // Not from inside the hook's own callback.
+        crate::ui::post(end_sheet);
     }
 }
 
-/// Drop the `DataRequested` registration (shutdown, or before the next share).
+/// The sheet is gone (or never came): stop watching, release the hold.
+fn end_sheet() {
+    SHEET_TIMEOUT.with(OneShot::cancel);
+    if let Some(sheet) = SHEET.with(Cell::take) {
+        // SAFETY: our own hook.
+        unsafe {
+            let _ = UnhookWinEvent(sheet.hook);
+        }
+        crate::keys::unhold();
+    }
+}
+
+/// Drop the `DataRequested` registration (shutdown, or before the next share)
+/// and the sheet's hold.
 pub fn unregister() {
+    end_sheet();
     if let Some((m, token)) = REGISTERED.with(|r| r.borrow_mut().take()) {
         let _ = m.RemoveDataRequested(token);
     }

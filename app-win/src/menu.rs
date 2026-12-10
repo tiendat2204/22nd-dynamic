@@ -77,7 +77,11 @@ pub fn popup_menu(owner: HWND, items: &[Item], at: POINT, place: Place) -> Optio
         return None;
     }
     enable_dark_menus();
+    // The menu takes the pointer (and, from the tray, the keyboard): keep a
+    // hotkey-opened island open and listening meanwhile.
+    crate::keys::hold();
     let chosen = unsafe { track(owner, items, at, place) };
+    crate::keys::unhold();
     MENU_OPEN.store(false, Ordering::Release);
     chosen
 }

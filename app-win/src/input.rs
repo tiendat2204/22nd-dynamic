@@ -691,6 +691,13 @@ mod win {
         INPUT.with(|i| i.borrow().hover.inside())
     }
 
+    /// The pointer is over the island's hit window right now (asked, not
+    /// tracked: after a popup's own mouse loop the hover state may be stale).
+    pub fn pointer_over_hit() -> bool {
+        let hit = INPUT.with(|i| i.borrow().hit.as_ref().and_then(Weak::upgrade));
+        hit.is_some_and(|h| !pointer_outside(h.hwnd()))
+    }
+
     /// The zone applied last (`None` before the island was placed).
     pub fn zone() -> Option<Zone> {
         INPUT.with(|i| i.borrow().zone)

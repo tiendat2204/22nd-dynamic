@@ -72,6 +72,22 @@ fn on_key(e: KeyEvent) {
                 close(false);
             }
         }
+        KeyEvent::HoldEnded => hold_ended(),
+    }
+}
+
+/// Our menu / Share sheet is gone: keep the island (listening again if the
+/// keyboard came back to it) or close it as the deferred leave / click
+/// elsewhere would have.
+fn hold_ended() {
+    use dyn_core::hold::{after_hold, AfterHold};
+    let Some((expanded, pinned)) = with_island(|i| (i.mode() == Mode::Expanded, i.input_state().keep_expanded)) else {
+        return;
+    };
+    match after_hold(expanded, keys::active(), keys::has_foreground(), pinned, crate::input::pointer_over_hit()) {
+        AfterHold::Resume | AfterHold::Nothing => {}
+        AfterHold::Stay => keys::release(false),
+        AfterHold::Close => close(false),
     }
 }
 

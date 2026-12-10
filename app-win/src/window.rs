@@ -214,6 +214,10 @@ fn debug_on() -> bool {
 }
 
 impl HitWindow {
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     /// The island's rect in panel (client) pixels, with its corner radius. Only this
     /// rounded rect takes clicks; everything else on the panel, the corners
     /// included, passes them to the window below.

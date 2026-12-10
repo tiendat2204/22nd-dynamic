@@ -8,6 +8,12 @@
 //! ([`release`]) hands the keyboard back to the remembered window.
 //!
 //! Keys are only acted on while the island holds the keyboard this way.
+//!
+//! The island's own popups (a right-click menu, the Share sheet) [`hold`] it:
+//! while one is up, losing activation does not stop the listening, and the
+//! pointer leaving does not collapse the island. When the last one ends, the
+//! handler gets [`KeyEvent::HoldEnded`] and decides once
+//! (`dyn_core::hold::after_hold`).
 
 /// Seek step of ← / → (seconds).
 pub const KEY_SEEK_S: f64 = 10.0;
@@ -102,6 +108,8 @@ mod win {
         /// The island lost the keyboard to another window (a click elsewhere,
         /// Alt+Tab): it no longer listens.
         Deactivated,
+        /// The last popup holding the island ([`hold`]) ended.
+        HoldEnded,
     }
 
     #[derive(Clone, Copy)]
@@ -115,6 +123,44 @@ mod win {
     thread_local! {
         static FOCUS: Cell<Option<Focus>> = const { Cell::new(None) };
         static HANDLER: Cell<Option<fn(KeyEvent)>> = const { Cell::new(None) };
+        /// Popups holding the island open ([`hold`] / [`unhold`]).
+        static HOLDS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// One of the island's popups (a menu, the Share sheet) is up: until the
+    /// matching [`unhold`], a lost activation keeps the keyboard mode and the
+    /// island does not collapse.
+    pub fn hold() {
+        HOLDS.with(|h| h.set(h.get() + 1));
+    }
+
+    /// A popup from [`hold`] ended. After the last one, the handler gets
+    /// [`KeyEvent::HoldEnded`] once the current message is done (so a popup
+    /// that opens another — the menu's Share… — keeps the island held).
+    pub fn unhold() {
+        let left = HOLDS.with(|h| {
+            let n = h.get().saturating_sub(1);
+            h.set(n);
+            n
+        });
+        if left == 0 {
+            crate::ui::post(|| {
+                if !held() {
+                    emit(KeyEvent::HoldEnded);
+                }
+            });
+        }
+    }
+
+    /// A popup holds the island open.
+    pub fn held() -> bool {
+        HOLDS.with(|h| h.get() > 0)
+    }
+
+    /// The island listens and its window has the keyboard (again).
+    pub fn has_foreground() -> bool {
+        // SAFETY: a plain window query.
+        FOCUS.with(|f| f.get()).is_some_and(|f| unsafe { GetForegroundWindow() } == f.hit)
     }
 
     /// Who acts on the keys (the controller).
@@ -174,7 +220,8 @@ mod win {
                 emit(KeyEvent::Command(key_command(key)));
                 Some(LRESULT(0))
             }
-            WM_ACTIVATE if (wparam.0 & 0xffff) as u32 == WA_INACTIVE && active() => {
+            // A popup of ours took the keyboard: the hold's end decides.
+            WM_ACTIVATE if (wparam.0 & 0xffff) as u32 == WA_INACTIVE && active() && !held() => {
                 FOCUS.with(|f| f.set(None));
                 emit(KeyEvent::Deactivated);
                 None
