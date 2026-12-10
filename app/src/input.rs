@@ -223,6 +223,14 @@ fn key(e: &NSEvent) {
     }
     let flags = e.modifierFlags();
     let plain = !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option);
+    // The Dev page: Rex's list keys select rows, Return opens one.
+    let control = flags.contains(NSEventModifierFlags::Control) && !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    if island::with(|i| i.page() == island::Page::Dev).unwrap_or(false) {
+        if let Some(k) = pure::dev_key(e.keyCode(), control, plain) {
+            island::with(|i| i.dev_key(k));
+            return;
+        }
+    }
     let Some(cmd) = pure::key_command(e.keyCode(), flags.contains(NSEventModifierFlags::Shift), plain, e.isARepeat()) else {
         return;
     };

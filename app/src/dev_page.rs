@@ -18,7 +18,6 @@ use dyn_core::rex_ports::PortCard;
 use dyn_style::dev_page::{self as tok, layout as lay, Board, Click, Section, Well};
 use dyn_style::layout::{picker, Rect as TokRect};
 use dyn_style::look::Label;
-use dyn_style::text::CAPS;
 use objc2::rc::Retained;
 use objc2::{sel, Message};
 use objc2_app_kit::{
@@ -209,12 +208,20 @@ fn action_of(click: &Click) -> Option<String> {
 
 // ---------------------------------------------------------------- view
 
-/// One row slot: hover background, icon well, two lines, the trailing
+/// One row slot: hover background, the tile (a status badge on its
+/// corner), two lines (the message capsule after the second), the trailing
 /// value or Open, a thin bar, and a whole-row button on top.
 struct RowView {
     root: Retained<NSView>,
     well: Retained<NSView>,
     icon: Retained<NSImageView>,
+    /// The status on the tile's corner (Rex's tab badge): a disc of the
+    /// card surface and the status glyph in its tint.
+    badge: Retained<NSView>,
+    badge_icon: Retained<NSImageView>,
+    /// The program's latest message, in a capsule after the detail line.
+    capsule: Retained<NSView>,
+    capsule_text: Retained<NSTextField>,
     title: Retained<NSTextField>,
     detail: Retained<NSTextField>,
     trail: Retained<NSTextField>,
@@ -231,6 +238,8 @@ struct Shown {
     offset: f32,
     page_h: f32,
     hover: Option<usize>,
+    /// The keyboard selection (`tok::nav`), a flat row index.
+    selected: Option<usize>,
     high: bool,
     lang: Option<dyn_settings::Language>,
 }
@@ -247,6 +256,8 @@ pub struct DevPageView {
     /// Scroll (points down from the top).
     offset: Cell<f32>,
     hover: Cell<Option<usize>>,
+    /// The keyboard selection (↑ / ↓, ⌃P / ⌃N, ⌃K / ⌃J; Return opens it).
+    selected: Cell<Option<usize>>,
     /// Visible slot -> (section, row) of the last render.
     slots: RefCell<Vec<(usize, usize)>>,
     shown: RefCell<Shown>,
@@ -257,8 +268,23 @@ pub struct DevPageView {
 /// Glyph point size in the well (a logo fills more of it).
 const GLYPH_PT: CGFloat = picker::GLYPH_PT as CGFloat;
 const LOGO_PT: CGFloat = 15.0;
-/// The scroll fade at the page's edges, points.
-const FADE: CGFloat = 22.0;
+/// The scroll fade at the page's edges, points (`layout::FADE_H`).
+const FADE: CGFloat = lay::FADE_H as CGFloat;
+/// The tile's corner, × its side (Rex's tab tile; the command card's).
+const TILE_RADIUS: f32 = 0.3;
+/// The status badge on the tile's corner, and its glyph.
+const BADGE: f32 = 13.0;
+const BADGE_PT: CGFloat = 8.0;
+/// The waiting row's soft accent wash; the keyboard selection's.
+const HIGHLIGHT_ALPHA: f64 = 0.18;
+const SELECT_ALPHA: f64 = 0.10;
+/// A stale row's opacity (Apple's stale Live Activity, Rex's "Waiting").
+const STALE_OPACITY: f32 = 0.6;
+/// The message capsule: its fill (white over the glass) and text size.
+const CAPSULE_FILL: f64 = 0.12;
+const CAPSULE_PT: CGFloat = 10.5;
+/// Section captions: Rex's sentence case, 12 pt semibold, secondary.
+const CAPTION_PT: CGFloat = 12.0;
 
 fn cg(r: TokRect, container_h: f32) -> CGRect {
     CGRect::new(CGPoint::new(CGFloat::from(r.x), CGFloat::from(container_h - r.y - r.h)), CGSize::new(CGFloat::from(r.w), CGFloat::from(r.h)))
@@ -292,7 +318,7 @@ impl DevPageView {
         root.addSubview(&clip);
         let captions = (0..4)
             .map(|_| {
-                let c = label(mtm, CAPS.size as CGFloat, unsafe { NSFontWeightSemibold }, CAPS.alpha);
+                let c = label(mtm, CAPTION_PT, unsafe { NSFontWeightSemibold }, Label::Secondary.alpha());
                 crate::accessibility::set_decorative(&c);
                 c.setHidden(true);
                 clip.addSubview(&c);
@@ -315,6 +341,7 @@ impl DevPageView {
             hint,
             offset: Cell::new(0.0),
             hover: Cell::new(None),
+            selected: Cell::new(None),
             slots: RefCell::new(Vec::new()),
             shown: RefCell::new(Shown::default()),
             host: host.retain(),
@@ -325,10 +352,19 @@ impl DevPageView {
     fn build_row(&self, slot: usize) -> RowView {
         let mtm = self.mtm;
         let root = rounded(mtm, picker::ROW_RADIUS);
-        let well = rounded(mtm, picker::WELL / 2.0);
+        // One tile shape for every row (Rex's squircle), the glyph or logo on it.
+        let well = rounded(mtm, picker::WELL * TILE_RADIUS);
         let icon = NSImageView::new(mtm);
         icon.setImageScaling(NSImageScaling::ScaleNone);
         well.addSubview(&icon);
+        let badge = rounded(mtm, BADGE / 2.0);
+        let badge_icon = NSImageView::new(mtm);
+        badge_icon.setImageScaling(NSImageScaling::ScaleNone);
+        badge.addSubview(&badge_icon);
+        let capsule = rounded(mtm, lay::CAPSULE_H / 2.0);
+        let capsule_text = label(mtm, CAPSULE_PT, unsafe { NSFontWeightMedium }, Label::Primary.alpha() * 0.9);
+        capsule_text.setAlignment(NSTextAlignment::Center);
+        capsule.addSubview(&capsule_text);
         let title = label(mtm, picker::NAME_PT as CGFloat, unsafe { NSFontWeightRegular }, Label::Primary.alpha());
         let detail = label(mtm, picker::DETAIL_PT as CGFloat, unsafe { NSFontWeightRegular }, Label::Secondary.alpha());
         // Rex's touch: values in monospaced digits, muted.
@@ -336,7 +372,7 @@ impl DevPageView {
         trail.setAlignment(NSTextAlignment::Right);
         let track = rounded(mtm, lay::BAR_H / 2.0);
         let fill = rounded(mtm, lay::BAR_H / 2.0);
-        for v in [&*well as &NSView, &title, &detail, &trail, &track, &fill] {
+        for v in [&*well as &NSView, &badge, &title, &detail, &capsule, &trail, &track, &fill] {
             crate::accessibility::set_decorative(v);
             root.addSubview(v);
         }
@@ -358,12 +394,13 @@ impl DevPageView {
         root.addSubview(&open);
         root.setHidden(true);
         self.clip.addSubview(&root);
-        RowView { root, well, icon, title, detail, trail, open, track, fill, hit }
+        RowView { root, well, icon, badge, badge_icon, capsule, capsule_text, title, detail, trail, open, track, fill, hit }
     }
 
-    /// Lay the clip over the visible page (`page_h` under the tab row).
-    pub fn layout(&self, page_h: f32) {
-        self.clip.setFrame(crate::widgets::top_rect(0.0, 0.0, EXPANDED.width, CGFloat::from(page_h)));
+    /// Lay the clip over the visible rows (`view` under the tab row: the
+    /// page, less the bottom margin while it scrolls, `layout::viewport`).
+    pub fn layout(&self, view: f32) {
+        self.clip.setFrame(crate::widgets::top_rect(0.0, 0.0, EXPANDED.width, CGFloat::from(view)));
     }
 
     /// Draw the board's sections (only what changed since the last call).
@@ -372,34 +409,41 @@ impl DevPageView {
         let counts: Vec<usize> = sections.iter().map(|s| s.rows.len()).collect();
         let offset = self.offset.get().min(lay::max_scroll(&counts)).max(0.0);
         self.offset.set(offset);
+        let total: usize = counts.iter().sum();
+        let selected = self.selected.get().filter(|s| *s < total);
+        self.selected.set(selected);
         let next = Shown {
             sections,
             offset,
             page_h,
             hover: self.hover.get(),
+            selected,
             high: crate::accessibility::increase_contrast(),
             lang: Some(crate::settings::language()),
         };
         if !force && *self.shown.borrow() == next {
             return;
         }
-        self.layout(page_h);
+        // Rows stop above the bottom corner while the page scrolls.
+        self.layout(lay::viewport(&counts).min(page_h));
         self.paint(&next, &counts);
-        self.fade_edges(next.offset, lay::max_scroll(&counts));
+        self.fade_edges(next.offset > 0.5, lay::fades(&counts, next.offset));
         *self.shown.borrow_mut() = next;
     }
 
     fn paint(&self, s: &Shown, counts: &[usize]) {
         let tones = dyn_style::look::picker_tones(s.high);
         let ramp = |l: Label| label_white(l);
+        // Frames flip in the clip (the visible rows' height).
+        let h = self.clip.frame().size.height as f32;
         // Empty: one friendly line and a hint.
         let empty = s.sections.is_empty();
         self.empty.setHidden(!empty);
         self.hint.setHidden(!empty);
         if empty {
             let (a, b) = lay::empty(s.page_h);
-            self.empty.setFrame(cg(a, s.page_h));
-            self.hint.setFrame(cg(b, s.page_h));
+            self.empty.setFrame(cg(a, h));
+            self.hint.setFrame(cg(b, h));
             self.empty.setStringValue(&NSString::from_str(crate::settings::t(tok::EMPTY_KEY)));
             self.hint.setStringValue(&NSString::from_str(crate::settings::t(tok::HINT_KEY)));
             self.empty.setTextColor(Some(&ramp(Label::Primary)));
@@ -416,10 +460,10 @@ impl DevPageView {
                     let c = &self.captions[used_captions];
                     used_captions += 1;
                     c.setHidden(false);
-                    c.setFrame(cg(place(rect), s.page_h));
-                    c.setTextColor(Some(&ramp(Label::Tertiary)));
-                    let text = crate::settings::t(s.sections[si].key).to_uppercase();
-                    set_tracked(c, &text, CAPS.tracking, None);
+                    c.setFrame(cg(place(rect), h));
+                    c.setTextColor(Some(&ramp(Label::Secondary)));
+                    // Sentence case (Rex), no tracking.
+                    set_tracked(c, crate::settings::t(s.sections[si].key), 0.0, None);
                 }
                 lay::Item::Row { s: si, r: ri, rect } => {
                     let row = &s.sections[si].rows[ri];
@@ -431,11 +475,19 @@ impl DevPageView {
                     let v = &rows[slot];
                     let r = place(rect);
                     v.root.setHidden(false);
-                    v.root.setFrame(cg(r, s.page_h));
+                    v.root.setFrame(cg(r, h));
+                    // A stale row (its host stopped answering) dims as one.
+                    no_actions(|| layer(&v.root).setOpacity(if row.stale { STALE_OPACITY } else { 1.0 }));
                     let parts = lay::row_parts(r, !row.trail.is_empty() || row.open.is_some());
-                    // Background: waiting = a soft accent wash; hover = the picker's.
+                    // Background: waiting = a soft accent wash; the keyboard
+                    // selection = a white one (stronger on a waiting row);
+                    // hover = the picker's.
+                    let selected = s.selected == Some(slot);
                     let bg = if row.highlight {
-                        accent.colorWithAlphaComponent(if s.high { 0.30 } else { 0.18 })
+                        let a = if s.high { 0.30 } else { HIGHLIGHT_ALPHA } + if selected { 0.08 } else { 0.0 };
+                        accent.colorWithAlphaComponent(a)
+                    } else if selected {
+                        color(1.0, 1.0, 1.0, SELECT_ALPHA)
                     } else if s.hover == Some(slot) && row.click.is_some() {
                         color(1.0, 1.0, 1.0, tones.hover)
                     } else {
@@ -453,7 +505,23 @@ impl DevPageView {
                         }
                         Well::Plain | Well::Logo => (color(1.0, 1.0, 1.0, tones.well), ramp(Label::Primary)),
                     };
-                    no_actions(|| layer(&v.well).setBackgroundColor(Some(&well_bg.CGColor())));
+                    no_actions(|| {
+                        let l = layer(&v.well);
+                        l.setBackgroundColor(Some(&well_bg.CGColor()));
+                        l.setCornerRadius(CGFloat::from(parts.well.w * TILE_RADIUS));
+                    });
+                    // The status as a badge on the tile's corner (Rex's tab badge).
+                    v.badge.setHidden(row.badge.is_none());
+                    if let Some(st) = row.badge {
+                        let b = TokRect::new(parts.well.right() - BADGE + 4.0, parts.well.bottom() - BADGE + 4.0, BADGE, BADGE);
+                        v.badge.setFrame(inside(b, r));
+                        let (sr, sg, sb) = dyn_style::logo::SURFACE;
+                        no_actions(|| layer(&v.badge).setBackgroundColor(Some(&color(sr, sg, sb, 1.0).CGColor())));
+                        let (tr, tg, tb, _) = st.tint();
+                        v.badge_icon.setImage(crate::island::symbol(st.symbol(), BADGE_PT).as_deref());
+                        v.badge_icon.setContentTintColor(Some(&color(tr, tg, tb, 1.0)));
+                        v.badge_icon.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(CGFloat::from(BADGE), CGFloat::from(BADGE))));
+                    }
                     let pt = if row.well == Well::Logo { LOGO_PT } else { GLYPH_PT };
                     v.icon.setImage(crate::island::symbol(&row.glyph, pt).as_deref());
                     v.icon.setContentTintColor(Some(&glyph_tint));
@@ -471,9 +539,30 @@ impl DevPageView {
                     v.title.setStringValue(&NSString::from_str(&row.title));
                     v.title.setTextColor(Some(&ramp(Label::Primary)));
                     v.detail.setFont(Some(&font(row.detail_mono, picker::DETAIL_PT, unsafe { NSFontWeightRegular })));
-                    v.detail.setFrame(inside(parts.detail, r));
                     v.detail.setStringValue(&NSString::from_str(&row.detail));
                     v.detail.setTextColor(Some(&ramp(Label::Secondary)));
+                    // The program's latest message: a capsule after the line,
+                    // taking what it needs (up to 60 % of it); the line gets the rest.
+                    let capsule = !row.capsule.is_empty();
+                    v.capsule.setHidden(!capsule);
+                    if capsule {
+                        v.capsule_text.setStringValue(&NSString::from_str(&row.capsule));
+                        v.capsule_text.setTextColor(Some(&ramp(Label::Primary)));
+                        let d = parts.detail;
+                        let cap_w = (crate::island::label_width(&v.capsule_text) as f32 + 2.0 * lay::CAPSULE_PAD).min(d.w * 0.6);
+                        let line_w = if row.detail.is_empty() { 0.0 } else { (crate::island::label_width(&v.detail) as f32).min(d.w - cap_w - lay::CAPSULE_GAP).max(0.0) };
+                        v.detail.setFrame(inside(TokRect::new(d.x, d.y, line_w, d.h), r));
+                        let x = if row.detail.is_empty() { d.x } else { d.x + line_w + lay::CAPSULE_GAP };
+                        let c = TokRect::new(x, d.y + (d.h - lay::CAPSULE_H) / 2.0, cap_w, lay::CAPSULE_H);
+                        v.capsule.setFrame(inside(c, r));
+                        no_actions(|| layer(&v.capsule).setBackgroundColor(Some(&color(1.0, 1.0, 1.0, CAPSULE_FILL).CGColor())));
+                        v.capsule_text.setFrame(CGRect::new(
+                            CGPoint::new(CGFloat::from(lay::CAPSULE_PAD / 2.0), 0.0),
+                            CGSize::new(CGFloat::from(cap_w - lay::CAPSULE_PAD), CGFloat::from(lay::CAPSULE_H)),
+                        ));
+                    } else {
+                        v.detail.setFrame(inside(parts.detail, r));
+                    }
                     v.trail.setHidden(row.trail.is_empty() || row.open.is_some());
                     v.trail.setFrame(inside(if row.progress.is_some() { parts.trail_top } else { parts.trail }, r));
                     v.trail.setStringValue(&NSString::from_str(&row.trail));
@@ -524,11 +613,10 @@ impl DevPageView {
         *self.slots.borrow_mut() = slots;
     }
 
-    /// More rows above / below the visible page: its edge fades (the
-    /// scroll cue, and no row cut hard by the island's round corners).
-    fn fade_edges(&self, offset: f32, max: f32) {
+    /// More rows above / below the visible rows (`layout::fades`): that
+    /// edge fades (the scroll cue; the rows stop above the bottom corner).
+    fn fade_edges(&self, top: bool, bottom: bool) {
         let l = layer(&self.clip);
-        let (top, bottom) = (offset > 0.5, offset < max - 0.5);
         no_actions(|| {
             if !top && !bottom {
                 unsafe { l.setMask(None) };
@@ -604,5 +692,24 @@ impl DevPageView {
     pub fn reset_scroll(&self) {
         self.offset.set(0.0);
         self.hover.set(None);
+        self.selected.set(None);
+    }
+
+    /// The keyboard moves the selection a row (`tok::nav`), scrolling it
+    /// into view.
+    pub fn select(&self, step: tok::nav::Step, page_h: f32) {
+        let counts: Vec<usize> = self.shown.borrow().sections.iter().map(|s| s.rows.len()).collect();
+        let total = counts.iter().sum();
+        let next = tok::nav::step(total, self.selected.get(), step);
+        self.selected.set(next);
+        if let Some((s, r)) = next.and_then(|f| tok::nav::locate(&counts, f)) {
+            self.offset.set(lay::reveal(&counts, self.offset.get(), s, r));
+        }
+        self.render(page_h, false);
+    }
+
+    /// Return: the selected row's click.
+    pub fn open_selected(&self) -> Option<String> {
+        self.click(self.selected.get()?, false)
     }
 }

@@ -81,6 +81,9 @@ struct State {
     arbiter: Arbiter<Activity>,
     /// An arrival the island has not finished showing (see `consume`).
     fresh: Option<Fresh>,
+    /// Side by side (`island.multi_activity` = Pair): the sticky sides of
+    /// the two activities sharing the island (`dyn_core::pair`).
+    pair: dyn_core::pair::PairState,
     /// Web Browsing Mode: hide short social / web clips.
     web_filter: bool,
     lyrics_enabled: bool,
@@ -810,8 +813,9 @@ fn show_download_progress(shown: Option<crate::glance::DownloadShown>) {
     }
     // Rex vocabulary (`dyn_style::download`, as on Windows): working, in
     // system blue (never the "needs you" attention blue).
+    // A download (as Windows): an ongoing activity that pairs with media.
     let id = show_activity_for(
-        Kind::Device,
+        Kind::Download,
         Activity {
             icon: dyn_style::download::RING_ICON.into(),
             text: crate::glance::download_title(&sh, crate::settings::t(dyn_style::download::UNNAMED_KEY)),
@@ -1163,6 +1167,15 @@ pub fn refresh() {
 
 fn refresh_island() {
     let timer_active = crate::widgets::timer::is_active();
+    let side_by_side = crate::settings::read(|c| c.island.multi_activity == dyn_settings::MultiActivity::Pair);
+    let timer_now = timer_active.then(|| {
+        crate::widgets::timer::with_timer(|t| crate::pair_view::TimerNow {
+            remaining: t.remaining(),
+            total: t.duration(),
+            running: t.is_running(),
+            text: t.compact_text(),
+        })
+    });
     let mut translation = (None, false);
     let mut area = (None, None, None, None);
     let (now, lyric, accent, view, has_lyrics, position, status, privacy, lyric_next, monitor) = STATE.with(|s| {
@@ -1176,10 +1189,29 @@ fn refresh_island() {
         s.arbiter.set_timer(timer_active);
         // A refresh may run between an entry's deadline and its timer.
         s.arbiter.expire(clock());
-        let shown = s.arbiter.shown();
+        // Side by side: the pair's sides stand for the arbiter's slots
+        // (leading / a takeover attached, trailing detached); the bubble
+        // setting keeps the arbiter's own answer.
+        let pair = if side_by_side {
+            let st = &mut *s;
+            Some(st.pair.update(&st.arbiter))
+        } else {
+            s.pair = dyn_core::pair::PairState::new();
+            None
+        };
+        let shown = pair.map_or_else(|| s.arbiter.shown(), crate::pair_view::shown);
         let (fresh, arrival) = consume(s.fresh, shown);
         s.fresh = fresh;
-        let view = slots(shown, |id| s.arbiter.get(id).map(|e| e.payload.clone()), arrival);
+        let mut view = slots(shown, |id| s.arbiter.get(id).map(|e| e.payload.clone()), arrival);
+        if let Some(v) = pair {
+            let media = crate::pair_view::MediaNow {
+                playing: s.now.as_ref().is_some_and(|n| n.is_playing),
+                title: s.now.as_ref().map_or("", |n| n.title.as_str()),
+                artist: s.now.as_ref().map_or("", |n| n.artist.as_str()),
+            };
+            let entry = |id: u64| s.arbiter.get(id).map(|e| (e.kind, activity_now(id, &e.payload, arrival)));
+            view = paired(v, view, media, timer_now.as_ref(), entry);
+        }
         let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
         let pos = s.clock.position(Instant::now());
         let (show_batt, show_load, show_dots) =
@@ -1231,6 +1263,7 @@ fn refresh_island() {
         d.activity = view.activity;
         d.bubble = view.bubble;
         d.timer_attached = view.timer_attached;
+        d.pair = view.pair;
         // A named accent wins; "Album art" uses the artwork tint.
         d.accent = crate::settings::read(|c| c.accent.rgb()).or(accent);
         d.has_lyrics = has_lyrics;
@@ -1306,6 +1339,53 @@ struct Slots {
     bubble: Option<Bubble>,
     /// The focus timer owns the compact island (media, if any, is in the bubble).
     timer_attached: bool,
+    /// Side by side: the two activities sharing the island.
+    pair: Option<crate::pair_view::Pair>,
+}
+
+/// Side by side: a pair becomes the island's two sides (no attached
+/// activity, no timer holding the compact tile); a single activity or a
+/// takeover stays as `slots` put it. Never a bubble.
+fn paired(
+    v: dyn_core::pair::View,
+    mut s: Slots,
+    media: crate::pair_view::MediaNow,
+    timer: Option<&crate::pair_view::TimerNow>,
+    entry: impl Fn(u64) -> Option<(Kind, crate::pair_view::ActivityNow)>,
+) -> Slots {
+    s.bubble = None;
+    if let dyn_core::pair::View::Pair { leading, trailing } = v {
+        let side = |o| {
+            let mut s = crate::pair_view::side(o, media, timer, &entry)?;
+            // Folded agent sessions say how many work.
+            if let Some(n) = s.badge.filter(|_| s.member == dyn_core::pair::Member::Agents) {
+                s.label = crate::settings::t("island.pair.agents").replace("{n}", &n.to_string());
+            }
+            Some(s)
+        };
+        if let (Some(leading), Some(trailing)) = (side(leading), side(trailing)) {
+            s.activity = None;
+            s.timer_attached = false;
+            s.pair = Some(crate::pair_view::Pair { leading, trailing });
+        }
+    }
+    s
+}
+
+/// What a side needs of a pushed activity (`arrival`: the unspent arrival's id).
+fn activity_now(id: u64, a: &Activity, arrival: Option<u64>) -> crate::pair_view::ActivityNow {
+    crate::pair_view::ActivityNow {
+        id,
+        arrival: arrival == Some(id),
+        icon: a.icon.clone(),
+        text: a.text.clone(),
+        tint: a.tint,
+        level: a.level,
+        ring: a.ring.as_ref().map(|r| r.progress),
+        slot_value: a.slot_value.clone(),
+        click: a.click.clone(),
+        label: a.spoken(),
+    }
 }
 
 /// An arrival (`Push::arrival`) and the slot it first showed in (`Some(true)`
@@ -1369,6 +1449,7 @@ fn slots(shown: Shown, entry: impl Fn(u64) -> Option<Activity>, arrival: Option<
             None => None,
         },
         timer_attached: shown.attached == Some(Slot::Timer),
+        pair: None,
     }
 }
 

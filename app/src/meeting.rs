@@ -136,7 +136,9 @@ fn tick() {
         Some((m, c)) => {
             let texts = style::texts(m, *c, lang, clock);
             let secs = view.next_change.map_or(60.0, |n| n as f64 - t + 1.0).max(1.0);
-            let a = Activity { icon: style::GLYPH.into(), text: texts.pill, tint: style::TINT, speech: Some(texts.speech), ..Default::default() };
+            // Side by side, the countdown is the slot's value (`5m`).
+            let slot_value = dyn_core::pair::SlotContent::meeting(*c).value;
+            let a = Activity { icon: style::GLYPH.into(), text: texts.pill, tint: style::TINT, speech: Some(texts.speech), slot_value, ..Default::default() };
             let id = controller::push_activity(Kind::Meeting, a, secs);
             S.with(|s| s.borrow_mut().pill = Some((id, m.id.clone())));
         }

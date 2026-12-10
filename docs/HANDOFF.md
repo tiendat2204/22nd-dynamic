@@ -1764,6 +1764,86 @@ Windows hand check:
 - [ ] Rex installed, server not running: no `rex.exe` children appear (Process Explorer); start
   Rex: the island connects within a few seconds (at once if a Rex window comes to the front).
 
+## Polish wave 2026-12-11 — pairmac
+
+macOS only, type-checked (`scripts/check-macos.sh`) and host-tested (`app/src/pair_view.rs`,
+`app/src/gestures.rs`); nothing here ran on a Mac. Design: `docs/research/2026-12-11-two-activities-focus.md` Q1.
+
+What landed:
+- **Two activities in one island** (Studio › Island › Second activity: Side by side, default / Bubble).
+  The controller feeds `dyn_core::pair::PairState` after every arbiter change; `crate::pair_view` turns the
+  view into two sides (`PairSide`: glyph, value, equalizer, ×n badge, click, page, VoiceOver label);
+  `app/src/pair_slots.rs` draws them inside the compact root. Floating pill: 250 pt wide (a lyric pill
+  with width Auto springs to it), media leading keeps its art and title / lyric (the title stops 8 pt
+  before the segment, its equalizer steps out), a 1 px hairline, the trailing segment 34 pt (glyph) or
+  72 pt (glyph + value). Notch: `notch + 2×70` wings while either side shows a value (else 2×46),
+  mirrored `glyph value | notch | value glyph`; media keeps its lyric row under the notch whichever
+  side it holds; no peek row while paired. Takeovers (HUD, notices, banners, asks, cards) use the
+  usual card path with no bubble; the pair comes back on the same sides. Bubble setting: the old split
+  path, unchanged. The download pill is now pushed as `Kind::Download` (as Windows) so it pairs.
+- **Dev tab**: one squircle tile per row (radius 0.3 × side) with the status badge on its corner, the
+  message capsule after the detail line, stale rows at 60 %, sentence-case captions (12 pt semibold),
+  rows clipped to `layout::viewport` with the bottom fade, and keyboard selection (↑ / ↓, ⌃P / ⌃N,
+  ⌃K / ⌃J, Return opens) while the hotkey gave the island the keyboard.
+- **Rex cards**: Later / Mute stacked in the alert card's trailing slot once Rex answered the one probe
+  (`Hub::probe_remote_control`, on the first Rex card); "seen" store (`rex-seen.txt`) marked on focus,
+  Later, a status that happened in front of the user, and when Rex comes to the front with that pane
+  on screen (its card closes); a tab muted from a card stays quiet this run; a pane an agent's hook
+  named (`$REX_BLOCK`) gets no Rex card, and the agent's card / pill click opens that pane; a terminal
+  notification or bell is a short card. Studio › System › Developer shows the "Rex Remote Control" hint
+  row once Rex refused (re-open Studio to see it).
+- **Command card**: the program name in the UI font, one neutral squircle tile (logo or the terminal
+  glyph) with the status badge on its corner.
+- **Pages**: Shelf header is the tray glyph + "N items" (no "Shelf" title); Timer digits semibold tabular.
+
+Hand checks (macOS):
+1. **Floating pair.** No notch display (or an external one). Play music, start a 25 min timer: the pill
+   stays 250 pt, a hairline appears and the timer slides in on the right as ring + `24:59` (scale about
+   the trailing edge, the hairline with it); the art and title don't move, the title now ends before the
+   hairline, the equalizer fades out. The digits tick once a second without the pill resizing. Pause the
+   music: the sides never swap. `--demo-pair` cycles timer → download 42 % → charging 85 % (bounce +
+   VoiceOver once) → alone, every 3 s (`DYN_DEMO_TICK`).
+2. **Notch pair.** Same on the built-in display: the island grows to notch + 140 with art + equalizer
+   left and `24:59` + ring right, values hugging the notch; with lyrics on, the lyric row stays under it.
+   Check `12:04` fits its 30 pt box at 12 pt semibold (no clipping into the glyph gap).
+3. **Lead not media.** Timer first, then music: the timer leads (floating: ring + `24:59` as the line,
+   media on the right as art + equalizer). The swap from the compact timer tile to the ring is instant
+   (no slide; note if it pops). A download alone, then music: the 290 pt download pill becomes the 250 pt
+   pair (a mode change: content cross-fades).
+4. **Takeover.** With a pair up, press volume: the HUD alone (no bubble, no neck); after it, the pair
+   returns on the same sides. A Rex Done card while only music plays borrows the trailing slot as a glyph.
+5. **Click / hover per side.** Click the timer side: Timer page opens; the media side: Media page;
+   a dev / agent side: its own click (Rex pane) or the Dev page. Hover-open opens the page of the side the
+   pointer entered. Pressing a side dips only that side's content (no island swell).
+6. **Reduce Motion.** Pair forming / leaving: 0.2 s cross-fades, no scale, no bounce. Reduce
+   Transparency: the hairline is 25 % grey on the solid fill.
+7. **Bubble setting.** Studio › Island › Second activity › Bubble: today's split bubble and neck, unchanged.
+8. **Perf.** Paired at rest (music paused + paused timer): no CPU in Activity Monitor; a running timer
+   costs one text update per second; an unknown-size download ring spins only while the pill is on screen.
+9. **Dev tab.** `--demo-dev`: tiles are rounded squares (not circles); Done / Error / Waiting rows show a
+   small badge on the tile corner; a running row with a message shows the capsule; a stale remote row is
+   dimmed; captions read "Needs you", "Failed", "Done", "Working". `--demo-dev=end`: the last row stops
+   above the bottom corner and the bottom edge fades only while more rows lie below. Hotkey-open the island,
+   Tab to Dev, ↑ / ↓ / ⌃N / ⌃P move a soft white selection (scrolling it into view), Return opens the row.
+10. **Rex Later / Mute.** Rex with Settings › General › Remote Control on: the first Done card probes;
+    the card then shows Later over Mute in its trailing slot (title shortened before them). Later: the
+    card goes, the tab keeps its unread dot in Rex, relaunching the app doesn't bring it back. Mute: Rex
+    mutes the tab; no more cards from it this run. With Remote Control off: no buttons, and Studio ›
+    System › Developer shows the hint row.
+11. **Seen / retract.** A Done card for a pane, then bring Rex to the front showing that pane: the card
+    closes. A bell (`printf '\a'`) / OSC 9 notification in a background pane: a short card; none for the
+    pane on screen. Claude Code with our hooks in a Rex pane: only the agent's card; its click opens the pane.
+12. **Command card.** A long command finishing: the program name in the UI font, a rounded-square tile with
+    the logo (or terminal glyph) and the ✓ / ✕ badge on its corner.
+13. **Pages.** Shelf with files: "tray + 8 items" header, no "Shelf" title; Clear / AirDrop as before.
+    Timer page digits semibold; "1:05:00" still fits. Output picker footer: "Sound Settings…" starts on
+    the device names' column, clear of the bottom-left corner.
+
+Not done on macOS (Windows has them): the alert card's trailing value slot (battery level, card time);
+action cards with the trailing capsule at 84 pt and × on hover only (meeting Join, port Open, update);
+the empty shelf without a header and its full-page drop zone; a "+N" shelf pill. VoiceOver reads each
+side but has no per-side press action.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

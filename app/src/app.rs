@@ -42,6 +42,9 @@ define_class!(
             let cfg = crate::onboarding::launch(settings::load());
             let fake_notch = args.iter().any(|a| a == "--fake-notch") || cfg.island.fake_notch;
             let demo_split = args.iter().any(|a| a == "--demo-split");
+            // `--demo-pair`: side by side (`dyn_core::pair`) beside the demo
+            // media: a timer, then a download, then charging, then alone.
+            let demo_pair = args.iter().any(|a| a == "--demo-pair");
             let demo_track = args.iter().any(|a| a == "--demo-track-change");
             // `--demo-mixer`: the demo with an output and fake mixer apps; the
             // picker opens on its Apps view (no audio is touched).
@@ -95,6 +98,7 @@ define_class!(
             let demo = demo_update.is_some()
                 || demo_system
                 || demo_split
+                || demo_pair
                 || demo_picker
                 || demo_calendar.is_some()
                 || demo_agent
@@ -288,6 +292,10 @@ define_class!(
                 if demo_split {
                     let tick = std::env::var("DYN_DEMO_TICK").ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(2.5);
                     demo_split_step(tick, 1);
+                }
+                if demo_pair {
+                    let tick = std::env::var("DYN_DEMO_TICK").ok().and_then(|t| t.parse::<f64>().ok()).unwrap_or(3.0);
+                    demo_pair_step(tick, 1);
                 }
             }
             // Dev: `--a11y-flip=secs` flips Increase Contrast at runtime every
@@ -485,6 +493,54 @@ fn demo_split_step(tick: f64, n: u64) {
             i.set_display(d);
         });
         demo_split_step(tick, n + 1);
+    });
+}
+
+/// `--demo-pair`: step `n` pairs the demo media with a running timer, a
+/// download at 42 %, charging at 85 % (an arrival), then nothing, and
+/// re-arms itself `tick` s later.
+fn demo_pair_step(tick: f64, n: u64) {
+    use crate::pair_view::{activity_side, media_side, timer_side, ActivityNow, MediaNow, Pair, TimerNow};
+    use dyn_core::activity::Kind;
+    use dyn_core::pair::Member;
+    island::dispatch_after(tick, move || {
+        island::with(|i| {
+            let mut d = i.display_snapshot();
+            d.bubble = None;
+            let media = media_side(MediaNow { playing: d.playing, title: &d.title, artist: &d.artist });
+            let trailing = match n % 4 {
+                1 => Some(timer_side(&TimerNow { remaining: 724.0, total: 1500.0, running: true, text: "12:04".into() })),
+                2 => {
+                    let a = ActivityNow {
+                        id: n,
+                        icon: dyn_style::download::RING_ICON.into(),
+                        text: "report.pdf".into(),
+                        tint: dyn_style::download::TINT,
+                        ring: Some(Some(0.42)),
+                        label: "report.pdf, 42%".into(),
+                        ..Default::default()
+                    };
+                    Some(activity_side(Member::Activity(Kind::Download, 0), Kind::Download, &a, 1))
+                }
+                3 => {
+                    let a = ActivityNow {
+                        id: n,
+                        arrival: true,
+                        icon: "battery.100percent.bolt".into(),
+                        text: "85%".into(),
+                        tint: dyn_style::look::SYSTEM_GREEN,
+                        level: Some(0.85),
+                        label: "Charging, 85%".into(),
+                        ..Default::default()
+                    };
+                    Some(activity_side(Member::Activity(Kind::Charging, 0), Kind::Charging, &a, 1))
+                }
+                _ => None,
+            };
+            d.pair = trailing.filter(|_| d.has_media).map(|trailing| Pair { leading: media, trailing });
+            i.set_display(d);
+        });
+        demo_pair_step(tick, n + 1);
     });
 }
 

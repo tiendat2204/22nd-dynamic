@@ -18,7 +18,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSButton, NSEvent, NSFontWeightLight, NSFontWeightMedium, NSMenu,
+    NSButton, NSEvent, NSFontWeightMedium, NSFontWeightSemibold, NSMenu,
     NSMenuItem, NSSound, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::CGFloat;
@@ -396,7 +396,7 @@ fn ensure_ticking() {
 
 /// Ring, status and wing: the dark-mode system orange.
 const ACCENT: (f64, f64, f64) = SYSTEM_ORANGE;
-/// Countdown digits: 50 pt Light, display tracking.
+/// Countdown digits: 50 pt semibold, tabular (as Windows), display tracking.
 const DIGITS_PT: CGFloat = 50.0;
 /// The page is laid out top-down (`top_rect`): the island shows the top
 /// `layout::page_heights::TIMER` (156) of it, 4 pt of which hang under the
@@ -575,7 +575,7 @@ impl TimerView {
         status.setFrame(top_rect(RIGHT_X + 2.0, STATUS_TOP, 200.0, 15.0));
         self.addSubview(&status);
 
-        let digits = mono_label(mtm, DIGITS_PT, unsafe { NSFontWeightLight }, Label::Primary.alpha());
+        let digits = mono_label(mtm, DIGITS_PT, unsafe { NSFontWeightSemibold }, Label::Primary.alpha());
         digits.setFrame(top_rect(RIGHT_X - 2.0, DIGITS_TOP, 186.0, 62.0));
         self.addSubview(&digits);
 
