@@ -35,6 +35,8 @@ pub(crate) struct FreshToast {
     pub title: String,
     pub body: String,
     pub icon: Option<Arc<Vec<u8>>>,
+    /// Creation time, WinRT `DateTime` ticks (100 ns since 1601; 0 = unknown).
+    pub created: i64,
 }
 
 pub(crate) struct Toasts {
@@ -137,7 +139,7 @@ impl Toasts {
                 && newest.as_ref().is_none_or(|(t, _)| ticks >= *t)
             {
                 let icon = info.as_ref().and_then(|a| self.icon(a));
-                newest = Some((ticks, FreshToast { aumid, app, title, body, icon }));
+                newest = Some((ticks, FreshToast { aumid, app, title, body, icon, created: ticks }));
             }
         }
         self.tracker.end_pass(&live);

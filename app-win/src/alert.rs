@@ -246,6 +246,16 @@ fn local_hm() -> String {
 }
 
 impl Island {
+    /// Draw the alert card up again (its trailing slot changed: Rex's
+    /// Remote Control answer came), keeping the activity, its id and dwell.
+    pub fn redraw_alert(&self) {
+        if self.alert_on().is_some() {
+            if let Err(e) = self.render_activity(false) {
+                eprintln!("22nd Dynamic: alert redraw: {e}");
+            }
+        }
+    }
+
     /// A Rex card's Later / Mute under `p` (island DIPs), while the card is
     /// on screen and shows them (the controller runs it on release, as a
     /// Dev page row's click).

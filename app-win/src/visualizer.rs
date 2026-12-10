@@ -9,10 +9,13 @@
 //! - **Live** (Bars / Pulse while sound plays): each spectrum frame
 //!   ([`dyn_core::visualizer::Frame`], at most ~30 a second) eases the bars /
 //!   the dot to their new scale over a little more than a frame, so they glide
-//!   between frames. No timer of our own: the frames drive it.
+//!   between frames. No timer of our own: the frames drive it. The glide
+//!   animations are built once ([`Live`]): a frame writes its targets into one
+//!   `CompositionPropertySet` and restarts only the animations whose target
+//!   moved, so a frame allocates no Composition objects or strings.
 //! - **Rest**: paused, not on screen, or Off: still, low bars (the dot small).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use dyn_core::visualizer::{pulse_look, Frame, PULSE_REST};
 use dyn_settings::VisualizerStyle;
@@ -20,8 +23,8 @@ use dyn_style::look::{self, Label};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Color;
 use windows::UI::Composition::{
-    AnimationDirection, AnimationIterationBehavior, CompositionColorBrush, Compositor, ContainerVisual, SpriteVisual,
-    Visual,
+    AnimationDirection, AnimationIterationBehavior, CompositionColorBrush, CompositionPropertySet, Compositor,
+    ContainerVisual, ScalarKeyFrameAnimation, SpriteVisual, Visual,
 };
 use windows_numerics::{Vector2, Vector3};
 
@@ -40,6 +43,79 @@ const PULSE_PERIOD: f64 = 0.9;
 /// Halo and core diameters at full energy (DIPs), centred in the eq box.
 const HALO: f32 = 16.0;
 const CORE: f32 = 8.0;
+/// A live target closer than this to the last one is left alone (no restart).
+const LIVE_STEP: f32 = 0.004;
+
+/// The target moved enough to restart its glide (a first frame always does).
+fn moved(last: f32, to: f32) -> bool {
+    last.is_nan() || (to - last).abs() >= LIVE_STEP
+}
+
+/// The live glides, built once: target `i` lives in `targets` as `keys[i]`, and
+/// `anims[i]` eases from wherever its property is to that value. Bars use
+/// `0..BARS`; the pulse dot uses halo scale, halo opacity and core scale after them.
+struct Live {
+    targets: CompositionPropertySet,
+    anims: Vec<ScalarKeyFrameAnimation>,
+    keys: Vec<HSTRING>,
+    last: RefCell<Vec<f32>>,
+    scale_x: HSTRING,
+    scale_y: HSTRING,
+    opacity: HSTRING,
+}
+
+const HALO_SCALE: usize = dyn_core::visualizer::BARS;
+const HALO_OPACITY: usize = HALO_SCALE + 1;
+const CORE_SCALE: usize = HALO_SCALE + 2;
+
+impl Live {
+    fn new(c: &Compositor) -> Result<Live> {
+        let targets = c.CreatePropertySet()?;
+        let Curve((x1, y1), (x2, y2)) = LIVE_EASE;
+        let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 })?;
+        let start = HSTRING::from("this.StartingValue");
+        let (mut anims, mut keys) = (Vec::new(), Vec::new());
+        for i in 0..=CORE_SCALE {
+            let key = HSTRING::from(format!("t{i}"));
+            targets.InsertScalar(&key, 0.0)?;
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.SetReferenceParameter(&HSTRING::from("p"), &targets)?;
+            a.InsertExpressionKeyFrame(0.0, &start)?;
+            a.InsertExpressionKeyFrameWithEasingFunction(1.0, &HSTRING::from(format!("p.t{i}")), &ease)?;
+            a.SetDuration(secs(LIVE_GLIDE))?;
+            anims.push(a);
+            keys.push(key);
+        }
+        Ok(Live {
+            targets,
+            anims,
+            keys,
+            last: RefCell::new(vec![f32::NAN; CORE_SCALE + 1]),
+            scale_x: HSTRING::from("Scale.X"),
+            scale_y: HSTRING::from("Scale.Y"),
+            opacity: HSTRING::from("Opacity"),
+        })
+    }
+
+    /// The next start begins from scratch (after a loop, a rest or a style change).
+    fn forget(&self) {
+        self.last.borrow_mut().fill(f32::NAN);
+    }
+
+    /// Glide target `i` to `to` on each of `props` of `v`, unless it barely moved.
+    fn glide(&self, i: usize, to: f32, v: &SpriteVisual, props: &[&HSTRING]) -> Result<()> {
+        let mut last = self.last.borrow_mut();
+        if !moved(last[i], to) {
+            return Ok(());
+        }
+        last[i] = to;
+        self.targets.InsertScalar(&self.keys[i], to)?;
+        for p in props {
+            v.StartAnimation(p, &self.anims[i])?;
+        }
+        Ok(())
+    }
+}
 
 /// Equalizer bar scale at rest: `PAUSED.eq_rest_h` of the bar height.
 pub fn eq_rest_scale() -> f32 {
@@ -73,6 +149,7 @@ pub struct Equalizer {
     halo: SpriteVisual,
     core: SpriteVisual,
     dot_brushes: [CompositionColorBrush; 2],
+    live: Live,
     style: Cell<VisualizerStyle>,
     /// Playing, compact and on screen (`Island::update_eq`).
     on: Cell<bool>,
@@ -148,6 +225,7 @@ impl Equalizer {
             halo,
             core,
             dot_brushes: [halo_brush, core_brush],
+            live: Live::new(c)?,
             style: Cell::new(VisualizerStyle::default()),
             on: Cell::new(false),
             look: Cell::new(Look::Rest),
@@ -204,17 +282,18 @@ impl Equalizer {
             }
             return Ok(());
         };
-        self.look.set(Look::Live);
+        if self.look.replace(Look::Live) != Look::Live {
+            self.live.forget();
+        }
+        let l = &self.live;
         if style == VisualizerStyle::Pulse {
             let (halo, halo_opacity, core) = pulse_look(f.pulse);
-            for prop in ["Scale.X", "Scale.Y"] {
-                motion::ease(c, &self.halo, prop, halo, LIVE_GLIDE, 0.0, Some(LIVE_EASE))?;
-                motion::ease(c, &self.core, prop, core, LIVE_GLIDE, 0.0, Some(LIVE_EASE))?;
-            }
-            motion::ease(c, &self.halo, "Opacity", halo_opacity, LIVE_GLIDE, 0.0, Some(LIVE_EASE))
+            l.glide(HALO_SCALE, halo, &self.halo, &[&l.scale_x, &l.scale_y])?;
+            l.glide(CORE_SCALE, core, &self.core, &[&l.scale_x, &l.scale_y])?;
+            l.glide(HALO_OPACITY, halo_opacity, &self.halo, &[&l.opacity])
         } else {
-            for (bar, scale) in self.bars.iter().zip(f.bars) {
-                motion::ease(c, bar, "Scale.Y", scale, LIVE_GLIDE, 0.0, Some(LIVE_EASE))?;
+            for (i, (bar, scale)) in self.bars.iter().zip(f.bars).enumerate() {
+                l.glide(i, scale, bar, &[&l.scale_y])?;
             }
             Ok(())
         }
@@ -337,6 +416,15 @@ mod tests {
             assert_eq!(look_for(true, style, Look::Live), Look::Live, "keeps following");
         }
         assert_eq!(look_for(true, V::Classic, Look::Live), Look::Loop, "Classic never listens");
+    }
+
+    #[test]
+    fn live_frames_restart_only_what_moved() {
+        assert!(moved(f32::NAN, 0.5), "first frame");
+        assert!(!moved(0.5, 0.5));
+        assert!(!moved(0.5, 0.5 + LIVE_STEP / 2.0));
+        assert!(moved(0.5, 0.5 + LIVE_STEP));
+        assert!(moved(0.5, 0.2));
     }
 
     #[test]
