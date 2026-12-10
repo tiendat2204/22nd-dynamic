@@ -1188,8 +1188,21 @@ Claude Code / Codex sessions on the island, permission requests answered from it
   visuals and never take focus.
 - Command reports: `term`, `bundle`, `rex_block` cleaned (control / Cf) and capped at 128 like `name`.
 
+### Ask card polish (2026-12-10)
+- Hierarchy (`dyn_style::agent`, both apps): title "Claude · Bash — <project>" semibold (project = cwd
+  basename, ≤ 24 cells, middle `…`); the command in mono on an inset code block (white 0.07, radius 8),
+  every row still shown; the Always rule is a footnote (11 pt, tertiary, `info.circle`), wrapping to a
+  second line rather than cutting the rule (`footnote_lines`).
+- Buttons (`ButtonStyle`): Allow = system accent fill (macOS `controlAccentColor`, Windows
+  `UISettings` Accent), darkened until white text reads ≥ 4.5:1 (`on_accent`), white semibold; Deny =
+  quiet capsule; Always Allow = plain secondary text at the leading edge, apart from [Deny] [Allow]
+  (primary trailing). All 32 pt tall (≥ 28 hit target), 8 pt grid (4 pt inside the code block).
+- Safety unchanged: arm delay, keyboard never answers, ask_id binding, full-command rule, no
+  Allow / Always when anything does not show.
+
 ### Hand-check — macOS (owner)
 0. Click a button within 0.7 s of a card appearing: nothing happens; after that it answers.
+0b. Ask card: Allow follows System Settings › Appearance › Accent (yellow / graphite still readable).
 1. Studio › Agents: turn on; Install Hooks… shows a diff of `~/.claude/settings.json` (and `~/.codex` files
    if Codex is installed); Cancel changes nothing; Apply writes a backup next to each file.
 2. In Claude Code, run a command that needs permission: the ask card shows (Claude mark in orange);
