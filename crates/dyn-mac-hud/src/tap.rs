@@ -448,12 +448,24 @@ fn verify(
     if verdicts[slot] != Verdict::Unchecked || set.muted {
         return;
     }
+    // The output the step went to: a switch during the wait (another
+    // device, another level) is no evidence, and nothing may be written to
+    // a device that never got our step.
+    let output = || if kind == HudKind::Volume { volume::default_output() } else { None };
+    let before = output();
     std::thread::sleep(VERIFY_DELAY);
     pending.extend(jobs.try_iter());
-    if pending.iter().any(|m| matches!(m, Msg::Key(j) if j.key.kind() == kind)) {
+    // A display change (brightness) or another key of this kind spoils the reading.
+    if pending.iter().any(|m| matches!(m, Msg::Reprobe) || matches!(m, Msg::Key(j) if j.key.kind() == kind)) {
+        return;
+    }
+    if output() != before {
         return;
     }
     let Some(read) = backends.read(kind) else { return };
+    if output() != before {
+        return;
+    }
     let step = step_size(job.fine);
     match double_stepped(set.level, read.level, up, step) {
         Some(false) => {

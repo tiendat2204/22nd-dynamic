@@ -1594,6 +1594,8 @@ Run the app from a terminal with `DYN_DEBUG=1` for the first check so the HUD lo
      only the system HUD shows for that key and the level steps once. Report the line (set / read values): the
      tap position (`kCGSessionEventTap`, head insert) no longer reaches the 27.2 key path and needs a rethink.
    - Replace system HUD **off**: the system HUD shows, and ours mirrors it (two HUDs, as before; by design).
+   - Switch the output (AirPods / speakers) right after the first volume press: no verdict is logged, neither
+     device's volume is changed by the check, and the next lone press is checked instead.
 2. **Segmented HUD.** Studio › System › HUD style: Automatic (default) on 27.2+ draws 16 segments with 2 pt gaps,
    empty ones white 18 %; each press fills one segment at once (no glide). ⌥⇧ + volume fills a quarter segment.
    Bar: the old gliding bar. Segments on an older macOS also works. Battery levels keep the bar. Notch and floating.
@@ -1630,7 +1632,7 @@ Run the app from a terminal with `DYN_DEBUG=1` for the first check so the HUD lo
 14. **Perf.** Idle (collapsed, paused): Activity Monitor shows ~0 % CPU and no 1 s wake-ups; expanded + playing,
     the times still tick each second. Hidden island (fullscreen app, "Hide island") with CPU & RAM on: sampling
     stops. Drag a window around for a while: no pasteboard work after the first moves (Instruments optional);
-    a Finder file drag still opens the shelf near the island. Display sleep pauses the hot-process sampler.
+    a Finder file drag still opens the shelf near the island, also one started after a long press-and-move. Display sleep pauses the hot-process sampler.
     Automatic update checks off: no 30 min tick.
 
 ### Audit items checked on macOS and left as they are
