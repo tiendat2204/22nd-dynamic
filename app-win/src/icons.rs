@@ -61,6 +61,7 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "sparkle" => 0xE735,                                  // FavoriteStarFill
         "chevron.left.forwardslash.chevron.right" => 0xE943, // Code
         "hammer.fill" => 0xE90F,                              // Repair
+        "info.circle" => 0xE946,                              // Info (the ask card's footnote)
         "xmark" => 0xE711,     // Cancel
         // Downloads, system notices, Keep Awake, the banner's Copy code.
         "arrow.down.circle" => 0xE896,  // Download
@@ -101,7 +102,8 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 60] = [
+    const USED: [&str; 61] = [
+        "info.circle",
         "calendar",
         "video.fill",
         "arrow.down.circle",

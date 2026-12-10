@@ -3,9 +3,12 @@
 //!
 //! - working is [`Status::Working`]: the agent's glyph and its project /
 //!   running tool on the activity pill (the bubble beside media);
-//! - a permission request is [`Status::Blocked`]: the **ask card** — the
-//!   agent and tool over a one-line summary of the command or file, and
-//!   Allow / Deny (+ "Always allow" when the agent offers a rule). No button
+//! - a permission request is [`Status::Blocked`]: the **ask card** — "agent
+//!   · tool — project" (semibold) over the whole command in a monospaced
+//!   code block, a footnote naming the rule Always Allow saves, and the
+//!   button row [Always Allow] … [Deny] [Allow] (Allow on the system
+//!   accent, Always Allow a plain text button; Always only when the agent
+//!   offers a rule). No button
 //!   is the default (Return does nothing); Esc dismisses the card and the
 //!   agent asks in its terminal;
 //! - waiting for the user (idle prompt, a question) is Blocked without buttons
@@ -64,13 +67,46 @@ pub fn title(msg: &AgentMsg) -> String {
     }
 }
 
-/// The ask card's title: "Claude · Bash" (the tool asked for).
+/// The ask card's title: "Claude · Bash — proj" (the tool asked for and
+/// the session's project folder, [`project_label`]).
 pub fn ask_title(msg: &AgentMsg) -> String {
     if msg.tool.is_empty() {
-        title(msg)
-    } else {
-        format!("{} · {}", msg.source.name(), msg.tool)
+        return title(msg);
     }
+    let head = format!("{} · {}", msg.source.name(), msg.tool);
+    match project_label(&msg.project) {
+        p if p.is_empty() => head,
+        p => format!("{head} — {p}"),
+    }
+}
+
+/// Display cells a project name keeps on the ask card's title.
+pub const PROJECT_CELLS: usize = 24;
+
+/// The project folder name for the title: at most [`PROJECT_CELLS`] display
+/// cells; a longer one keeps its head and tail around a `…` (folders often
+/// differ only at the end: `client-app-v2`, `client-app-v3`).
+pub fn project_label(project: &str) -> String {
+    let project = project.trim();
+    if project.chars().map(cells).sum::<usize>() <= PROJECT_CELLS {
+        return project.to_string();
+    }
+    let room = PROJECT_CELLS - 1;
+    let take = |it: &mut dyn Iterator<Item = char>, max: usize| {
+        let mut w = 0;
+        let mut out = Vec::new();
+        for c in it {
+            if w + cells(c) > max {
+                break;
+            }
+            w += cells(c);
+            out.push(c);
+        }
+        out
+    };
+    let head: String = take(&mut project.chars(), room - room / 2).into_iter().collect();
+    let tail: String = take(&mut project.chars().rev(), room / 2).into_iter().rev().collect();
+    format!("{head}…{tail}")
 }
 
 /// The subtitle: the summary (command, file, message), else the status's
@@ -94,7 +130,8 @@ pub const ALWAYS_KEY: &str = "agent.always";
 /// i18n key of the card's spoken hint (VoiceOver / Narrator).
 pub const HINT_KEY: &str = "agent.hint";
 
-/// Ask card width (height grows with the command, [`size`]).
+/// Ask card width (height grows with the command, [`size`]). Spacing sits
+/// on an 8 pt grid (4 pt inside the command block).
 pub const WIDTH: f32 = 460.0;
 /// Corner radius (a rounded card, not a capsule: the buttons sit in the corners).
 pub const RADIUS: f32 = 30.0;
@@ -104,20 +141,45 @@ pub const INSET: f32 = 16.0;
 pub const TILE: f32 = 40.0;
 /// Glyph size inside the tile.
 pub const GLYPH_PT: f32 = 20.0;
-/// Gap between the tile and the text, and between buttons.
-pub const GAP: f32 = 12.0;
+/// Gap between the tile and the text column.
+pub const GAP: f32 = 16.0;
+/// Gap between the title, the command block and the footnote.
+pub const SECTION_GAP: f32 = 8.0;
+/// Gap above the button row; gap between buttons.
+pub const BUTTONS_GAP: f32 = 16.0;
 pub const BUTTON_GAP: f32 = 8.0;
-/// Button height (a capsule) and widths.
-pub const BUTTON_H: f32 = 30.0;
-pub const BUTTON_W: f32 = 84.0;
+/// Title row height (semibold, `crate::text::TextRole::Title`).
+pub const TITLE_H: f32 = 20.0;
+/// Button height (a capsule; a hit target ≥ 28 pt) and widths: Allow and
+/// Deny share one; Always Allow (a text button) has room for its label.
+pub const BUTTON_H: f32 = 32.0;
+pub const BUTTON_W: f32 = 88.0;
 pub const ALWAYS_W: f32 = 120.0;
 /// Button label size (pt).
 pub const BUTTON_PT: f32 = 13.0;
-/// The command is drawn in a monospaced face at this size, one row each.
+/// The command is drawn in a monospaced face at this size, one row each,
+/// on an inset block (a code block, [`CODE_FILL`]).
 pub const COMMAND_PT: f32 = 11.0;
-pub const ROW_H: f32 = 15.0;
-/// Cells per row (a monospaced 11 pt face in the text column, with room to
-/// spare); a wide character (CJK, full-width, emoji) takes two.
+pub const ROW_H: f32 = 16.0;
+/// The command block's padding around the rows, and its corner radius.
+pub const CODE_PAD_X: f32 = 8.0;
+pub const CODE_PAD_Y: f32 = 4.0;
+pub const CODE_RADIUS: f32 = 8.0;
+/// The command block's fill: white at this alpha over the card.
+pub const CODE_FILL: f64 = 0.07;
+/// The footnote (what Always Allow saves): smaller, tertiary, after a
+/// small symbol; [`FOOTNOTE_H`] per line.
+pub const FOOTNOTE_PT: f32 = 11.0;
+pub const FOOTNOTE_H: f32 = 16.0;
+pub const FOOTNOTE_SYMBOL: &str = "info.circle";
+pub const FOOTNOTE_SYMBOL_PT: f32 = 10.0;
+/// Room for the symbol before the footnote's text.
+pub const FOOTNOTE_INDENT: f32 = 16.0;
+/// Display cells of footnote text that fit one line (11 pt in the text
+/// column); a longer footnote takes two lines (the rule is never cut).
+pub const FOOTNOTE_COLS: usize = 56;
+/// Cells per row (a monospaced 11 pt face in the command block, with room
+/// to spare); a wide character (CJK, full-width, emoji) takes two.
 pub const COLS: usize = 52;
 /// Rows the card shows at most; a longer command shows its head and tail
 /// and the card offers no Allow (Deny / Esc only: the terminal asks).
@@ -191,16 +253,73 @@ pub struct AskRects {
     pub size: (f32, f32),
     pub tile: Rect,
     pub tile_radius: f32,
+    /// "Claude · Bash — proj", semibold.
     pub title: Rect,
+    /// The command block (inset fill, [`CODE_RADIUS`]) around `detail`.
+    pub code: Rect,
     /// The command rows (one [`ROW_H`] each, from the top).
     pub detail: Rect,
-    /// "Always Allow saves Bash(npm test) …": shown with the Always button.
+    /// The footnote's symbol and text ("Always Allow saves Bash(npm test)"):
+    /// shown with the Always button.
+    pub caption_icon: Option<Rect>,
     pub caption: Option<Rect>,
-    /// Trailing: [Always Allow] [Deny] [Allow]. Allow and Always only for a
-    /// request shown in full.
+    /// The button row: [Always Allow] leading, [Deny] [Allow] trailing (the
+    /// primary at the trailing edge). Allow and Always only for a request
+    /// shown in full.
     pub allow: Option<Rect>,
     pub deny: Rect,
     pub always: Option<Rect>,
+}
+
+/// How a button of the ask card is drawn (both apps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonStyle {
+    /// Allow: the system accent fill ([`on_accent`]), white semibold text.
+    Primary,
+    /// Deny: a plain capsule (white at the quaternary alpha), primary text.
+    Secondary,
+    /// Always Allow: no fill, secondary text (de-emphasised), the label at
+    /// the leading edge (in line with the code block and the footnote).
+    Plain,
+}
+
+/// WCAG AA for body text: white on the primary fill reads at least this.
+pub const ON_ACCENT_CONTRAST: f64 = 4.5;
+
+/// The accent when the system gives none (macOS's default blue).
+pub const DEFAULT_ACCENT: (f64, f64, f64) = (0.0, 0.478, 1.0);
+
+/// WCAG contrast ratio of white text on sRGB `rgb` (0–1).
+pub fn contrast_with_white(rgb: (f64, f64, f64)) -> f64 {
+    let lin = |v: f64| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let l = 0.2126 * lin(rgb.0) + 0.7152 * lin(rgb.1) + 0.0722 * lin(rgb.2);
+    1.05 / (l + 0.05)
+}
+
+/// The system accent `rgb` as the primary button's fill: darkened until
+/// white text on it reads at [`ON_ACCENT_CONTRAST`] (a yellow or light
+/// accent still gives a legible Allow).
+pub fn on_accent(rgb: (f64, f64, f64)) -> (f64, f64, f64) {
+    let mut c = (rgb.0.clamp(0.0, 1.0), rgb.1.clamp(0.0, 1.0), rgb.2.clamp(0.0, 1.0));
+    while contrast_with_white(c) < ON_ACCENT_CONTRAST {
+        c = (c.0 * 0.92, c.1 * 0.92, c.2 * 0.92);
+    }
+    c
+}
+
+/// The footnote in `lang`: "Always Allow saves Bash(npm test)".
+pub fn footnote(lang: dyn_settings::Language, rule: &str) -> String {
+    dyn_settings::i18n::t_in(lang, ALWAYS_RULE_KEY).replace("{n}", rule)
+}
+
+/// Lines the footnote `text` takes: 1, or 2 when longer than
+/// [`FOOTNOTE_COLS`] (it wraps; the rule is never cut).
+pub fn footnote_lines(text: &str) -> usize {
+    if text.chars().map(cells).sum::<usize>() <= FOOTNOTE_COLS {
+        1
+    } else {
+        2
+    }
 }
 
 /// A button of the ask card.
@@ -218,6 +337,15 @@ impl AskButton {
             AskButton::Allow => ALLOW_KEY,
             AskButton::Deny => DENY_KEY,
             AskButton::Always => ALWAYS_KEY,
+        }
+    }
+
+    /// How it is drawn.
+    pub const fn style(self) -> ButtonStyle {
+        match self {
+            AskButton::Allow => ButtonStyle::Primary,
+            AskButton::Deny => ButtonStyle::Secondary,
+            AskButton::Always => ButtonStyle::Plain,
         }
     }
 
@@ -267,35 +395,50 @@ pub fn parse_action(name: &str) -> Option<(dyn_core::agent::Decision, u64, u64)>
     it.next().is_none().then_some((d, key, ask))
 }
 
-/// i18n key of the Always caption ("Always Allow saves {n} for this project").
+/// i18n key of the Always footnote ("Always Allow saves {n}").
 pub const ALWAYS_RULE_KEY: &str = "agent.always_rule";
 
-/// The card's size for `rows` command rows; `caption`: the Always caption row.
-pub fn size(rows: usize, caption: bool) -> (f32, f32) {
-    let text = 20.0 + 4.0 + rows.max(1) as f32 * ROW_H + if caption { ROW_H + 2.0 } else { 0.0 };
-    (WIDTH, INSET + text.max(TILE) + 12.0 + BUTTON_H + INSET)
+/// Height of the command block for `rows` rows.
+fn code_h(rows: usize) -> f32 {
+    rows.max(1) as f32 * ROW_H + 2.0 * CODE_PAD_Y
+}
+
+/// The card's size for `rows` command rows and a footnote of `footnote`
+/// lines (0: no Always Allow).
+pub fn size(rows: usize, footnote: usize) -> (f32, f32) {
+    let foot = if footnote > 0 { SECTION_GAP + footnote.min(2) as f32 * FOOTNOTE_H } else { 0.0 };
+    let text = TITLE_H + SECTION_GAP + code_h(rows) + foot;
+    (WIDTH, INSET + text.max(TILE) + BUTTONS_GAP + BUTTON_H + INSET)
 }
 
 /// The ask card's parts for `rows` command rows; `full`: the request is
-/// shown in full (Allow offered); `always`: Always Allow offered (only when full).
-pub fn rects(rows: usize, full: bool, always: bool) -> AskRects {
-    let always = always && full;
-    let size = size(rows, always);
+/// shown in full (Allow offered); `footnote`: lines of the Always footnote
+/// ([`footnote_lines`]), 0 when Always Allow is not offered (it is only
+/// for a request shown in full).
+pub fn rects(rows: usize, full: bool, footnote: usize) -> AskRects {
+    let footnote = if full { footnote.min(2) } else { 0 };
+    let size = size(rows, footnote);
     let (w, h) = size;
     let x = INSET + TILE + GAP;
     let tw = w - x - INSET;
     let by = h - INSET - BUTTON_H;
     let allow_r = Rect::new(w - INSET - BUTTON_W, by, BUTTON_W, BUTTON_H);
     let deny = if full { Rect::new(allow_r.x - BUTTON_GAP - BUTTON_W, by, BUTTON_W, BUTTON_H) } else { allow_r };
-    let always_r = always.then(|| Rect::new(deny.x - BUTTON_GAP - ALWAYS_W, by, ALWAYS_W, BUTTON_H));
-    let detail = Rect::new(x, INSET + 24.0, tw, rows.max(1) as f32 * ROW_H);
+    // Always Allow leads the row under the text column, apart from the
+    // Deny / Allow pair.
+    let always_r = (footnote > 0).then(|| Rect::new(x, by, ALWAYS_W, BUTTON_H));
+    let code = Rect::new(x, INSET + TITLE_H + SECTION_GAP, tw, code_h(rows));
+    let detail = Rect::new(x + CODE_PAD_X, code.y + CODE_PAD_Y, tw - 2.0 * CODE_PAD_X, rows.max(1) as f32 * ROW_H);
+    let fy = code.bottom() + SECTION_GAP;
     AskRects {
         size,
         tile: Rect::new(INSET, INSET, TILE, TILE),
         tile_radius: concentric(RADIUS, INSET),
-        title: Rect::new(x, INSET, tw, 20.0),
-        caption: always.then(|| Rect::new(x, detail.bottom() + 2.0, tw, ROW_H)),
+        title: Rect::new(x, INSET, tw, TITLE_H),
+        code,
         detail,
+        caption_icon: (footnote > 0).then(|| Rect::new(x, fy, FOOTNOTE_INDENT, FOOTNOTE_H)),
+        caption: (footnote > 0).then(|| Rect::new(x + FOOTNOTE_INDENT, fy, tw - FOOTNOTE_INDENT, footnote as f32 * FOOTNOTE_H)),
         allow: full.then_some(allow_r),
         deny,
         always: always_r,
@@ -346,7 +489,7 @@ mod tests {
         assert_eq!(subtitle(&m), Err("status.working"));
         m.tool = "Bash".into();
         m.detail = "ls".into();
-        assert_eq!(ask_title(&m), "Claude · Bash");
+        assert_eq!(ask_title(&m), "Claude · Bash — proj");
         assert_eq!(subtitle(&m), Ok("ls".into()));
         m.phase = Phase::Done;
         assert_eq!(glyph(&m, true), Status::Done.symbol());
@@ -392,19 +535,50 @@ mod tests {
     #[test]
     fn buttons_and_rows_sit_inside_the_card() {
         for rows_n in [1, 4, MAX_ROWS] {
-            for (full, always) in [(true, false), (true, true), (false, true), (false, false)] {
-                let r = rects(rows_n, full, always);
+            for (full, foot) in [(true, 0), (true, 1), (true, 2), (false, 1), (false, 0)] {
+                let always = foot > 0;
+                let r = rects(rows_n, full, foot);
                 let (w, h) = r.size;
                 let bs: Vec<Rect> = [r.allow, Some(r.deny), r.always].into_iter().flatten().collect();
                 for b in &bs {
                     assert!(b.x >= INSET && b.right() <= w - INSET + 0.01 && b.bottom() <= h - INSET + 0.01, "{b:?}");
+                    assert_eq!(b.h, BUTTON_H, "equal heights");
+                    assert!(b.h >= 28.0 && b.w >= 28.0, "hit target");
                 }
-                assert!(r.detail.bottom() < r.deny.y);
+                // No two buttons overlap.
+                for (i, a) in bs.iter().enumerate() {
+                    for b in &bs[i + 1..] {
+                        assert!(a.right() <= b.x || b.right() <= a.x, "{a:?} {b:?}");
+                    }
+                }
+                // The rows sit inside the code block, which sits under the title.
+                assert!(r.code.x <= r.detail.x && r.detail.right() <= r.code.right());
+                assert!(r.code.y <= r.detail.y && r.detail.bottom() <= r.code.bottom());
+                assert_eq!(r.code.y, r.title.bottom() + SECTION_GAP);
+                assert!(r.code.bottom() < r.deny.y);
                 if let Some(c) = r.caption {
-                    assert!(c.bottom() < r.deny.y && c.y >= r.detail.bottom());
+                    assert!(c.bottom() + BUTTONS_GAP <= r.deny.y + 0.01 && c.y == r.code.bottom() + SECTION_GAP);
+                    let i = r.caption_icon.unwrap();
+                    assert!(i.right() <= c.x && i.y == c.y);
+                    assert_eq!(c.h, foot as f32 * FOOTNOTE_H);
                 }
+                assert_eq!(r.caption.is_some(), full && always);
                 assert_eq!(r.allow.is_some(), full, "Allow only for a request shown in full");
                 assert_eq!(r.always.is_some(), full && always);
+                // The primary sits at the trailing edge; Deny before it; Always Allow leads.
+                if let Some(a) = r.allow {
+                    assert_eq!(a.right(), w - INSET);
+                    assert_eq!(r.deny.right() + BUTTON_GAP, a.x);
+                    assert_eq!(r.deny.w, a.w);
+                }
+                if let Some(a) = r.always {
+                    assert_eq!(a.x, r.title.x);
+                    assert!(a.right() + BUTTON_GAP <= r.deny.x);
+                }
+                // 8 pt grid (4 pt inside the code block).
+                for v in [r.title.y, r.code.y, r.code.h, r.deny.y, h, r.deny.w, r.tile.y, r.title.x] {
+                    assert_eq!(v % 4.0, 0.0, "{v}");
+                }
                 let c = |q: Rect| (q.x + q.w / 2.0, q.y + q.h / 2.0);
                 assert_eq!(hit(&r, c(r.deny)), Some(AskButton::Deny));
                 if let Some(a) = r.allow {
@@ -416,8 +590,55 @@ mod tests {
                 assert_eq!(hit(&r, c(r.tile)), None);
             }
         }
-        assert!(size(MAX_ROWS, true).1 > size(1, false).1);
-        const { assert!(BUTTON_PT >= 10.0 && GLYPH_PT >= 10.0 && COMMAND_PT >= 10.0) };
+        assert!(size(MAX_ROWS, 1).1 > size(1, 0).1);
+        assert!(size(1, 2).1 > size(1, 1).1, "a two-line footnote gets its room");
+        const { assert!(BUTTON_PT >= 10.0 && GLYPH_PT >= 10.0 && COMMAND_PT >= 10.0 && FOOTNOTE_PT >= 10.0) };
+        // The footnote is smaller than the button labels and the title.
+        const { assert!(FOOTNOTE_PT < BUTTON_PT) };
+        // COLS cells of an 11 pt monospaced face (0.6 em) fit the rows' width.
+        let r = rects(1, true, 1);
+        assert!(COLS as f32 * COMMAND_PT * 0.6 <= r.detail.w, "{}", r.detail.w);
+    }
+
+    #[test]
+    fn the_project_joins_the_ask_title() {
+        let mut m = msg(Source::Claude, Phase::Ask);
+        m.tool = "Bash".into();
+        assert_eq!(ask_title(&m), "Claude · Bash");
+        m.project = "22nd-dynamic".into();
+        assert_eq!(ask_title(&m), "Claude · Bash — 22nd-dynamic");
+        m.project = "a-really-long-project-folder-name-v3".into();
+        let t = project_label(&m.project);
+        assert!(t.chars().map(cells).sum::<usize>() <= PROJECT_CELLS, "{t}");
+        assert!(t.starts_with("a-really-lo") && t.ends_with("name-v3") && t.contains('…'), "{t}");
+        assert_eq!(ask_title(&m), format!("Claude · Bash — {t}"));
+        // Wide characters count two cells; nothing is split.
+        let wide = project_label(&"項目".repeat(20));
+        assert!(wide.chars().map(cells).sum::<usize>() <= PROJECT_CELLS, "{wide}");
+        assert_eq!(project_label("  "), "");
+        // No tool: the pill's title.
+        m.tool.clear();
+        assert_eq!(ask_title(&m), title(&m));
+    }
+
+    #[test]
+    fn allow_reads_white_on_any_accent() {
+        for accent in [DEFAULT_ACCENT, (1.0, 0.8, 0.0), (0.2, 0.8, 0.3), (1.0, 1.0, 1.0), (0.6, 0.6, 0.6), (0.0, 0.0, 0.0), (1.2, -0.1, 0.5)] {
+            let c = on_accent(accent);
+            assert!(contrast_with_white(c) >= ON_ACCENT_CONTRAST, "{accent:?} -> {c:?}");
+        }
+        // A dark accent stays as it is.
+        assert_eq!(on_accent((0.1, 0.2, 0.5)), (0.1, 0.2, 0.5));
+        assert_eq!(AskButton::Allow.style(), ButtonStyle::Primary);
+        assert_eq!(AskButton::Deny.style(), ButtonStyle::Secondary);
+        assert_eq!(AskButton::Always.style(), ButtonStyle::Plain);
+    }
+
+    #[test]
+    fn footnotes_wrap_rather_than_cut() {
+        assert_eq!(footnote_lines("Always Allow saves Bash(npm test)"), 1);
+        let long = format!("Always Allow saves {}", "x".repeat(44));
+        assert_eq!(footnote_lines(&long), 2);
     }
 
     #[test]

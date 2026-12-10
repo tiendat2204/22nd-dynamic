@@ -204,9 +204,11 @@ pub struct AgentAskView {
 }
 
 impl AgentAskView {
-    /// The card's parts (`dyn_style::agent::rects`).
-    pub fn rects(&self) -> dyn_style::agent::AskRects {
-        dyn_style::agent::rects(self.rows.len(), self.full, self.always_rule.is_some())
+    /// The card's parts (`dyn_style::agent::rects`; the footnote's lines in `lang`).
+    pub fn rects(&self, lang: dyn_settings::Language) -> dyn_style::agent::AskRects {
+        use dyn_style::agent as tok;
+        let foot = self.always_rule.as_deref().map_or(0, |r| tok::footnote_lines(&tok::footnote(lang, r)));
+        tok::rects(self.rows.len(), self.full, foot)
     }
 }
 
@@ -2626,7 +2628,7 @@ impl Island {
     fn size_for(&self, mode: Mode) -> Result<(f32, f32)> {
         if mode == Mode::Activity {
             if let Some(q) = self.ask_on() {
-                return Ok(q.rects().size);
+                return Ok(q.rects(self.cfg.borrow().system.language).size);
             }
             if let Some(l) = self.banner_layout()? {
                 return Ok(l.size);
@@ -2688,7 +2690,7 @@ impl Island {
         let q = self.ask_on()?;
         // A command drawn wider than its row hides Allow / Always (no hit either).
         let overflow = self.ask_overflow.get();
-        dyn_style::agent::hit(&q.rects(), p)
+        dyn_style::agent::hit(&q.rects(self.cfg.borrow().system.language), p)
             .filter(|b| !overflow || *b == dyn_style::agent::AskButton::Deny)
             .map(|b| (b, q.key, q.ask_id))
     }

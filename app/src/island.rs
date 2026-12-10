@@ -452,8 +452,11 @@ struct AlertView {
     close: Retained<NSButton>,
     /// The glyph shown (re-set only on change: setting it ends an effect).
     shown_icon: RefCell<String>,
-    /// The ask card's command rows (monospaced) and its Always caption.
+    /// The ask card's command block (an inset fill), its rows (monospaced)
+    /// and the Always footnote (symbol + text).
+    code: Retained<NSView>,
     command: Retained<NSTextField>,
+    caption_icon: Retained<NSImageView>,
     caption: Retained<NSTextField>,
     /// The ask card's buttons (`dyn_style::agent`): hidden on other cards.
     allow: Retained<NSButton>,
@@ -1595,6 +1598,17 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         b.setHidden(true);
         root.addSubview(b);
     }
+    // The ask card's command block: a subtle inset fill behind the rows.
+    let code = layer_view(mtm, NSRect::ZERO);
+    {
+        let l = layer(&code);
+        l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, dyn_style::agent::CODE_FILL).CGColor()));
+        l.setCornerRadius(CGFloat::from(dyn_style::agent::CODE_RADIUS));
+        l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+    }
+    code.setHidden(true);
+    crate::accessibility::set_decorative(&code);
+    root.addSubview(&code);
     let command = role_label(mtm, TextRole::Artist);
     command.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(CGFloat::from(dyn_style::agent::COMMAND_PT), unsafe { NSFontWeightRegular })));
     command.setMaximumNumberOfLines(dyn_style::agent::MAX_ROWS as isize);
@@ -1602,16 +1616,30 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     // overflow as an extra line, which the render then counts.
     command.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByCharWrapping);
     command.setUsesSingleLineMode(false);
-    let caption = role_label(mtm, TextRole::Artist);
-    caption.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
+    // The footnote: smaller, tertiary, wrapping to a second line rather
+    // than cutting the rule.
+    let caption = label(mtm, CGFloat::from(dyn_style::agent::FOOTNOTE_PT), unsafe { NSFontWeightRegular }, Label::Tertiary.alpha());
+    caption.setTextColor(Some(&ramp(Label::Tertiary)));
+    caption.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+    caption.setUsesSingleLineMode(false);
+    caption.setMaximumNumberOfLines(2);
+    let caption_icon = NSImageView::imageViewWithImage(
+        &symbol(dyn_style::agent::FOOTNOTE_SYMBOL, CGFloat::from(dyn_style::agent::FOOTNOTE_SYMBOL_PT)).expect("SF Symbol"),
+        mtm,
+    );
+    caption_icon.setImageScaling(NSImageScaling::ScaleNone);
+    caption_icon.setContentTintColor(Some(&ramp(Label::Tertiary)));
+    caption_icon.setHidden(true);
+    crate::accessibility::set_decorative(&caption_icon);
+    root.addSubview(&caption_icon);
     for t in [&command, &caption] {
         t.setHidden(true);
         crate::accessibility::set_decorative(t);
         root.addSubview(t);
     }
-    let allow = ask_button(host, sel!(actionAgentAllow:), true);
-    let deny = ask_button(host, sel!(actionAgentDeny:), false);
-    let always = ask_button(host, sel!(actionAgentAlways:), false);
+    let allow = ask_button(host, sel!(actionAgentAllow:), dyn_style::agent::AskButton::Allow.style());
+    let deny = ask_button(host, sel!(actionAgentDeny:), dyn_style::agent::AskButton::Deny.style());
+    let always = ask_button(host, sel!(actionAgentAlways:), dyn_style::agent::AskButton::Always.style());
     for b in [&allow, &deny, &always] {
         b.setHidden(true);
         root.addSubview(b);
@@ -1651,7 +1679,9 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         primary,
         close,
         shown_icon: RefCell::new(String::new()),
+        code,
         command,
+        caption_icon,
         caption,
         allow,
         deny,
@@ -1676,9 +1706,12 @@ fn command_fits(label: &NSTextField, rows: usize) -> bool {
     need <= room + 0.5
 }
 
-/// A capsule button of the ask card: a quiet fill, the primary label; Allow
-/// is tinted attention blue. None is the default (Return does nothing).
-fn ask_button(host: &HostView, action: Sel, tinted: bool) -> Retained<NSButton> {
+/// A capsule button of the ask card (`dyn_style::agent::ButtonStyle`):
+/// Allow on the system accent with white semibold text (filled in
+/// `render_alert`, so an accent change shows), Deny a quiet capsule,
+/// Always Allow plain secondary text. None is the default (Return does nothing).
+fn ask_button(host: &HostView, action: Sel, style: dyn_style::agent::ButtonStyle) -> Retained<NSButton> {
+    use dyn_style::agent::ButtonStyle;
     let b: Retained<PressButton> = unsafe {
         msg_send![<PressButton as objc2::ClassType>::class(), buttonWithTitle: &*NSString::from_str(""), target: host, action: action]
     };
@@ -1687,19 +1720,44 @@ fn ask_button(host: &HostView, action: Sel, tinted: bool) -> Retained<NSButton> 
     // Never takes keyboard focus (no Space / Return answer via Full Keyboard Access).
     b.setRefusesFirstResponder(true);
     b.setWantsLayer(true);
-    b.setFont(Some(&NSFont::systemFontOfSize_weight(CGFloat::from(dyn_style::agent::BUTTON_PT), unsafe { NSFontWeightMedium })));
-    b.setContentTintColor(Some(&ramp(Label::Primary)));
+    let weight = if style == ButtonStyle::Primary { unsafe { NSFontWeightSemibold } } else { unsafe { NSFontWeightMedium } };
+    b.setFont(Some(&NSFont::systemFontOfSize_weight(CGFloat::from(dyn_style::agent::BUTTON_PT), weight)));
+    let (fg, bg) = match style {
+        ButtonStyle::Primary => (color(1.0, 1.0, 1.0, 1.0), ask_accent()),
+        ButtonStyle::Secondary => (ramp(Label::Primary), ramp(Label::Quaternary)),
+        ButtonStyle::Plain => (ramp(Label::Secondary), color(0.0, 0.0, 0.0, 0.0)),
+    };
+    b.setContentTintColor(Some(&fg));
+    if style == ButtonStyle::Plain {
+        // A text button: its label lines up with the code block's edge.
+        b.setAlignment(objc2_app_kit::NSTextAlignment::Left);
+    }
     let l = layer(&b);
     l.setCornerRadius(CGFloat::from(dyn_style::agent::BUTTON_H) / 2.0);
     l.setCornerCurve(unsafe { kCACornerCurveContinuous });
-    let bg = if tinted {
-        let (r, g, bl) = dyn_style::status::ATTENTION_BLUE;
-        color(r, g, bl, 0.32)
-    } else {
-        ramp(Label::Quaternary)
-    };
     l.setBackgroundColor(Some(&bg.CGColor()));
     b
+}
+
+/// The primary button's fill: the system accent, darkened if needed so
+/// white text reads (`dyn_style::agent::on_accent`).
+fn ask_accent() -> Retained<NSColor> {
+    let accent = NSColor::controlAccentColor()
+        .colorUsingColorSpace(&objc2_app_kit::NSColorSpace::sRGBColorSpace())
+        .map_or(dyn_style::agent::DEFAULT_ACCENT, |c| (c.redComponent(), c.greenComponent(), c.blueComponent()));
+    let (r, g, b) = dyn_style::agent::on_accent(accent);
+    color(r, g, b, 1.0)
+}
+
+/// What Always Allow saves, spelled out ("Always Allow saves Bash(npm test)").
+fn ask_footnote(q: &AgentAsk) -> Option<String> {
+    q.always_rule.as_deref().map(|rule| crate::settings::t(dyn_style::agent::ALWAYS_RULE_KEY).replace("{n}", rule))
+}
+
+/// The ask card's parts for `q` (the footnote's lines in the UI language).
+fn ask_rects(q: &AgentAsk) -> dyn_style::agent::AskRects {
+    let foot = ask_footnote(q).map_or(0, |t| dyn_style::agent::footnote_lines(&t));
+    dyn_style::agent::rects(q.rows.len(), q.full, foot)
 }
 
 // ---------------------------------------------------------------- glass merge
@@ -3228,11 +3286,16 @@ impl Island {
         let h = self.card_size().height;
         v.subtitle.setHidden(ask.is_some());
         v.command.setHidden(ask.is_none());
+        v.code.setHidden(ask.is_none());
         v.caption.setHidden(ask.as_ref().is_none_or(|q| q.always_rule.is_none()));
+        v.caption_icon.setHidden(v.caption.isHidden());
         let mut words = words;
         let (tile_r, title_r, sub_r) = match &ask {
             Some(q) => {
-                let r = dyn_style::agent::rects(q.rows.len(), q.full, q.always_rule.is_some());
+                let r = ask_rects(q);
+                v.code.setFrame(flip(r.code, h));
+                // The accent may have changed since the card was built.
+                layer(&v.allow).setBackgroundColor(Some(&ask_accent().CGColor()));
                 let place = |b: &NSButton, rect: Option<tok_layout::Rect>, key: &'static str| {
                     b.setHidden(rect.is_none());
                     if let Some(rect) = rect {
@@ -3247,14 +3310,26 @@ impl Island {
                 // cells): not every character shows, so no Allow.
                 let fits = command_fits(&v.command, q.rows.len());
                 self.ask_overflow.set(!fits);
+                // The rows set a little tighter than `ROW_H`: centre them in the block.
+                if fits {
+                    if let Some(cell) = v.command.cell() {
+                        let need = cell.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(CGFloat::from(r.detail.w), 10_000.0))).height as f32;
+                        if need < r.code.h {
+                            let y = r.code.y + ((r.code.h - need) / 2.0).round();
+                            v.command.setFrame(flip(tok_layout::Rect::new(r.detail.x, y, r.detail.w, need.ceil()), h));
+                        }
+                    }
+                }
                 place(&v.allow, r.allow.filter(|_| fits), dyn_style::agent::ALLOW_KEY);
                 place(&v.deny, Some(r.deny), dyn_style::agent::DENY_KEY);
                 place(&v.always, r.always.filter(|_| fits), dyn_style::agent::ALWAYS_KEY);
-                let rule = q.always_rule.as_deref().filter(|_| fits).map(|rule| crate::settings::t(dyn_style::agent::ALWAYS_RULE_KEY).replace("{n}", rule));
+                let rule = ask_footnote(q).filter(|_| fits);
                 v.caption.setHidden(rule.is_none());
-                if let (Some(c), Some(text)) = (r.caption, rule.as_ref()) {
+                v.caption_icon.setHidden(rule.is_none());
+                if let (Some(c), Some(i), Some(text)) = (r.caption, r.caption_icon, rule.as_ref()) {
                     v.caption.setStringValue(&NSString::from_str(text));
                     v.caption.setFrame(flip(c, h));
+                    v.caption_icon.setFrame(flip(i, h));
                 }
                 v.always.setToolTip(rule.as_deref().map(NSString::from_str).as_deref());
                 if let Some(text) = &rule {
@@ -3360,7 +3435,7 @@ impl Island {
     fn card_size(&self) -> NSSize {
         let cmd = self.alert.borrow().as_ref().and_then(|c| c.cmd);
         let (w, h) = match (self.ask_ref(), cmd) {
-            (Some(q), _) => dyn_style::agent::rects(q.rows.len(), q.full, q.always_rule.is_some()).size,
+            (Some(q), _) => ask_rects(&q).size,
             (None, Some(r)) => r.size,
             (None, None) => dyn_style::alert::SIZE,
         };
