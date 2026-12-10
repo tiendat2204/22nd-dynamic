@@ -7,6 +7,7 @@
 //! to the main thread.
 
 pub mod activity;
+pub mod agent;
 pub mod awake;
 pub mod calendar;
 pub mod clock;
@@ -87,6 +88,8 @@ pub enum Event {
     /// Developer: Rex blocks running / waiting / done, a long command finished
     /// (`developer.*`).
     Dev(dev::DevEvent),
+    /// An AI-agent hook or a script posted to the local IPC listener (`agents.enabled`).
+    Agent(agent::AgentEvent),
 }
 
 // ---------------------------------------------------------------- notifications

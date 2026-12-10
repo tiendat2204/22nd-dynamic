@@ -48,7 +48,7 @@ export DYN_MEDIA_SKIP_HELPER_BUILD=1
 export CC_x86_64_pc_windows_gnu="$shim/zcc"
 export AR_x86_64_pc_windows_gnu="$shim/zar"
 
-pkgs=(-p app-win -p dyn-win-media -p dyn-win-system -p dyn-win-studio)
+pkgs=(-p app-win -p dyn-win-media -p dyn-win-system -p dyn-win-studio -p dyn-ipc -p dyn-notify)
 target=(--target x86_64-pc-windows-gnu --all-targets)
 if [[ "$mode" == "check" ]]; then
     cargo check "${pkgs[@]}" "${target[@]}"

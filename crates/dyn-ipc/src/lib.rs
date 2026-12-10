@@ -1,0 +1,150 @@
+//! Local IPC between 22nd Dynamic and AI-agent hooks / scripts.
+//!
+//! - Transport: a Unix socket in the app's support folder (`ipc/agent.sock`,
+//!   folder 0700, socket 0600, peer uid checked) on macOS; a named pipe with a
+//!   current-user-only DACL that rejects remote clients on Windows. No network
+//!   listener.
+//! - Protocol: one newline-terminated JSON line each way, at most
+//!   [`MAX_LINE`] bytes. The client sends a [`Hello`]; when it asked to
+//!   `wait`, the app answers one [`Reply`] line (or closes without one: no
+//!   decision).
+//! - [`hook`]: Claude Code / Codex hook JSON → [`dyn_core::agent::AgentMsg`],
+//!   and the decision JSON the hook prints.
+//! - [`install`]: add / remove our hook entries in `~/.claude/settings.json`
+//!   and `~/.codex/hooks.json` (paths injectable; diff and timestamped backup).
+//!
+//! The app never executes anything a client sends: it shows short text and
+//! answers Allow / Deny.
+
+use std::io::{self, BufRead, Read};
+use std::path::PathBuf;
+
+use dyn_core::agent::{AgentMsg, Decision};
+use serde::{Deserialize, Serialize};
+
+pub mod client;
+pub mod hook;
+pub mod install;
+pub mod server;
+
+/// Protocol version.
+pub const VERSION: u32 = 1;
+/// Longest line accepted either way (bytes, newline included).
+pub const MAX_LINE: usize = 64 * 1024;
+/// Environment variable that overrides the endpoint (tests, manual runs
+/// against a scratch listener; never needed in normal use).
+pub const ENDPOINT_ENV: &str = "DYN_IPC_ENDPOINT";
+
+/// What a client sends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub v: u32,
+    /// The client waits for a [`Reply`] (a permission request).
+    #[serde(default)]
+    pub wait: bool,
+    pub msg: AgentMsg,
+}
+
+/// The app's answer to a waiting client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    pub decision: Decision,
+}
+
+/// Where the listener lives: a socket path (Unix) or a pipe name (Windows).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint(pub PathBuf);
+
+impl Endpoint {
+    /// [`ENDPOINT_ENV`] when set, else the per-user default:
+    /// `<data dir>/ipc/agent.sock` (Unix), `\\.\pipe\22nd-dynamic-<user>` (Windows).
+    pub fn default_for_user() -> Option<Endpoint> {
+        if let Some(p) = std::env::var_os(ENDPOINT_ENV).filter(|p| !p.is_empty()) {
+            return Some(Endpoint(PathBuf::from(p)));
+        }
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").unwrap_or_default();
+            Some(Endpoint(PathBuf::from(pipe_name(&user))))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(Endpoint(dyn_core::paths::data_dir()?.join("ipc").join("agent.sock")))
+        }
+    }
+}
+
+/// `\\.\pipe\22nd-dynamic-<user>` with the user name reduced to safe characters.
+pub fn pipe_name(user: &str) -> String {
+    let u: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(64).collect();
+    format!(r"\\.\pipe\22nd-dynamic-{}", if u.is_empty() { "user" } else { &u })
+}
+
+/// Read one line of at most [`MAX_LINE`] bytes (without its newline).
+/// `Ok(None)` at a clean end of stream; an over-long line is an error.
+pub fn read_line(r: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = r.by_ref().take(MAX_LINE as u64).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+    } else if n >= MAX_LINE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))
+}
+
+/// A value as one protocol line (JSON + newline).
+pub fn to_line<T: Serialize>(v: &T) -> String {
+    let mut s = serde_json::to_string(v).expect("protocol types serialise");
+    s.push('\n');
+    s
+}
+
+/// Parse a client's line: known version, sane message (sanitised).
+pub fn parse_hello(line: &str) -> Option<Hello> {
+    let h: Hello = serde_json::from_str(line).ok()?;
+    (h.v == VERSION).then(|| Hello { msg: h.msg.sanitized(), ..h })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dyn_core::agent::Phase;
+    use std::io::Cursor;
+
+    #[test]
+    fn lines_are_bounded() {
+        let mut r = Cursor::new(b"one\ntwo".to_vec());
+        assert_eq!(read_line(&mut r).unwrap().as_deref(), Some("one"));
+        assert_eq!(read_line(&mut r).unwrap().as_deref(), Some("two"));
+        assert_eq!(read_line(&mut r).unwrap(), None);
+        let mut big = Cursor::new(vec![b'x'; MAX_LINE + 10]);
+        assert!(read_line(&mut big).is_err());
+        let mut bad = Cursor::new(vec![0xff, 0xfe, b'\n']);
+        assert!(read_line(&mut bad).is_err());
+    }
+
+    #[test]
+    fn hello_round_trip_and_version_check() {
+        let h = Hello { v: VERSION, wait: true, msg: AgentMsg { session: "s".into(), phase: Phase::Ask, ..Default::default() } };
+        let line = to_line(&h);
+        assert!(line.ends_with('\n'));
+        assert_eq!(parse_hello(line.trim_end()), Some(h.clone()));
+        let old = line.replace("\"v\":1", "\"v\":99");
+        assert_eq!(parse_hello(old.trim_end()), None);
+        assert_eq!(parse_hello("not json"), None);
+        // The message is sanitised on the way in.
+        let dirty = Hello { msg: AgentMsg { detail: "a\n\nb".into(), ..Default::default() }, ..h };
+        assert_eq!(parse_hello(to_line(&dirty).trim_end()).unwrap().msg.detail, "a b");
+    }
+
+    #[test]
+    fn pipe_names_are_safe() {
+        assert_eq!(pipe_name("Dat"), r"\\.\pipe\22nd-dynamic-Dat");
+        assert_eq!(pipe_name(r"a\b c"), r"\\.\pipe\22nd-dynamic-abc");
+        assert_eq!(pipe_name(""), r"\\.\pipe\22nd-dynamic-user");
+    }
+}

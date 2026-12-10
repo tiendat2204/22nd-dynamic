@@ -47,6 +47,12 @@
 //! slots ([`Arbiter::push_keyed_for`]): one live entry per Rex block or per
 //! finished command, so several coexist.
 //!
+//! **AI agents** (`Kind::Agent*`) take keyed slots too: one live entry per
+//! agent session. A permission request (`AgentAsk`) ranks just under the
+//! alerts (over system notices); "waiting for you" (`AgentWaiting`) ranks as
+//! a banner; a working session (`Agent`) as a running download; "done" /
+//! "error" (`AgentDone`) as a transient (the completion bubble beside media).
+//!
 //! Like today, each push gets a fresh id (a repeated identical HUD is re-shown)
 //! and a push of the same *slot* replaces the previous one (all HUD kinds share
 //! one slot; key repeat updates it in place). [`Push::arrival`] is true when
@@ -76,6 +82,16 @@ pub const DEV_RUNNING_SECS: f64 = 3600.0;
 pub const DEV_WAITING_SECS: f64 = 45.0;
 /// A finished / failed command or Rex block ("done", "error") stays this long.
 pub const DEV_DONE_SECS: f64 = 6.0;
+
+/// A working agent session stays this long after its last hook event (a
+/// crashed session goes).
+pub const AGENT_WORKING_SECS: f64 = 600.0;
+/// "Waiting for you" (an idle prompt, a question) stays this long.
+pub const AGENT_WAITING_SECS: f64 = 45.0;
+/// The completion bubble ("done", "error", a script's message).
+pub const AGENT_DONE_SECS: f64 = 4.0;
+/// A permission request's default life (the app passes the user's timeout).
+pub const AGENT_ASK_SECS: f64 = 60.0;
 
 /// A one-shot timer may fire this early (seconds) and still expire its entry.
 pub const EXPIRE_SLACK: f64 = 0.005;
@@ -111,6 +127,16 @@ pub enum Kind {
     /// long command finished (keyed: one per block / command). Ranks as a
     /// running download.
     DevStatus,
+    /// An AI-agent session at work (keyed per session): ranks as a download.
+    Agent,
+    /// An agent session waits for the user (no buttons): ranks as a banner.
+    AgentWaiting,
+    /// An agent asks for a tool permission (Allow / Deny): just under the
+    /// alerts, over everything else.
+    AgentAsk,
+    /// An agent session finished or failed, or a script's message: the
+    /// brief completion bubble (ranks as a transient).
+    AgentDone,
 }
 
 /// Replacement slot: a push replaces the live entry of the same slot.
@@ -128,6 +154,8 @@ enum SlotKey {
     DevRunning,
     /// One per Rex block / finished command (its key).
     Dev(u64),
+    /// One per agent session (its key).
+    Agent(u64),
 }
 
 impl Kind {
@@ -143,18 +171,28 @@ impl Kind {
             Kind::Meeting => MEETING_SECS,
             Kind::DevRunning => DEV_RUNNING_SECS,
             Kind::DevStatus => DEV_DONE_SECS,
+            Kind::Agent => AGENT_WORKING_SECS,
+            Kind::AgentWaiting => AGENT_WAITING_SECS,
+            Kind::AgentAsk => AGENT_ASK_SECS,
+            Kind::AgentDone => AGENT_DONE_SECS,
         }
+    }
+
+    /// An AI-agent kind (keyed per session).
+    pub fn is_agent(self) -> bool {
+        matches!(self, Kind::Agent | Kind::AgentWaiting | Kind::AgentAsk | Kind::AgentDone)
     }
 
     /// A keyed kind ([`Arbiter::push_keyed_for`]): one slot per key.
     pub fn is_keyed(self) -> bool {
-        matches!(self, Kind::DevStatus)
+        matches!(self, Kind::DevStatus) || self.is_agent()
     }
 
     /// An alert takes the attached spot over everything else.
     pub fn is_alert(self) -> bool {
         !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device | Kind::Notification | Kind::Notice | Kind::Download | Kind::Meeting)
             && !matches!(self, Kind::DevRunning | Kind::DevStatus)
+            && !self.is_agent()
     }
 
     fn slot(self, key: u64) -> SlotKey {
@@ -170,22 +208,26 @@ impl Kind {
             Kind::Meeting => SlotKey::Meeting,
             Kind::DevRunning => SlotKey::DevRunning,
             Kind::DevStatus => SlotKey::Dev(key),
+            Kind::Agent | Kind::AgentWaiting | Kind::AgentAsk | Kind::AgentDone => SlotKey::Agent(key),
         }
     }
 
     fn rank(self) -> u8 {
         match self {
             _ if self.is_alert() => RANK_ALERT,
+            Kind::AgentAsk => RANK_ASK,
             Kind::Notice => RANK_NOTICE,
-            Kind::Notification => RANK_BANNER,
-            Kind::Download | Kind::DevRunning | Kind::DevStatus => RANK_DOWNLOAD,
+            Kind::Notification | Kind::AgentWaiting => RANK_BANNER,
+            Kind::Download | Kind::DevRunning | Kind::DevStatus | Kind::Agent => RANK_DOWNLOAD,
             Kind::Meeting => RANK_MEETING,
             _ => RANK_TRANSIENT,
         }
     }
 }
 
-const RANK_ALERT: u8 = 7;
+const RANK_ALERT: u8 = 8;
+/// An agent's permission request: under a HUD, over everything else.
+const RANK_ASK: u8 = 7;
 const RANK_NOTICE: u8 = 6;
 const RANK_BANNER: u8 = 5;
 const RANK_PLAYING: u8 = 4;
@@ -355,6 +397,11 @@ impl<T> Arbiter<T> {
     /// The live entry with this id.
     pub fn get(&self, id: u64) -> Option<&Entry<T>> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// The live agent entry of session `key`, if any.
+    pub fn agent_entry(&self, key: u64) -> Option<&Entry<T>> {
+        self.entries.iter().find(|e| e.kind.is_agent() && e.key == key)
     }
 
     /// Live entries in push order.
@@ -773,5 +820,56 @@ mod tests {
         let y = a.push_keyed_for(Kind::Charging, 2, "b", 0.1, 2.0);
         assert!(a.get(x.id).is_none() && a.get(y.id).is_some());
         assert_eq!(a.get(y.id).unwrap().key, 0);
+    }
+    #[test]
+    fn agent_sessions_take_keyed_slots() {
+        let mut a = A::new();
+        let s1 = a.push_keyed_for(Kind::Agent, 1, "s1 working", 0.0, AGENT_WORKING_SECS);
+        let s2 = a.push_keyed_for(Kind::Agent, 2, "s2 working", 0.1, AGENT_WORKING_SECS);
+        assert!(s1.arrival && s2.arrival);
+        assert_eq!(a.entries().len(), 2, "two sessions coexist");
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(s2.id)), Some(Slot::Activity(s1.id))));
+        // The same session's next phase replaces its own entry only.
+        let ask = a.push_keyed_for(Kind::AgentAsk, 1, "s1 asks", 0.2, 30.0);
+        assert!(ask.arrival, "another kind in the slot");
+        assert_eq!(a.entries().len(), 2);
+        assert_eq!(a.agent_entry(1).unwrap().id, ask.id);
+        assert_eq!(a.agent_entry(2).unwrap().id, s2.id);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(ask.id)));
+        // A tick of the same kind is not an arrival.
+        assert!(!a.push_keyed_for(Kind::Agent, 2, "s2 still", 0.3, AGENT_WORKING_SECS).arrival);
+        assert!(a.agent_entry(3).is_none());
+    }
+
+    #[test]
+    fn agent_ranks() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        // Working: under playing media (the bubble).
+        let w = a.push_keyed_for(Kind::Agent, 1, "w", 0.0, AGENT_WORKING_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(w.id))));
+        // Done: the brief completion bubble.
+        let d = a.push_keyed_for(Kind::AgentDone, 1, "d", 0.1, AGENT_DONE_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(d.id))));
+        // Waiting: a banner, over media.
+        let wt = a.push_keyed_for(Kind::AgentWaiting, 2, "wt", 0.2, AGENT_WAITING_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(wt.id)), Some(Slot::Media)));
+        // A notice goes over the waiting banner, an ask over the notice…
+        let n = a.push(Kind::Notice, "n", 0.3);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(n.id)));
+        let ask = a.push_keyed_for(Kind::AgentAsk, 3, "ask", 0.4, AGENT_ASK_SECS);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(ask.id)), Some(Slot::Activity(n.id))));
+        // …and a HUD over the ask, which comes back after it.
+        let h = a.push(Kind::Volume, "v", 0.5);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(h.id)), Some(Slot::Activity(ask.id))));
+        a.expire(0.5 + HUD_SECS);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(ask.id)));
+        for k in [Kind::Agent, Kind::AgentWaiting, Kind::AgentAsk, Kind::AgentDone] {
+            assert!(k.is_agent() && !k.is_alert(), "{k:?}");
+        }
+        assert_eq!(
+            [Kind::Agent.secs(), Kind::AgentWaiting.secs(), Kind::AgentAsk.secs(), Kind::AgentDone.secs()],
+            [AGENT_WORKING_SECS, AGENT_WAITING_SECS, AGENT_ASK_SECS, AGENT_DONE_SECS]
+        );
     }
 }

@@ -1,0 +1,29 @@
+[package]
+name = "dyn-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local IPC for 22nd Dynamic: AI-agent hook messages and script notifications (Unix socket / named pipe), hook parsing and the hook installer"
+
+[dependencies]
+dyn-core.workspace = true
+serde.workspace = true
+# `preserve_order`: the hook installer rewrites the user's settings.json / hooks.json
+# without reordering their keys.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(unix)'.dependencies]
+# getpeereid / geteuid: only the same user may talk to the socket.
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+]

@@ -1,0 +1,149 @@
+//! `22nd-notify`: tells the 22nd Dynamic island about AI-agent sessions and
+//! script events over the local IPC listener (`dyn-ipc`).
+//!
+//! ```text
+//! 22nd-notify hook [<Event>] [--agent claude|codex] [--timeout <secs>]
+//!     Reads the hook's JSON on stdin and forwards it. For a PermissionRequest
+//!     it waits for the island's Allow / Deny and prints the decision JSON.
+//!     When the island is not running, turned off, or does not answer in
+//!     time, it prints NOTHING and exits 0: the agent asks in its terminal.
+//! 22nd-notify send --title <text> [--body <text>] [--icon <symbol>]
+//!                  [--status info|working|waiting|done|error] [--id <key>]
+//!     Shows a message from a script. Exit 1 when the island is not listening.
+//! ```
+//!
+//! It never runs anything it receives.
+
+use std::io::Read;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use dyn_core::agent::{AgentMsg, Phase, Source};
+use dyn_ipc::{client, hook, Endpoint, Hello, VERSION};
+
+/// Longest hook input read from stdin.
+const STDIN_MAX: u64 = 1024 * 1024;
+/// Default and largest wait for a decision (seconds). The installed hook's own
+/// timeout (`dyn_ipc::install::ASK_HOOK_TIMEOUT`) is above the default.
+const WAIT_DEFAULT: u64 = 320;
+const WAIT_MAX: u64 = 3600;
+
+const USAGE: &str = "usage:
+  22nd-notify hook [<Event>] [--agent claude|codex] [--timeout <secs>]
+  22nd-notify send --title <text> [--body <text>] [--icon <symbol>] [--status info|working|waiting|done|error] [--id <key>]";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("hook") => {
+            run_hook(&args[1..]);
+            // Whatever happened, never block or fail the agent.
+            ExitCode::SUCCESS
+        }
+        Some("send") => run_send(&args[1..]),
+        Some("--version" | "-V") => {
+            println!("22nd-notify {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `--name value` pairs and bare words.
+struct Args {
+    words: Vec<String>,
+    flags: Vec<(String, String)>,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut a = Args { words: Vec::new(), flags: Vec::new() };
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        if let Some(name) = x.strip_prefix("--") {
+            let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
+            a.flags.push((name.to_string(), v.clone()));
+        } else {
+            a.words.push(x.clone());
+        }
+    }
+    Ok(a)
+}
+
+impl Args {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.flags.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+}
+
+fn run_hook(args: &[String]) {
+    let Ok(a) = parse_args(args) else { return };
+    let source = match a.get("agent") {
+        Some("codex") => Source::Codex,
+        _ => Source::Claude,
+    };
+    let wait = a.get("timeout").and_then(|t| t.parse::<u64>().ok()).unwrap_or(WAIT_DEFAULT).clamp(1, WAIT_MAX);
+    let mut input = String::new();
+    if std::io::stdin().take(STDIN_MAX).read_to_string(&mut input).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&input) else { return };
+    let Some(call) = hook::parse(source, a.words.first().map(String::as_str), &json) else { return };
+    let Some(endpoint) = Endpoint::default_for_user() else { return };
+    let hello = Hello { v: VERSION, wait: call.wait, msg: call.msg };
+    let Ok(Some(decision)) = client::post(&endpoint, &hello, Duration::from_secs(wait)) else { return };
+    if let Some(out) = hook::decision_output(decision, call.always_rule.as_ref()) {
+        println!("{out}");
+    }
+}
+
+fn run_send(args: &[String]) -> ExitCode {
+    let a = match parse_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("22nd-notify: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let Some(title) = a.get("title").filter(|t| !t.trim().is_empty()) else {
+        eprintln!("22nd-notify: --title is required\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let phase = match a.get("status").unwrap_or("info") {
+        "info" => Phase::Info,
+        "working" => Phase::Working,
+        "waiting" => Phase::Waiting,
+        "done" => Phase::Done,
+        "error" => Phase::Error,
+        other => {
+            eprintln!("22nd-notify: unknown --status {other}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let msg = AgentMsg {
+        source: Source::Script,
+        session: a.get("id").unwrap_or("script").to_string(),
+        phase,
+        title: title.to_string(),
+        detail: a.get("body").unwrap_or("").to_string(),
+        icon: a.get("icon").unwrap_or("").to_string(),
+        ..Default::default()
+    };
+    let Some(endpoint) = Endpoint::default_for_user() else {
+        eprintln!("22nd-notify: no home folder");
+        return ExitCode::FAILURE;
+    };
+    match client::post(&endpoint, &Hello { v: VERSION, wait: false, msg }, Duration::from_secs(2)) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(_) => {
+            eprintln!("22nd-notify: 22nd Dynamic is not running, or Agents is turned off");
+            ExitCode::FAILURE
+        }
+    }
+}

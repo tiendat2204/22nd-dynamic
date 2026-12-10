@@ -1,0 +1,15 @@
+[package]
+name = "dyn-notify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "22nd-notify: the bridge between AI-agent hooks / scripts and the 22nd Dynamic island"
+
+[[bin]]
+name = "22nd-notify"
+path = "src/main.rs"
+
+[dependencies]
+dyn-core.workspace = true
+dyn-ipc = { path = "../dyn-ipc" }
+serde_json = "1"

@@ -4,6 +4,7 @@
 //! shared-element morph decisions. Pure — no platform types — so it is unit-tested
 //! on every host and both apps stay visually in step.
 
+pub mod agent;
 pub mod alert;
 pub mod calendar;
 pub mod dev;

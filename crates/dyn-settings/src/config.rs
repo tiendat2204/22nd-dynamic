@@ -748,6 +748,40 @@ impl Default for Notifications {
     }
 }
 
+// ------------------------------------------------------------------ agents
+
+/// AI-agent status (Claude Code, Codex) and script messages (`22nd-notify`),
+/// over a local socket / pipe that only this user can reach. Off by default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agents {
+    /// Listen for hooks and scripts and show their sessions.
+    pub enabled: bool,
+    /// Answer permission requests from the island (Allow / Deny); off: they
+    /// show as "waiting" and the agent asks in its terminal.
+    pub approvals: bool,
+    /// How long a permission request waits for an answer before the agent
+    /// asks in its terminal, seconds.
+    pub timeout_s: u32,
+}
+
+impl Agents {
+    pub const TIMEOUT_RANGE_S: (u32, u32) = (15, 300);
+    pub const DEFAULT_TIMEOUT_S: u32 = 60;
+
+    /// The request's wait in seconds, clamped.
+    pub fn timeout_secs(&self) -> f64 {
+        let (lo, hi) = Self::TIMEOUT_RANGE_S;
+        f64::from(self.timeout_s.clamp(lo, hi))
+    }
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        Agents { enabled: false, approvals: true, timeout_s: Self::DEFAULT_TIMEOUT_S }
+    }
+}
+
 // ------------------------------------------------------------------ motion
 
 /// How the island moves (Rex's "Animation style"). Reduce Motion (macOS) /
@@ -883,6 +917,7 @@ pub struct Config {
     pub motion: MotionSettings,
     pub calendar: Calendar,
     pub developer: Developer,
+    pub agents: Agents,
 }
 
 impl Default for Config {
@@ -902,6 +937,7 @@ impl Default for Config {
             motion: MotionSettings::default(),
             calendar: Calendar::default(),
             developer: Developer::default(),
+            agents: Agents::default(),
         }
     }
 }
@@ -980,6 +1016,10 @@ impl Config {
         let n = &mut self.notifications;
         let (lo, hi) = Notifications::DURATION_RANGE_MS;
         n.duration_ms = n.duration_ms.clamp(lo, hi);
+
+        let a = &mut self.agents;
+        let (lo, hi) = Agents::TIMEOUT_RANGE_S;
+        a.timeout_s = a.timeout_s.clamp(lo, hi);
 
         let p = &mut self.position;
         let (lo, hi) = Position::TOP_OFFSET_RANGE;
