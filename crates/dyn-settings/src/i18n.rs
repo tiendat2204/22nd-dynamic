@@ -803,6 +803,14 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("privacy.camera.one", "{app} is using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.many", "{app} are using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
     ("privacy.camera.unnamed", "Camera in use", "Camera đang được dùng", "摄像头正在使用"),
+    // ---- HUD style, system glass (macOS polish 2026-12-11)
+    ("system.hud_style", "HUD style", "Kiểu HUD", "提示样式"),
+    ("system.hud_style.desc", "Automatic matches macOS: segments on macOS 27.2 and later.", "Tự động theo macOS: dạng vạch từ macOS 27.2 trở đi.", "自动与 macOS 一致：macOS 27.2 及更高版本为分段样式。"),
+    ("system.hud_style.auto", "Automatic", "Tự động", "自动"),
+    ("system.hud_style.bar", "Bar", "Thanh", "条形"),
+    ("system.hud_style.segments", "Segments", "Vạch", "分段"),
+    ("glass.follow_system", "Follow system transparency", "Theo độ trong suốt của hệ thống", "跟随系统透明度"),
+    ("glass.follow_system.desc", "System Settings › Appearance › Liquid Glass sets how clear the island is.", "Cài đặt hệ thống › Giao diện › Liquid Glass quyết định độ trong của đảo.", "由“系统设置 › 外观 › Liquid Glass”决定岛的透明程度。"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

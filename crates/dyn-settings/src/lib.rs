@@ -10,7 +10,7 @@ pub mod config;
 pub mod i18n;
 
 pub use config::{
-    format_clock, track_key, Accent, Align, Calendar, Config, Dock, Glass, GlassPreset, Island, Language, Lyrics,
+    format_clock, track_key, Accent, Align, Calendar, Config, Dock, Glass, GlassPreset, HudStyle, Island, Language, Lyrics,
     Media, MotionSettings, MotionStyle, PillWidth, Position, System, TempUnit, Transition,
     VisualizerStyle, Weather,
 };

@@ -65,6 +65,10 @@ pub struct Glass {
     pub glint: bool,
     pub rim_intensity: f64,
     pub shadow: bool,
+    /// macOS 27+: the Liquid Glass follows System Settings › Appearance (its
+    /// clear ↔ opaque slider) instead of our own darkening on top. Elsewhere
+    /// (older macOS, Windows) the preset and `dim` apply as before.
+    pub follow_system: bool,
 }
 
 impl Default for Glass {
@@ -76,6 +80,7 @@ impl Default for Glass {
             glint: true,
             rim_intensity: 0.6,
             shadow: true,
+            follow_system: true,
         }
     }
 }
@@ -511,6 +516,8 @@ pub struct System {
     pub system_huds: bool,
     pub launch_at_login: bool,
     pub language: Language,
+    /// The volume / brightness HUD's level: a plain bar or 16 segments.
+    pub hud_style: HudStyle,
 }
 
 impl Default for System {
@@ -528,6 +535,44 @@ impl Default for System {
             system_huds: true,
             launch_at_login: false,
             language: Language::En,
+            hud_style: HudStyle::Auto,
+        }
+    }
+}
+
+/// How the volume / brightness HUD draws its level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudStyle {
+    /// As the system draws it: segments where the system HUD is segmented
+    /// (macOS 27.2+), else the bar.
+    #[default]
+    Auto,
+    /// One continuous bar.
+    Bar,
+    /// 16 segments, one per key press (⌥⇧ quarter steps fill a segment by quarters).
+    Segments,
+}
+
+impl HudStyle {
+    pub const ALL: [HudStyle; 3] = [Self::Auto, Self::Bar, Self::Segments];
+
+    /// i18n key of the style's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "system.hud_style.auto",
+            Self::Bar => "system.hud_style.bar",
+            Self::Segments => "system.hud_style.segments",
+        }
+    }
+
+    /// Whether the HUD draws segments; `system_segmented`: the system's own
+    /// HUD is the segmented one (macOS 27.2+).
+    pub fn segmented(self, system_segmented: bool) -> bool {
+        match self {
+            Self::Auto => system_segmented,
+            Self::Bar => false,
+            Self::Segments => true,
         }
     }
 }
@@ -1822,6 +1867,23 @@ mod tests {
         // An unknown style costs only the style.
         let c = Config::from_json(r#"{"media": {"visualizer_style": "spiral", "web_browsing_mode": false}}"#);
         assert_eq!((c.media.visualizer_style, c.media.web_browsing_mode), (VisualizerStyle::Bars, false));
+    }
+
+    #[test]
+    fn hud_style_defaults_to_the_systems_look() {
+        let d = Config::default();
+        assert_eq!(d.system.hud_style, HudStyle::Auto);
+        assert!(d.system.hud_style.segmented(true), "macOS 27.2+: segments, as the system");
+        assert!(!d.system.hud_style.segmented(false), "older: the bar");
+        assert!(HudStyle::Segments.segmented(false) && !HudStyle::Bar.segmented(true));
+        let c = Config::from_json(r#"{"system": {"hud_style": "segments"}}"#);
+        assert_eq!(c.system.hud_style, HudStyle::Segments);
+        assert!(c.glass.follow_system, "missing key: follow the system glass");
+        let c = Config::from_json(r#"{"glass": {"follow_system": false}}"#);
+        assert!(!c.glass.follow_system);
+        for s in HudStyle::ALL {
+            assert!(crate::i18n::has_key(s.key()), "{}", s.key());
+        }
     }
 
     #[test]
