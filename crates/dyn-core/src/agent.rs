@@ -176,6 +176,11 @@ impl AgentBlocks {
     pub fn clear(&mut self) {
         self.links.clear();
     }
+
+    /// Every (session key, block).
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.links.iter().map(|(k, b)| (*k, b.as_str()))
+    }
 }
 
 /// Characters that can hide or reorder what is shown: the whole Unicode

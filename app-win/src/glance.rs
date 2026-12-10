@@ -214,7 +214,7 @@ pub fn notice_activity(n: &SysNotice, lang: Language) -> Activity {
     let (icon, text, tint) = match n {
         SysNotice::OutputChanged { name } => {
             let name = if name.trim().is_empty() { t("island.output") } else { crate::system::short(name.trim(), 32) };
-            ("hifispeaker.fill", format!("{name}{SEP}{}", t("island.notice.output")), BLUE)
+            (dyn_core::notice::output_symbol(&name), format!("{name}{SEP}{}", t("island.notice.output")), BLUE)
         }
         SysNotice::MicMuted(true) => ("mic.slash.fill", t("island.notice.mic_muted"), SYSTEM_RED),
         SysNotice::MicMuted(false) => ("mic.fill", t("island.notice.mic_on"), SYSTEM_GREEN),

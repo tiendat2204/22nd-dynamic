@@ -810,6 +810,7 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("dev.rex.later", "Later", "Để sau", "稍后"),
     ("dev.rex.mute", "Mute", "Tắt tiếng", "静音"),
     ("dev.rex.bell", "Bell", "Chuông", "响铃"),
+    ("dev.rex.remote", "Rex Remote Control", "Remote Control của Rex", "Rex 远程控制"),
     (
         "dev.rex.remote_hint",
         "Later and Mute on Rex cards need Rex's Settings › General › Remote Control.",

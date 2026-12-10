@@ -39,8 +39,11 @@ pub enum DevAction {
 
 impl DevAction {
     /// A focus action, or `None` for an invalid id.
+    /// `session` may be empty for a block known only by its id (an agent's
+    /// pane, `$REX_BLOCK`).
     pub fn focus(session: &str, block: &str) -> Option<DevAction> {
-        (valid_id(session) && valid_id(block)).then(|| DevAction::Focus { session: session.into(), block: block.into() })
+        let ok = if session.is_empty() { valid_id(block) && block.starts_with("block:") } else { valid_id(session) && valid_id(block) };
+        ok.then(|| DevAction::Focus { session: session.into(), block: block.into() })
     }
 
     pub fn encode(&self) -> String {

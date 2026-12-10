@@ -213,6 +213,11 @@ pub fn events_args() -> Vec<String> {
 /// `rex focus -s <session> <block>`: the user clicked a Rex card. `None`
 /// for an invalid id.
 pub fn focus_args(session: &str, block: &str) -> Option<Vec<String>> {
+    // An agent card knows only its pane (`$REX_BLOCK`): a full block id is
+    // a target of its own.
+    if session.is_empty() {
+        return (valid_id(block) && block.starts_with("block:")).then(|| ["--autostart=false", CALL_TIMEOUT, "focus", block].map(String::from).to_vec());
+    }
     (valid_id(session) && valid_id(block)).then(|| ["--autostart=false", CALL_TIMEOUT, "focus", "-s", session, block].map(String::from).to_vec())
 }
 
@@ -1105,6 +1110,9 @@ mod tests {
         assert_eq!(Call::View { session: "x".into() }.args(), None);
         assert_eq!(focus_args(S, "block:\"}"), None);
         assert_eq!(focus_args(S, B).unwrap()[2..], ["focus", "-s", S, B]);
+        assert_eq!(focus_args("", B).unwrap()[2..], ["focus", B], "a pane on its own");
+        assert_eq!(focus_args("", S), None);
+        assert_eq!(focus_args("", "--x"), None);
     }
 
     #[test]

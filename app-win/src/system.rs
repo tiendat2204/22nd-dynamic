@@ -672,6 +672,11 @@ impl SystemState {
         }
     }
 
+    /// The arbiter id of agent session `key`'s card, if one is up.
+    pub fn agent_card(&self, key: u64) -> Option<u64> {
+        self.arbiter.agent_entry(key).map(|e| e.id)
+    }
+
     /// Request `ask_id` of session `key` still has its card.
     fn ask_live(arbiter: &Arbiter<Activity>, asks: &[crate::island::AgentAskView], key: u64, ask_id: u64) -> bool {
         arbiter.agent_entry(key).is_some_and(|e| e.kind == Kind::AgentAsk && asks.iter().any(|q| q.id == e.id && q.ask_id == ask_id))

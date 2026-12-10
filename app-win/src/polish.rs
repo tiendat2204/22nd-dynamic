@@ -189,6 +189,24 @@ pub struct AlertContent {
     /// The Rex status it reads as (tile tint, effect, `Working` pulses).
     pub status: Status,
     pub effect: SymbolEffect,
+    /// The trailing slot (Apple's trailing presentation): a battery level,
+    /// a wattage; empty: the card puts the time there for a developer or
+    /// agent card ([`AlertContent::timed`]), else nothing.
+    pub trailing: String,
+    /// A developer / agent card: the time it came trails it.
+    pub timed: bool,
+}
+
+/// A level-like value ("80%", "65 W"): it belongs in the trailing slot.
+fn trailing_value(s: &str) -> bool {
+    let s = s.trim();
+    let num = s.strip_suffix('%').or_else(|| s.strip_suffix(" W")).or_else(|| s.strip_suffix('W'));
+    num.is_some_and(|n| !n.is_empty() && n.trim().chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// The first "NN%" in `s` (the battery notice's "15% left").
+fn percent_in(s: &str) -> Option<String> {
+    s.split_whitespace().find(|w| trailing_value(w) && w.ends_with('%')).map(str::to_string)
 }
 
 /// The status glyphs an activity can carry (Rex vocabulary,
@@ -209,20 +227,31 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
         subtitle: subtitle.trim().to_string(),
         status,
         effect,
+        trailing: String::new(),
+        timed: false,
+    };
+    // A level-like subtitle moves to the trailing slot ("AirPods" … "80%").
+    let leveled = |title: &str, sub: &str, status: Status, effect: SymbolEffect| {
+        if trailing_value(sub) {
+            AlertContent { trailing: sub.trim().to_string(), ..card(title, "", status, effect) }
+        } else {
+            card(title, sub, status, effect)
+        }
     };
     let status = [Status::Working, Status::Blocked, Status::Done, Status::Error].into_iter().find(|s| s.symbol() == icon);
     // Developer cards (Rex status, `dev::card_activity`): marked, "title · subtitle"; the
-    // terminal glyph is a finished command without an exit code.
+    // terminal glyph is a finished command without an exit code; the bell
+    // a terminal's own notification or bell (`dev::on_notice`), read as attention.
     if let Some(rest) = text.strip_prefix(DEV_MARK) {
-        let s = status.or((icon == "terminal").then_some(Status::Done))?;
+        let s = status.or((icon == "terminal").then_some(Status::Done)).or((icon == "bell.badge").then_some(Status::Blocked))?;
         let (title, sub) = rest.split_once(" · ").unwrap_or((rest, ""));
-        return Some(card(title, sub, s, s.effect()));
+        return Some(AlertContent { timed: true, ..card(title, sub, s, s.effect()) });
     }
     // Agent cards (`system::agent_activity`): marked, under a status glyph.
     if let Some(rest) = text.strip_prefix(AGENT_MARK) {
         let s = status?;
         let (title, sub) = rest.rsplit_once(" · ").unwrap_or((rest, ""));
-        return Some(card(title, sub, s, s.effect()));
+        return Some(AlertContent { timed: true, ..card(title, sub, s, s.effect()) });
     }
     match icon {
         // The focus timer's "done" (`pages::focus_done_activity`) wiggles: the
@@ -241,7 +270,12 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
                 "battery.25" | "network.slash" => Status::Error,
                 _ => Status::Done,
             };
-            Some(card(title, sub, status, status.effect()))
+            let mut c = leveled(title, sub, status, status.effect());
+            // The battery's level trails its card ("Battery low" … "15%").
+            if c.trailing.is_empty() && icon.starts_with("battery") {
+                c.trailing = percent_in(sub).unwrap_or_default();
+            }
+            Some(c)
         }
         // AI quota alerts (`dyn_style::quota::card`): "title · subtitle".
         "gauge.high" | "exclamationmark.triangle.fill" | "arrow.counterclockwise" => {
@@ -260,7 +294,7 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
             let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
             match title.strip_suffix('✕') {
                 Some(name) => Some(card(name, "", Status::Error, SymbolEffect::Bounce)),
-                None => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
+                None => Some(leveled(title, sub, Status::Done, SymbolEffect::Bounce)),
             }
         }
         // Other status glyphs: one title (developer and agent cards are marked above).
@@ -310,7 +344,17 @@ mod tests {
         assert_eq!((done.title.as_str(), done.subtitle.as_str()), ("Focus done", ""));
         assert_eq!((done.status, done.effect), (Status::Done, SymbolEffect::Wiggle), "the timer ended");
         let bt = alert_for("airpods", "AirPods Pro · 80%").unwrap();
-        assert_eq!((bt.title.as_str(), bt.subtitle.as_str(), bt.effect), ("AirPods Pro", "80%", SymbolEffect::Bounce));
+        assert_eq!((bt.title.as_str(), bt.subtitle.as_str(), bt.trailing.as_str(), bt.effect), ("AirPods Pro", "", "80%", SymbolEffect::Bounce));
+        assert!(!bt.timed);
+        // Levels trail the card; battery low keeps its line and trails its %.
+        let low = alert_for("battery.25", "Battery low · 15% left").unwrap();
+        assert_eq!((low.subtitle.as_str(), low.trailing.as_str()), ("15% left", "15%"));
+        assert_eq!(alert_for("bolt.fill", "Charging · 65 W").unwrap().trailing, "65 W");
+        assert_eq!(alert_for("hifispeaker.fill", "Speakers · Sound output").unwrap().trailing, "");
+        // A terminal's bell / notification reads as attention, timed.
+        let bell = alert_for("bell.badge", &format!("{DEV_MARK}api · Bell")).unwrap();
+        assert_eq!((bell.status, bell.timed), (Status::Blocked, true));
+        assert_eq!(alert_for("bell.badge", "x"), None, "unmarked: no card");
         let gone = alert_for("headphones", "WH-1000 ✕").unwrap();
         assert_eq!((gone.title.as_str(), gone.status), ("WH-1000", Status::Error));
         assert_eq!(alert_for("cable.connector.slash", "USB removed").unwrap().effect, SymbolEffect::Wiggle);

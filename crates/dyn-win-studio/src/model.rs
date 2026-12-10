@@ -92,6 +92,9 @@ pub struct LiveStatus {
     /// Developer › Remote hosts: the hosts Rex lists ("Rex hosts: studio,
     /// attic"), none yet, or Rex did not answer.
     pub rex_hosts_line: String,
+    /// Rex refused a client action (its Remote Control is off): Developer
+    /// shows how to turn it on (Later / Mute on Rex cards need it).
+    pub rex_remote_refused: bool,
 }
 
 thread_local! {
@@ -896,6 +899,9 @@ fn system(lang: Language) -> Vec<Group> {
                     },
                 )
                 .when(|c| c.developer.rex),
+                // Only once a Rex card's probe found Remote Control off (never polled).
+                Row::new(t("dev.rex.remote"), Desc::Live(|_, lang| tr(lang, "dev.rex.remote_hint").to_string()), Control::None)
+                    .when(|c| c.developer.rex && live_status().rex_remote_refused),
                 toggle(t("dev.output"), text(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v)
                     .when(|c| c.developer.rex),
                 toggle(t("dev.vscode"), text(t("dev.vscode.desc")), |c| c.developer.open_in_vscode, |c, v| c.developer.open_in_vscode = v)
