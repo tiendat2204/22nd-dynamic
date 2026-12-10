@@ -988,6 +988,27 @@ impl Position {
     pub const CUSTOM_MAX: f64 = 16384.0;
 }
 
+// ------------------------------------------------------------------ welcome
+
+/// First-run setup and What's New (`dyn_onboard`): what the app remembers
+/// between launches, and the one switch the user sees.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Welcome {
+    /// The version that ran last (What's New shows once after it changes).
+    pub last_seen_version: String,
+    /// Show What's New once after an update (its "Don't show again").
+    pub whats_new: bool,
+    /// The first-run setup was finished or skipped.
+    pub onboarded: bool,
+}
+
+impl Default for Welcome {
+    fn default() -> Self {
+        Welcome { last_seen_version: String::new(), whats_new: true, onboarded: false }
+    }
+}
+
 // ------------------------------------------------------------------ root
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1010,6 +1031,7 @@ pub struct Config {
     pub agents: Agents,
     pub updates: Updates,
     pub hot_process: HotProcess,
+    pub welcome: Welcome,
 }
 
 impl Default for Config {
@@ -1032,6 +1054,7 @@ impl Default for Config {
             agents: Agents::default(),
             updates: Updates::default(),
             hot_process: HotProcess::default(),
+            welcome: Welcome::default(),
         }
     }
 }
@@ -1064,6 +1087,8 @@ impl Config {
         // What the updater announced / the user skipped is memory, not a setting.
         c.updates.announced = self.updates.announced.clone();
         c.updates.skipped = self.updates.skipped.clone();
+        c.welcome.last_seen_version = self.welcome.last_seen_version.clone();
+        c.welcome.onboarded = self.welcome.onboarded;
         c
     }
 
@@ -1125,6 +1150,8 @@ impl Config {
         for v in [&mut u.announced, &mut u.skipped] {
             *v = v.trim().chars().take(Updates::VERSION_MAX).collect();
         }
+        let w = &mut self.welcome;
+        w.last_seen_version = w.last_seen_version.trim().chars().take(Updates::VERSION_MAX).collect();
 
         let a = &mut self.agents;
         let (lo, hi) = Agents::TIMEOUT_RANGE_S;
@@ -1865,5 +1892,26 @@ mod tests {
         let r = c.reset_keeping_language();
         assert!(r.updates.auto_check);
         assert_eq!(r.updates.announced, "0.3.0");
+    }
+
+    #[test]
+    fn welcome_defaults_clamp_and_survive_reset() {
+        let d = Config::default().welcome;
+        assert_eq!(d.last_seen_version, "");
+        assert!(d.whats_new && !d.onboarded);
+        // A config from before What's New: the section's defaults.
+        assert_eq!(Config::from_json(r#"{"version": 2}"#).welcome, d);
+        let mut c = Config::from_json(r#"{"welcome": {"last_seen_version": " 0.3.2 ", "whats_new": false, "onboarded": true}}"#);
+        assert_eq!(c.welcome.last_seen_version, "0.3.2");
+        assert!(!c.welcome.whats_new && c.welcome.onboarded);
+        c.welcome.last_seen_version = "9".repeat(300);
+        c.clamp();
+        assert_eq!(c.welcome.last_seen_version.len(), Updates::VERSION_MAX);
+        // Memory, not a setting: kept by Reset (the "show after updates" switch resets).
+        c.welcome.last_seen_version = "0.3.2".into();
+        let r = c.reset_keeping_language();
+        assert_eq!(r.welcome.last_seen_version, "0.3.2");
+        assert!(r.welcome.onboarded && r.welcome.whats_new);
+        assert_eq!(Config::from_json(&c.to_json()).welcome, c.welcome);
     }
 }
