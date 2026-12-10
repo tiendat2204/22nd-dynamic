@@ -105,6 +105,10 @@ pub struct Activity {
     /// becomes a badge on the logo's corner. `icon` stays the activity's
     /// glyph name (VoiceOver wording, effects).
     pub logo: Option<String>,
+    /// The update card (`dyn_style::update`): a labelled secondary button
+    /// ("Later", firing `buttons.on_close`) in place of the ×, the primary
+    /// on the system accent, and the card as wide as its title needs.
+    pub secondary: Option<String>,
 }
 
 /// The compact command card's parts besides the glyph and the command.
@@ -456,6 +460,8 @@ struct AlertCard {
     dwell: dyn_style::alert::Dwell,
     /// The compact command card's layout (measured once on arrival).
     cmd: Option<dyn_style::dev::CommandRects>,
+    /// The update card's layout (`Activity::secondary`; measured on arrival).
+    wide: Option<dyn_style::update::CardRects>,
 }
 
 /// Alert card content: a concentric tile with the glyph, title, subtitle.
@@ -494,6 +500,10 @@ struct AlertView {
     /// The status badge on a dev tool's logo (`Activity::logo`): the status
     /// glyph on a disc of the card's surface, at the logo's corner.
     badge: Retained<NSImageView>,
+    /// The update card's buttons (`Activity::secondary`): Later (a quiet
+    /// capsule, the card's close action) and Update (the accent, primary).
+    upd_later: Retained<NSButton>,
+    upd_update: Retained<NSButton>,
 }
 
 /// The `--glass-merge` experiment's views (see `GlassMerge::build`).
@@ -1767,6 +1777,14 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     badge.setHidden(true);
     crate::accessibility::set_decorative(&badge);
     root.addSubview(&badge);
+    // The update card's pair (hidden on other cards).
+    let upd_later = ask_button(host, sel!(actionCardClose:), dyn_style::agent::ButtonStyle::Secondary);
+    let upd_update = ask_button(host, sel!(actionCardPrimary:), dyn_style::agent::ButtonStyle::Primary);
+    for b in [&upd_later, &upd_update] {
+        layer(b).setCornerRadius(CGFloat::from(dyn_style::calendar::BUTTON_H) / 2.0);
+        b.setHidden(true);
+        root.addSubview(b);
+    }
     root.setAccessibilityElement(true);
     root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
     layer(&root).setOpacity(0.0);
@@ -1794,6 +1812,8 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         cmd_bar,
         cmd_fill,
         badge,
+        upd_later,
+        upd_update,
     }
 }
 
@@ -3294,7 +3314,8 @@ impl Island {
             dwell.pause(now);
         }
         let cmd = act.command.as_ref().map(|c| self.measure_command(&act.text, c));
-        *self.alert.borrow_mut() = Some(AlertCard { act, dwell, cmd });
+        let wide = self.measure_update(&act);
+        *self.alert.borrow_mut() = Some(AlertCard { act, dwell, cmd, wide });
         self.alert_arrived.set(replacing);
         self.arm_alert();
     }
@@ -3319,6 +3340,24 @@ impl Island {
         dyn_style::dev::command_rects(title_w, trailing_w, line_w, c.hint)
     }
 
+    /// The update card's layout (`Activity::secondary`), measured in the
+    /// card's own fonts; `None` for other cards.
+    fn measure_update(&self, act: &Activity) -> Option<dyn_style::update::CardRects> {
+        let later = act.secondary.as_deref()?;
+        let update = act.buttons.as_ref().and_then(|b| b.primary.as_deref()).unwrap_or_default();
+        let v = &self.alert_view;
+        v.title.setFont(Some(&alert_title_font(act.mono)));
+        v.title.setStringValue(&NSString::from_str(&act.text));
+        let title_w = label_width(&v.title) as f32;
+        let button_w = |b: &NSButton, s: &str| {
+            b.setTitle(&NSString::from_str(s));
+            b.fittingSize().width.ceil() as f32
+        };
+        let later_w = button_w(&v.upd_later, later);
+        let update_w = button_w(&v.upd_update, update);
+        Some(dyn_style::update::card_rects(title_w, later_w, update_w))
+    }
+
     /// The live key of the card up, if it is a live card.
     fn card_live_key(&self) -> Option<u64> {
         live_key(self.alert.borrow().as_ref().map(|c| &c.act))
@@ -3335,9 +3374,11 @@ impl Island {
     fn update_live_card(&self, act: Activity) -> bool {
         let before = self.card_size();
         let cmd = act.command.as_ref().map(|c| self.measure_command(&act.text, c));
+        let wide = self.measure_update(&act);
         if let Some(card) = self.alert.borrow_mut().as_mut() {
             card.act = act;
             card.cmd = cmd;
+            card.wide = wide;
         }
         self.render_alert();
         self.card_size() != before
@@ -3433,7 +3474,14 @@ impl Island {
         v.title.setStringValue(&NSString::from_str(&a.text));
         v.title.setFont(Some(&alert_title_font(a.mono)));
         v.subtitle.setStringValue(&NSString::from_str(&subtitle));
-        self.layout_card_buttons(a.buttons.as_ref());
+        match c.wide {
+            Some(r) => self.layout_update_buttons(&r, a),
+            None => {
+                self.layout_card_buttons(a.buttons.as_ref());
+                v.upd_later.setHidden(true);
+                v.upd_update.setHidden(true);
+            }
+        }
         let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };
         // The ask card: its own layout (`dyn_style::agent`) and the buttons.
         let ask = a.ask.clone();
@@ -3596,6 +3644,25 @@ impl Island {
         v.close.setAccessibilityLabel(Some(&NSString::from_str(&b.close_label)));
     }
 
+    /// The update card's text column and its Later / Update pair
+    /// (`dyn_style::update::card_rects`); the × and the meeting button hide.
+    fn layout_update_buttons(&self, r: &dyn_style::update::CardRects, a: &Activity) {
+        let v = &self.alert_view;
+        let h = CGFloat::from(r.size.1);
+        v.title.setFrame(flip(r.title, h));
+        v.subtitle.setFrame(flip(r.subtitle, h));
+        v.primary.setHidden(true);
+        v.close.setHidden(true);
+        let update = a.buttons.as_ref().and_then(|b| b.primary.clone()).unwrap_or_default();
+        for (b, rect, label) in [(&v.upd_later, r.later, a.secondary.clone().unwrap_or_default()), (&v.upd_update, r.update, update)] {
+            b.setTitle(&NSString::from_str(&label));
+            b.setFrame(flip(rect, h));
+            b.setHidden(false);
+        }
+        // The accent may have changed since the card was built.
+        layer(&v.upd_update).setBackgroundColor(Some(&ask_accent().CGColor()));
+    }
+
     /// Take the alert card down now (its entry `id`, or whichever shows) and
     /// let the island rest: a meeting card joined, dismissed or switched off.
     pub fn close_card(&self, id: Option<u64>) {
@@ -3617,11 +3684,11 @@ impl Island {
 
     /// The card's size: the ask card's (it grows with the command), or the alert card's.
     fn card_size(&self) -> NSSize {
-        let cmd = self.alert.borrow().as_ref().and_then(|c| c.cmd);
+        let (cmd, wide) = self.alert.borrow().as_ref().map_or((None, None), |c| (c.cmd, c.wide));
         let (w, h) = match (self.ask_ref(), cmd) {
             (Some(q), _) => ask_rects(&q).size,
             (None, Some(r)) => r.size,
-            (None, None) => dyn_style::alert::SIZE,
+            (None, None) => wide.map_or(dyn_style::alert::SIZE, |r| r.size),
         };
         NSSize::new(CGFloat::from(w), CGFloat::from(h))
     }
