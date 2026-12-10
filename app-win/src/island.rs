@@ -13,7 +13,11 @@
 //! │             (compact art / title-or-lyric text, art 64 / title); they
 //! │             move between both rects on Compact <-> Expanded, see
 //! │             [`crate::morph`]
-//! └── activity  icon + level bar or text
+//! ├── activity  icon + level bar or text
+//! └── pair      side by side (`island.multi_activity = pair`, the
+//!               default): a hairline and the trailing segment for the
+//!               second activity (`Display::pair`: glyph / ring / art +
+//!               value / equalizer), two faces that cross-fade
 //! Glass.root, just under the island (both in the island's material,
 //! `Glass::add_material`; the island covers them where they overlap it)
 //! ├── neck      capsule bridging island and bubble while they merge /
@@ -33,6 +37,21 @@
 //! transitions (Fade / Slide / Wipe, see [`crate::transition`]), the progress fill (one linear
 //! `Scale.X` keyframe animation over the remaining time, only while expanded)
 //! and the glint sweep on expand and when an activity pops in.
+//!
+//! Two activities ([`PairSlot`], `dyn_core::pair`): the floating pill keeps
+//! its 250 width, the leading side its title / lyric (134 pt beside a
+//! value), the trailing segment comes in about its trailing edge with the
+//! divider while the leading media's equalizer leaves, a member replaced in
+//! place cross-fades, values roll; the survivor never slides. A running
+//! timer's ring empties on the compositor (one linear `TrimEnd` keyframe);
+//! its digits are the only once-a-second text ([`Island::set_timer`]). A
+//! whole-island kind takes the island alone and the pair comes back on its
+//! sides. With `bubble` the split bubble below is used instead.
+//!
+//! Cost: content is diffed in place ([`Island::update_display`], no copy of
+//! the whole display), the timer second and the media page's position tick
+//! redraw their labels only ([`Island::set_timer`], [`Island::set_position`]),
+//! and nothing is drawn while the island is hidden (it is drawn on show).
 //!
 //! Liveliness ([`crate::live`], [`crate::split::Cues`]): an arriving
 //! activity's icon bounces once (`timing::ATTENTION`, not under reduce
@@ -139,6 +158,41 @@ pub struct CommandLook {
 /// What the split bubble shows.
 pub type Bubble = crate::split::Bubble<Activity>;
 
+/// The trailing side of a paired island (`island.multi_activity = pair`,
+/// `dyn_core::pair`): one activity as glyph + value in a segment at the
+/// pill's right end, after a hairline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairSlot {
+    pub member: dyn_core::pair::Member,
+    /// Glyph / ring / value / equalizer / `×n` (`SlotContent::wide` sets
+    /// the segment's width).
+    pub content: dyn_core::pair::SlotContent,
+    /// The glyph: an SF Symbol name or brand token (media: the artwork).
+    pub icon: String,
+    pub tint: (f64, f64, f64),
+    /// A running ring empties over this many seconds from now (the timer).
+    pub ring_secs: Option<f64>,
+    /// At work since (controller clock seconds): the elapsed minutes follow
+    /// the minute clock.
+    pub since: Option<f64>,
+    /// The activity in the slot (arrival cue, click, words), if any.
+    pub activity: Option<Activity>,
+}
+
+impl PairSlot {
+    /// The slot's own click / hover page.
+    pub fn page(&self) -> Option<Page> {
+        use dyn_core::activity::Kind;
+        use dyn_core::pair::Member;
+        match self.member {
+            Member::Media => Some(Page::Media),
+            Member::Timer => Some(Page::Timer),
+            Member::Agents | Member::Activity(Kind::DevRunning | Kind::DevStatus, _) => Some(Page::Dev),
+            Member::Activity(..) => None,
+        }
+    }
+}
+
 /// What the island currently shows (macOS `Display`).
 #[derive(Clone, Debug, Default)]
 pub struct Display {
@@ -177,6 +231,9 @@ pub struct Display {
     pub activity: Option<Activity>,
     /// What the detached bubble shows (the arbiter's second slot), if anything.
     pub bubble: Option<Bubble>,
+    /// Side by side: the trailing side (the leading one is what the island
+    /// shows for one activity). Never together with `bubble`.
+    pub pair: Option<PairSlot>,
     /// Id of the latest activity push that was an arrival (the attention
     /// bounce / announcement cue); ticks keep the first push's id.
     pub arrival: Option<u64>,
@@ -1849,6 +1906,226 @@ struct BubbleView {
 /// Glyph size in the 30 DIP bubble (shared with macOS).
 const BUBBLE_GLYPH_PT: f32 = dyn_style::layout::BUBBLE_GLYPH_PT;
 
+/// The trailing side's symbol in its 20 DIP glyph box (Segoe glyphs draw
+/// smaller per em than SF Symbols).
+const PAIR_GLYPH_PT: f32 = 15.0;
+/// The ring's inner symbol (the download arrow).
+const PAIR_RING_GLYPH_PT: f32 = 8.0;
+/// The trailing value ("12:04", "42%"): the mono times style.
+const PAIR_VALUE: TextStyle = token(TextRole::Times).align(HAlign::Left);
+/// The timer's digits: orange, like its ring and the compact wing.
+const PAIR_TIMER_VALUE: TextStyle = {
+    let mut s = PAIR_VALUE;
+    s.color = SYSTEM_ORANGE;
+    s
+};
+/// The `×n` badge over the glyph's corner (folded agent sessions).
+const PAIR_BADGE: TextStyle = TextStyle::mono(9.0, 1.0).align(HAlign::Left);
+/// The ring's track behind the arc.
+const PAIR_RING_TRACK: Rgba = (1.0, 1.0, 1.0, 0.18);
+
+/// One face of the trailing side: glyph box (artwork, symbol or ring) and
+/// value (digits or the equalizer). Two alternate, so a member replaced in
+/// place cross-fades.
+struct PairFace {
+    root: ContainerVisual,
+    art: Artwork,
+    glyph: TextSurface,
+    ring: ShapeVisual,
+    ring_geo: windows::UI::Composition::CompositionEllipseGeometry,
+    ring_brush: CompositionColorBrush,
+    inner: TextSurface,
+    /// White digits, and the timer's orange ones (one shows).
+    value: DigitRow,
+    timer_value: DigitRow,
+    eq: Equalizer,
+    badge: TextSurface,
+    /// The member drawn here.
+    member: Cell<Option<dyn_core::pair::Member>>,
+    /// The ring as last started: (running, fraction).
+    ring_state: Cell<Option<(bool, f32)>>,
+}
+
+impl PairFace {
+    fn new(r: &Renderer, parent: &ContainerVisual) -> Result<PairFace> {
+        use windows::UI::Composition::CompositionStrokeCap;
+        let c = r.compositor();
+        let root = container(c, parent)?;
+        root.SetOpacity(0.0)?;
+        let art = Artwork::new(r, &root, label(Label::Quaternary))?;
+        let glyph = TextSurface::new(r, TextStyle::icon(PAIR_GLYPH_PT, label(Label::Primary)))?;
+        add(&root, glyph.visual())?;
+        let g = dyn_style::pair::GLYPH;
+        let stroke = dyn_style::pair::RING_STROKE;
+        let ring = c.CreateShapeVisual()?;
+        ring.SetSize(Vector2 { X: g, Y: g })?;
+        let ellipse = || -> Result<windows::UI::Composition::CompositionEllipseGeometry> {
+            let e = c.CreateEllipseGeometry()?;
+            e.SetCenter(Vector2 { X: g / 2.0, Y: g / 2.0 })?;
+            e.SetRadius(Vector2 { X: (g - stroke) / 2.0, Y: (g - stroke) / 2.0 })?;
+            Ok(e)
+        };
+        let track = c.CreateSpriteShapeWithGeometry(&ellipse()?)?;
+        track.SetStrokeBrush(&c.CreateColorBrushWithColor(color(PAIR_RING_TRACK))?)?;
+        track.SetStrokeThickness(stroke)?;
+        // The path starts at 12 and runs clockwise: `TrimEnd` retracts the
+        // arc towards 12 (the Timer page's ring).
+        let ring_geo = ellipse()?;
+        let arc = c.CreateSpriteShapeWithGeometry(&ring_geo)?;
+        let ring_brush = c.CreateColorBrushWithColor(color(SYSTEM_ORANGE))?;
+        arc.SetStrokeBrush(&ring_brush)?;
+        arc.SetStrokeThickness(stroke)?;
+        arc.SetStrokeStartCap(CompositionStrokeCap::Round)?;
+        arc.SetStrokeEndCap(CompositionStrokeCap::Round)?;
+        ring.Shapes()?.Append(&track)?;
+        ring.Shapes()?.Append(&arc)?;
+        add(&root, &ring)?;
+        ring.SetIsVisible(false)?;
+        let inner = TextSurface::new(r, TextStyle::icon(PAIR_RING_GLYPH_PT, label(Label::Primary)))?;
+        add(&root, inner.visual())?;
+        let value = DigitRow::new(r, &root, PAIR_VALUE)?;
+        let timer_value = DigitRow::new(r, &root, PAIR_TIMER_VALUE)?;
+        let eq = Equalizer::new(c, &root)?;
+        eq.root.SetIsVisible(false)?;
+        let badge = TextSurface::new(r, PAIR_BADGE)?;
+        add(&root, badge.visual())?;
+        for p in ["Scale.X", "Scale.Y"] {
+            motion::rest(&root, p, 1.0)?;
+        }
+        Ok(PairFace {
+            root,
+            art,
+            glyph,
+            ring,
+            ring_geo,
+            ring_brush,
+            inner,
+            value,
+            timer_value,
+            eq,
+            badge,
+            member: Cell::new(None),
+            ring_state: Cell::new(None),
+        })
+    }
+
+    /// Place the parts: `glyph` and `value` boxes in the segment's coordinates.
+    fn layout(&self, glyph: Rect, value: Rect, k: f32) -> Result<()> {
+        self.art.set_frame(glyph, dyn_style::pair::ART_RADIUS, k, None)?;
+        self.glyph.set_frame(glyph)?;
+        self.ring.SetOffset(Vector3 { X: snap(glyph.x, k), Y: snap(glyph.y, k), Z: 0.0 })?;
+        self.inner.set_frame(glyph)?;
+        self.value.set_frame(value)?;
+        self.timer_value.set_frame(value)?;
+        self.eq.root.SetOffset(Vector3 { X: snap(value.x, k), Y: snap(value.y, k), Z: 0.0 })?;
+        self.badge.set_frame(Rect::new(glyph.right() - 6.0, glyph.y - 5.0, 18.0, 11.0))?;
+        // The arrival bounce works about the glyph's centre.
+        self.root.SetCenterPoint(Vector3 { X: glyph.x + glyph.w / 2.0, Y: glyph.y + glyph.h / 2.0, Z: 0.0 })
+    }
+
+    /// Draw `p`. `roll`: a changed value rolls (on screen, same member);
+    /// otherwise it is set at once.
+    fn fill(&self, c: &Compositor, p: &PairSlot, art: Option<Rc<[u8]>>, eq_tint: Rgba, roll: bool, springs: &Springs) -> Result<()> {
+        use dyn_core::pair::{Glyph, Member};
+        let fresh = self.member.replace(Some(p.member)) != Some(p.member);
+        let tint = rgb_a(p.tint, 1.0);
+        let glyph = p.content.glyph;
+        self.art.root.SetIsVisible(matches!(glyph, Glyph::Art { .. }))?;
+        if let Glyph::Art { dim } = glyph {
+            self.art.set_image(art, true)?;
+            self.art.root.SetOpacity(if dim { dyn_style::pair::PAUSED_ART_ALPHA } else { 1.0 })?;
+        }
+        // An empty label hides itself.
+        if matches!(glyph, Glyph::Symbol(_)) {
+            self.glyph.set_style(TextStyle::icon(PAIR_GLYPH_PT, tint))?;
+            self.glyph.set_text(&glyph_str(&p.icon))?;
+        } else {
+            self.glyph.set_text("")?;
+        }
+        match glyph {
+            Glyph::Ring { fraction, symbol } => {
+                self.ring.SetIsVisible(true)?;
+                self.ring_brush.SetColor(color(tint))?;
+                self.inner.set_text(&symbol.map(glyph_str).unwrap_or_default())?;
+                let state = (p.ring_secs.is_some(), fraction);
+                let moved = match self.ring_state.get() {
+                    Some((run, f)) => run != state.0 || (!run && (f - fraction).abs() > 0.001),
+                    None => true,
+                };
+                if fresh || moved {
+                    self.ring_state.set(Some(state));
+                    motion::stop(&self.ring_geo, "TrimEnd")?;
+                    match p.ring_secs.filter(|s| *s > 0.0) {
+                        // One linear keyframe over the time left (the
+                        // compositor runs it; re-based on pause / resume).
+                        Some(secs) => {
+                            let a = c.CreateScalarKeyFrameAnimation()?;
+                            a.InsertKeyFrame(0.0, fraction)?;
+                            a.InsertKeyFrameWithEasingFunction(1.0, 0.0, &c.CreateLinearEasingFunction()?)?;
+                            a.SetDuration(secs_span(secs))?;
+                            self.ring_geo.StartAnimation(&HSTRING::from("TrimEnd"), &a)?;
+                        }
+                        None => self.ring_geo.SetTrimEnd(fraction)?,
+                    }
+                }
+            }
+            _ => {
+                if self.ring_state.take().is_some_and(|(run, _)| run) {
+                    motion::stop(&self.ring_geo, "TrimEnd")?;
+                }
+                self.ring.SetIsVisible(false)?;
+                self.inner.set_text("")?;
+            }
+        }
+        let text = p.content.value.clone().unwrap_or_default();
+        let timer = p.member == Member::Timer;
+        let (show, hide) = if timer { (&self.timer_value, &self.value) } else { (&self.value, &self.timer_value) };
+        hide.set_text(c, "", digits::Change::Jump)?;
+        let dir = if timer { dyn_style::roll::RollDir::Down } else { dyn_style::roll::RollDir::Up };
+        let how = if fresh { digits::Change::Jump } else { digits::change_for(&show.text(), &text, roll, springs, Some(dir)) };
+        show.set_text(c, &text, how)?;
+        self.eq.root.SetIsVisible(p.content.eq)?;
+        self.eq.set_tint(eq_tint)?;
+        self.badge.set_text(&p.content.badge.map(|n| format!("\u{d7}{n}")).unwrap_or_default())
+    }
+}
+
+/// Seconds as a Composition `TimeSpan`.
+fn secs_span(s: f64) -> windows::Foundation::TimeSpan {
+    secs(s)
+}
+
+/// Side by side ([`PairSlot`]): the hairline and the trailing segment.
+struct PairView {
+    /// On while the island shows Compact or Activity (moves with them).
+    root: ContainerVisual,
+    /// The divider and the segment: in and out with the trailing side.
+    slot: ContainerVisual,
+    divider: SpriteVisual,
+    divider_brush: CompositionColorBrush,
+    /// The segment (scales about its trailing edge as it comes and goes).
+    seg: ContainerVisual,
+    faces: [PairFace; 2],
+    front: Cell<usize>,
+}
+
+/// The pair's trailing side as a `dyn_core::pair::View` (the leading side
+/// is a stand-in: only the trailing one is compared).
+fn trailing_view(p: Option<&PairSlot>) -> dyn_core::pair::View {
+    use dyn_core::activity::Slot as ArbSlot;
+    use dyn_core::pair::{Member, Occupant, View};
+    let lead = Occupant { member: Member::Media, slot: ArbSlot::Media, count: 1 };
+    match p {
+        Some(p) => View::Pair { leading: lead, trailing: Occupant { member: p.member, slot: ArbSlot::Media, count: 1 } },
+        None => View::Single(lead),
+    }
+}
+
+/// How the trailing side changed (`dyn_core::pair::changes`).
+fn trailing_change(old: Option<&PairSlot>, new: Option<&PairSlot>) -> dyn_core::pair::Change {
+    dyn_core::pair::changes(trailing_view(old), trailing_view(new)).1
+}
+
 /// One-shot timer id ([`Panel::start_timer`]): a bubble merge has settled
 /// ([`Island::neck_settled`]).
 pub const NECK_TIMER: usize = 7;
@@ -1959,6 +2236,8 @@ struct Views {
     expanded: ExpandedView,
     morph: MorphView,
     activity: ActivityView,
+    /// Side by side: the trailing segment (above the compact / activity content).
+    pair: PairView,
     bubble: BubbleView,
     neck: Neck,
     dots: DotsView,
@@ -2194,6 +2473,21 @@ impl Views {
             }
         };
 
+        let pair = {
+            let root = container(c, content)?;
+            root.SetOpacity(0.0)?;
+            let slot = container(c, &root)?;
+            slot.SetOpacity(0.0)?;
+            let line = dyn_style::pair::DIVIDER;
+            let (divider, divider_brush) = solid(c, &slot, (1.0, 1.0, 1.0, line.alpha))?;
+            let seg = container(c, &slot)?;
+            for p in ["Scale.X", "Scale.Y"] {
+                motion::rest(&seg, p, 1.0)?;
+            }
+            let faces = [PairFace::new(r, &seg)?, PairFace::new(r, &seg)?];
+            PairView { root, slot, divider, divider_brush, seg, faces, front: Cell::new(0) }
+        };
+
         let bubble = {
             // Under the island: while it still overlaps the island's right
             // cap (splitting, merging) the island and its content stay on
@@ -2249,7 +2543,7 @@ impl Views {
             DotsView { root, cam, mic }
         };
 
-        Ok(Views { idle, compact, expanded, morph, activity, bubble, neck, dots, pages, extras, dev_page })
+        Ok(Views { idle, compact, expanded, morph, activity, pair, bubble, neck, dots, pages, extras, dev_page })
     }
 
     fn roots(&self) -> [(&ContainerVisual, Mode); 4] {
@@ -2337,6 +2631,17 @@ pub struct Island {
     dev_tab: Cell<bool>,
     /// The Dev page's scroll (DIPs from the top).
     dev_scroll: Cell<f32>,
+    /// While hidden ([`Island::set_suppressed`]) new content is only kept:
+    /// the content as last drawn waits here and is diffed against on show.
+    held: RefCell<Option<Display>>,
+    /// The trailing side as last drawn (side by side): what moved
+    /// (`dyn_core::pair::changes`).
+    pair_shown: RefCell<Option<PairSlot>>,
+    /// A press went down on the trailing side (its content is pressed, not the island).
+    pair_pressed: Cell<bool>,
+    /// Where the left button last went down (island DIPs): the side a
+    /// click acts on.
+    press_at: Cell<Option<(f32, f32)>>,
 }
 
 impl Island {
@@ -2393,6 +2698,10 @@ impl Island {
             t0: Instant::now(),
             dev_tab: Cell::new(false),
             dev_scroll: Cell::new(0.0),
+            held: RefCell::new(None),
+            pair_shown: RefCell::new(None),
+            pair_pressed: Cell::new(false),
+            press_at: Cell::new(None),
         };
         island.resolve_springs();
         island.apply_contrast(crate::accessibility::high_contrast())?;
@@ -2549,6 +2858,12 @@ impl Island {
                 }
             });
         } else {
+            // What came while hidden is drawn now, diffed against what was on screen.
+            let held = self.held.borrow_mut().take();
+            if let Some(old) = held {
+                let new = std::mem::replace(&mut *self.display.borrow_mut(), old);
+                self.set_display(new)?;
+            }
             self.panel.show();
             fade(self.compositor(), root, 1.0, timing::SUSPEND, 0.0, true)?;
         }
@@ -2721,7 +3036,33 @@ impl Island {
         Ok(Some(LyricPill { text_w, lines: l.pill_lines.clamp(1, 3), width: l.pill_width, icon: l.show_icon }))
     }
 
+    /// The island's size in `mode`. Side by side the compact pill is 250
+    /// wide whatever its text (`dyn_style::pair::pill_size`); a command card
+    /// grows by the trailing segment, the other pills keep their width and
+    /// lay their parts out beside it ([`Island::activity_content_size`]).
     fn size_for(&self, mode: Mode) -> Result<(f32, f32)> {
+        let wide = self.display.borrow().pair.as_ref().map(|p| p.content.wide());
+        match (mode, wide) {
+            (Mode::Compact, Some(_)) => Ok(dyn_style::pair::pill_size(self.pill()?)),
+            (Mode::Activity, Some(w)) if self.command_rects()?.is_some() => {
+                let (cw, ch) = self.own_size(mode)?;
+                Ok((cw + dyn_style::pair::segment_w(w), ch))
+            }
+            _ => self.own_size(mode),
+        }
+    }
+
+    /// The activity's parts' box: the island less the trailing segment
+    /// when paired (a command card measures its own).
+    fn activity_content_size(&self, size: (f32, f32)) -> (f32, f32) {
+        match self.display.borrow().pair.as_ref() {
+            Some(p) => (size.0 - dyn_style::pair::segment_w(p.content.wide()), size.1),
+            None => size,
+        }
+    }
+
+    /// [`Island::size_for`] for one activity.
+    fn own_size(&self, mode: Mode) -> Result<(f32, f32)> {
         if mode == Mode::Activity {
             if let Some(q) = self.ask_on() {
                 return Ok(q.rects(self.cfg.borrow().system.language).size);
@@ -2966,33 +3307,51 @@ impl Island {
     /// New content (macOS `set_display`): redraw what changed and move to
     /// the mode it calls for.
     pub fn set_display(&self, d: Display) -> Result<()> {
-        let (old_activity, old_privacy, old_idle, old_bubble) = {
+        self.update_display(|x| *x = d)
+    }
+
+    /// [`Island::set_display`] by editing the content in place (no copy of
+    /// the whole display). `f` must not call back into the island. While the
+    /// island is hidden the content is only kept: it is drawn on show.
+    pub fn update_display(&self, f: impl FnOnce(&mut Display)) -> Result<()> {
+        if self.suppressed.get() {
+            let mut held = self.held.borrow_mut();
+            if held.is_none() {
+                *held = Some(self.display.borrow().clone());
+            }
+            drop(held);
+            f(&mut self.display.borrow_mut());
+            return Ok(());
+        }
+        let mode = self.mode();
+        let (old_activity, old_privacy, old_idle, old_bubble, old_pair, old_clock) = {
             let o = self.display.borrow();
-            (o.activity.clone(), o.privacy, self.idle_text(), o.bubble.clone())
+            let pair = o.pair.as_ref().map(|p| (p.member, p.content.wide()));
+            (o.activity.clone(), o.privacy, self.idle_text(), o.bubble.clone(), pair, o.clock.clone())
         };
-        let old_expanded = self.size_for(Mode::Expanded)?;
-        let old_compact = self.size_for(Mode::Compact)?;
-        let old_card = self.size_for(Mode::Activity)?;
-        let old_idle_w = self.size_for(Mode::Idle)?.0;
-        let privacy_changed = old_privacy != d.privacy;
-        let activity_changed = old_activity != d.activity;
-        // The running card's texts changed in place (same entry): no re-arrival.
-        let live_update = match (&old_activity, &d.activity) {
-            (Some(o), Some(n)) => o.id == n.id && n.command.as_ref().is_some_and(|c| c.live),
-            _ => false,
+        // Only the current mode's size can call for a re-layout.
+        let old_size = self.size_for(mode)?;
+        f(&mut self.display.borrow_mut());
+        let (privacy_changed, activity_changed, live_update, bubble_changed, pair_changed) = {
+            let d = self.display.borrow();
+            // The running card's texts changed in place (same entry): no re-arrival.
+            let live = match (&old_activity, &d.activity) {
+                (Some(o), Some(n)) => o.id == n.id && n.command.as_ref().is_some_and(|c| c.live),
+                _ => false,
+            };
+            let pair = d.pair.as_ref().map(|p| (p.member, p.content.wide()));
+            (old_privacy != d.privacy, old_activity != d.activity, live, old_bubble != d.bubble, old_pair != pair)
         };
-        let bubble_changed = old_bubble != d.bubble;
-        *self.display.borrow_mut() = d;
         let idle_changed = old_idle != self.idle_text();
         self.render_content()?;
-        let mode = self.mode();
+        if old_clock != self.display.borrow().clock {
+            self.tick_pair_minutes()?;
+        }
         let rearm = self.views.expanded.progress.observe(&self.display.borrow());
         if rearm && mode == Mode::Expanded && self.page.get() == Page::Media {
             self.views.expanded.progress.arm(self.compositor())?;
         }
         self.update_eq()?;
-        // Text changed but the pill keeps its width: the label update is enough.
-        let idle_changed = idle_changed && self.size_for(Mode::Idle)?.0 != old_idle_w;
         if bubble_changed {
             // Split / merge now; a mode change below re-targets it with the island.
             self.relayout_bubble()?;
@@ -3001,12 +3360,14 @@ impl Island {
             self.layout_dots(mode, place, Some(self.springs.get().collapse))?;
         }
         let resting = self.resting_mode();
-        if idle_changed && mode == Mode::Idle && resting == Mode::Idle {
+        // Text changed but the pill keeps its width: the label update is enough.
+        if idle_changed && mode == Mode::Idle && resting == Mode::Idle && self.size_for(Mode::Idle)?.0 != old_size.0 {
             // The idle pill resizes to its text (clock, battery, CPU/RAM).
             return self.apply(Mode::Idle, true);
         }
-        if mode == Mode::Compact && resting == Mode::Compact && self.size_for(Mode::Compact)? != old_compact {
-            // The lyric pill stretches to each line.
+        if mode == Mode::Compact && resting == Mode::Compact && (pair_changed || self.size_for(Mode::Compact)? != old_size) {
+            // The lyric pill stretches to each line; a trailing side came,
+            // went or resized (the title / lyric box makes room for it).
             return self.apply(Mode::Compact, true);
         }
         let new_activity = activity_changed && self.display.borrow().activity.is_some();
@@ -3016,7 +3377,7 @@ impl Island {
         } else if mode == Mode::Expanded {
             // Lyrics came or went, media stopped or started: the page's
             // content height changed.
-            if self.size_for(Mode::Expanded)? != old_expanded {
+            if self.size_for(Mode::Expanded)? != old_size {
                 self.apply(Mode::Expanded, true)?;
             }
             Ok(())
@@ -3031,9 +3392,12 @@ impl Island {
             self.apply(Mode::Expanded, true)
         } else if resting != mode {
             self.apply(resting, true)
+        } else if mode == Mode::Activity && pair_changed && !activity_changed {
+            // A trailing side came, went or resized: the parts make room.
+            self.apply(Mode::Activity, true)
         } else if mode == Mode::Activity && live_update {
             // The running card grows once its bar appears; otherwise the texts are enough.
-            if self.size_for(Mode::Activity)? != old_card {
+            if self.size_for(Mode::Activity)? != old_size {
                 self.apply(Mode::Activity, true)?;
             }
             Ok(())
@@ -3043,6 +3407,76 @@ impl Island {
         } else {
             Ok(())
         }
+    }
+
+    /// The countdown changed (the focus timer's second, a pause): only its
+    /// labels — the compact wing and a paired timer's digits — are redrawn.
+    /// `false`: something more changed (the timer started or ended, a paired
+    /// ring paused or resumed, the island is hidden): refresh fully.
+    pub fn set_timer(&self, text: Option<String>, ring: Option<(f64, f64, bool)>) -> Result<bool> {
+        use dyn_core::pair::{Member, SlotContent};
+        if self.suppressed.get() {
+            return Ok(false);
+        }
+        {
+            let mut d = self.display.borrow_mut();
+            if d.timer.is_some() != text.is_some() {
+                return Ok(false);
+            }
+            let running = ring.is_some_and(|r| r.2);
+            if let Some(p) = d.pair.as_mut().filter(|p| p.member == Member::Timer) {
+                if p.ring_secs.is_some() != running {
+                    return Ok(false);
+                }
+                if let Some((left, total, run)) = ring {
+                    p.content = SlotContent::timer(left, total, run);
+                    p.ring_secs = run.then_some(left);
+                }
+            }
+            if d.timer == text {
+                return Ok(true);
+            }
+            d.timer = text;
+        }
+        let wing = self.display.borrow().wing_text().to_string();
+        let c = &self.views.compact;
+        let how = digits::change_for(&c.wing.text(), &wing, self.mode() == Mode::Compact, &self.springs.get(), Some(dyn_style::roll::RollDir::Down));
+        c.wing.set_text(self.compositor(), &wing, how)?;
+        self.render_pair_value()?;
+        self.update_accessible_name();
+        Ok(true)
+    }
+
+    /// The playback position moved on (the media page's once-a-second
+    /// tick): only the elapsed / remaining labels.
+    pub fn set_position(&self, position: f64) -> Result<()> {
+        if self.suppressed.get() {
+            return self.update_display(|d| d.position = position);
+        }
+        let duration = {
+            let mut d = self.display.borrow_mut();
+            d.position = position;
+            d.duration
+        };
+        self.render_times(position, duration)?;
+        let rearm = self.views.expanded.progress.observe(&self.display.borrow());
+        if rearm && self.mode() == Mode::Expanded && self.page.get() == Page::Media {
+            self.views.expanded.progress.arm(self.compositor())?;
+        }
+        Ok(())
+    }
+
+    /// The elapsed / remaining labels (re-fitted only when their text changed).
+    fn render_times(&self, position: f64, duration: f64) -> Result<()> {
+        let e = &self.views.expanded;
+        let elapsed = layout::fmt_time(position);
+        let remaining = format!("-{}", layout::fmt_time((duration - position).max(0.0)));
+        if e.elapsed.text() != elapsed || e.remaining.text() != remaining {
+            e.elapsed.set_text(&elapsed)?;
+            e.remaining.set_text(&remaining)?;
+            self.layout_times()?;
+        }
+        Ok(())
     }
 
     /// New artwork (encoded image bytes, e.g. from GSMTC), or none. The same
@@ -3299,6 +3733,16 @@ impl Island {
         if layer_on != morph::slot_for(prev).is_some() || how.is_none() {
             move_content(c, layer, held_move(content_move(layer_on, how), layer_on, hold))?;
         }
+        // The trailing side moves with the compact / activity content.
+        let pair_root = &self.views.pair.root;
+        let pair_on = matches!(mode, Mode::Compact | Mode::Activity);
+        if pair_on {
+            pair_root.SetCenterPoint(content_center(size, (0.0, 0.0)))?;
+        }
+        if pair_on != matches!(prev, Mode::Compact | Mode::Activity) || how.is_none() {
+            move_content(c, pair_root, held_move(content_move(pair_on, how), pair_on, hold))?;
+        }
+        self.layout_pair(mode, size, if prev == mode { anim.as_ref() } else { None })?;
         // A HUD / alert materializes out of the island (scale 0.6 → 1 on the
         // pop spring, opacity over its first 40 %).
         if transition && mode == Mode::Activity && matches!(how, Some(Motion::Spring(_))) {
@@ -3463,6 +3907,13 @@ impl Island {
     /// resting island grows 3 % about its centre on the interactive spring
     /// and springs back on release ([`polish::swell_scale`]).
     pub fn swell(&self, on: bool) -> Result<()> {
+        // Side by side: a press on the trailing side presses its content.
+        let at = self.press_at.get().or(self.pointer.get());
+        let trailing = on && at.and_then(|p| self.pair_side_at(p)) == Some(dyn_core::pair::Side::Trailing);
+        if trailing || (!on && self.pair_pressed.get()) {
+            self.pair_pressed.set(trailing);
+            return self.press_pair(trailing);
+        }
         let springs = self.springs.get();
         let d = self.deform.get();
         self.deform.set(polish::Deform { pressed: on, ..d });
@@ -3665,7 +4116,19 @@ impl Island {
         let c = self.compositor();
         let compact = &self.views.compact.eq;
         compact.set_style(c, style)?;
-        compact.set_running(c, self.mode() == Mode::Compact && playing && !timer_only)?;
+        // Side by side the leading media's equalizer has left (the trailing
+        // side's own runs while it shows playing media).
+        compact.set_running(c, self.mode() == Mode::Compact && playing && !timer_only && d.pair.is_none())?;
+        let pv = &self.views.pair;
+        let trailing_eq = d.pair.as_ref().is_some_and(|p| p.content.eq)
+            && matches!(self.mode(), Mode::Compact | Mode::Activity)
+            && self.springs.get().loops
+            && !self.reduce_motion.get()
+            && !self.suppressed.get();
+        for (i, f) in pv.faces.iter().enumerate() {
+            f.eq.set_style(c, style)?;
+            f.eq.set_running(c, trailing_eq && i == pv.front.get())?;
+        }
         // The expanded one trails the title while the media page shows.
         let expanded = &self.views.expanded.eq;
         expanded.set_style(c, style)?;
@@ -3675,12 +4138,16 @@ impl Island {
     /// The compact equalizer moves and the island is on screen: a live
     /// visualizer style may listen to the output.
     pub fn eq_running(&self) -> bool {
-        (self.views.compact.eq.running() || self.views.expanded.eq.running()) && !self.suppressed.get()
+        let pair = self.views.pair.faces.iter().any(|f| f.eq.running());
+        (self.views.compact.eq.running() || self.views.expanded.eq.running() || pair) && !self.suppressed.get()
     }
 
     /// A spectrum frame for the equalizer (`None`: silence, back to its loop).
     pub fn set_spectrum(&self, frame: Option<dyn_core::visualizer::Frame>) -> Result<()> {
         self.views.compact.eq.set_live(self.compositor(), frame)?;
+        for f in &self.views.pair.faces {
+            f.eq.set_live(self.compositor(), frame)?;
+        }
         self.views.expanded.eq.set_live(self.compositor(), frame)
     }
 
@@ -3694,8 +4161,7 @@ impl Island {
         match mode {
             Mode::Idle => v.idle.clock.set_frame(layout::idle_clock(size))?,
             Mode::Compact => {
-                let pill = self.pill()?;
-                let r = layout::compact_rects(size, pill);
+                let r = self.compact_layout(size, self.pill()?);
                 let c = &v.compact;
                 frame(&c.eq.root, r.eq, k, anim)?;
                 c.wing.set_frame(r.wing)?;
@@ -3748,6 +4214,7 @@ impl Island {
                 }
             }
             Mode::Activity => {
+                let size = self.activity_content_size(size);
                 let r = match self.download_on() {
                     Some(level) => crate::glance::download_rects(size, level),
                     None => layout::activity_rects(size),
@@ -3769,6 +4236,19 @@ impl Island {
             }
         }
         Ok(())
+    }
+
+    /// The compact pill's rects for an island of `size`; side by side the
+    /// title / lyric ends before the trailing segment
+    /// (`dyn_style::pair::pair_rects`) and a leading timer's countdown with it.
+    fn compact_layout(&self, size: (f32, f32), pill: Option<LyricPill>) -> layout::CompactRects {
+        let mut r = layout::compact_rects(size, pill);
+        if let Some(wide) = self.display.borrow().pair.as_ref().map(|p| p.content.wide()) {
+            let p = dyn_style::pair::pair_rects(size, pill, wide, self.scale());
+            r.text = p.lead_text;
+            r.wing = Rect::new(p.lead_text.right() - r.wing.w, r.wing.y, r.wing.w, r.wing.h);
+        }
+        r
     }
 
     /// What the compact pill shows in the shared places (`art_tile`: its
@@ -3793,7 +4273,7 @@ impl Island {
         let c = self.compositor();
         let m = &self.views.morph;
         let pill = self.pill()?;
-        let compact = layout::compact_rects(self.size_for(Mode::Compact)?, pill);
+        let compact = self.compact_layout(self.size_for(Mode::Compact)?, pill);
         let page = self.page.get();
         let pages = pages_rect(self.size_for(Mode::Expanded)?);
 
@@ -3994,6 +4474,9 @@ impl Island {
         };
         let b = &self.views.bubble;
         b.art.root.SetIsVisible(symbol.is_none())?;
+        if symbol.is_none() {
+            b.art.set_image(self.artwork.borrow().clone(), true)?;
+        }
         let text = symbol.map(glyph_str).unwrap_or_default();
         b.glyph.set_content(&text, TextStyle::icon(BUBBLE_GLYPH_PT, tint), Rect::new(0.0, 0.0, BUBBLE, BUBBLE))?;
         // An activity arriving straight into the bubble is announced too.
@@ -4007,6 +4490,243 @@ impl Island {
             crate::uia::announce(&w);
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------ side by side
+
+    /// Place the divider and the trailing segment for an island of `size`
+    /// (`dyn_style::pair::pair_rects`), springing with `anim`. With no
+    /// trailing side the last layout stays (it fades out in place).
+    fn layout_pair(&self, mode: Mode, size: (f32, f32), anim: Option<&Natural>) -> Result<()> {
+        use dyn_style::pair as tok;
+        let Some(wide) = self.display.borrow().pair.as_ref().map(|p| p.content.wide()) else { return Ok(()) };
+        if !matches!(mode, Mode::Compact | Mode::Activity) {
+            return Ok(());
+        }
+        let pill = if mode == Mode::Compact { self.pill()? } else { None };
+        let k = self.scale();
+        let r = tok::pair_rects(size, pill, wide, k);
+        let pv = &self.views.pair;
+        frame(&pv.seg, r.segment, k, anim)?;
+        pv.seg.SetCenterPoint(Vector3 { X: r.segment.w, Y: r.segment.h / 2.0, Z: 0.0 })?;
+        frame(&pv.divider, r.divider, k, anim)?;
+        let local = |x: Rect| Rect::new(x.x - r.segment.x, x.y, x.w, x.h);
+        let value = r
+            .b_value
+            .unwrap_or(Rect::new(r.b_glyph.right() + tok::GLYPH_GAP, (size.1 - tok::VALUE_H) / 2.0, tok::VALUE_W, tok::VALUE_H));
+        for f in &self.views.pair.faces {
+            f.layout(local(r.b_glyph), local(value), k)?;
+        }
+        Ok(())
+    }
+
+    /// The trailing side's content and its transition
+    /// (`dyn_core::pair::changes`): in about the trailing edge with the
+    /// divider (the leading media's equalizer leaves), out the same way
+    /// back, a member replaced in place cross-fades, the same member rolls
+    /// its value. Reduce Motion: 0.2 s cross-fades. `cue`: its activity just
+    /// arrived (the attention bounce; announced by the name).
+    fn render_pair(&self, cue: bool) -> Result<()> {
+        use dyn_core::pair::Change as PC;
+        let new = self.display.borrow().pair.clone();
+        let old = self.pair_shown.replace(new.clone());
+        let change = trailing_change(old.as_ref(), new.as_ref());
+        let pv = &self.views.pair;
+        let c = self.compositor();
+        let springs = self.springs.get();
+        let mode = self.mode();
+        let on_screen = matches!(mode, Mode::Compact | Mode::Activity) && !self.suppressed.get();
+        let reduce = self.reduce_motion.get();
+        let t = dyn_style::pair::MOTION;
+        let (art, eq_tint) = {
+            let d = self.display.borrow();
+            (self.artwork.borrow().clone(), eq_tint(d.accent, true, self.high_contrast.get()))
+        };
+        let line = dyn_style::pair::DIVIDER;
+        let alpha = if self.high_contrast.get() { line.alpha_solid } else { line.alpha };
+        pv.divider_brush.SetColor(color((1.0, 1.0, 1.0, alpha)))?;
+        let front = pv.front.get();
+        let small = t.content.scale as f32;
+        // How a fade runs: (duration, delay) in, out.
+        let (in_fade, out_fade) = if reduce {
+            ((t.reduced_fade, 0.0), (t.reduced_fade, 0.0))
+        } else {
+            ((t.content.in_duration, t.content.in_delay), (t.content.out_duration, 0.0))
+        };
+        let compact_eq = &self.views.compact.eq.root;
+        match (change, new.as_ref()) {
+            (PC::Same, Some(p)) => pv.faces[front].fill(c, p, art, eq_tint, on_screen, &springs)?,
+            (PC::In, Some(p)) => {
+                let f = &pv.faces[front];
+                f.fill(c, p, art, eq_tint, false, &springs)?;
+                f.root.SetOpacity(1.0)?;
+                pv.faces[1 - front].root.SetOpacity(0.0)?;
+                self.layout_pair(mode, self.size_for(mode)?, None)?;
+                if on_screen {
+                    pv.slot.SetOpacity(0.0)?;
+                    motion::ease(c, &pv.slot, "Opacity", 1.0, in_fade.0, in_fade.1, Some(motion::CONTENT_EASE))?;
+                    if !reduce {
+                        for p in ["Scale.X", "Scale.Y"] {
+                            motion::rest(&pv.seg, p, small)?;
+                            motion::ease(c, &pv.seg, p, 1.0, in_fade.0, in_fade.1, Some(motion::CONTENT_EASE))?;
+                        }
+                    }
+                    fade(c, compact_eq, 0.0, out_fade.0, 0.0, true)?;
+                } else {
+                    fade(c, &pv.slot, 1.0, 0.0, 0.0, false)?;
+                    fade(c, compact_eq, 0.0, 0.0, 0.0, false)?;
+                }
+                if cue && on_screen {
+                    self.pair_bounce(f, in_fade.1)?;
+                }
+            }
+            (PC::Out, _) => {
+                if on_screen {
+                    motion::ease(c, &pv.slot, "Opacity", 0.0, out_fade.0, 0.0, Some(motion::CONTENT_EASE))?;
+                    if !reduce {
+                        for p in ["Scale.X", "Scale.Y"] {
+                            motion::ease(c, &pv.seg, p, small, out_fade.0, 0.0, Some(motion::CONTENT_EASE))?;
+                        }
+                    }
+                    fade(c, compact_eq, 1.0, in_fade.0, in_fade.1, true)?;
+                } else {
+                    fade(c, &pv.slot, 0.0, 0.0, 0.0, false)?;
+                    fade(c, compact_eq, 1.0, 0.0, 0.0, false)?;
+                }
+                // Nothing keeps moving out of sight.
+                for f in &pv.faces {
+                    f.eq.set_running(c, false)?;
+                }
+            }
+            (PC::Replaced, Some(p)) => {
+                let back = 1 - front;
+                let f = &pv.faces[back];
+                f.fill(c, p, art, eq_tint, false, &springs)?;
+                self.layout_pair(mode, self.size_for(mode)?, None)?;
+                pv.front.set(back);
+                if on_screen {
+                    fade(c, &pv.faces[front].root, 0.0, out_fade.0, 0.0, true)?;
+                    f.root.SetOpacity(0.0)?;
+                    fade(c, &f.root, 1.0, in_fade.0, in_fade.1, true)?;
+                    if cue {
+                        self.pair_bounce(f, in_fade.1)?;
+                    }
+                } else {
+                    fade(c, &pv.faces[front].root, 0.0, 0.0, 0.0, false)?;
+                    fade(c, &f.root, 1.0, 0.0, 0.0, false)?;
+                }
+                pv.faces[front].eq.set_running(c, false)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The arriving trailing glyph's attention bounce (not under Reduce
+    /// Motion / Energy Saver), once the segment has started to come in.
+    fn pair_bounce(&self, f: &PairFace, delay: f64) -> Result<()> {
+        let springs = self.springs.get();
+        if !SymbolEffect::Bounce.allowed(&springs) {
+            return Ok(());
+        }
+        let t = dyn_style::pair::MOTION.attention;
+        for p in ["Scale.X", "Scale.Y"] {
+            motion::spring_from(self.compositor(), &f.root, p, t.scale as f32, 0.0, 1.0, springs.pop, delay)?;
+        }
+        Ok(())
+    }
+
+    /// Only the trailing value (a timer second): rolls on screen.
+    fn render_pair_value(&self) -> Result<()> {
+        let Some(p) = self.display.borrow().pair.clone() else { return Ok(()) };
+        if self.pair_shown.borrow().as_ref().is_none_or(|s| s.member != p.member) {
+            return Ok(());
+        }
+        let pv = &self.views.pair;
+        let f = &pv.faces[pv.front.get()];
+        let text = p.content.value.clone().unwrap_or_default();
+        let row = if p.member == dyn_core::pair::Member::Timer { &f.timer_value } else { &f.value };
+        let on_screen = matches!(self.mode(), Mode::Compact | Mode::Activity);
+        let how = digits::change_for(&row.text(), &text, on_screen, &self.springs.get(), Some(dyn_style::roll::RollDir::Down));
+        row.set_text(self.compositor(), &text, how)?;
+        *self.pair_shown.borrow_mut() = Some(p);
+        Ok(())
+    }
+
+    /// The minute clock ticked: a working slot's elapsed minutes follow it.
+    fn tick_pair_minutes(&self) -> Result<()> {
+        let changed = {
+            let mut d = self.display.borrow_mut();
+            let Some(p) = d.pair.as_mut() else { return Ok(()) };
+            let Some(since) = p.since else { return Ok(()) };
+            let value = Some(dyn_core::pair::elapsed_value(crate::controller::clock_now() - since));
+            let changed = p.content.value != value;
+            p.content.value = value;
+            changed
+        };
+        if changed {
+            self.render_pair_value()?;
+        }
+        Ok(())
+    }
+
+    /// Press feedback on the trailing side (`timing::PRESS`): its content
+    /// scales, not the island; none on the fade path.
+    fn press_pair(&self, down: bool) -> Result<()> {
+        let seg = &self.views.pair.seg;
+        let springs = self.springs.get();
+        if springs.fade || self.reduce_motion.get() {
+            return Ok(());
+        }
+        let c = self.compositor();
+        for p in ["Scale.X", "Scale.Y"] {
+            if down {
+                motion::rest(seg, p, 1.0)?;
+                motion::ease(c, seg, p, timing::PRESS.scale as f32, timing::PRESS.down, 0.0, Some(motion::CONTENT_EASE))?;
+            } else {
+                let from = motion::state(seg, p)?.map_or(timing::PRESS.scale as f32, |(v, _)| v as f32);
+                motion::spring_from(c, seg, p, from, 0.0, 1.0, springs.expand, 0.0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The side of the paired island under `p` (island DIPs), while one
+    /// shows (`dyn_style::pair::hit_floating`: the divider splits).
+    pub fn pair_side_at(&self, p: (f32, f32)) -> Option<dyn_core::pair::Side> {
+        if !matches!(self.mode(), Mode::Compact | Mode::Activity) {
+            return None;
+        }
+        let wide = self.display.borrow().pair.as_ref()?.content.wide();
+        dyn_style::pair::hit_floating(self.shown_size.get(), wide, p)
+    }
+
+    /// The left button went down at `p` (island DIPs).
+    pub fn note_press(&self, p: (f32, f32)) {
+        self.press_at.set(Some(p));
+    }
+
+    /// The trailing side, when the last press went down on it (a click).
+    pub fn pair_under_press(&self) -> Option<PairSlot> {
+        let side = self.pair_side_at(self.press_at.get()?)?;
+        (side == dyn_core::pair::Side::Trailing).then(|| self.display.borrow().pair.clone()).flatten()
+    }
+
+    /// The page of the side under the pointer while paired (hover / click
+    /// opens it): the trailing slot's, or the leading media's / timer's.
+    pub fn pair_page_under_pointer(&self) -> Option<Page> {
+        let side = self.pair_side_at(self.pointer.get().or(self.press_at.get())?)?;
+        let d = self.display.borrow();
+        match side {
+            dyn_core::pair::Side::Trailing => d.pair.as_ref()?.page(),
+            dyn_core::pair::Side::Leading if d.activity.is_none() => Some(if d.timer_compact() { Page::Timer } else { Page::Media }),
+            dyn_core::pair::Side::Leading => None,
+        }
+    }
+
+    /// The attached activity's id (its click), if any.
+    pub fn activity_id(&self) -> Option<u64> {
+        self.display.borrow().activity.as_ref().map(|a| a.id)
     }
 
     /// Privacy dots just right of the island (after the bubble if shown);
@@ -4035,15 +4755,24 @@ impl Island {
 
     fn render_artwork(&self) -> Result<()> {
         let bytes = self.artwork.borrow().clone();
-        let (timer_only, has_media) = {
+        let (timer_only, has_media, bubble) = {
             let d = self.display.borrow();
-            (d.timer_compact(), d.has_media)
+            (d.timer_compact(), d.has_media, matches!(d.bubble, Some(Bubble::Media)))
         };
         let v = &self.views;
+        // The bubble's and the trailing side's art only while they show the
+        // media (each decodes its own copy).
+        for f in &v.pair.faces {
+            if f.member.get() == Some(dyn_core::pair::Member::Media) {
+                f.art.set_image(bytes.clone(), true)?;
+            }
+        }
+        if bubble {
+            v.bubble.art.set_image(bytes.clone(), true)?;
+        }
         v.morph.art_compact.set_image(bytes.clone(), !timer_only)?;
         // "Not Playing" shows the empty tile, never the last track's art.
-        v.morph.art_expanded.set_image(bytes.clone(), has_media)?;
-        v.bubble.art.set_image(bytes, true)
+        v.morph.art_expanded.set_image(bytes, has_media)
     }
 
     /// The compact pill runs the karaoke fill: Karaoke chosen, one-line pill.
@@ -4098,7 +4827,7 @@ impl Island {
             let fill = d.karaoke.clone().filter(|f| on && Some(f.text.as_str()) == d.lyric.as_deref());
             (fill, d.accent)
         };
-        let r = layout::compact_rects(self.size_for(Mode::Compact)?, pill);
+        let r = self.compact_layout(self.size_for(Mode::Compact)?, pill);
         let frame = morph::text_local(r.text);
         let mut style = COMPACT_TEXT.align(compact_align(true, self.cfg.borrow().lyrics.align));
         style.color = karaoke_fill(accent);
@@ -4131,7 +4860,7 @@ impl Island {
         let compact_on = self.mode() == Mode::Compact;
         v.morph.text.set_text(comp, &self.compact_text(), self.text_transition(compact_on))?;
 
-        let d = self.display.borrow().clone();
+        let d = self.display.borrow();
         // Timer-only compact: timer icon on the left, countdown on the right wing.
         let timer_only = d.timer_compact();
         let c = &v.compact;
@@ -4159,9 +4888,7 @@ impl Island {
         m.title_expanded.set_text(if d.has_media { &d.title } else { dyn_settings::i18n::t_in(lang, "island.not_playing") })?;
         e.artist.set_text(&d.artist)?;
         e.source.set_text(&d.source)?;
-        e.elapsed.set_text(&layout::fmt_time(d.position))?;
-        e.remaining.set_text(&format!("-{}", layout::fmt_time((d.duration - d.position).max(0.0))))?;
-        self.layout_times()?;
+        self.render_times(d.position, d.duration)?;
         // "Not playing": no times, bar or transport (the page is shorter).
         for v in [e.elapsed.visual().cast::<Visual>()?, e.remaining.visual().cast()?, e.progress.track.cast()?] {
             v.SetIsVisible(d.has_media)?;
@@ -4201,13 +4928,17 @@ impl Island {
         if self.shown_art_scale.replace(Some(scale)) != Some(scale) {
             m.art_expanded.set_scale(comp, scale, self.reduce_motion.get())?;
         }
+        // Not while holding the display: UIA may pump messages.
+        drop(d);
         self.update_rim()?;
         // The name first: an announcement may make a client read it.
         self.update_accessible_name();
         let cue = {
             let d = self.display.borrow();
-            let bubble = match &d.bubble {
-                Some(Bubble::Activity(a)) => Some(a.id),
+            // The second activity: in the bubble, or on the trailing side.
+            let bubble = match (&d.bubble, &d.pair) {
+                (Some(Bubble::Activity(a)), _) => Some(a.id),
+                (_, Some(p)) => p.activity.as_ref().map(|a| a.id),
                 _ => None,
             };
             let mut cues = self.cues.get();
@@ -4216,6 +4947,7 @@ impl Island {
             cue
         };
         self.render_bubble(cue.bubble)?;
+        self.render_pair(cue.bubble)?;
         self.render_activity(cue.attached)
     }
 
@@ -4233,6 +4965,15 @@ impl Island {
                 Bubble::Media => speech::media_name(&d.title, &d.artist, d.playing),
                 Bubble::Timer => speech::timer_name(d.timer.as_deref()),
                 Bubble::Activity(a) => speech::speech(&a.icon, &a.text, a.level),
+            });
+            // Side by side: the trailing side is named after the leading one.
+            let bubble = bubble.or_else(|| {
+                d.pair.as_ref().map(|p| match (&p.member, &p.activity) {
+                    (dyn_core::pair::Member::Media, _) => speech::media_name(&d.title, &d.artist, d.playing),
+                    (dyn_core::pair::Member::Timer, _) => speech::timer_name(d.timer.as_deref()),
+                    (_, Some(a)) => speech::speech(&a.icon, &a.text, a.level),
+                    (_, None) => String::new(),
+                })
             });
             speech::with_bubble(attached, bubble)
         };
@@ -4382,7 +5123,7 @@ impl Island {
         // other pill as icon · bar or text (re-framed when that changes).
         let download = (act.icon == crate::glance::DOWNLOAD_ICON).then_some(act.level.is_some());
         if a.labeled.get() != download {
-            let size = self.size_for(Mode::Activity)?;
+            let size = self.activity_content_size(self.size_for(Mode::Activity)?);
             let r = match download {
                 Some(level) => crate::glance::download_rects(size, level),
                 None => layout::activity_rects(size),
@@ -4853,5 +5594,42 @@ mod tests {
             assert!(pressable(c));
         }
         assert!(!pressable(Control::Seek(0.5)));
+    }
+
+    fn slot(member: dyn_core::pair::Member) -> PairSlot {
+        PairSlot {
+            member,
+            content: dyn_core::pair::SlotContent::glyph(""),
+            icon: String::new(),
+            tint: (1.0, 1.0, 1.0),
+            ring_secs: None,
+            since: None,
+            activity: None,
+        }
+    }
+
+    #[test]
+    fn a_trailing_side_opens_its_own_page() {
+        use dyn_core::activity::Kind;
+        use dyn_core::pair::Member;
+        assert_eq!(slot(Member::Media).page(), Some(Page::Media));
+        assert_eq!(slot(Member::Timer).page(), Some(Page::Timer));
+        assert_eq!(slot(Member::Agents).page(), Some(Page::Dev));
+        assert_eq!(slot(Member::Activity(Kind::DevRunning, 0)).page(), Some(Page::Dev));
+        assert_eq!(slot(Member::Activity(Kind::Download, 3)).page(), None, "a download keeps the page");
+    }
+
+    #[test]
+    fn trailing_changes_follow_the_pair_rules() {
+        use dyn_core::activity::Kind;
+        use dyn_core::pair::{Change, Member};
+        let (timer, dl) = (slot(Member::Timer), slot(Member::Activity(Kind::Download, 1)));
+        assert_eq!(trailing_change(None, Some(&timer)), Change::In);
+        assert_eq!(trailing_change(Some(&timer), None), Change::Out);
+        assert_eq!(trailing_change(Some(&dl), Some(&timer)), Change::Replaced);
+        let mut later = timer.clone();
+        later.content = dyn_core::pair::SlotContent::timer(60.0, 300.0, true);
+        assert_eq!(trailing_change(Some(&timer), Some(&later)), Change::Same, "a value change rolls in place");
+        assert_eq!(trailing_change(None, None), Change::Same);
     }
 }

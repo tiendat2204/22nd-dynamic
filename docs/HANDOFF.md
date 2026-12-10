@@ -1733,6 +1733,43 @@ For the Mac lane (not edited here): `app/src/widgets/shelf.rs` still has the "Sh
 (check Clear on an empty shelf and the cut trailing tile too); `app/src/widgets/timer.rs` still draws the
 digits `NSFontWeightLight` (check the idle ring colour and the chips during a run).
 
+## Polish wave 2026-12-11 — pairwin
+
+Windows only (`app-win`), checked live on Windows. "Two activities in one island"
+(`docs/research/2026-12-11-two-activities-focus.md` Q1) on the floating pill, and the island refresh cost
+(`docs/research/2026-12-11-perf-audit.md` #10).
+
+- **Side by side** (`island.multi_activity = pair`, the default): `SystemState` feeds `dyn_core::pair::PairState`
+  after every arbiter change. The leading side is what one activity shows today; the trailing side is
+  `Display::pair` (`island::PairSlot`). The compact pill stays 250 wide (`dyn_style::pair::pill_size`) and its title
+  or lyric ends at 134 / 172 pt. A 1 px divider (15 % white, 25 % under High Contrast) sits before a 34 / 72 pt
+  segment holding art, a symbol or a ring, then a value or the equalizer. The timer's ring empties on the
+  compositor (one linear `TrimEnd` keyframe). Its digits are the only text that changes once a second. Agent
+  minutes follow the existing minute clock. Folded agent sessions read `×n`.
+- A leading activity pill (download, agents, meeting) keeps its width and lays its parts out beside the segment.
+  A Rex command card grows by the segment's width instead.
+- Whole-island kinds (HUD, cards, banners, asks) take the island alone. The pair comes back on the same sides.
+- Motion: in about the trailing edge with the divider (`timing::CONTENT`) while the leading equalizer leaves. Out is
+  the reverse. A member replaced in place cross-fades (two faces). Values roll. The arrival bounces. Reduce Motion
+  gives 0.2 s cross-fades.
+- Click and hover act on the side under the pointer (`dyn_style::pair::hit_floating`). Media opens the Media page,
+  the timer the Timer page, agents and Rex the Dev page; a Rex pill or agent focuses its block. Press feedback
+  scales the segment, not the island. `input.rs` now hands the pointer over before a hover can open the island.
+- **Bubble** keeps today's split bubble path untouched (checked live, both ways).
+- Debug actions: `timer-demo:<min>:<skip s>` and `demo-agents:<n>`.
+- **Perf:** `Island::update_display` edits the display in place. `refresh` no longer clones it twice, and the strings
+  re-use their buffers. Only the current mode's size is measured, not all four. The timer second
+  (`Island::set_timer`) and the media page's position tick (`Island::set_position`) redraw their labels only.
+  While the island is hidden, nothing is drawn: the content is kept and diffed on show.
+
+Not done / to check by hand:
+- Studio has no "Second activity" row yet (`dyn-win-studio`, not this lane). The setting works from `config.json`.
+- UIA: one name ("leading, trailing", like the bubble's), not two elements with their own press actions.
+- Real pointer hover / click on each side was not driven live (posted input is cancelled at once by the real
+  pointer being elsewhere). It is unit-tested (`PairSlot::page`, `hit_floating`): hover the trailing ring (Timer
+  page), the art (Media page), the leading title (Media page).
+- The divider's 25 % variant follows High Contrast. Windows has no separate Reduce Transparency switch here.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

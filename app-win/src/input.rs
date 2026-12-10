@@ -878,12 +878,16 @@ mod win {
             }
             WM_MOUSEMOVE => {
                 track_leave(hwnd);
-                enter(hwnd, sink);
                 let (on_island, p) = locate(x_of(lparam), y_of(lparam));
-                if INPUT.with(|i| i.borrow().captured) {
-                    sink.pointer_drag(p);
-                } else {
+                let captured = INPUT.with(|i| i.borrow().captured);
+                // The point first: a hover that opens at once opens the side
+                // of a paired island under it (`dyn_style::pair::hit_floating`).
+                if !captured {
                     sink.pointer_move(on_island.then_some(p));
+                }
+                enter(hwnd, sink);
+                if captured {
+                    sink.pointer_drag(p);
                 }
             }
             WM_MOUSELEAVE => {
