@@ -37,7 +37,7 @@ fn listen(path: &std::path::Path, answer: Option<Decision>) -> (server::Listener
     let tx = Mutex::new(tx);
     let l = server::listen(
         Endpoint(path.to_path_buf()),
-        Arc::new(move |e: AgentEvent| {
+        server::agents_only(move |e: AgentEvent| {
             if let (Some(r), Some(d)) = (&e.reply, answer) {
                 r.respond(d);
             }
@@ -102,6 +102,32 @@ fn a_listener_others_can_reach_is_not_trusted() {
     let (out, code) = run(&path, &["hook"], ASK);
     assert_eq!((out.as_str(), code), ("", 0), "no decision from an untrusted endpoint");
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "nothing was sent");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+}
+
+#[test]
+fn command_done_reports_the_shell_command() {
+    let path = scratch("cmd");
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let _l = server::listen(
+        Endpoint(path.clone()),
+        Arc::new(move |i| {
+            if let server::Incoming::Command(c) = i {
+                tx.lock().unwrap().send(c).unwrap();
+            }
+        }),
+        Arc::new(std::sync::atomic::AtomicU64::new(60)),
+    )
+    .unwrap();
+    let (out, code) = run(&path, &["command-done", "--exit", "2", "--duration-ms", "5100", "--term", "rex", "--rex-block", "b1", "--", "cargo", "build", "--release"], "");
+    assert_eq!((out.as_str(), code), ("", 0));
+    let c = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!((c.name.as_str(), c.exit, c.duration_ms), ("cargo build --release", Some(2), Some(5100)));
+    assert_eq!(c.rex_block(), Some("b1"));
+    // No island: still silent and 0.
+    let (out, code) = run(&scratch("cmd-none"), &["command-done", "--exit", "0", "--", "ls"], "");
+    assert_eq!((out.as_str(), code), ("", 0));
     let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
 

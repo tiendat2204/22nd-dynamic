@@ -44,7 +44,12 @@ pub struct Hello {
     /// The client waits for a [`Reply`] (a permission request).
     #[serde(default)]
     pub wait: bool,
+    #[serde(default)]
     pub msg: AgentMsg,
+    /// A shell command finished (`22nd-notify command-done`, the Developer
+    /// snippets): delivered as a command report instead of `msg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<dyn_core::dev::CommandEvent>,
 }
 
 /// The first line to an asking client: how long the island waits for the
@@ -116,7 +121,15 @@ pub fn to_line<T: Serialize>(v: &T) -> String {
 /// Parse a client's line: known version, sane message (sanitised).
 pub fn parse_hello(line: &str) -> Option<Hello> {
     let h: Hello = serde_json::from_str(line).ok()?;
-    (h.v == VERSION).then(|| Hello { msg: h.msg.sanitized(), ..h })
+    (h.v == VERSION).then(|| Hello {
+        msg: h.msg.sanitized(),
+        command: h.command.map(|mut c| {
+            // Matched against the ignore rules only; never shown whole.
+            c.name = dyn_core::agent::clean(&c.name, 2000);
+            c
+        }),
+        ..h
+    })
 }
 
 #[cfg(test)]
@@ -139,7 +152,7 @@ mod tests {
 
     #[test]
     fn hello_round_trip_and_version_check() {
-        let h = Hello { v: VERSION, wait: true, msg: AgentMsg { session: "s".into(), phase: Phase::Ask, ..Default::default() } };
+        let h = Hello { v: VERSION, wait: true, command: None, msg: AgentMsg { session: "s".into(), phase: Phase::Ask, ..Default::default() } };
         let line = to_line(&h);
         assert!(line.ends_with('\n'));
         assert_eq!(parse_hello(line.trim_end()), Some(h.clone()));

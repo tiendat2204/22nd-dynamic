@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn no_listener_is_an_error() {
         let ep = Endpoint(std::env::temp_dir().join(format!("dyn-ipc-none-{}.sock", std::process::id())));
-        let h = Hello { v: crate::VERSION, wait: true, msg: AgentMsg::default() };
+        let h = Hello { v: crate::VERSION, wait: true, command: None, msg: AgentMsg::default() };
         assert!(post(&ep, &h, Duration::from_millis(100)).is_err());
     }
 

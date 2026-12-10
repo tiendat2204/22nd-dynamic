@@ -42,8 +42,10 @@ thread_local! {
 }
 
 /// Start or stop the listener for the settings (launch and every change).
+/// It also carries the Developer shell snippets' "command finished" reports
+/// (`22nd-notify command-done`), so it runs while either feature is on.
 pub fn apply(cfg: &crate::settings::Config) {
-    let on = cfg.agents.enabled;
+    let on = cfg.agents.enabled || cfg.developer.long_commands;
     let secs = cfg.agents.timeout_secs() as u64;
     let running = STATE.with(|s| {
         let s = s.borrow();
@@ -53,8 +55,11 @@ pub fn apply(cfg: &crate::settings::Config) {
         s.listener.is_some()
     });
     if on && !running {
-        let handler: dyn_ipc::server::Handler = Arc::new(|ev: AgentEvent| {
-            dispatch2::DispatchQueue::main().exec_async(move || on_event(ev));
+        let handler: dyn_ipc::server::Handler = Arc::new(|i: dyn_ipc::server::Incoming| {
+            dispatch2::DispatchQueue::main().exec_async(move || match i {
+                dyn_ipc::server::Incoming::Agent(ev) => on_event(ev),
+                dyn_ipc::server::Incoming::Command(c) => crate::dev::on_dev(dyn_core::dev::DevEvent::CommandDone(c)),
+            });
         });
         let wait: dyn_ipc::server::WaitSecs = Arc::new(AtomicU64::new(secs));
         let started = dyn_ipc::Endpoint::default_for_user()
@@ -79,8 +84,10 @@ pub fn apply(cfg: &crate::settings::Config) {
             let mut s = s.borrow_mut();
             s.listener = None;
             s.wait = None;
-            s.board.pass_all();
         });
+    }
+    if !cfg.agents.enabled {
+        STATE.with(|s| s.borrow_mut().board.pass_all());
     }
     if !on {
         STATE.with(|s| s.borrow_mut().error = None);

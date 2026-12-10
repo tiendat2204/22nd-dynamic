@@ -1171,6 +1171,13 @@ Claude Code / Codex sessions on the island, permission requests answered from it
   `sessionEnd`, `postToolUse`, `userPromptSubmitted`; the per-entry `bash` / `powershell` / `timeoutSec`
   fields follow GitHub's hooks docs and were not in Context7: hand check).
 
+### Developer integration (after the rebase onto main)
+- `22nd-notify command-done --exit N --duration-ms N [--term] [--bundle] [--rex-block] -- <cmd>` (what
+  `assets/shell/22nd-notify.*` call) now reaches the island: `Hello.command` → `server::Incoming::Command`
+  → `Event::Dev(DevEvent::CommandDone)`. The listener runs while Agents **or** Developer › long commands
+  is on; agent messages are still ignored (passed) while Agents is off. The snippets need `22nd-notify` on
+  `PATH` (the app ships it inside the bundle / beside the exe): owner / dev lane to decide how it gets there.
+
 ### Hand-check — macOS (owner)
 0. Click a button within 0.7 s of a card appearing: nothing happens; after that it answers.
 1. Studio › Agents: turn on; Install Hooks… shows a diff of `~/.claude/settings.json` (and `~/.codex` files

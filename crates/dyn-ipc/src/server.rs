@@ -22,8 +22,26 @@ pub const MAX_PER_SEC: u32 = 60;
 /// A client must send its line within this time.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// What a client delivered.
+#[derive(Debug)]
+pub enum Incoming {
+    /// An agent hook or a script's message.
+    Agent(AgentEvent),
+    /// A shell command finished (the Developer snippets).
+    Command(dyn_core::dev::CommandEvent),
+}
+
 /// Receives every accepted message (on a listener thread: hop to the main thread).
-pub type Handler = Arc<dyn Fn(AgentEvent) + Send + Sync + 'static>;
+pub type Handler = Arc<dyn Fn(Incoming) + Send + Sync + 'static>;
+
+/// A handler for agent messages only (command reports are dropped).
+pub fn agents_only(f: impl Fn(AgentEvent) + Send + Sync + 'static) -> Handler {
+    Arc::new(move |i| {
+        if let Incoming::Agent(e) = i {
+            f(e)
+        }
+    })
+}
 
 /// Seconds the app waits for an answer (`agents.timeout_s`), told to each
 /// asking client first ([`crate::Ack`]) so the bridge waits exactly as long.
@@ -84,12 +102,16 @@ fn serve<R: io::Read, W: Write + Send + 'static>(shared: &Shared, reader: R, wri
     if !shared.admit() {
         return;
     }
+    if let Some(cmd) = hello.command {
+        (shared.handler)(Incoming::Command(cmd));
+        return;
+    }
     let mut msg = hello.msg;
     if msg.phase == Phase::Withdrawn {
         return; // only the listener says that
     }
     if !(hello.wait && msg.phase == Phase::Ask) {
-        (shared.handler)(AgentEvent { msg, reply: None });
+        (shared.handler)(Incoming::Agent(AgentEvent { msg, reply: None }));
         return;
     }
     msg.ask_id = shared.asks.fetch_add(1, Ordering::SeqCst) + 1;
@@ -108,12 +130,12 @@ fn serve<R: io::Read, W: Write + Send + 'static>(shared: &Shared, reader: R, wri
         }
     });
     let withdrawn = AgentMsg { phase: Phase::Withdrawn, ..msg.clone() };
-    (shared.handler)(AgentEvent { msg, reply: Some(reply.clone()) });
+    (shared.handler)(Incoming::Agent(AgentEvent { msg, reply: Some(reply.clone()) }));
     if let Some(watch) = watch {
         watch();
         // Hung up before an answer: the request is gone.
         if reply.respond(Decision::Pass) {
-            (shared.handler)(AgentEvent { msg: withdrawn, reply: None });
+            (shared.handler)(Incoming::Agent(AgentEvent { msg: withdrawn, reply: None }));
         }
     }
 }
@@ -379,7 +401,7 @@ mod tests {
     }
 
     fn hello(phase: Phase, wait: bool) -> Hello {
-        Hello { v: crate::VERSION, wait, msg: AgentMsg { session: "s".into(), phase, tool: "Bash".into(), ..Default::default() } }
+        Hello { v: crate::VERSION, wait, command: None, msg: AgentMsg { session: "s".into(), phase, tool: "Bash".into(), ..Default::default() } }
     }
 
     #[test]
@@ -387,7 +409,7 @@ mod tests {
         let path = scratch("status");
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
-        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
+        let l = listen(Endpoint(path.clone()), agents_only(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
@@ -397,11 +419,11 @@ mod tests {
         assert_eq!(ev.msg.phase, Phase::Working);
         assert!(ev.reply.is_none());
         // A second listener on the same path refuses.
-        assert_eq!(listen(Endpoint(path.clone()), Arc::new(|_| {}), w(60)).err().map(|e| e.kind()), Some(io::ErrorKind::AddrInUse));
+        assert_eq!(listen(Endpoint(path.clone()), agents_only(|_| {}), w(60)).err().map(|e| e.kind()), Some(io::ErrorKind::AddrInUse));
         drop(l);
         assert!(!path.exists(), "socket removed");
         // Listening again after a stop works (the old thread ended).
-        let again = listen(Endpoint(path.clone()), Arc::new(|_| {}), w(60)).unwrap();
+        let again = listen(Endpoint(path.clone()), agents_only(|_| {}), w(60)).unwrap();
         drop(again);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
@@ -411,7 +433,7 @@ mod tests {
         let path = scratch("ask");
         let l = listen(
             Endpoint(path.clone()),
-            Arc::new(move |e: AgentEvent| {
+            agents_only(move |e: AgentEvent| {
                 if let Some(r) = e.reply {
                     assert!(e.msg.ask_id > 0);
                     std::thread::spawn(move || r.respond(Decision::Allow));
@@ -430,7 +452,7 @@ mod tests {
         let path = scratch("pass");
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
-        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
+        let l = listen(Endpoint(path.clone()), agents_only(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
         // The app passes: the client sees the end without a decision.
         let ep = l.endpoint.clone();
         let t = std::thread::spawn(move || client::post(&ep, &hello(Phase::Ask, true), Duration::from_secs(3)).unwrap());
@@ -453,7 +475,7 @@ mod tests {
         let path = scratch("ack");
         // The island waits 1 s; the client's own cap is a minute: it gives up
         // after the island's wait plus the margin, not the cap.
-        let l = listen(Endpoint(path.clone()), Arc::new(|_| {}), w(1)).unwrap();
+        let l = listen(Endpoint(path.clone()), agents_only(|_| {}), w(1)).unwrap();
         let t = std::time::Instant::now();
         let got = client::post(&l.endpoint, &hello(Phase::Ask, true), Duration::from_secs(60)).unwrap();
         assert_eq!(got, None);
@@ -463,11 +485,39 @@ mod tests {
     }
 
     #[test]
+    fn a_command_report_arrives_as_one() {
+        let path = scratch("cmd");
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let l = listen(
+            Endpoint(path.clone()),
+            Arc::new(move |i| {
+                if let Incoming::Command(c) = i {
+                    tx.lock().unwrap().send(c).unwrap();
+                }
+            }),
+            w(60),
+        )
+        .unwrap();
+        let cmd = dyn_core::dev::CommandEvent {
+            name: "cargo\u{202E} test".into(),
+            exit: Some(1),
+            duration_ms: Some(4200),
+            source: dyn_core::dev::CommandSource::Shell { term: "rex".into(), bundle: String::new(), rex_block: String::new() },
+        };
+        let h = Hello { v: crate::VERSION, wait: false, command: Some(cmd), msg: AgentMsg::default() };
+        client::post(&l.endpoint, &h, Duration::from_secs(1)).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((got.name.as_str(), got.exit, got.duration_ms), ("cargo test", Some(1), Some(4200)));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn junk_and_client_withdrawals_are_ignored() {
         let path = scratch("junk");
         let (tx, rx) = mpsc::channel::<AgentEvent>();
         let tx = Mutex::new(tx);
-        let l = listen(Endpoint(path.clone()), Arc::new(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
+        let l = listen(Endpoint(path.clone()), agents_only(move |e| tx.lock().unwrap().send(e).unwrap()), w(60)).unwrap();
         {
             use std::io::Write;
             let mut s = std::os::unix::net::UnixStream::connect(&l.endpoint.0).unwrap();

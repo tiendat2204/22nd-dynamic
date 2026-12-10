@@ -7,6 +7,10 @@
 //!     it waits for the island's Allow / Deny and prints the decision JSON.
 //!     When the island is not running, turned off, or does not answer in
 //!     time, it prints NOTHING and exits 0: the agent asks in its terminal.
+//! 22nd-notify command-done --exit <code> --duration-ms <ms> [--term <t>]
+//!                          [--bundle <id>] [--rex-block <id>] -- <command line>
+//!     A shell command finished (the Developer snippets in `assets/shell`);
+//!     silent, exit 0, whether or not the island listens.
 //! 22nd-notify send --title <text> [--body <text>] [--icon <symbol>]
 //!                  [--status info|working|waiting|done|error] [--id <key>]
 //!     Shows a message from a script. Exits 1 when the island is not running
@@ -42,6 +46,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("send") => run_send(&args[1..]),
+        Some("command-done") => {
+            run_command_done(&args[1..]);
+            // The shell snippets never wait on or report the bridge.
+            ExitCode::SUCCESS
+        }
         Some("--version" | "-V") => {
             println!("22nd-notify {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -55,6 +64,25 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `command-done`: report a finished shell command (best effort, silent).
+fn run_command_done(args: &[String]) {
+    let (opts, cmd) = match args.iter().position(|a| a == "--") {
+        Some(i) => (&args[..i], args[i + 1..].join(" ")),
+        None => (args, String::new()),
+    };
+    let Ok(a) = parse_args(opts) else { return };
+    let get = |k: &str| a.get(k).unwrap_or("").to_string();
+    let command = dyn_core::dev::CommandEvent {
+        name: cmd,
+        exit: a.get("exit").and_then(|v| v.parse().ok()),
+        duration_ms: a.get("duration-ms").and_then(|v| v.parse().ok()),
+        source: dyn_core::dev::CommandSource::Shell { term: get("term"), bundle: get("bundle"), rex_block: get("rex-block") },
+    };
+    let Some(endpoint) = Endpoint::default_for_user() else { return };
+    let hello = Hello { v: VERSION, wait: false, command: Some(command), msg: AgentMsg::default() };
+    let _ = client::post(&endpoint, &hello, Duration::from_secs(2));
 }
 
 /// `--name value` pairs and bare words.
@@ -100,7 +128,7 @@ fn run_hook(args: &[String]) {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&input) else { return };
     let Some(call) = hook::parse(source, a.words.first().map(String::as_str), &json) else { return };
     let Some(endpoint) = Endpoint::default_for_user() else { return };
-    let hello = Hello { v: VERSION, wait: call.wait, msg: call.msg };
+    let hello = Hello { v: VERSION, wait: call.wait, command: None, msg: call.msg };
     let Ok(Some(decision)) = client::post(&endpoint, &hello, Duration::from_secs(wait)) else { return };
     if let Some(out) = hook::decision_output(decision, call.always_rule.as_ref()) {
         println!("{out}");
@@ -143,7 +171,7 @@ fn run_send(args: &[String]) -> ExitCode {
         eprintln!("22nd-notify: no home folder");
         return ExitCode::FAILURE;
     };
-    match client::post(&endpoint, &Hello { v: VERSION, wait: false, msg }, Duration::from_secs(2)) {
+    match client::post(&endpoint, &Hello { v: VERSION, wait: false, command: None, msg }, Duration::from_secs(2)) {
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("22nd-notify: 22nd Dynamic is not running, or Agents is turned off");

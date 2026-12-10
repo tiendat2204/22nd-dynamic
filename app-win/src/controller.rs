@@ -507,9 +507,14 @@ fn apply_agents(cfg: &Config) {
         }
         s.agents.is_some()
     });
-    if cfg.agents.enabled && !running {
+    // Also carries the Developer snippets' "command finished" reports.
+    let on = cfg.agents.enabled || cfg.developer.long_commands;
+    if on && !running {
         let sink = ui::sink();
-        let handler: dyn_ipc::server::Handler = Arc::new(move |ev| sink(Event::Agent(ev)));
+        let handler: dyn_ipc::server::Handler = Arc::new(move |i| match i {
+            dyn_ipc::server::Incoming::Agent(ev) => sink(Event::Agent(ev)),
+            dyn_ipc::server::Incoming::Command(c) => sink(Event::Dev(dyn_core::dev::DevEvent::CommandDone(c))),
+        });
         let wait: dyn_ipc::server::WaitSecs = Arc::new(std::sync::atomic::AtomicU64::new(secs));
         let started = dyn_ipc::Endpoint::default_for_user()
             .ok_or_else(|| "no user SID".to_string())
@@ -528,7 +533,7 @@ fn apply_agents(cfg: &Config) {
                 }
             }
         });
-    } else if !cfg.agents.enabled {
+    } else if !on {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
             s.agents = None;
