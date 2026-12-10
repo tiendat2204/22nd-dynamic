@@ -1053,6 +1053,80 @@ The Rex watcher does not run on Windows yet (owner: hidden), so neither feature 
 - The first Studio open before any host read blocks the main thread for one `rex hosts --json` (normally tens of ms).
 - Remote waiting / port cards are dropped when this Mac's Rex quits (the app's `RexGone` clears every Rex card); remote running blocks come back at once.
 
+## Rex: live output peek, progress and first error — 2026-12-10, needs a hand check
+
+Studio › System › Developer › **Show live output and errors from Rex** (on by default, needs Rex on) and
+**Open error files in VS Code** (off). macOS only; Windows has no Rex watcher yet (TODO below).
+
+- **Rex output API (read-only, Rex 1.0.1, API revision 31).** `com.superlogical.terminal.format`
+  `{"format":"text","max_bytes":N,"trim":true,"unwrap":true}` answers `{"content","id","total"}`: the
+  *first* N bytes and, when more remains, a result `id`; `com.superlogical.terminal.blob_read`
+  `{"id","offset":total-N,"max_bytes":N}` then gives the tail (`{"data","total","eof"}`). A short output
+  comes whole in the first reply (no `id`). `com.superlogical.terminal.pwd` gives `{"pwd":"file://host/path"}`
+  (OSC 7). There is no tail-only call: each read makes the server format the whole scrollback and keep the
+  result for a few minutes; measured, it keeps only the newest ~8 results (older ones answer `not_found`),
+  so memory stays bounded. ~65 ms for two calls on a 370 KB scrollback. `rex capture` was not used (no
+  byte limit). Requests: `dyn_rex::output::ReadCall` (tested list), always `--autostart=false`, ids
+  validated; `Hub::read_output` routes to the block's server, and never asks a remote host for its pwd.
+- **Parser** `dyn_core::peek` (pure, 25 tests on real / redacted output): `strip_escapes` (CSI, OSC, DCS…,
+  C0/C1, bidi overrides, zero-width), `\r` rewrites, `last_line`; `progress`: cargo `Building [=> ] n/m`,
+  ninja / docker / bazel `[n/m]`, Jest `Tests: … N total`, Vitest `Tests … (N)`, and on the last line only
+  `NN%` and `(n/m)`; nothing else (no fake progress). `first_error`: rustc `error[E…]` + `-->`, cargo test
+  panics (with the new `thread 'x' (id)` form), tsc (both forms), ESLint stylish / unix, GCC / Clang, go
+  build / go test, Vitest, Jest, pytest, Python tracebacks, then plain `error:` / `npm ERR!`; cargo's
+  summary lines are skipped.
+- **Running card.** One Rex block running one (non-ignored) command for 10 s: its tail is read, then a
+  running card arrives (outline terminal glyph, the program, the progress counter as the trailing value, a
+  thin neutral bar, the last line in mono) for 6 s (hover holds), then rests as the pill with a progress
+  ring and percentage. It stands in for the "running" pill and goes when the command ends (the Done /
+  Failed card then arrives as before). Reads: every 2 s while the card shows; while only the pill shows,
+  every 3 s (slower for long scrollbacks, up to 15 s) and only if progress was found; otherwise none. Not
+  while two or more blocks run, and no card over the block you are looking at (Rex in front, block on
+  screen) unless "always show". Updates go in place: `Arbiter::update_payload` (same recency, so it never
+  steals the island from a newer card), `Island::update_live_card` (no re-arrival, no bounce, fixed 380 pt
+  width; it grows 6 pt once a bar appears).
+- **First error.** A failed command (shell snippet exit code ≠ 0) in a Rex block the watcher knows: the tail
+  and pwd are read once (≤ 1.5 s, then the card shows without it) and the first error becomes the failure
+  card's second line (mono). Rex alone (no snippet) never knows exit codes, so no error line then.
+- **Opening a file (security).** Only when the error names `file:line` and: the pwd is a `file://` URL of
+  this Mac (empty host, `localhost` or `/bin/hostname`) or an absolute path; the path from the output
+  has no control / format characters, no `~`, URL or leading `-`; `canonicalize` of pwd and of the joined
+  path, the file inside the canonical pwd (symlinks out refused), a regular file, and an extension on a
+  source / text allow-list (`dyn_core::peek::OPENABLE`: no `.command`, `.sh`, `.app`, `.jar`, `.pkg`,
+  `.html`, `.webloc`…, which a default handler could run). The click carries a token (`dev-open:N`),
+  never the path; the check runs again on click; the file opens with `NSWorkspace openURL` (default app),
+  or `vscode://file/<percent-encoded abs>:<line>:<col>` with the setting (falls back to the default app).
+  Nothing from the output is executed or passed to a shell. Otherwise a click focuses the Rex block.
+- **Demos.** `--demo-command=progress` (running card, updates in place after 2 s, then the pill with the
+  ring), `--demo-command=fail-error` (failed build with `error[E0308]`). No Rex, no shell.
+- **Privacy.** The peek shows a terminal's last line on the island (screen sharing!): Studio's toggle turns
+  it off; nothing is logged or stored.
+
+### Hand-check — macOS (owner)
+
+1. In a Rex block run `cargo build --release` on a cold target: after ~10 s the running card shows
+   `cargo`, `n/m` and the bar, the last line updating every ~2 s, then the pill with a ring and `NN%`;
+   the "running" pill is gone meanwhile; when it finishes the Finished card arrives.
+2. `sleep 30` (no output of its own): after 10 s a card whose second line is the last line on screen (the
+   typed command), no bar; once the card goes nothing more is read (no `rex api call` processes).
+3. Two blocks running: the "2 running" pill, no running card.
+4. With the shell snippet installed, a failing `cargo build` in Rex: the Failed card's second line is the
+   `error[E…]` line; click opens `src/…rs` in its default app (VS Code at the line with the setting on);
+   an error naming a file outside the block's directory, or a `.sh`, only focuses the block.
+5. `npx tsc`, `npx eslint .`, `npx vitest run`, `pytest`, `go test` failures: their first error shows.
+6. Studio: turning "Show live output…" off ends a running card and brings the pill back; the VS Code row
+   follows it.
+7. Rex block on screen with Rex in front: no running card (pill only).
+8. A remote Rex host's block: running card and error line work, the file never opens.
+9. `cargo run -p dyn-rex --example rex_peek <session> <block>` prints the read's shape (`--show` for text).
+
+### Windows TODO
+
+`dyn_core::peek`, `dyn_style::dev::{running_card, with_error, live_rects}` and `dyn_rex::output` are
+portable; app-win has no Rex watcher, so nothing is wired and Studio has no row (owner: hide Rex there for
+now). When the watcher lands: follow `follow_peek` / `read_first_error` in `app/src/dev.rs`, and open files
+with `ShellExecuteW` "open" only after the same `peek::resolve` check.
+
 ## Verified on a real Mac (2026-12-09)
 
 Real app, real Chrome/YouTube media, pointer driven with CGEvents (no clicks by hand yet):
