@@ -241,6 +241,11 @@ fn rex_on() -> bool {
     DEV.with(|d| d.borrow().rex_on)
 }
 
+/// Studio's "Show brand logos" (`agents.brand_logos`): tool logos on cards.
+fn logos() -> bool {
+    settings::read(|c| c.agents.brand_logos)
+}
+
 fn lang() -> Language {
     DEV.with(|d| d.borrow().lang)
 }
@@ -319,7 +324,7 @@ fn on_running(blocks: &[RunningBlock]) {
         return;
     }
     let first = shown[0];
-    let a = Activity { icon: dyn_style::dev::RUNNING_ICON.into(), text: text.clone(), level: None, tint: dyn_style::dev::running_tint(), id: 0 };
+    let a = Activity { icon: dyn_style::dev::RUNNING_ICON.into(), text: text.clone(), level: None, tint: dyn_style::dev::running_tint(), command: None, id: 0 };
     let id = show(Kind::DevRunning, 0, a, DEV_RUNNING_SECS, focus_click(&first.session_id, &first.block_id));
     DEV.with(|d| d.borrow_mut().running = Some((id, text)));
 }
@@ -329,7 +334,7 @@ fn on_running(blocks: &[RunningBlock]) {
 fn card_activity(card: &dyn_style::dev::Card) -> Activity {
     let (r, g, b, _) = card.status.tint();
     let text = format!("{}{} · {}", crate::polish::DEV_MARK, card.title, card.subtitle);
-    Activity { icon: card.icon.into(), text, level: None, tint: (r, g, b), id: 0 }
+    Activity { icon: card.icon.into(), text, level: None, tint: (r, g, b), command: None, id: 0 }
 }
 
 /// A block waits for you, finished or failed (or stopped waiting).
@@ -406,7 +411,8 @@ fn show_command(ev: &CommandEvent) {
         CommandSource::Rex { session_id, block_id, .. } => focus_click(session_id, block_id),
         CommandSource::Shell { .. } => None,
     };
-    let a = crate::glance::command_activity(ev, lang());
+    let hint = click.as_ref().is_some_and(DevAction::is_focus);
+    let a = crate::glance::command_activity(ev, lang(), hint, logos());
     show(Kind::DevStatus, key, a, DEV_DONE_SECS, click);
 }
 
@@ -469,6 +475,6 @@ pub fn demo(kind: &str) {
             source: CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() },
         }
     };
-    let a = crate::glance::command_activity(&ev, settings::read(|c| c.system.language));
+    let a = crate::glance::command_activity(&ev, settings::read(|c| c.system.language), kind != "fail", logos());
     show(Kind::DevStatus, key_of(&ev.name), a, 600.0, None);
 }

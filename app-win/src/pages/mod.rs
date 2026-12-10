@@ -146,6 +146,7 @@ pub fn focus_done_activity(lang: Language, id: u64) -> Activity {
         text: strings::focus_done(lang).into(),
         level: None,
         tint: dyn_style::look::SYSTEM_ORANGE,
+        command: None,
         id,
     }
 }

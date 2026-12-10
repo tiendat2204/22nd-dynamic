@@ -58,7 +58,7 @@ pub fn agent_activity(kind: Kind, msg: &dyn_core::agent::AgentMsg, lang: Languag
         Kind::Agent | Kind::AgentAsk => tok::title(msg),
         _ => format!("{} · {}", tok::title(msg), sub),
     };
-    Activity { icon: tok::glyph(msg, logos).to_string(), text, level: None, tint: (r, g, b), id: 0 }
+    Activity { icon: tok::glyph(msg, logos).to_string(), text, level: None, tint: (r, g, b), command: None, id: 0 }
 }
 
 /// Volume steps of scroll-volume (1/16 of the range, like macOS).
@@ -190,6 +190,13 @@ impl Reaction {
             audio_route_changed: self.audio_route_changed || o.audio_route_changed,
         }
     }
+}
+
+/// A card that dwells its own time (`dyn_style::alert::DWELL`, hover holds
+/// it): an alert card, or a compact command card (not the live running one,
+/// which `crate::dev` turns into its pill).
+fn dwells(a: &Activity) -> bool {
+    crate::polish::alert_for(&a.icon, &a.text).is_some() || a.command.as_ref().is_some_and(|c| !c.live)
 }
 
 /// Everything the island derives from system events.
@@ -469,7 +476,7 @@ impl SystemState {
     /// its own words ("Updating to 0.3.0") and level, whatever
     /// `system.downloads` says; ticks update it in place.
     pub fn show_update_progress(&mut self, text: String, level: Option<f32>) -> Reaction {
-        let a = Activity { icon: crate::glance::DOWNLOAD_ICON.into(), text, level, tint: dyn_style::download::TINT, id: 0 };
+        let a = Activity { icon: crate::glance::DOWNLOAD_ICON.into(), text, level, tint: dyn_style::download::TINT, command: None, id: 0 };
         self.push(Kind::Download, a)
     }
 
@@ -512,7 +519,7 @@ impl SystemState {
     /// 100%, is re-shown); a push of the same slot replaces the previous one.
     pub fn push(&mut self, kind: Kind, a: Activity) -> Reaction {
         // Alert-worthy events show as the alert card for its dwell.
-        let alert = crate::polish::alert_for(&a.icon, &a.text).is_some();
+        let alert = dwells(&a);
         let p = if alert {
             self.arbiter.push_for(kind, a, self.now, dyn_style::alert::DWELL)
         } else {
@@ -557,7 +564,7 @@ impl SystemState {
     /// [`SystemState::push`] into a keyed slot (one live entry per key) for `secs` (an alert card dwells its own
     /// time, hover holding it). Returns the arbiter id.
     pub fn push_keyed_for(&mut self, kind: Kind, key: u64, a: Activity, secs: f64) -> (Reaction, u64) {
-        let alert = crate::polish::alert_for(&a.icon, &a.text).is_some();
+        let alert = dwells(&a);
         let secs = if alert { dyn_style::alert::DWELL } else { secs };
         let p = self.arbiter.push_keyed_for(kind, key, a, self.now, secs);
         if alert {
@@ -936,7 +943,7 @@ pub fn lock_activity(h: HudState, lang: Language) -> Activity {
         text: t_in(lang, key).into(),
         level: None,
         tint: if on { (1.0, 1.0, 1.0) } else { LOCK_OFF_TINT },
-        id: 0,
+        command: None, id: 0,
     }
 }
 
@@ -956,7 +963,7 @@ pub fn device_activity(d: &DeviceEvent, lang: Language) -> Activity {
         text: t_in(lang, key).replace("{n}", &name),
         level: None,
         tint: if d.connected { DEVICE_IN_TINT } else { DEVICE_OUT_TINT },
-        id: 0,
+        command: None, id: 0,
     }
 }
 
@@ -976,7 +983,7 @@ pub fn hud_activity(h: HudState) -> Activity {
         text: if h.muted { dyn_style::speech::MUTED.into() } else { String::new() },
         level: Some(if h.muted { 0.0 } else { h.level }),
         tint: (1.0, 1.0, 1.0),
-        id: 0,
+        command: None, id: 0,
     }
 }
 
@@ -988,7 +995,7 @@ pub fn banner_activity(b: &Banner) -> Activity {
         text: short(&format!("{}: {}", b.app, b.title), 60),
         level: None,
         tint: banner::accent_rgb(b.accent),
-        id: 0,
+        command: None, id: 0,
     }
 }
 
@@ -999,7 +1006,7 @@ pub fn power_activity(p: &PowerState) -> Activity {
         text: format!("{}%", p.percent),
         level: Some(f32::from(p.percent) / 100.0),
         tint: dyn_style::look::SYSTEM_GREEN,
-        id: 0,
+        command: None, id: 0,
     }
 }
 
@@ -1015,7 +1022,7 @@ pub fn bluetooth_activity(b: &BluetoothEvent) -> Activity {
         text,
         level: None,
         tint: if b.connected { (0.35, 0.65, 1.0) } else { (0.7, 0.7, 0.75) },
-        id: 0,
+        command: None, id: 0,
     }
 }
 
@@ -1522,7 +1529,7 @@ mod tests {
             text: "Done".into(),
             level: None,
             tint: (1.0, 0.7, 0.25),
-            id: 0,
+            command: None, id: 0,
         };
         let r = s.at(2.0).push(Kind::FocusDone, done);
         assert!(r.refresh && r.rearm);

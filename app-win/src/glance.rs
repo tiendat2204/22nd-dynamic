@@ -126,7 +126,7 @@ pub fn download_activity(ev: &DownloadEvent, lang: Language) -> Option<Activity>
         None if ev.bytes > 0 => (format!("{name}{SEP}{}", fmt_bytes(ev.bytes)), None),
         None => (name, None),
     };
-    Some(Activity { icon: DOWNLOAD_ICON.into(), text, level, tint: dyn_style::download::TINT, id: 0 })
+    Some(Activity { icon: DOWNLOAD_ICON.into(), text, level, tint: dyn_style::download::TINT, command: None, id: 0 })
 }
 
 /// The download pill's name and trailing value: "45%" with a level, the
@@ -155,20 +155,52 @@ pub fn download_done(ev: &DownloadEvent, lang: Language) -> Activity {
         ),
         level: None,
         tint: (r, g, b),
-        id: 0,
+        command: None, id: 0,
     }
 }
 
 // ---------------------------------------------------------------- developer
 
-/// The "long command finished" card (`dyn_style::dev::command_card`):
-/// "cargo build · Finished · 1m 23s", marked as a developer card
-/// (`polish::DEV_MARK`: `polish::alert_for` splits the title off).
-pub fn command_activity(ev: &dyn_core::dev::CommandEvent, lang: Language) -> Activity {
+/// The "long command finished" card (`dyn_style::dev::command_card`) as the
+/// compact command card: "cargo build" in mono over "Finished · api", the
+/// duration trailing. `hint`: a click jumps to its Rex block; `logos`:
+/// Studio's "Show brand logos" (the tool's logo, the status as its badge).
+pub fn command_activity(ev: &dyn_core::dev::CommandEvent, lang: Language, hint: bool, logos: bool) -> Activity {
     let card = dyn_style::dev::command_card(ev, |k| t_in(lang, k));
+    let logo = dyn_style::logo::for_command(&ev.name).filter(|_| logos).map(|l| l.token());
+    card_activity(card, CardHints { focus: hint, open: false }, false, logo)
+}
+
+/// What a click on a command card does (the hint glyph at its second row's end).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CardHints {
+    /// Jumps to its Rex block.
+    pub focus: bool,
+    /// Opens the file its first error names.
+    pub open: bool,
+}
+
+/// A `dyn_style::dev` card as the compact command card; `live`: the running
+/// card (fixed width, the neutral working tint, texts updated in place).
+pub fn card_activity(card: dyn_style::dev::Card, hints: CardHints, live: bool, logo: Option<String>) -> Activity {
     let (r, g, b, _) = card.status.tint();
-    let text = format!("{}{}{SEP}{}", crate::polish::DEV_MARK, card.title, card.subtitle);
-    Activity { icon: card.icon.into(), text, level: None, tint: (r, g, b), id: 0 }
+    Activity {
+        icon: card.icon.into(),
+        text: card.title,
+        level: None,
+        tint: if live { dyn_style::dev::running_tint() } else { (r, g, b) },
+        command: Some(crate::island::CommandLook {
+            line: card.line,
+            trailing: card.trailing,
+            hint: hints.focus || hints.open,
+            open_hint: hints.open,
+            mono_line: card.mono_line,
+            progress: card.progress,
+            live,
+            logo,
+        }),
+        id: 0,
+    }
 }
 
 // ---------------------------------------------------------------- system notices
@@ -216,7 +248,7 @@ pub fn notice_activity(n: &SysNotice, lang: Language) -> Activity {
             BLUE,
         ),
     };
-    Activity { icon: icon.into(), text, level: None, tint, id: 0 }
+    Activity { icon: icon.into(), text, level: None, tint, command: None, id: 0 }
 }
 
 // ---------------------------------------------------------------- idle glance

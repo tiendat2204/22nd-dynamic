@@ -254,7 +254,7 @@ fn volume_activity() -> island::Activity {
         text: "Volume".into(),
         level: Some(0.62),
         tint: (1.0, 1.0, 1.0),
-        id: 1,
+        command: None, id: 1,
     }
 }
 
@@ -273,7 +273,7 @@ fn demo_alert_activity(kind: &str) -> island::Activity {
     use dyn_style::status::Status;
     let status = |s: Status, text: &str| {
         let (r, g, b, _) = s.tint();
-        island::Activity { icon: s.symbol().into(), text: text.into(), level: None, tint: (r, g, b), id: 0 }
+        island::Activity { icon: s.symbol().into(), text: text.into(), level: None, tint: (r, g, b), command: None, id: 0 }
     };
     match kind {
         "working" => status(Status::Working, "Building release"),
@@ -284,14 +284,14 @@ fn demo_alert_activity(kind: &str) -> island::Activity {
             text: "AirPods Pro · 80%".into(),
             level: None,
             tint: (0.35, 0.65, 1.0),
-            id: 0,
+            command: None, id: 0,
         },
         "usb" => island::Activity {
             icon: "cable.connector".into(),
             text: "Kingston connected".into(),
             level: None,
             tint: (0.2, 0.83, 0.6),
-            id: 0,
+            command: None, id: 0,
         },
         _ => pages::focus_done_activity(settings::read(|c| c.system.language), 0),
     }
@@ -305,6 +305,7 @@ fn charging_bubble(id: u64) -> island::Bubble {
         text: "85%".into(),
         level: Some(0.85),
         tint: dyn_style::look::SYSTEM_GREEN,
+        command: None,
         id,
     })
 }

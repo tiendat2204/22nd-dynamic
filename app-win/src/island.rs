@@ -85,6 +85,8 @@ mod extras;
 mod banner_view;
 #[path = "ask_view.rs"]
 mod ask_view;
+#[path = "command_view.rs"]
+mod command_view;
 
 /// A transient live activity.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,8 +99,36 @@ pub struct Activity {
     pub level: Option<f32>,
     /// Tint for icon + level bar (sRGB).
     pub tint: (f64, f64, f64),
+    /// The compact command card (`dyn_style::dev::command_rects`): a long
+    /// command finished, or one runs in Rex (`text`: the command, in the
+    /// monospaced face; `icon`: the status glyph). `None`: any other activity.
+    pub command: Option<CommandLook>,
     /// Unique per event (assigned by the controller) so repeats are re-shown.
     pub id: u64,
+}
+
+/// The compact command card's parts besides the glyph and the command (the
+/// macOS `CommandLook`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommandLook {
+    /// Second row: the state and where it ran ("Failed · exit 101 · api").
+    pub line: String,
+    /// Trailing value on the first row: the duration ("2m 10s"); may be empty.
+    pub trailing: String,
+    /// A click jumps to the command's Rex block: show the hint glyph.
+    pub hint: bool,
+    /// The hint opens the file an error names (`dyn_style::dev::OPEN_HINT_ICON`).
+    pub open_hint: bool,
+    /// `line` is program output (the last line, the first error): monospaced.
+    pub mono_line: bool,
+    /// The running card's progress bar (0..=1); `None`: no bar.
+    pub progress: Option<f32>,
+    /// A live card (`dyn_style::dev::live_rects`, fixed width; its texts
+    /// change in place).
+    pub live: bool,
+    /// A dev tool's logo token (`dyn_style::logo`, `logo:vite`) in the
+    /// glyph's place; the status glyph (`icon`) becomes its badge.
+    pub logo: Option<String>,
 }
 
 /// What the split bubble shows.
@@ -1768,6 +1798,9 @@ struct ActivityView {
     banner: banner_view::BannerView,
     /// An AI agent's permission request (drawn instead of the parts above).
     ask: ask_view::AskView,
+    /// The compact command card (drawn instead of the parts above while the
+    /// attached activity carries a [`CommandLook`]).
+    command: command_view::CommandView,
     /// The parts are laid out for a download (`Some(has a level)`), not the
     /// plain pill (`glance::download_rects`).
     labeled: Cell<Option<bool>>,
@@ -2091,6 +2124,7 @@ impl Views {
             let banner = banner_view::BannerView::build(r, &root)?;
             let alert = AlertView::build(r, &root)?;
             let ask = ask_view::AskView::build(r, &root)?;
+            let command = command_view::CommandView::build(r, &root)?;
             ActivityView {
                 root,
                 icon_root,
@@ -2108,6 +2142,7 @@ impl Views {
                 banner,
                 alert,
                 ask,
+                command,
                 labeled: Cell::new(None),
             }
         };
@@ -2638,6 +2673,9 @@ impl Island {
             if let Some(l) = self.banner_layout()? {
                 return Ok(l.size);
             }
+            if let Some(r) = self.command_rects()? {
+                return Ok(r.size);
+            }
             if self.alert_on().is_some() {
                 return Ok(dyn_style::alert::SIZE);
             }
@@ -2666,6 +2704,13 @@ impl Island {
     fn download_on(&self) -> Option<bool> {
         let d = self.display.borrow();
         d.activity.as_ref().filter(|a| a.icon == crate::glance::DOWNLOAD_ICON).map(|a| a.level.is_some())
+    }
+
+    /// The compact command card's layout, while the attached activity is one.
+    fn command_rects(&self) -> Result<Option<dyn_style::dev::CommandRects>> {
+        let d = self.display.borrow();
+        let Some((a, look)) = d.activity.as_ref().and_then(|a| a.command.as_ref().map(|l| (a, l))) else { return Ok(None) };
+        command_view::CommandView::measure(&self.renderer, &a.text, look).map(Some)
     }
 
     /// The alert card's content, while the attached activity is one.
@@ -2882,9 +2927,15 @@ impl Island {
         };
         let old_expanded = self.size_for(Mode::Expanded)?;
         let old_compact = self.size_for(Mode::Compact)?;
+        let old_card = self.size_for(Mode::Activity)?;
         let old_idle_w = self.size_for(Mode::Idle)?.0;
         let privacy_changed = old_privacy != d.privacy;
         let activity_changed = old_activity != d.activity;
+        // The running card's texts changed in place (same entry): no re-arrival.
+        let live_update = match (&old_activity, &d.activity) {
+            (Some(o), Some(n)) => o.id == n.id && n.command.as_ref().is_some_and(|c| c.live),
+            _ => false,
+        };
         let bubble_changed = old_bubble != d.bubble;
         *self.display.borrow_mut() = d;
         let idle_changed = old_idle != self.idle_text();
@@ -2935,6 +2986,12 @@ impl Island {
             self.apply(Mode::Expanded, true)
         } else if resting != mode {
             self.apply(resting, true)
+        } else if mode == Mode::Activity && live_update {
+            // The running card grows once its bar appears; otherwise the texts are enough.
+            if self.size_for(Mode::Activity)? != old_card {
+                self.apply(Mode::Activity, true)?;
+            }
+            Ok(())
         } else if mode == Mode::Activity && activity_changed {
             // Same mode, new activity: a small bounce re-asserts it.
             self.apply(Mode::Activity, true)
@@ -4018,10 +4075,12 @@ impl Island {
         a.ask.set_visible(ask.is_some())?;
         let banner = d.banner.as_ref().filter(|_| act.icon == crate::banner::ICON && ask.is_none());
         a.banner.set_visible(banner.is_some())?;
-        let alert = polish::alert_for(&act.icon, &act.text).filter(|_| banner.is_none() && ask.is_none());
+        let cmd = act.command.clone().filter(|_| banner.is_none() && ask.is_none());
+        let alert = polish::alert_for(&act.icon, &act.text).filter(|_| banner.is_none() && ask.is_none() && cmd.is_none());
         a.alert.root.SetIsVisible(alert.is_some())?;
+        a.command.root.SetIsVisible(cmd.is_some())?;
         for v in [a.icon_root.cast::<Visual>()?, a.text.visual().cast()?, a.value.root().cast()?] {
-            v.SetIsVisible(banner.is_none() && alert.is_none() && ask.is_none())?;
+            v.SetIsVisible(banner.is_none() && alert.is_none() && ask.is_none() && cmd.is_none())?;
         }
         if let Some(q) = ask {
             // A new request on the card: its buttons re-arm.
@@ -4038,6 +4097,30 @@ impl Island {
             let words = ask_view::AskView::spoken(&q, lang);
             let fresh = a.spoken.borrow_mut().should(cue, live::kind(&act.icon), &words);
             drop(d);
+            if fresh {
+                crate::uia::announce(&words);
+            }
+            return Ok(());
+        }
+        if let Some(look) = cmd {
+            // The compact command card replaces the icon / text / level parts.
+            a.track.SetIsVisible(false)?;
+            a.level.set(None);
+            a.alert.stop_loops()?;
+            *a.kind.borrow_mut() = Some(live::kind(&act.icon).to_string());
+            let rects = command_view::CommandView::measure(&self.renderer, &act.text, &look)?;
+            a.command.show(&rects, &act.icon, rgb_a(act.tint, 1.0), &act.text, &look)?;
+            let words = command_view::CommandView::spoken(&act.text, &look);
+            let fresh = a.spoken.borrow_mut().should(cue, live::kind(&act.icon), &words);
+            drop(d);
+            if cue {
+                let springs = self.springs.get();
+                let on_screen = self.mode() == Mode::Activity;
+                a.command.bounce(self.compositor(), &springs, on_screen)?;
+                if on_screen && springs.glint && self.glass.rim_on() && self.cfg.borrow().glass.glint {
+                    self.glass.sweep(rects.size.0, rects.size.1 / 2.0)?;
+                }
+            }
             if fresh {
                 crate::uia::announce(&words);
             }

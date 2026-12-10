@@ -208,7 +208,7 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
         effect,
     };
     let status = [Status::Working, Status::Blocked, Status::Done, Status::Error].into_iter().find(|s| s.symbol() == icon);
-    // Developer cards (`glance::command_activity`): marked, "title · subtitle"; the
+    // Developer cards (Rex status, `dev::card_activity`): marked, "title · subtitle"; the
     // terminal glyph is a finished command without an exit code.
     if let Some(rest) = text.strip_prefix(DEV_MARK) {
         let s = status.or((icon == "terminal").then_some(Status::Done))?;

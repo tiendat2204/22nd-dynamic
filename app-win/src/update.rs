@@ -257,7 +257,7 @@ fn take_pill() {
 
 /// A short notice on the island (the failure, the folder fallback).
 fn notice(icon: &str, text: &str, tint: (f64, f64, f64)) {
-    let a = Activity { icon: icon.into(), text: text.into(), level: None, tint, id: 0 };
+    let a = Activity { icon: icon.into(), text: text.into(), level: None, tint, command: None, id: 0 };
     crate::controller::with_system(|sys| (sys.push(Kind::Notice, a), ()));
 }
 
