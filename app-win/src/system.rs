@@ -959,7 +959,8 @@ impl SystemState {
     /// What the trailing side shows for `o`.
     fn pair_slot(&self, o: &dyn_core::pair::Occupant) -> PairSlot {
         use dyn_core::pair::{self as pr, Member, SlotContent};
-        let since = self.since.iter().find(|(m, _)| *m == o.member).map(|(_, t)| *t);
+        // A working side counts from its run's start (`Entry::since`).
+        let since = dyn_core::pair::started(&self.arbiter, o).or_else(|| self.since.iter().find(|(m, _)| *m == o.member).map(|(_, t)| *t));
         let elapsed = since.map(|t| (self.now - t).max(0.0));
         let activity = self.occupant_activity(&dyn_core::pair::Occupant { count: 1, ..*o });
         let (icon, tint) = activity.as_ref().map_or((String::new(), (1.0, 1.0, 1.0)), |a| (a.icon.clone(), a.tint));

@@ -30,6 +30,7 @@ pub mod quota;
 pub mod rex;
 pub mod rex_hosts;
 pub mod rex_ports;
+pub mod schedule;
 pub mod status;
 pub mod tint;
 pub mod visualizer;

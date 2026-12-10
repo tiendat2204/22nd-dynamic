@@ -183,6 +183,12 @@ impl Kind {
         matches!(self, Kind::Agent | Kind::AgentWaiting | Kind::AgentAsk | Kind::AgentDone)
     }
 
+    /// The run in this slot is over (done, or waiting for the user): the
+    /// next push of the slot starts a new one ([`Entry::since`]).
+    pub fn ends_run(self) -> bool {
+        matches!(self, Kind::AgentDone | Kind::AgentWaiting)
+    }
+
     /// A keyed kind ([`Arbiter::push_keyed_for`]): one slot per key.
     pub fn is_keyed(self) -> bool {
         matches!(self, Kind::DevStatus) || self.is_agent()
@@ -259,6 +265,12 @@ pub struct Entry<T> {
     pub key: u64,
     /// Clock time (seconds) the entry disappears.
     pub deadline: f64,
+    /// Clock time (seconds) this run began: a push that replaces a live
+    /// entry of its slot keeps that entry's start (an agent session's next
+    /// hook event, Rex running's next count), unless the replaced entry
+    /// ended the run ([`Kind::ends_run`]). Side by side shows it as the
+    /// elapsed minutes (`crate::pair::started`).
+    pub since: f64,
     /// Push order, for "newest wins" within a rank.
     seq: u64,
 }
@@ -343,10 +355,14 @@ impl<T> Arbiter<T> {
         let slot = kind.slot(key);
         self.seq += 1;
         let id = self.seq;
-        let entry = Entry { kind, id, payload, key, deadline: now + secs.max(0.0), seq: self.seq };
+        let mut entry = Entry { kind, id, payload, key, deadline: now + secs.max(0.0), since: now, seq: self.seq };
         let arrival = match self.entries.iter().position(|e| e.kind.slot(e.key) == slot && e.deadline > now) {
             Some(i) => {
-                let same = self.entries[i].kind == kind;
+                let old = &self.entries[i];
+                let same = old.kind == kind;
+                if !old.kind.ends_run() {
+                    entry.since = old.since;
+                }
                 self.entries[i] = entry;
                 !same
             }
@@ -903,5 +919,39 @@ mod tests {
         assert_eq!(a.get(run.id).map(|e| (e.payload, e.deadline)), Some(("run 2", 100.0)));
         assert!(a.remove(run.id));
         assert!(!a.update_payload(run.id, "gone"));
+    }
+
+    #[test]
+    fn a_run_keeps_its_start_across_re_pushes() {
+        let mut a = A::new();
+        let w = a.push_keyed_for(Kind::Agent, 1, "w", 10.0, AGENT_WORKING_SECS);
+        assert_eq!(a.get(w.id).unwrap().since, 10.0);
+        // Each hook event re-pushes the session: the run started at 10.
+        let w2 = a.push_keyed_for(Kind::Agent, 1, "w2", 70.0, AGENT_WORKING_SECS);
+        assert_eq!(a.get(w2.id).unwrap().since, 10.0);
+        // An ask in between belongs to the same run.
+        a.push_keyed_for(Kind::AgentAsk, 1, "ask", 80.0, AGENT_ASK_SECS);
+        let w3 = a.push_keyed_for(Kind::Agent, 1, "w3", 90.0, AGENT_WORKING_SECS);
+        assert_eq!(a.get(w3.id).unwrap().since, 10.0);
+        // Another session has its own start.
+        let o = a.push_keyed_for(Kind::Agent, 2, "o", 95.0, AGENT_WORKING_SECS);
+        assert_eq!(a.get(o.id).unwrap().since, 95.0);
+        // Done, or waiting for the user, ends the run: the next one starts over.
+        a.push_keyed_for(Kind::AgentDone, 1, "d", 100.0, AGENT_DONE_SECS);
+        let w4 = a.push_keyed_for(Kind::Agent, 1, "w4", 101.0, AGENT_WORKING_SECS);
+        assert_eq!(a.get(w4.id).unwrap().since, 101.0);
+        a.push_keyed_for(Kind::AgentWaiting, 1, "wt", 102.0, AGENT_WAITING_SECS);
+        let w5 = a.push_keyed_for(Kind::Agent, 1, "w5", 103.0, AGENT_WORKING_SECS);
+        assert_eq!(a.get(w5.id).unwrap().since, 103.0);
+        // Rex running: re-pushed on every change, one start while it lives.
+        let r = a.push(Kind::DevRunning, "1", 200.0);
+        let r2 = a.push(Kind::DevRunning, "2", 260.0);
+        assert_eq!((a.get(r.id), a.get(r2.id).unwrap().since), (None, 200.0));
+        a.remove(r2.id);
+        let r3 = a.push(Kind::DevRunning, "3", 300.0);
+        assert_eq!(a.get(r3.id).unwrap().since, 300.0, "gone in between: a new run");
+        // An expired entry does not lend its start.
+        let r4 = a.push(Kind::DevRunning, "4", 300.0 + DEV_RUNNING_SECS + 1.0);
+        assert_eq!(a.get(r4.id).unwrap().since, 300.0 + DEV_RUNNING_SECS + 1.0);
     }
 }

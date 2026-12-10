@@ -20,6 +20,7 @@ use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 
 use dyn_core::agent::{AgentMsg, Decision};
+use dyn_core::schedule::ScheduleOp;
 use serde::{Deserialize, Serialize};
 
 pub mod client;
@@ -50,6 +51,10 @@ pub struct Hello {
     /// snippets): delivered as a command report instead of `msg`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<dyn_core::dev::CommandEvent>,
+    /// A scheduled card to add or cancel (`22nd-notify schedule`):
+    /// delivered as a schedule op instead of `msg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<dyn_core::schedule::ScheduleOp>,
 }
 
 /// The first line to an asking client: how long the island waits for the
@@ -118,12 +123,54 @@ pub fn to_line<T: Serialize>(v: &T) -> String {
     s
 }
 
+/// The local time's offset from UTC now (seconds east of UTC): the bridge
+/// turns `schedule --at HH:MM` into a Unix time with it.
+pub fn utc_offset() -> i64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        let mut tz = TIME_ZONE_INFORMATION::default();
+        // SAFETY: writes the struct we own.
+        let id = unsafe { GetTimeZoneInformation(&mut tz) };
+        // TIME_ZONE_ID_STANDARD (1) / TIME_ZONE_ID_DAYLIGHT (2); else no zone bias.
+        let bias = tz.Bias + match id {
+            1 => tz.StandardBias,
+            2 => tz.DaylightBias,
+            _ => 0,
+        };
+        -i64::from(bias) * 60
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `time` with a null pointer only returns; `localtime_r` writes the struct we own.
+        unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&t, &mut tm).is_null() {
+                0
+            } else {
+                tm.tm_gmtoff as i64
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
+}
+
 /// Longest terminal name / bundle id / Rex block id kept from a command report.
 pub const SOURCE_FIELD_MAX: usize = 128;
 
 /// Parse a client's line: known version, sane message (sanitised).
 pub fn parse_hello(line: &str) -> Option<Hello> {
-    let h: Hello = serde_json::from_str(line).ok()?;
+    let mut h: Hello = serde_json::from_str(line).ok()?;
+    // A schedule op is cleaned like a message; an invalid one drops the line.
+    h.schedule = match h.schedule.take() {
+        None => None,
+        Some(ScheduleOp::Add(item)) => Some(ScheduleOp::Add(item.sanitized()?)),
+        Some(ScheduleOp::Cancel { id }) => Some(ScheduleOp::Cancel { id: dyn_core::schedule::valid_id(&id).then_some(id)? }),
+    };
     (h.v == VERSION).then(|| Hello {
         msg: h.msg.sanitized(),
         command: h.command.map(|mut c| {
@@ -160,7 +207,7 @@ mod tests {
 
     #[test]
     fn hello_round_trip_and_version_check() {
-        let h = Hello { v: VERSION, wait: true, command: None, msg: AgentMsg { session: "s".into(), phase: Phase::Ask, ..Default::default() } };
+        let h = Hello { v: VERSION, wait: true, command: None, schedule: None, msg: AgentMsg { session: "s".into(), phase: Phase::Ask, ..Default::default() } };
         let line = to_line(&h);
         assert!(line.ends_with('\n'));
         assert_eq!(parse_hello(line.trim_end()), Some(h.clone()));
@@ -180,12 +227,41 @@ mod tests {
             duration_ms: None,
             source: dyn_core::dev::CommandSource::Shell { term: "iTerm\u{200B}.app\n".into(), bundle: "b".repeat(500), rex_block: "r\u{E0041}1".into() },
         };
-        let h = Hello { v: VERSION, wait: false, command: Some(cmd), msg: AgentMsg::default() };
+        let h = Hello { v: VERSION, wait: false, command: Some(cmd), schedule: None, msg: AgentMsg::default() };
         let got = parse_hello(to_line(&h).trim_end()).unwrap().command.unwrap();
         assert_eq!(got.name, "makex");
         let dyn_core::dev::CommandSource::Shell { term, bundle, rex_block } = got.source else { panic!() };
         assert_eq!((term.as_str(), rex_block.as_str()), ("iTerm.app", "r1"));
         assert_eq!(bundle.chars().count(), SOURCE_FIELD_MAX);
+    }
+
+    #[test]
+    fn schedule_ops_are_cleaned_or_dropped() {
+        use dyn_core::schedule::Scheduled;
+        let add = |id: &str, text: &str| Hello {
+            v: VERSION,
+            wait: false,
+            command: None,
+            schedule: Some(ScheduleOp::Add(Scheduled { id: id.into(), at: 100, text: text.into(), title: String::new() })),
+            msg: AgentMsg::default(),
+        };
+        let got = parse_hello(to_line(&add("a1", "tea\u{7}time")).trim_end()).unwrap();
+        assert_eq!(got.schedule, Some(ScheduleOp::Add(Scheduled { id: "a1".into(), at: 100, text: "tea time".into(), title: String::new() })));
+        assert_eq!(parse_hello(to_line(&add("a 1", "x")).trim_end()), None, "bad id");
+        assert_eq!(parse_hello(to_line(&add("a1", " ")).trim_end()), None, "no text");
+        let cancel = |id: &str| Hello { schedule: Some(ScheduleOp::Cancel { id: id.into() }), ..add("a1", "x") };
+        assert!(parse_hello(to_line(&cancel("a1")).trim_end()).is_some());
+        assert_eq!(parse_hello(to_line(&cancel("../x")).trim_end()), None);
+        // Without one, the field stays off the wire (older islands read the same line).
+        let plain = Hello { schedule: None, ..add("a1", "x") };
+        assert!(!to_line(&plain).contains("schedule"));
+    }
+
+    /// The local UTC offset is whole minutes and within ±14 h.
+    #[test]
+    fn utc_offset_is_sane() {
+        let o = utc_offset();
+        assert!(o.abs() <= 14 * 3600 && o % 60 == 0, "{o}");
     }
 
     #[test]

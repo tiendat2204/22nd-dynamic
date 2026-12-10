@@ -146,6 +146,62 @@ pub enum RexMsg {
     Notify { session_id: String, block_id: String, title: String, body: String },
     /// The terminal rang its bell.
     Bell { session_id: String, block_id: String },
+    /// A client performed `client.quick_terminal.toggle` for another one
+    /// (`rex do`, a script; the server's `client_performed` event). The
+    /// hotkey inside Rex sends nothing: the app also looks at Rex's window
+    /// when Rex comes to the front ([`quick_terminal_down`]).
+    QuickTerminal,
+}
+
+/// The action that shows / hides Rex's Quick Terminal.
+pub const QUICK_TERMINAL_ACTION: &str = "client.quick_terminal.toggle";
+
+/// One of Rex's windows as the platform sees it: its frame in screen
+/// coordinates with the origin at the top left (pixels on Windows, points
+/// on macOS), whether it floats above normal windows (macOS window level
+/// above 0; Windows topmost or a tool window), and its title.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RexWindow {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub floating: bool,
+    pub title: String,
+}
+
+/// Rex's Quick Terminal is down over the top of `screen` (`x, y, w, h`,
+/// same coordinates), where the island sits: one of `windows` hangs from
+/// the top edge (within the menu bar's height), is less than 90 % of the
+/// screen tall, spans the screen's centre, and floats (or is titled "Quick
+/// Terminal"). A normal Rex window snapped to the top half does not float.
+pub fn quick_terminal_down(windows: &[RexWindow], screen: (f64, f64, f64, f64)) -> bool {
+    let (sx, sy, sw, sh) = screen;
+    if sw <= 0.0 || sh <= 0.0 {
+        return false;
+    }
+    let cx = sx + sw / 2.0;
+    let top_slack = (sh * 0.05).max(48.0);
+    windows.iter().any(|w| {
+        let titled = w.title.to_ascii_lowercase().contains("quick terminal");
+        (w.floating || titled)
+            && w.w >= 200.0
+            && w.h >= 80.0
+            && w.h < sh * 0.9
+            && (w.y - sy).abs() <= top_slack
+            && w.x <= cx
+            && w.x + w.w >= cx
+    })
+}
+
+/// A `client_performed` payload names the Quick Terminal toggle (at its top
+/// or in a nested request: the payload's shape is not documented).
+fn performs_quick_terminal(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s == QUICK_TERMINAL_ACTION,
+        Value::Object(m) => m.values().any(performs_quick_terminal),
+        _ => false,
+    }
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -186,6 +242,7 @@ pub fn parse_event_line(line: &str) -> Option<RexMsg> {
         "session_destroyed" => return Some(RexMsg::SessionGone { session_id: s(payload, "session_id") }),
         "session_created" | "session_moved" | "session_label_changed" => return Some(RexMsg::SessionsChanged),
         "client_changed" => return Some(RexMsg::ClientsChanged),
+        "client_performed" => return performs_quick_terminal(payload).then_some(RexMsg::QuickTerminal),
         _ => return None,
     }
     let session_id = s(payload, "session_id");
@@ -833,7 +890,11 @@ impl RexBoard {
                 self.drop_blocks(|_, b| b.session_id == session_id);
                 out.append(&mut self.pending);
             }
-            RexMsg::BlockCreated { .. } | RexMsg::ViewChanged { .. } | RexMsg::SessionsChanged | RexMsg::ClientsChanged => {}
+            RexMsg::BlockCreated { .. }
+            | RexMsg::ViewChanged { .. }
+            | RexMsg::SessionsChanged
+            | RexMsg::ClientsChanged
+            | RexMsg::QuickTerminal => {}
         }
         out
     }
@@ -1208,6 +1269,50 @@ mod tests {
         assert_eq!(parse_event_line(r#"{"type":"client_joined","payload":{"client_id":"c1"}}"#), None);
         let attached = format!(r#"{{"type":"session_event","payload":{{"session_id":"{S}","event":{{"type":"client_connected","payload":{{"client_id":"c1"}}}}}}}}"#);
         assert_eq!(parse_event_line(&attached), Some(RexMsg::ClientsChanged));
+    }
+
+    #[test]
+    fn a_performed_quick_terminal_toggle_is_news() {
+        let ev = |action: &str| format!(r#"{{"type":"client_performed","payload":{{"client_id":"c1","action":"{action}","ok":true}}}}"#);
+        assert_eq!(parse_event_line(&ev("client.quick_terminal.toggle")), Some(RexMsg::QuickTerminal));
+        assert_eq!(parse_event_line(&ev("client.tab.mute")), None);
+        // The action may sit in a nested request.
+        let nested = r#"{"type":"client_performed","payload":{"request":{"action":"client.quick_terminal.toggle"}}}"#;
+        assert_eq!(parse_event_line(nested), Some(RexMsg::QuickTerminal));
+        assert_eq!(parse_event_line(r#"{"type":"client_performed","payload":{}}"#), None);
+        let mut b = board();
+        assert!(b.apply(RexMsg::QuickTerminal, 0.0).is_empty(), "the app looks at the window");
+    }
+
+    fn win(x: f64, y: f64, w: f64, h: f64, floating: bool, title: &str) -> RexWindow {
+        RexWindow { x, y, w, h, floating, title: title.into() }
+    }
+
+    #[test]
+    fn the_quick_terminal_is_a_floating_window_down_from_the_top() {
+        // A 1920 × 1080 screen at the origin; the island at its top centre.
+        let screen = (0.0, 0.0, 1920.0, 1080.0);
+        // Pinned to the top, 40 % tall, full width, floating: down.
+        assert!(quick_terminal_down(&[win(0.0, 0.0, 1920.0, 432.0, true, "")], screen));
+        // On a Mac, just under the menu bar.
+        assert!(quick_terminal_down(&[win(0.0, 33.0, 1920.0, 432.0, true, "")], screen));
+        // Narrower but over the centre (where the island is).
+        assert!(quick_terminal_down(&[win(480.0, 0.0, 960.0, 500.0, true, "")], screen));
+        // A normal Rex window snapped to the top half: not floating.
+        assert!(!quick_terminal_down(&[win(0.0, 0.0, 1920.0, 540.0, false, "api — Rex")], screen));
+        // Floating but maximised, or away from the top, or off the centre.
+        assert!(!quick_terminal_down(&[win(0.0, 0.0, 1920.0, 1080.0, true, "")], screen));
+        assert!(!quick_terminal_down(&[win(0.0, 400.0, 1920.0, 400.0, true, "")], screen));
+        assert!(!quick_terminal_down(&[win(0.0, 0.0, 600.0, 400.0, true, "")], screen));
+        // A small floating popup (a menu, a hover card) at the top.
+        assert!(!quick_terminal_down(&[win(900.0, 0.0, 160.0, 60.0, true, "")], screen));
+        // Its title says so (a window that does not float).
+        assert!(quick_terminal_down(&[win(0.0, 0.0, 1920.0, 432.0, false, "Quick Terminal")], screen));
+        // A second display to the right: its own coordinates.
+        let right = (1920.0, 0.0, 2560.0, 1440.0);
+        assert!(quick_terminal_down(&[win(1920.0, 0.0, 2560.0, 600.0, true, "")], right));
+        assert!(!quick_terminal_down(&[win(0.0, 0.0, 1920.0, 432.0, true, "")], right), "another display");
+        assert!(!quick_terminal_down(&[], screen));
     }
 
     #[test]

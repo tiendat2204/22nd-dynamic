@@ -934,6 +934,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("onboard.skip.desc", "You can open this tour again from Studio › About.", "Bạn có thể mở lại hướng dẫn này trong Studio › Giới thiệu.", "可在工作室 › 关于中再次打开本导览。"),
     // ---- Studio › About: what the app itself uses (sampled only while the page shows)
     ("about.resources", "This app uses", "Ứng dụng đang dùng", "本应用占用"),
+    // ---- Scheduled cards (`22nd-notify schedule`): the card's title when none was given
+    ("schedule.title", "Reminder", "Lời nhắc", "提醒"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

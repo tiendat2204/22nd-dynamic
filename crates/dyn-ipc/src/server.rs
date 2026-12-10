@@ -29,6 +29,8 @@ pub enum Incoming {
     Agent(AgentEvent),
     /// A shell command finished (the Developer snippets).
     Command(dyn_core::dev::CommandEvent),
+    /// Add or cancel a scheduled card (`22nd-notify schedule`).
+    Schedule(dyn_core::schedule::ScheduleOp),
 }
 
 /// Receives every accepted message (on a listener thread: hop to the main thread).
@@ -104,6 +106,10 @@ fn serve<R: io::Read, W: Write + Send + 'static>(shared: &Shared, reader: R, wri
     }
     if let Some(cmd) = hello.command {
         (shared.handler)(Incoming::Command(cmd));
+        return;
+    }
+    if let Some(op) = hello.schedule {
+        (shared.handler)(Incoming::Schedule(op));
         return;
     }
     let mut msg = hello.msg;
@@ -401,7 +407,7 @@ mod tests {
     }
 
     fn hello(phase: Phase, wait: bool) -> Hello {
-        Hello { v: crate::VERSION, wait, command: None, msg: AgentMsg { session: "s".into(), phase, tool: "Bash".into(), ..Default::default() } }
+        Hello { v: crate::VERSION, wait, command: None, schedule: None, msg: AgentMsg { session: "s".into(), phase, tool: "Bash".into(), ..Default::default() } }
     }
 
     #[test]
@@ -505,7 +511,7 @@ mod tests {
             duration_ms: Some(4200),
             source: dyn_core::dev::CommandSource::Shell { term: "rex".into(), bundle: String::new(), rex_block: String::new() },
         };
-        let h = Hello { v: crate::VERSION, wait: false, command: Some(cmd), msg: AgentMsg::default() };
+        let h = Hello { v: crate::VERSION, wait: false, command: Some(cmd), schedule: None, msg: AgentMsg::default() };
         client::post(&l.endpoint, &h, Duration::from_secs(1)).unwrap();
         let got = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!((got.name.as_str(), got.exit, got.duration_ms), ("cargo test", Some(1), Some(4200)));

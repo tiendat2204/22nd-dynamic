@@ -15,6 +15,13 @@
 //!                  [--status info|working|waiting|done|error] [--id <key>]
 //!     Shows a message from a script. Exits 1 when the island is not running
 //!     (or Agents is off), 2 on a usage error, 0 when shown.
+//! 22nd-notify schedule (--at <HH:MM> | --in <10m>) [--title <text>] <text>
+//! 22nd-notify schedule list
+//! 22nd-notify schedule cancel <id>
+//!     A card that shows on the island at a time (kept by the island in
+//!     `schedule.json` next to its config, across restarts). `list` reads
+//!     that file; adding and cancelling need the island running (exit 1
+//!     otherwise), 2 on a usage error.
 //! ```
 //!
 //! It never runs anything it receives.
@@ -24,6 +31,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use dyn_core::agent::{AgentMsg, Phase, Source};
+use dyn_core::schedule::{Schedule, ScheduleOp, Scheduled};
 use dyn_ipc::{client, hook, Endpoint, Hello, VERSION};
 
 /// Longest hook input read from stdin.
@@ -35,7 +43,10 @@ const WAIT_MAX: u64 = 3600;
 
 const USAGE: &str = "usage:
   22nd-notify hook [<Event>] [--agent claude|codex|gemini|cursor|copilot] [--timeout <secs>] [--rex-block <id>]
-  22nd-notify send --title <text> [--body <text>] [--icon <symbol>] [--status info|working|waiting|done|error] [--id <key>]";
+  22nd-notify send --title <text> [--body <text>] [--icon <symbol>] [--status info|working|waiting|done|error] [--id <key>]
+  22nd-notify schedule (--at <HH:MM> | --in <10m>) [--title <text>] <text>
+  22nd-notify schedule list
+  22nd-notify schedule cancel <id>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,6 +57,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("send") => run_send(&args[1..]),
+        Some("schedule") => run_schedule(&args[1..]),
         Some("command-done") => {
             run_command_done(&args[1..]);
             // The shell snippets never wait on or report the bridge.
@@ -81,7 +93,7 @@ fn run_command_done(args: &[String]) {
         source: dyn_core::dev::CommandSource::Shell { term: get("term"), bundle: get("bundle"), rex_block: get("rex-block") },
     };
     let Some(endpoint) = Endpoint::default_for_user() else { return };
-    let hello = Hello { v: VERSION, wait: false, command: Some(command), msg: AgentMsg::default() };
+    let hello = Hello { v: VERSION, wait: false, command: Some(command), schedule: None, msg: AgentMsg::default() };
     let _ = client::post(&endpoint, &hello, Duration::from_secs(2));
 }
 
@@ -133,7 +145,7 @@ fn run_hook(args: &[String]) {
     let rex_block = a.get("rex-block").map(str::to_string).or_else(|| std::env::var("REX_BLOCK").ok());
     call.msg = hook::with_rex_block(call.msg, rex_block.as_deref());
     let Some(endpoint) = Endpoint::default_for_user() else { return };
-    let hello = Hello { v: VERSION, wait: call.wait, command: None, msg: call.msg };
+    let hello = Hello { v: VERSION, wait: call.wait, command: None, schedule: None, msg: call.msg };
     let Ok(Some(decision)) = client::post(&endpoint, &hello, Duration::from_secs(wait)) else { return };
     if let Some(out) = hook::decision_output(decision, call.always_rule.as_ref()) {
         println!("{out}");
@@ -176,11 +188,108 @@ fn run_send(args: &[String]) -> ExitCode {
         eprintln!("22nd-notify: no home folder");
         return ExitCode::FAILURE;
     };
-    match client::post(&endpoint, &Hello { v: VERSION, wait: false, command: None, msg }, Duration::from_secs(2)) {
+    match client::post(&endpoint, &Hello { v: VERSION, wait: false, command: None, schedule: None, msg }, Duration::from_secs(2)) {
         Ok(_) => ExitCode::SUCCESS,
         Err(_) => {
             eprintln!("22nd-notify: 22nd Dynamic is not running, or Agents is turned off");
             ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------------------------------------------------------------- schedule
+
+const NOT_RUNNING: &str = "22nd-notify: 22nd Dynamic is not running, or Agents is turned off";
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// The island's list (`schedule.json` next to its config); empty when none.
+fn read_schedule() -> Schedule {
+    dyn_core::schedule::load()
+}
+
+fn usage_error(e: &str) -> ExitCode {
+    eprintln!("22nd-notify: {e}\n{USAGE}");
+    ExitCode::from(2)
+}
+
+/// "in 1h 05m" / "in 3m" / "now" for the list.
+fn in_words(secs: i64) -> String {
+    match (secs.max(0) + 59) / 60 {
+        0 => "now".into(),
+        m if m < 60 => format!("in {m}m"),
+        m => format!("in {}h {:02}m", m / 60, m % 60),
+    }
+}
+
+fn post_schedule(op: ScheduleOp) -> bool {
+    let Some(endpoint) = Endpoint::default_for_user() else { return false };
+    let hello = Hello { v: VERSION, wait: false, command: None, schedule: Some(op), msg: AgentMsg::default() };
+    client::post(&endpoint, &hello, Duration::from_secs(2)).is_ok()
+}
+
+fn run_schedule(args: &[String]) -> ExitCode {
+    let a = match parse_args(args) {
+        Ok(a) => a,
+        Err(e) => return usage_error(&e),
+    };
+    let now = unix_now();
+    let offset = dyn_ipc::utc_offset();
+    let timed = a.get("at").is_some() || a.get("in").is_some();
+    match a.words.first().map(String::as_str) {
+        Some("list") if !timed => {
+            let s = read_schedule();
+            if s.items.is_empty() {
+                println!("Nothing scheduled.");
+            }
+            for i in &s.items {
+                let title = if i.title.is_empty() { String::new() } else { format!("{} · ", i.title) };
+                println!("{}  {}  ({})  {title}{}", i.id, dyn_core::schedule::local_hhmm(i.at, offset), in_words(i.at - now), i.text);
+            }
+            ExitCode::SUCCESS
+        }
+        Some("cancel") if !timed => {
+            let Some(id) = a.words.get(1).filter(|id| dyn_core::schedule::valid_id(id)) else {
+                return usage_error("cancel needs an id from the list");
+            };
+            if !read_schedule().items.iter().any(|i| &i.id == id) {
+                eprintln!("22nd-notify: nothing scheduled with id {id}");
+                return ExitCode::FAILURE;
+            }
+            if !post_schedule(ScheduleOp::Cancel { id: id.clone() }) {
+                eprintln!("{NOT_RUNNING}");
+                return ExitCode::FAILURE;
+            }
+            println!("Cancelled {id}.");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            let at = match (a.get("at"), a.get("in")) {
+                (Some(t), None) => match dyn_core::schedule::parse_at(t, now, offset) {
+                    Some(at) => at,
+                    None => return usage_error(&format!("--at {t}: use HH:MM (24-hour) or 3:30pm")),
+                },
+                (None, Some(d)) => match dyn_core::schedule::parse_in(d) {
+                    Some(secs) => now + secs,
+                    None => return usage_error(&format!("--in {d}: use 10m, 90s, 2h or 1h30m")),
+                },
+                _ => return usage_error("give one of --at or --in"),
+            };
+            if at > now + dyn_core::schedule::AHEAD_MAX {
+                return usage_error("at most a week ahead");
+            }
+            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let id = dyn_core::schedule::new_id(seed, &read_schedule().items);
+            let item = Scheduled { id: id.clone(), at, text: a.words.join(" "), title: a.get("title").unwrap_or("").to_string() };
+            let Some(item) = item.sanitized() else { return usage_error("the card needs a text") };
+            if !post_schedule(ScheduleOp::Add(item)) {
+                eprintln!("{NOT_RUNNING}");
+                return ExitCode::FAILURE;
+            }
+            println!("Scheduled {id} for {} ({}).", dyn_core::schedule::local_hhmm(at, offset), in_words(at - now));
+            ExitCode::SUCCESS
         }
     }
 }

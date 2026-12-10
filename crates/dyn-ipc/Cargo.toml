@@ -27,4 +27,6 @@ features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    # GetTimeZoneInformation: `utc_offset` for `22nd-notify schedule --at`.
+    "Win32_System_Time",
 ]

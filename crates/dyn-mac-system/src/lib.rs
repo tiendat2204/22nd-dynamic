@@ -43,7 +43,7 @@ pub use calendar::CalendarWatch;
 pub use camera::camera_in_use;
 pub use capture::app_for_pid;
 pub use downloads::{downloads_dir, DownloadWatcher};
-pub use fullscreen::{is_fullscreen_app_active, is_fullscreen_for_pid};
+pub use fullscreen::{display_bounds, is_fullscreen_app_active, is_fullscreen_for_pid, windows_of};
 pub use hotkey::GlobalHotkey;
 pub use mixer::AppVolumeMixer;
 pub use power::read_power_state;

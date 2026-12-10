@@ -288,29 +288,106 @@ fn other_candidates() -> Vec<PathBuf> {
     c
 }
 
-/// `rex version` names Rex (another tool may share the name).
-fn is_rex_cli(p: &Path) -> bool {
-    command(p, &["version".to_string()])
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("rex "))
+/// `rex version`'s answer when it names Rex (`rex 1.0.2 …`; another tool
+/// may share the name): its first line.
+fn rex_cli_version(p: &Path) -> Option<String> {
+    let o = command(p, &["version".to_string()]).output().ok()?;
+    let out = String::from_utf8_lossy(&o.stdout);
+    (o.status.success() && out.starts_with("rex ")).then(|| out.lines().next().unwrap_or("").trim().to_string())
 }
 
-/// The `rex` CLI, if Rex is installed. The answer is cached: while the file
-/// found last is still there with the same modification time, it is
-/// returned without running `rex version` again.
-pub fn find_rex() -> Option<PathBuf> {
-    static FOUND: Mutex<Option<(PathBuf, Option<std::time::SystemTime>)>> = Mutex::new(None);
-    let mtime = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.modified().ok());
-    if let Some((p, t)) = FOUND.lock().ok().and_then(|g| g.clone()) {
-        if mtime(&p) == Some(t) {
-            return Some(p);
+/// A file's modification time: `None` when it is not a file, `Some(None)`
+/// when the system does not say.
+type Stamp = Option<std::time::SystemTime>;
+
+/// Candidates that answered `rex version` as something else are remembered
+/// (at most this many), so they are not asked again until they change.
+const REJECTED_MAX: usize = 16;
+
+/// What [`find_rex`] remembers between calls (pure: the file system and
+/// `rex version` come in as functions, so the rules are tested).
+#[derive(Debug, Default)]
+struct RexCache {
+    /// The CLI found last: its path, modification time and `rex version`
+    /// line (`None` for the bundled CLI, trusted by location).
+    found: Option<(PathBuf, Stamp, Option<String>)>,
+    /// Candidates that are not Rex's CLI, by path and modification time.
+    rejected: Vec<(PathBuf, Stamp)>,
+}
+
+impl RexCache {
+    /// The CLI: the cached one while its file is unchanged; else the
+    /// bundled CLI, or the first candidate that proves it is Rex's. A
+    /// candidate rejected before is skipped until its file changes, so
+    /// `rex version` runs once per file version, not on every reconnect.
+    fn resolve(
+        &mut self,
+        bundled: Option<PathBuf>,
+        candidates: impl IntoIterator<Item = PathBuf>,
+        stamp: impl Fn(&Path) -> Option<Stamp>,
+        version: impl Fn(&Path) -> Option<String>,
+    ) -> Option<PathBuf> {
+        if let Some((p, t, _)) = &self.found {
+            if stamp(p) == Some(*t) {
+                return Some(p.clone());
+            }
         }
+        self.found = None;
+        if let Some(b) = bundled {
+            if let Some(t) = stamp(&b) {
+                self.found = Some((b.clone(), t, None));
+                return Some(b);
+            }
+        }
+        for c in candidates {
+            let Some(t) = stamp(&c) else { continue };
+            if self.rejected.iter().any(|(p, s)| *p == c && *s == t) {
+                continue;
+            }
+            match version(&c) {
+                Some(v) => {
+                    self.found = Some((c.clone(), t, Some(v)));
+                    return Some(c);
+                }
+                None => {
+                    self.rejected.retain(|(p, _)| *p != c);
+                    if self.rejected.len() >= REJECTED_MAX {
+                        self.rejected.remove(0);
+                    }
+                    self.rejected.push((c, t));
+                }
+            }
+        }
+        None
     }
-    let found = bundled().filter(|p| p.is_file()).or_else(|| other_candidates().into_iter().find(|p| p.is_file() && is_rex_cli(p)));
-    if let Ok(mut g) = FOUND.lock() {
-        *g = found.as_ref().and_then(|p| mtime(p).map(|t| (p.clone(), t)));
+}
+
+static REX_CACHE: Mutex<RexCache> = Mutex::new(RexCache { found: None, rejected: Vec::new() });
+
+fn file_stamp(p: &Path) -> Option<Stamp> {
+    std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.modified().ok())
+}
+
+/// The `rex` CLI, if Rex is installed. Cached (see `RexCache::resolve`):
+/// while the file found last is unchanged it is returned without running
+/// `rex version`; a `rex` that is not Rex's is not asked again until it
+/// changes; [`forget_rex`] drops the answer after a failure.
+pub fn find_rex() -> Option<PathBuf> {
+    let Ok(mut c) = REX_CACHE.lock() else { return None };
+    c.resolve(bundled(), other_candidates(), file_stamp, rex_cli_version)
+}
+
+/// The found CLI's `rex version` line (`None`: not found, or the bundled
+/// CLI, which is trusted without asking).
+pub fn rex_version() -> Option<String> {
+    REX_CACHE.lock().ok()?.found.as_ref().and_then(|(_, _, v)| v.clone())
+}
+
+/// The cached CLI failed to start: look again on the next [`find_rex`].
+pub fn forget_rex() {
+    if let Ok(mut c) = REX_CACHE.lock() {
+        c.found = None;
     }
-    found
 }
 
 /// The pipe a local Rex server listens on, among the names in `\\.\pipe\`
@@ -743,7 +820,11 @@ enum Dirty {
 fn connect(sh: &Shared, sink: &EventSink, cli: &Cli) {
     // Stream first, so nothing between the snapshot and the stream is lost.
     let Some(mut cmd) = cli.command(events_args()) else { return };
-    let Ok(mut child) = cmd.stdout(Stdio::piped()).spawn() else { return };
+    let Ok(mut child) = cmd.stdout(Stdio::piped()).spawn() else {
+        // The CLI moved or went: search again next time.
+        forget_rex();
+        return;
+    };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -842,6 +923,10 @@ fn connect(sh: &Shared, sink: &EventSink, cli: &Cli) {
                 }
                 _ => Vec::new(),
             };
+            // This machine's Quick Terminal (a remote server's clients are elsewhere).
+            if msg == RexMsg::QuickTerminal && cli.server.is_none() {
+                sink(Event::Dev(DevEvent::RexQuickTerminal));
+            }
             boards.rex.apply(msg, t0.elapsed().as_secs_f64()).into_iter().for_each(emit);
             closed.into_iter().for_each(|o| sink(port_event(o)));
             if let Some(d) = d {
@@ -938,6 +1023,11 @@ impl HubState {
             DevEvent::RexNotice(n) => {
                 self.sessions.insert(n.session_id.clone(), server.to_string());
                 out.push(DevEvent::RexNotice(n));
+            }
+            DevEvent::RexQuickTerminal => {
+                if server.is_empty() {
+                    out.push(DevEvent::RexQuickTerminal);
+                }
             }
             DevEvent::CommandDone(ev) => {
                 if let CommandSource::Rex { session_id, .. } = &ev.source {
@@ -1294,6 +1384,49 @@ mod tests {
         let t = Instant::now();
         assert!(local_server_up().is_some());
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// `rex version` runs once per file version: the found CLI while it is
+    /// unchanged, and a `rex` that is not Rex's, are not asked again.
+    #[test]
+    fn the_cli_cache_asks_rex_version_once_per_file() {
+        use std::cell::{Cell, RefCell};
+        use std::time::SystemTime;
+        let t0 = SystemTime::UNIX_EPOCH;
+        let t1 = t0 + Duration::from_secs(60);
+        let files: RefCell<Vec<(PathBuf, SystemTime)>> = RefCell::new(vec![(PathBuf::from("/a/rex"), t0), (PathBuf::from("/b/rex"), t0)]);
+        let asked = Cell::new(0);
+        let stamp = |p: &Path| files.borrow().iter().find(|(f, _)| f == p).map(|(_, t)| Some(*t));
+        // /a/rex is another tool; /b/rex is Rex's.
+        let version = |p: &Path| {
+            asked.set(asked.get() + 1);
+            (p == Path::new("/b/rex")).then(|| "rex 1.0.2".to_string())
+        };
+        let cands = || vec![PathBuf::from("/a/rex"), PathBuf::from("/b/rex"), PathBuf::from("/missing/rex")];
+        let mut c = RexCache::default();
+        assert_eq!(c.resolve(None, cands(), stamp, version), Some(PathBuf::from("/b/rex")));
+        assert_eq!(asked.get(), 2);
+        assert_eq!(c.found.as_ref().and_then(|f| f.2.clone()).as_deref(), Some("rex 1.0.2"));
+        // Unchanged: nothing asked.
+        assert_eq!(c.resolve(None, cands(), stamp, version), Some(PathBuf::from("/b/rex")));
+        assert_eq!(asked.get(), 2);
+        // Rex's CLI goes: /a/rex (rejected, unchanged) is not asked again.
+        files.borrow_mut().retain(|(p, _)| p != Path::new("/b/rex"));
+        assert_eq!(c.resolve(None, cands(), stamp, version), None);
+        assert_eq!(asked.get(), 2);
+        // /a/rex changes (an update): asked once more.
+        files.borrow_mut()[0].1 = t1;
+        assert_eq!(c.resolve(None, cands(), stamp, version), None);
+        assert_eq!(asked.get(), 3);
+        // The bundled CLI is trusted by location: never asked.
+        files.borrow_mut().push((PathBuf::from("/bundle/rex"), t0));
+        assert_eq!(c.resolve(Some(PathBuf::from("/bundle/rex")), cands(), stamp, version), Some(PathBuf::from("/bundle/rex")));
+        assert_eq!(asked.get(), 3);
+        // A failure forgets the answer; the search runs again.
+        c.found = None;
+        files.borrow_mut().push((PathBuf::from("/b/rex"), t1));
+        assert_eq!(c.resolve(None, cands(), stamp, version), Some(PathBuf::from("/b/rex")));
+        assert_eq!(asked.get(), 4, "only /b/rex: /a/rex is still rejected");
     }
 
     /// The found CLI is cached: a second search reuses it while the file is unchanged.

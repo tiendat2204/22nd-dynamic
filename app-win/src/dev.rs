@@ -177,7 +177,20 @@ const MAX_FILES: usize = 16;
 thread_local! {
     static DEV: RefCell<Dev> = RefCell::new(Dev::default());
     static MERGE_T: ui::OneShot = const { ui::OneShot::new() };
+    /// The paired working side's next elapsed-minute change.
+    static ELAPSED_T: ui::OneShot = const { ui::OneShot::new() };
     static EPOCH: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Side by side: a working side (agents, Rex running) counts its minutes
+/// from `since` (controller clock): one one-shot at the next change of
+/// `3m`, which refreshes (no 1 Hz tick). `None`: nothing counts, disarm.
+pub fn arm_elapsed(since: Option<f64>, now: f64) {
+    ELAPSED_T.with(|t| match since {
+        // Just past the boundary, so the refresh reads the new minute.
+        Some(s) => t.schedule((dyn_core::pair::next_elapsed_change(s, now) - now).max(0.0) + 0.05, crate::controller::refresh),
+        None => t.cancel(),
+    });
 }
 
 fn now() -> f64 {
@@ -200,6 +213,8 @@ fn frontmost() -> Option<String> {
 
 /// Studio changed (and at launch, once the backends started): start / stop the watcher, keep the rules.
 pub fn on_settings(cfg: &Config) {
+    // Scheduled cards are kept whatever the settings (read once).
+    schedule_init();
     let dv = &cfg.developer;
     let (start, stopped) = DEV.with(|d| {
         let mut d = d.borrow_mut();
@@ -236,6 +251,7 @@ pub fn on_settings(cfg: &Config) {
     if stopped {
         hook_foreground(false);
         clear_rex();
+        set_quick(None);
     }
     if start {
         refresh_hosts();
@@ -310,6 +326,167 @@ pub fn shutdown() {
         h.stop();
     }
     MERGE_T.with(|t| t.cancel());
+    ELAPSED_T.with(|t| t.cancel());
+    SCHED_T.with(|t| t.cancel());
+}
+
+// ---------------------------------------------------------------- Rex Quick Terminal
+
+/// Rex's Quick Terminal is down over the top edge: its window, and the
+/// hook that hears it hide (scoped to Rex's process; 0 for the demo).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Quick {
+    hwnd: isize,
+    hook: isize,
+}
+
+thread_local! {
+    static QUICK: Cell<Option<Quick>> = const { Cell::new(None) };
+}
+
+/// The island is tucked for Rex's Quick Terminal (the controller ORs it
+/// into the fullscreen hide).
+pub fn quick_terminal_down() -> bool {
+    QUICK.with(|q| q.get().is_some())
+}
+
+/// A window as `dyn_core::rex::quick_terminal_down` reads it (`None`:
+/// hidden or minimised).
+fn rex_window(hwnd: HWND) -> Option<dyn_core::rex::RexWindow> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+    // SAFETY: plain reads of a window handle that may have gone (each call checks it).
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let mut buf = [0u16; 128];
+        let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+        Some(dyn_core::rex::RexWindow {
+            x: f64::from(r.left),
+            y: f64::from(r.top),
+            w: f64::from(r.right - r.left),
+            h: f64::from(r.bottom - r.top),
+            floating: ex & (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) != 0,
+            title: String::from_utf16_lossy(&buf[..n.min(buf.len())]),
+        })
+    }
+}
+
+/// The monitor a window is on (`x, y, w, h`, pixels).
+fn monitor_of(hwnd: HWND) -> Option<(f64, f64, f64, f64)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    // SAFETY: MONITORINFO sized for the call; the handle comes from MonitorFromWindow.
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return None;
+        }
+        let r = mi.rcMonitor;
+        Some((f64::from(r.left), f64::from(r.top), f64::from(r.right - r.left), f64::from(r.bottom - r.top)))
+    }
+}
+
+fn is_quick_window(hwnd: HWND) -> bool {
+    match (rex_window(hwnd), monitor_of(hwnd)) {
+        (Some(w), Some(screen)) => dyn_core::rex::quick_terminal_down(&[w], screen),
+        _ => false,
+    }
+}
+
+/// Look again (on each foreground change while Rex is watched, a Rex toggle
+/// event, the Quick Terminal's window hiding): the front Rex window, or the
+/// one held, is the Quick Terminal down over the top edge → tuck the island
+/// (the fullscreen hide path); gone → bring it back. Reads one or two
+/// windows per event; nothing polls.
+fn check_quick_terminal() {
+    if !rex_on() {
+        set_quick(None);
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: no arguments.
+    let fg = unsafe { GetForegroundWindow() };
+    let held = QUICK.with(|q| q.get()).filter(|q| q.hwnd != 0).map(|q| HWND(q.hwnd as *mut _));
+    let front_rex = !fg.is_invalid() && dyn_win_notify::foreground_exe().is_some_and(|e| dyn_core::dev::is_rex_exe(&e));
+    let down = front_rex.then_some(fg).into_iter().chain(held).find(|h| is_quick_window(*h));
+    set_quick(down);
+}
+
+extern "system" fn on_quick_hidden(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::OBJID_WINDOW;
+    if object == OBJID_WINDOW.0 && QUICK.with(|q| q.get().is_some_and(|q| q.hwnd == hwnd.0 as isize)) {
+        ui::post(check_quick_terminal);
+    }
+}
+
+/// Hold `down` (the Quick Terminal's window) or let go, and tuck / bring
+/// back the island when that changes.
+fn set_quick(down: Option<HWND>) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE};
+    let was = QUICK.with(|q| q.get());
+    let want = down.map(|h| h.0 as isize);
+    if was.map(|q| q.hwnd) == want {
+        return;
+    }
+    if let Some(q) = was.filter(|q| q.hook != 0) {
+        // SAFETY: our own hook handle.
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(q.hook as *mut _));
+        }
+    }
+    let next = down.map(|h| {
+        let mut pid = 0u32;
+        // SAFETY: a window handle; the pid is written to our local.
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        // Destroy / show / hide of Rex's own windows only (out of context).
+        let hook = if pid == 0 {
+            0
+        } else {
+            // SAFETY: a static callback; unhooked above or when it goes.
+            let hk = unsafe { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(on_quick_hidden), pid, 0, WINEVENT_OUTOFCONTEXT) };
+            if hk.is_invalid() {
+                0
+            } else {
+                hk.0 as isize
+            }
+        };
+        Quick { hwnd: h.0 as isize, hook }
+    });
+    QUICK.with(|q| q.set(next));
+    if was.is_some() != next.is_some() {
+        apply_quick_tuck();
+    }
+}
+
+/// The island's hide follows fullscreen OR the Quick Terminal.
+fn apply_quick_tuck() {
+    let fullscreen = with_system(|sys| (Reaction::default(), sys.suppressed()));
+    let down = quick_terminal_down();
+    if let Some(Err(e)) = crate::controller::with_island(|i| i.set_suppressed(fullscreen || down)) {
+        eprintln!("22nd Dynamic: quick terminal tuck: {e}");
+    }
+}
+
+/// `demo-command:quick-down` / `:quick-up` (debug): the tuck as for a Quick
+/// Terminal window pinned to the top (no Rex needed).
+#[cfg(debug_assertions)]
+fn demo_quick(down: bool) {
+    let w = dyn_core::rex::RexWindow { x: 0.0, y: 0.0, w: 1920.0, h: 432.0, floating: true, title: String::new() };
+    let tuck = down && dyn_core::rex::quick_terminal_down(&[w], (0.0, 0.0, 1920.0, 1080.0));
+    let was = QUICK.with(|q| q.replace(tuck.then_some(Quick { hwnd: 0, hook: 0 })));
+    if let Some(q) = was.filter(|q| q.hook != 0) {
+        // SAFETY: our own hook handle.
+        unsafe {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(q.hook as *mut _));
+        }
+    }
+    apply_quick_tuck();
 }
 
 // ---------------------------------------------------------------- Rex in front
@@ -318,6 +495,8 @@ extern "system" fn on_foreground(_: HWINEVENTHOOK, event: u32, _: HWND, _: i32, 
     if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
+    // Rex's Quick Terminal dropping (it takes the focus) or going.
+    ui::post(check_quick_terminal);
     // Connected: a Rex window coming to the front shows its panes; their
     // cards close (Rex's rule: they clear when you look at their pane).
     if DEV.with(|d| d.try_borrow().map(|d| d.connected && !d.card_info.is_empty()).unwrap_or(false)) {
@@ -407,6 +586,10 @@ pub fn on_dev(ev: DevEvent) {
                 d.connected = false;
             });
             clear_rex();
+        }
+        // A script toggled it: look once its window has moved (no event for the hotkey).
+        DevEvent::RexQuickTerminal => {
+            ui::dispatch_after(0.4, check_quick_terminal);
         }
         DevEvent::PortOpened(card) => on_port(&card),
         DevEvent::PortClosed { block_id, port } => {
@@ -1353,6 +1536,85 @@ fn allow_foreground() {
     }
 }
 
+// ---------------------------------------------------------------- scheduled cards
+
+/// A scheduled card stays this long (hover holds it, like a notice).
+const SCHEDULE_SECS: f64 = 8.0;
+
+thread_local! {
+    /// `22nd-notify schedule`'s cards (`dyn_core::schedule`), read at launch.
+    static SCHED: RefCell<Option<dyn_core::schedule::Schedule>> = const { RefCell::new(None) };
+    /// The one one-shot at the next card (at most an hour ahead).
+    static SCHED_T: ui::OneShot = const { ui::OneShot::new() };
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Launch: read the list, show what came due while the app was closed (at
+/// most `LATE_MAX` late), arm for the next.
+fn schedule_init() {
+    if SCHED.with(|s| s.borrow().is_some()) {
+        return;
+    }
+    SCHED.with(|s| *s.borrow_mut() = Some(dyn_core::schedule::load()));
+    fire_schedule();
+}
+
+/// `22nd-notify schedule` added or cancelled a card (listener thread → here).
+pub fn on_schedule(op: dyn_core::schedule::ScheduleOp) {
+    schedule_init();
+    let changed = SCHED.with(|s| s.borrow_mut().as_mut().is_some_and(|s| s.apply(op, unix_now()) == Ok(true)));
+    if changed {
+        save_schedule();
+    }
+    fire_schedule();
+}
+
+fn save_schedule() {
+    if let Some(s) = SCHED.with(|s| s.borrow().clone()) {
+        if let Err(e) = dyn_core::schedule::save(&s) {
+            eprintln!("22nd Dynamic: schedule: {e}");
+        }
+    }
+}
+
+/// Show what is due (one card), then arm for the next.
+fn fire_schedule() {
+    let now = unix_now();
+    let (due, next) = SCHED.with(|s| match s.borrow_mut().as_mut() {
+        Some(s) => (s.take_due(now), s.next_at()),
+        None => (Vec::new(), None),
+    });
+    if !due.is_empty() {
+        save_schedule();
+        let lang = settings::read(|c| c.system.language);
+        if let Some((title, text)) = dyn_core::schedule::card(&due, t(lang)("schedule.title")) {
+            show_scheduled(&title, &text);
+        }
+    }
+    SCHED_T.with(|t| match next {
+        // A little past the second, so the card is due when it fires.
+        Some(at) => t.schedule(dyn_core::schedule::wait_for(at, now) + 0.2, fire_schedule),
+        None => t.cancel(),
+    });
+}
+
+/// A scheduled card: a notice with the bell (an alert card, "title · text").
+fn show_scheduled(title: &str, text: &str) {
+    let (r, g, b, _) = dyn_style::status::Status::Blocked.tint();
+    let a = Activity {
+        icon: NOTICE_ICON.into(),
+        text: format!("{}{title} · {text}", crate::polish::DEV_MARK),
+        level: None,
+        tint: (r, g, b),
+        command: None,
+        id: 0,
+    };
+    with_system(|sys| sys.push_keyed_for(Kind::Notice, 0, a, SCHEDULE_SECS));
+}
+
 /// A host action (`--action=`, Studio) that is a developer click.
 pub fn action(name: &str) -> bool {
     match DevAction::parse(name) {
@@ -1388,6 +1650,21 @@ pub fn demo(kind: &str) {
     let lang = settings::read(|c| c.system.language);
     let rex = || CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() };
     match kind {
+        // Rex's Quick Terminal down / up: the island tucks and comes back.
+        "quick-down" | "quick-up" => demo_quick(kind == "quick-down"),
+        // Rex running (a pill with its elapsed minutes side by side).
+        "running" => {
+            let b = RunningBlock {
+                session_id: "session:demo".into(),
+                block_id: "block:demo".into(),
+                label: "api".into(),
+                command: "cargo build".into(),
+                ..Default::default()
+            };
+            on_running(&[b]);
+        }
+        // A scheduled card due now (as `22nd-notify schedule --in …` at its time).
+        "schedule" => show_scheduled(t(lang)("schedule.title"), "Stand-up in 5 minutes"),
         // A Rex status card with Later / Mute (`:rex`), or without (`:rex-off`:
         // Remote Control off; Studio's Developer section shows the hint).
         "rex" | "rex-off" => {
