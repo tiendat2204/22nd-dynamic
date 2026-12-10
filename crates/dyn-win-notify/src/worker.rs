@@ -5,9 +5,12 @@
 //! Nothing runs on a fast timer:
 //! - Toasts come from `NotificationChanged` where Windows allows it (packaged). Unpackaged
 //!   (the normal case) a write in the Action Center's database folder ([`Hints`]) triggers a
-//!   read ~0.3 s later plus one follow-up; a fallback read backs off 1 s -> 60 s while nothing
-//!   new turns up (1 s -> 10 s if the folder cannot be watched). Worst case, a toast the folder
-//!   watch missed shows up one fallback interval late.
+//!   read ~0.3 s later plus one follow-up; a fallback read backs off 1 s -> 30 s while nothing
+//!   new turns up (1 s -> 10 s if the folder cannot be watched). Reading the Action Center
+//!   writes that database itself (~40 writes during the ~0.5 s read, measured), so writes
+//!   seen up to [`TOAST_SELF_WRITES`] after a read are ours and ignored, or every read would
+//!   trigger the next. Worst case, a toast that lands in that window (or that the folder watch
+//!   missed) shows up one fallback interval (<= 30 s) late.
 //! - Browser tabs are scanned on a browser window title change ([`Hints`], debounced: >= 0.5 s
 //!   after it and >= 5 s after the last scan) and otherwise every 60 s (8 s without the hint
 //!   thread). A background tab's count that changes without any title change is seen at the
@@ -39,13 +42,16 @@ const TAB_HINT_DELAY: Duration = Duration::from_millis(500);
 const TAB_SCAN_MIN_GAP: Duration = Duration::from_secs(5);
 /// Toast reads without change events: the fallback back-off.
 const TOAST_POLL_MIN: Duration = Duration::from_secs(1);
-const TOAST_POLL_MAX: Duration = Duration::from_secs(60);
+const TOAST_POLL_MAX: Duration = Duration::from_secs(30);
 /// The fallback's ceiling when the Action Center folder cannot be watched.
 const TOAST_POLL_MAX_UNWATCHED: Duration = Duration::from_secs(10);
 /// A database write is read this long after it, then once more [`TOAST_HINT_FOLLOWUP`] later;
 /// during a burst of writes, at most once per [`TOAST_HINT_MIN_GAP`].
 const TOAST_HINT_DELAY: Duration = Duration::from_millis(300);
 const TOAST_HINT_MIN_GAP: Duration = Duration::from_secs(2);
+/// Database writes this soon after a read ended are the read's own (the hint thread re-arms
+/// once a second, so it can report them up to ~1 s late).
+const TOAST_SELF_WRITES: Duration = Duration::from_millis(2500);
 const TOAST_HINT_FOLLOWUP: Duration = Duration::from_millis(1500);
 /// Quiet re-check of a missing notification access.
 const ACCESS_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
@@ -270,6 +276,8 @@ impl Worker {
             }
             Msg::HideBanners(_) => {}
             Msg::ToastChanged => self.toast_dirty = true,
+            // Our own read's writes: not news (and reading again would loop).
+            Msg::ToastHint if self.last_toast_read.is_some_and(|t| t.elapsed() < TOAST_SELF_WRITES) => {}
             Msg::ToastHint => {
                 self.toast_due = toast_read_after_hint(Instant::now(), self.last_toast_read, self.toast_due);
                 self.toast_followup = true;
@@ -505,7 +513,7 @@ mod tests {
     fn toast_fallback_backs_off_and_resets_on_news() {
         let mut b = Backoff::new(TOAST_POLL_MIN, TOAST_POLL_MAX);
         let waits: Vec<u64> = (0..8).map(|_| b.grow().as_secs()).collect();
-        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30, 30]);
         assert_eq!(b.reset(), TOAST_POLL_MIN);
         b.set_max(TOAST_POLL_MAX_UNWATCHED);
         assert_eq!((0..5).map(|_| b.grow().as_secs()).last(), Some(10));

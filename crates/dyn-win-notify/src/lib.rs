@@ -7,7 +7,7 @@
 //!   [`NotificationMonitor::access`] reports the answer, and a denied access is re-checked
 //!   quietly every 15 s while enabled. Changes arrive as events where Windows allows it,
 //!   else a write in the Action Center's database folder triggers a read, with a backed-off
-//!   fallback read (1 s -> 60 s).
+//!   fallback read (1 s -> 30 s).
 //! - **Social tabs**: browser windows and background tabs titled like `"(3) Instagram"`
 //!   (Threads, Instagram, Messenger, Facebook, Zalo, Discord, WhatsApp, Telegram), read
 //!   through UI Automation when a browser window's title changes, else every 60 s. A banner
