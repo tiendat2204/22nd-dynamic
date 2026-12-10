@@ -8,6 +8,7 @@
 
 pub mod activity;
 pub mod awake;
+pub mod calendar;
 pub mod clock;
 pub mod download;
 pub mod hold;
@@ -15,6 +16,7 @@ pub mod hotkey;
 pub mod input;
 pub mod karaoke;
 pub mod mixer;
+pub mod meeting_link;
 pub mod notice;
 pub mod paths;
 pub mod status;
@@ -73,6 +75,9 @@ pub enum Event {
     Weather(weather::WeatherNow),
     /// The per-app mixer's apps (only while `media.per_app_volume` is on).
     Mixer(mixer::MixerState),
+    /// Calendar access and the events around now (`calendar.enabled`; on a
+    /// store change and at least every [`calendar::REFETCH_SECS`]).
+    Calendar(calendar::CalendarUpdate),
 }
 
 // ---------------------------------------------------------------- notifications

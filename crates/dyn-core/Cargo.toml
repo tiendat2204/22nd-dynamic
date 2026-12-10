@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+# Meeting join-link patterns (`meeting_link`, MeetingBar's catalogue).
+regex = "=1.13.2"
 
 [dev-dependencies]
 serde_json.workspace = true

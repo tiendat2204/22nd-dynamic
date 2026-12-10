@@ -32,7 +32,8 @@
 //! 3. **Playing media.**
 //! 4. **A running focus timer.**
 //! 5. **Paused media** (still present, but the counting timer is more relevant),
-//!    tied with a **running download** (`Kind::Download`; pushed, so it wins).
+//!    tied with a **running download** (`Kind::Download`; pushed, so it wins)
+//!    and the **next meeting's countdown** (`Kind::Meeting`).
 //! 6. **Transient** — charging, Bluetooth / AirPods: with anything ongoing it
 //!    becomes the bubble; alone it is attached.
 //!
@@ -58,6 +59,9 @@ pub const NOTIFICATION_SECS: f64 = 5.0;
 pub const NOTICE_SECS: f64 = 3.5;
 /// A running download stays this long after its last progress (a stalled one goes).
 pub const DOWNLOAD_SECS: f64 = 30.0;
+/// A meeting countdown entry's default life; the apps re-push it at every
+/// change (`calendar::View::next_change`) with the time to that change.
+pub const MEETING_SECS: f64 = 60.0;
 
 /// A one-shot timer may fire this early (seconds) and still expire its entry.
 pub const EXPIRE_SLACK: f64 = 0.005;
@@ -83,6 +87,9 @@ pub enum Kind {
     /// A download in progress: ongoing, under playing media and the timer,
     /// over paused media and transients.
     Download,
+    /// The next meeting's countdown (`dyn_core::calendar`): ongoing and low,
+    /// like a download — media wins the island, the meeting takes the bubble.
+    Meeting,
 }
 
 /// Replacement slot: a push replaces the live entry of the same slot.
@@ -96,6 +103,7 @@ enum SlotKey {
     Notification,
     Notice,
     Download,
+    Meeting,
 }
 
 impl Kind {
@@ -108,12 +116,13 @@ impl Kind {
             Kind::Notification => NOTIFICATION_SECS,
             Kind::Notice => NOTICE_SECS,
             Kind::Download => DOWNLOAD_SECS,
+            Kind::Meeting => MEETING_SECS,
         }
     }
 
     /// An alert takes the attached spot over everything else.
     pub fn is_alert(self) -> bool {
-        !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device | Kind::Notification | Kind::Notice | Kind::Download)
+        !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device | Kind::Notification | Kind::Notice | Kind::Download | Kind::Meeting)
     }
 
     fn slot(self) -> SlotKey {
@@ -126,6 +135,7 @@ impl Kind {
             Kind::Notification => SlotKey::Notification,
             Kind::Notice => SlotKey::Notice,
             Kind::Download => SlotKey::Download,
+            Kind::Meeting => SlotKey::Meeting,
         }
     }
 
@@ -135,6 +145,7 @@ impl Kind {
             Kind::Notice => RANK_NOTICE,
             Kind::Notification => RANK_BANNER,
             Kind::Download => RANK_DOWNLOAD,
+            Kind::Meeting => RANK_MEETING,
             _ => RANK_TRANSIENT,
         }
     }
@@ -148,6 +159,8 @@ const RANK_TIMER: u8 = 3;
 const RANK_PAUSED: u8 = 2;
 /// Same rank as paused media; the download (pushed, newer) wins the tie.
 const RANK_DOWNLOAD: u8 = 2;
+/// A meeting's countdown: with paused media and downloads (newest wins).
+const RANK_MEETING: u8 = 2;
 const RANK_TRANSIENT: u8 = 1;
 
 /// Media as far as the arbiter cares.
@@ -655,5 +668,26 @@ mod tests {
         assert_eq!(a.shown(), shown(Some(Slot::Timer), Some(Slot::Activity(d.id))));
         // Progress ticks update in place (no new arrival).
         assert!(!a.push(Kind::Download, "report.pdf 40%", 0.5).arrival);
+    }
+
+    #[test]
+    fn a_meeting_countdown_is_low_media_wins_it_takes_the_bubble() {
+        let mut a = A::new();
+        let m = a.push_for(Kind::Meeting, "Standup · in 5 min", 0.0, 60.0);
+        assert!(m.arrival);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(m.id)), None));
+        a.set_media(Media::Playing);
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(m.id))));
+        // Its own card (a banner-rank notice) goes over the media.
+        let card = a.push(Kind::Notification, "Standup", 1.0);
+        assert_eq!(a.shown(), shown(Some(Slot::Activity(card.id)), Some(Slot::Media)));
+        a.remove(card.id);
+        // A minute tick updates in place: no bounce.
+        let tick = a.push_for(Kind::Meeting, "Standup · in 4 min", 2.0, 60.0);
+        assert!(!tick.arrival && a.get(m.id).is_none());
+        assert!(!Kind::Meeting.is_alert());
+        // A HUD covers it; a download keeps its own slot.
+        let d = a.push(Kind::Download, "x.zip", 3.0);
+        assert!(a.get(d.id).is_some() && a.get(tick.id).is_some());
     }
 }
