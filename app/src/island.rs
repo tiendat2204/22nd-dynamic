@@ -4516,6 +4516,7 @@ impl Island {
         let bubble_changed = old_bubble != d.bubble.is_some();
         let old_compact = self.size_for(Mode::Compact);
         let old_expanded = self.size_for(Mode::Expanded);
+        let old_pill = self.lyric_pill();
         let old_idle_w = self.resting_idle_w();
         // Side by side: a side whose member changes in place cross-fades
         // (set up before its new content lands).
@@ -4540,7 +4541,7 @@ impl Island {
         }
         if self.mode() == Mode::Compact
             && self.resting_mode() == Mode::Compact
-            && self.size_for(Mode::Compact) != old_compact
+            && (self.size_for(Mode::Compact) != old_compact || self.lyric_pill() != old_pill)
         {
             // Lyric pill stretches to each line; notch island grows its lyric row.
             self.apply(Mode::Compact, true);
