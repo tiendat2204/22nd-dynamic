@@ -184,11 +184,19 @@ const TILE_GAP: CGFloat = 4.0;
 const TILE_INSET: CGFloat = 6.0;
 const ICON: CGFloat = 48.0;
 
-/// The drop zone (page coordinates): the tile row's rect with items, a
-/// shorter zone when empty (`page_heights::SHELF_EMPTY`).
+/// The drop zone's corner: concentric with the island's (radius 42, inset 18).
+const ZONE_RADIUS: CGFloat = 24.0;
+
+/// The drop zone (page coordinates): the tile row's rect with items; the
+/// empty shelf has no header, so its zone takes the whole (shorter,
+/// `page_heights::SHELF_EMPTY`) page, `ZONE_BOTTOM` clear of every edge.
 fn zone_rect(empty: bool) -> NSRect {
     use dyn_style::layout::page_heights;
-    let page_h = CGFloat::from(if empty { page_heights::SHELF_EMPTY } else { page_heights::SHELF });
+    if empty {
+        let page_h = CGFloat::from(page_heights::SHELF_EMPTY);
+        return top_rect(18.0, ZONE_BOTTOM, W - 36.0, page_h - 2.0 * ZONE_BOTTOM);
+    }
+    let page_h = CGFloat::from(page_heights::SHELF);
     top_rect(18.0, ZONE_TOP, W - 36.0, page_h - ZONE_TOP - ZONE_BOTTOM)
 }
 
@@ -212,6 +220,8 @@ pub struct ShelfIvars {
     /// the island's height follows (`layout::page_height`).
     on_empty_change: RefCell<Option<Box<dyn Fn()>>>,
     count: OnceCell<Retained<NSTextField>>,
+    /// The header's tray glyph (the header hides on the empty shelf).
+    glyph: OnceCell<Retained<NSImageView>>,
     /// The empty hint's second line, re-set by [`ShelfView::localize`].
     sub: OnceCell<Retained<NSTextField>>,
     /// Header title ("Shelf") and the empty hint, re-set by [`ShelfView::localize`].
@@ -288,6 +298,7 @@ impl ShelfView {
             laid_out_empty: Cell::new(None),
             on_empty_change: RefCell::new(None),
             count: OnceCell::new(),
+            glyph: OnceCell::new(),
             title: OnceCell::new(),
             hint: OnceCell::new(),
             sub: OnceCell::new(),
@@ -387,6 +398,7 @@ impl ShelfView {
         let _ = iv.zone.set(zone);
         let _ = iv.zone_view.set(zone_view.clone());
         let _ = iv.count.set(count);
+        let _ = iv.glyph.set(glyph);
         let _ = iv.title.set(title);
         let _ = iv.hint.set(hint);
         let _ = iv.sub.set(sub);
@@ -424,8 +436,8 @@ impl ShelfView {
             let path = unsafe {
                 objc2_core_graphics::CGPath::with_rounded_rect(
                     CGRect::new(CGPoint::new(1.0, 1.0), CGSize::new(zr.size.width - 2.0, zr.size.height - 2.0)),
-                    20.0,
-                    20.0,
+                    ZONE_RADIUS - 1.0,
+                    ZONE_RADIUS - 1.0,
                     std::ptr::null(),
                 )
             };
@@ -496,9 +508,17 @@ impl ShelfView {
             let text = strings::count_label(language(), n);
             count.setStringValue(&NSString::from_str(&text));
         }
+        // The empty shelf has no header at all (the tab names the page; the
+        // drop zone fills it).
         for b in [iv.airdrop.get(), iv.clear.get()].into_iter().flatten() {
             b.setEnabled(n > 0);
-            b.setAlphaValue(if n > 0 { 1.0 } else { 0.4 });
+            b.setHidden(n == 0);
+        }
+        if let Some(g) = iv.glyph.get() {
+            g.setHidden(n == 0);
+        }
+        if let Some(c) = iv.count.get() {
+            c.setHidden(n == 0);
         }
 
         if let (Some(scroll), Some(strip)) = (iv.scroll.get(), iv.strip.get()) {
@@ -547,6 +567,10 @@ impl ShelfView {
     /// for the island's hover-reveal band.
     pub fn header_rect(&self) -> Option<NSRect> {
         let iv = self.ivars();
+        // No header on the empty shelf: no reveal band over its drop zone.
+        if self.model().borrow().is_empty() {
+            return None;
+        }
         let (a, c) = (iv.airdrop.get()?.frame(), iv.clear.get()?.frame());
         let x0 = a.origin.x.min(c.origin.x);
         let y0 = a.origin.y.min(c.origin.y);
@@ -591,8 +615,8 @@ impl ShelfView {
     }
 
     /// Tint the header pills' glyph and title white at `alpha` (hover reveal /
-    /// contrast); a change cross-fades over `fade`. The empty-shelf dimming
-    /// (`alphaValue`) stays on top. `force` restyles an unchanged tint too
+    /// contrast); a change cross-fades over `fade` (the empty shelf hides
+    /// them). `force` restyles an unchanged tint too
     /// (the contrast walk moves the tint, not the attributed title).
     pub fn style_header(&self, alpha: f64, fade: f64, force: bool) {
         let iv = self.ivars();

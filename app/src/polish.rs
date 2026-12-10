@@ -310,6 +310,106 @@ fn quota_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+// ---------------------------------------------------------------- alert trailing slot
+
+/// A system notice's value for the alert card's trailing slot (Apple's
+/// trailing presentation): a battery level, a charger's watts. `None`: the
+/// card keeps its subtitle.
+pub fn notice_trailing(n: &SysNotice) -> Option<String> {
+    match n {
+        SysNotice::BatteryLow { percent, .. } => Some(format!("{percent}%")),
+        SysNotice::BatteryFull => Some("100%".into()),
+        SysNotice::ChargingWatts(w) => Some(format!("{w} W")),
+        _ => None,
+    }
+}
+
+/// What the plain alert card's trailing slot shows: the activity's own
+/// value, else the time a timed (developer / agent) card came, else nothing.
+pub fn alert_trailing(value: Option<&str>, came: Option<&str>) -> Option<String> {
+    value.or(came).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The trailing value's slot width for a text measured `text_w` wide.
+pub fn trailing_slot_w(text_w: f32) -> f32 {
+    text_w.ceil().clamp(0.0, dyn_style::alert::BUTTON_W)
+}
+
+/// The trailing value's frame in the slot `slot_w` wide (right-aligned,
+/// vertically centred, a little room before it for a wider glyph).
+pub fn trailing_rect(slot_w: f32) -> dyn_style::layout::Rect {
+    let s = dyn_style::alert::slot(slot_w);
+    dyn_style::layout::Rect::new(s.x - 8.0, s.y + (s.h - 20.0) / 2.0, s.w + 8.0, 20.0)
+}
+
+/// The plain card's title and subtitle beside a trailing slot `slot_w`
+/// wide (0: none); a title alone is centred on the card.
+pub fn alert_text_rects(slot_w: f32, one_line: bool) -> (dyn_style::layout::Rect, dyn_style::layout::Rect) {
+    let r = dyn_style::alert::rects_with(slot_w);
+    let mut title = r.title;
+    if one_line {
+        title.y = (dyn_style::alert::SIZE.1 - title.h) / 2.0;
+    }
+    (title, r.subtitle)
+}
+
+// ---------------------------------------------------------------- action card
+
+/// The action capsule (Join, Open, Update, Show): its height and narrowest /
+/// widest width (the label plus `calendar::JOIN_PAD` each side).
+pub const ACTION_H: f32 = 28.0;
+pub const ACTION_MIN_W: f32 = 60.0;
+pub const ACTION_MAX_W: f32 = 132.0;
+/// The capsule keeps this far from the card's trailing end (inside the cap).
+pub const ACTION_RIGHT: f32 = 18.0;
+/// Between the text column and the capsule.
+pub const ACTION_GAP: f32 = 10.0;
+/// The hover-only × on the tile's corner.
+pub const CLOSE_SIDE: f32 = 22.0;
+/// The widest action card (a long update title; still sits under a notch).
+pub const ACTION_CARD_MAX_W: f32 = 540.0;
+
+/// An action card: the alert card (84 pt) with the action as a capsule at
+/// its trailing end and the × on the tile's top-left corner (hover only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActionRects {
+    pub size: (f32, f32),
+    pub title: dyn_style::layout::Rect,
+    pub subtitle: dyn_style::layout::Rect,
+    /// `None`: no action (only the ×).
+    pub action: Option<dyn_style::layout::Rect>,
+    pub close: dyn_style::layout::Rect,
+}
+
+/// The action card for a capsule `capsule_w` wide (its label plus padding;
+/// `None`: no action) and a title measured `title_w` wide: as wide as the
+/// title needs, from the alert card's width up to [`ACTION_CARD_MAX_W`];
+/// the text column stops [`ACTION_GAP`] before the capsule.
+pub fn action_rects(capsule_w: Option<f32>, title_w: f32, one_line: bool) -> ActionRects {
+    use dyn_style::alert;
+    use dyn_style::layout::Rect;
+    let base = alert::rects();
+    let h = alert::SIZE.1;
+    let cw = capsule_w.map(|w| w.clamp(ACTION_MIN_W, ACTION_MAX_W));
+    let trail = cw.map_or(alert::TRAIL, |w| ACTION_GAP + w + ACTION_RIGHT);
+    let w = (base.title.x + title_w.ceil() + trail).clamp(alert::SIZE.0, ACTION_CARD_MAX_W);
+    let action = cw.map(|cw| Rect::new(w - ACTION_RIGHT - cw, (h - ACTION_H) / 2.0, cw, ACTION_H));
+    let tw = (w - trail - base.title.x).max(0.0);
+    let ty = if one_line { (h - base.title.h) / 2.0 } else { base.title.y };
+    // The ×'s centre on the tile's circle at 45° (top-left).
+    let t = base.tile;
+    let r = t.w / 2.0;
+    let c = t.x + r - r * std::f32::consts::FRAC_1_SQRT_2;
+    let close = Rect::new(c - CLOSE_SIDE / 2.0, c - CLOSE_SIDE / 2.0, CLOSE_SIDE, CLOSE_SIDE);
+    ActionRects {
+        size: (w, h),
+        title: Rect::new(base.title.x, ty, tw, base.title.h),
+        subtitle: Rect::new(base.subtitle.x, base.subtitle.y, tw, base.subtitle.h),
+        action,
+        close,
+    }
+}
+
 // ---------------------------------------------------------------- volume HUD guard
 
 /// A reported volume at or below this is "0" (1/16 steps never land between).
@@ -429,6 +529,66 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn levels_and_times_trail_the_alert_card() {
+        assert_eq!(notice_trailing(&SysNotice::BatteryFull).as_deref(), Some("100%"));
+        assert_eq!(notice_trailing(&SysNotice::ChargingWatts(65)).as_deref(), Some("65 W"));
+        assert_eq!(notice_trailing(&SysNotice::MicMuted(true)), None);
+        assert_eq!(alert_trailing(Some("80%"), Some("9:41")).as_deref(), Some("80%"));
+        assert_eq!(alert_trailing(None, Some("9:41")).as_deref(), Some("9:41"));
+        assert_eq!(alert_trailing(Some("  "), None), None);
+        assert_eq!(trailing_slot_w(30.2), 31.0);
+        assert_eq!(trailing_slot_w(500.0), dyn_style::alert::BUTTON_W);
+        // The text stops before the slot; a lone title is centred.
+        let (t, s) = alert_text_rects(31.0, true);
+        assert_eq!(t.right(), dyn_style::alert::slot(31.0).x - dyn_style::alert::GAP);
+        assert_eq!(t.y + t.h / 2.0, dyn_style::alert::SIZE.1 / 2.0);
+        assert_eq!(s.w, t.w);
+        assert_eq!(alert_text_rects(0.0, false).0, dyn_style::alert::rects().title);
+        let tr = trailing_rect(31.0);
+        assert_eq!(tr.right(), dyn_style::alert::SIZE.0 - dyn_style::alert::INSET);
+        assert_eq!(tr.y + tr.h / 2.0, dyn_style::alert::SIZE.1 / 2.0);
+    }
+
+    #[test]
+    fn an_action_is_a_trailing_capsule_and_the_close_sits_on_the_tile() {
+        use dyn_style::alert::{RADIUS, SIZE};
+        let r = action_rects(Some(72.0), 100.0, false);
+        assert_eq!(r.size, SIZE, "a short title keeps the alert card");
+        let a = r.action.unwrap();
+        assert_eq!((a.w, a.h, a.right()), (72.0, ACTION_H, SIZE.0 - ACTION_RIGHT));
+        assert_eq!(a.y + a.h / 2.0, SIZE.1 / 2.0, "centred on the card");
+        assert!(r.title.right() + ACTION_GAP <= a.x + 0.01);
+        assert_eq!(r.subtitle.w, r.title.w);
+        // A long title widens the card, never past the cap.
+        assert_eq!(action_rects(Some(72.0), 300.0, false).size.0, 82.0 + 300.0 + ACTION_GAP + 72.0 + ACTION_RIGHT);
+        assert_eq!(action_rects(Some(72.0), 2000.0, false).size.0, ACTION_CARD_MAX_W);
+        // Label width clamps; no action: the text runs to the usual end.
+        assert_eq!(action_rects(Some(999.0), 0.0, false).action.unwrap().w, ACTION_MAX_W);
+        assert_eq!(action_rects(Some(10.0), 0.0, false).action.unwrap().w, ACTION_MIN_W);
+        let bare = action_rects(None, 0.0, true);
+        assert_eq!((bare.action, bare.title.right()), (None, dyn_style::alert::rects().title.right()));
+        assert_eq!(bare.title.y + bare.title.h / 2.0, SIZE.1 / 2.0);
+        // Capsule corners and the × disc stay inside the capsule outline.
+        for w in [None, Some(120.0)] {
+            let r = action_rects(w, 400.0, false);
+            let cap = |x: f32, y: f32| {
+                let cx = x.clamp(RADIUS, r.size.0 - RADIUS);
+                ((x - cx).powi(2) + (y - RADIUS).powi(2)).sqrt()
+            };
+            if let Some(a) = r.action {
+                for (x, y) in [(a.right(), a.y), (a.right(), a.bottom())] {
+                    assert!(cap(x, y) <= RADIUS, "({x}, {y})");
+                }
+            }
+            let c = r.close;
+            assert!(cap(c.x + c.w / 2.0, c.y + c.h / 2.0) + c.w / 2.0 <= RADIUS + 0.01, "{c:?}");
+            // Over the tile's top-left, overlapping it.
+            let t = dyn_style::alert::rects().tile;
+            assert!(c.x < t.x + t.w / 2.0 && c.y < t.y + t.h / 2.0 && c.right() > t.x && c.bottom() > t.y);
+        }
     }
 
     #[test]

@@ -170,6 +170,10 @@ pub fn start() {
         s.sink = Some(sink);
         s._observers = observers;
     });
+    // After `media` is in place: the players' launches / quits and their own
+    // change notifications drive the media fallback (no `pgrep` polling).
+    let players = observe_players();
+    STATE.with(|s| s.borrow_mut()._observers.extend(players));
     crate::dev::start(main_sink());
     start_focus();
     arm_progress();
@@ -228,8 +232,13 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 }
 
 thread_local! {
-    /// The displays are asleep: the hot-process sampler pauses (nobody sees its alert).
+    /// Nobody sees the screen: the displays are asleep, or the user's session
+    /// is in the background (fast user switching). The hot-process sampler
+    /// pauses (nobody sees its alert), as do the AI quota feeder, the media
+    /// fallback's quick reads and the lyric timer.
     static SCREENS_ASLEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Why: (displays asleep, session in the background).
+    static AWAY: Cell<(bool, bool)> = const { Cell::new((false, false)) };
 }
 
 /// The hot-process sampler runs only while its alert is on and the displays are awake.
@@ -242,11 +251,120 @@ fn sync_hot_process(cfg: &crate::settings::Config) {
     });
 }
 
-/// Displays slept / woke: pause / resume the hot-process sampler.
-fn set_hot_process_awake(awake: bool) {
-    if SCREENS_ASLEEP.with(|a| a.replace(!awake)) != !awake {
-        crate::settings::read(sync_hot_process);
+/// Displays slept / woke (`display`), or the session went to the background /
+/// came back: pause / resume what only matters while someone looks.
+fn set_away(display: bool, away: bool) {
+    let mut a = AWAY.with(Cell::get);
+    if display {
+        a.0 = away;
+    } else {
+        a.1 = away;
     }
+    AWAY.with(|c| c.set(a));
+    let asleep = a.0 || a.1;
+    if SCREENS_ASLEEP.with(|c| c.replace(asleep)) != asleep {
+        crate::backends::set_awake(!asleep);
+        crate::settings::read(sync_hot_process);
+        sync_seen();
+    }
+}
+
+thread_local! {
+    /// The island is on screen (not hidden for a fullscreen app / by the user).
+    static ISLAND_SHOWN: Cell<bool> = const { Cell::new(true) };
+    /// Bundle ids of the scriptable players running (`observe_players`).
+    static PLAYERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Someone can see the island: it is on screen and the displays are awake.
+fn seen() -> bool {
+    ISLAND_SHOWN.with(Cell::get) && !SCREENS_ASLEEP.with(Cell::get)
+}
+
+/// The island went off screen or came back (`Island::sync_hidden`).
+pub fn island_shown(shown: bool) {
+    if ISLAND_SHOWN.with(|c| c.replace(shown)) != shown {
+        sync_seen();
+    }
+}
+
+/// What runs only while the island can be seen: the media fallback reads
+/// quickly, and the lyric line timer (restarted at the current line).
+fn sync_seen() {
+    let seen = seen();
+    STATE.with(|s| {
+        if let Some(m) = s.borrow().media.as_ref() {
+            m.set_visible(seen);
+        }
+    });
+    // Hidden: `schedule_lyrics` stops re-arming; shown: the current line.
+    schedule_lyrics();
+}
+
+/// Spotify / Music: their launches and quits tell the media fallback which
+/// run (it then never runs `pgrep`, nor reads while none runs), and their
+/// own playback notifications make it read at once.
+fn observe_players() -> Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>> {
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification};
+    use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSOperationQueue, NSString};
+    let scriptable = |b: &str| MediaController::scriptable_players().any(|p| p == b);
+    let running: Vec<String> = NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .filter_map(|a| a.bundleIdentifier())
+        .map(|b| b.to_string())
+        .filter(|b| scriptable(b))
+        .collect();
+    PLAYERS.with(|p| *p.borrow_mut() = running);
+    push_players();
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let mut out = Vec::new();
+    for (name, launched) in unsafe { [(NSWorkspaceDidLaunchApplicationNotification, true), (NSWorkspaceDidTerminateApplicationNotification, false)] } {
+        let block = block2::RcBlock::new(move |n: std::ptr::NonNull<NSNotification>| {
+            // SAFETY: the notification is live for the block's call.
+            let n = unsafe { n.as_ref() };
+            let bundle = n
+                .userInfo()
+                .and_then(|info| unsafe { info.objectForKey(NSWorkspaceApplicationKey) })
+                .and_then(|a| a.downcast::<NSRunningApplication>().ok())
+                .and_then(|a| a.bundleIdentifier())
+                .map(|b| b.to_string());
+            let Some(bundle) = bundle.filter(|b| MediaController::scriptable_players().any(|p| p == b)) else { return };
+            PLAYERS.with(|p| {
+                let mut p = p.borrow_mut();
+                p.retain(|b| *b != bundle);
+                if launched {
+                    p.push(bundle);
+                }
+            });
+            push_players();
+        });
+        out.push(unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) });
+    }
+    let poke = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| {
+        STATE.with(|s| {
+            if let Some(m) = s.borrow().media.as_ref() {
+                m.poke();
+            }
+        });
+    });
+    let distributed = NSDistributedNotificationCenter::defaultCenter();
+    let main = NSOperationQueue::mainQueue();
+    for name in ["com.spotify.client.PlaybackStateChanged", "com.apple.Music.playerInfo"] {
+        let name = NSString::from_str(name);
+        out.push(unsafe { distributed.addObserverForName_object_queue_usingBlock(Some(&name), None, Some(&main), &poke) });
+    }
+    out
+}
+
+/// Hand the running players to the media fallback.
+fn push_players() {
+    let running = PLAYERS.with(|p| p.borrow().clone());
+    STATE.with(|s| {
+        if let Some(m) = s.borrow().media.as_ref() {
+            m.set_players_running(&running);
+        }
+    });
 }
 
 /// Apply Studio settings that live in the controller (called at launch and on change).
@@ -324,13 +442,22 @@ fn observe_fullscreen() -> Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2
         .iter()
         .map(|name| unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) })
         .collect();
-    // The AI quota feeder pauses while the displays sleep.
-    use objc2_app_kit::{NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification};
-    for (name, awake) in unsafe { [(NSWorkspaceScreensDidSleepNotification, false), (NSWorkspaceScreensDidWakeNotification, true)] } {
-        let b = block2::RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
-            crate::backends::set_awake(awake);
-            set_hot_process_awake(awake);
-        });
+    // The AI quota feeder, the hot-process sampler and the media fallback's
+    // quick reads pause while the displays sleep or the session is switched away.
+    use objc2_app_kit::{
+        NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification, NSWorkspaceSessionDidBecomeActiveNotification,
+        NSWorkspaceSessionDidResignActiveNotification,
+    };
+    let names = unsafe {
+        [
+            (NSWorkspaceScreensDidSleepNotification, true, true),
+            (NSWorkspaceScreensDidWakeNotification, true, false),
+            (NSWorkspaceSessionDidResignActiveNotification, false, true),
+            (NSWorkspaceSessionDidBecomeActiveNotification, false, false),
+        ]
+    };
+    for (name, display, away) in names {
+        let b = block2::RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| set_away(display, away));
         out.push(unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &b) });
     }
     out
@@ -666,6 +793,15 @@ struct LyricArea {
 
 /// Show the active lyric line and schedule a wake-up exactly at the next one.
 fn schedule_lyrics() {
+    lyric_step(true);
+}
+
+/// Find the current lyric line and arm a one-shot for the next one. `full`:
+/// a full refresh (track / lyrics / settings changed); the line timer's own
+/// steps redraw only the lyric parts (`Island::set_lyric`). While nobody can
+/// see the island (hidden, displays asleep) no timer runs; `sync_seen`
+/// restarts it at the current line.
+fn lyric_step(full: bool) {
     let gen = LYRIC_GEN.with(|g| {
         g.set(g.get() + 1);
         g.get()
@@ -708,14 +844,37 @@ fn schedule_lyrics() {
             .get(next)
             .map(|l| ((l.start + offset - pos) / now.playback_rate).max(0.02))
     });
-    refresh();
-    if let Some(secs) = next_in {
+    if full {
+        refresh();
+    } else {
+        push_lyric_line();
+    }
+    if let Some(secs) = next_in.filter(|_| seen()) {
         island::dispatch_after(secs + 0.01, move || {
             if LYRIC_GEN.with(|g| g.get()) == gen {
-                schedule_lyrics();
+                lyric_step(false);
             }
         });
     }
+}
+
+/// The lyric parts of the display as `refresh_island` would set them.
+fn push_lyric_line() {
+    let line = STATE.with(|s| {
+        let s = s.borrow();
+        let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
+        let mut l = island::LyricLine {
+            lyric: s.lyric.clone(),
+            next: if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() },
+            translation: s.lyric.as_ref().and(s.translation.clone()),
+            ..Default::default()
+        };
+        if has {
+            (l.prev, l.after, l.idx, l.karaoke) = (s.lyric_area.prev.clone(), s.lyric_area.after.clone(), s.lyric_area.idx, s.lyric_area.karaoke.clone());
+        }
+        l
+    });
+    island::with(|i| i.set_lyric(line));
 }
 
 // ---------------------------------------------------------------- activities
@@ -750,6 +909,9 @@ fn on_notice(n: &dyn_core::notice::SysNotice) {
         );
         return;
     }
+    // A level / wattage trails the card (Apple's trailing presentation)
+    // instead of repeating as its subtitle.
+    let trailing = crate::polish::notice_trailing(n);
     show_activity_for(
         Kind::Notification,
         Activity {
@@ -757,7 +919,8 @@ fn on_notice(n: &dyn_core::notice::SysNotice) {
             text: text(&card.title),
             tint: (r, g, b),
             status: Some(card.status),
-            detail: card.subtitle.as_ref().map(text),
+            detail: if trailing.is_some() { Some(String::new()) } else { card.subtitle.as_ref().map(text) },
+            trailing,
             ..Default::default()
         },
         dyn_style::alert::DWELL,

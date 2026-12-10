@@ -89,6 +89,8 @@ fn card(a: &HotAlert, app: Option<(String, String)>) -> Activity {
         app_icon: icon_path,
         buttons: Some(CardButtons {
             primary: Some(t("hot.show")),
+            glyph: None,
+            fill: None,
             on_primary: SHOW.into(),
             close_label: t("hot.dismiss"),
             on_close: DISMISS.into(),
