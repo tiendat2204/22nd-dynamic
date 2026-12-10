@@ -339,12 +339,27 @@ pub fn action(name: &str) -> bool {
     false
 }
 
-/// Studio's "Copy" buttons: the shell snippet for `shell` on the clipboard.
-pub fn copy_snippet(shell: Shell) {
+/// Studio's "Copy" buttons: the shell snippet for `shell` on the clipboard,
+/// pointing at the bridge inside the app by its absolute path (nothing goes
+/// into `PATH`). `false`: the app runs from App Translocation (nothing copied).
+pub fn copy_snippet(shell: Shell) -> bool {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    let kind = match shell {
+        Shell::Zsh | Shell::Bash => dyn_core::dev::SnippetShell::Posix,
+        Shell::Fish => dyn_core::dev::SnippetShell::Fish,
+    };
+    // A development build without the bridge beside it: the plain snippet (PATH).
+    let text = match crate::agents::bridge_path() {
+        Some(p) => match dyn_core::dev::snippet_with_bridge(kind, shell.snippet(), &p.to_string_lossy()) {
+            Ok(t) => t,
+            Err(_) => return false,
+        },
+        None => shell.snippet().to_string(),
+    };
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
-    pb.setString_forType(&NSString::from_str(shell.snippet()), unsafe { NSPasteboardTypeString });
+    pb.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString });
+    true
 }
 
 /// The shells with an integration snippet (`assets/shell/`).

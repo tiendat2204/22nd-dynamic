@@ -710,9 +710,14 @@ impl HostView {
         // A click: the press must have begun on this request, once armed.
         // VoiceOver / Full Keyboard Access (no mouse event): the card must
         // have been up `ARM_SECS` when the press is performed.
-        let by_mouse = MainThreadMarker::new()
-            .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
-            .is_some_and(|e| matches!(e.r#type(), objc2_app_kit::NSEventType::LeftMouseUp | objc2_app_kit::NSEventType::LeftMouseDown));
+        use objc2_app_kit::NSEventType;
+        let event = MainThreadMarker::new().and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent()).map(|e| e.r#type());
+        // The keyboard answers nothing (Space / Return on a focused button
+        // with Full Keyboard Access included): only Esc, which passes.
+        if matches!(event, Some(NSEventType::KeyDown | NSEventType::KeyUp)) {
+            return;
+        }
+        let by_mouse = matches!(event, Some(NSEventType::LeftMouseUp | NSEventType::LeftMouseDown));
         let (pressed_at, pressed_on) = if by_mouse { LAST_PRESS.with(Cell::get) } else { (now, ask.ask_id) };
         if pressed_on != ask.ask_id || !dyn_style::agent::armed(since, pressed_at) {
             return;
@@ -1618,6 +1623,8 @@ fn ask_button(host: &HostView, action: Sel, tinted: bool) -> Retained<NSButton> 
     };
     let b: Retained<NSButton> = Retained::into_super(b);
     b.setBordered(false);
+    // Never takes keyboard focus (no Space / Return answer via Full Keyboard Access).
+    b.setRefusesFirstResponder(true);
     b.setWantsLayer(true);
     b.setFont(Some(&NSFont::systemFontOfSize_weight(CGFloat::from(dyn_style::agent::BUTTON_PT), unsafe { NSFontWeightMedium })));
     b.setContentTintColor(Some(&ramp(Label::Primary)));

@@ -5,7 +5,10 @@
 # reported to the island through 22nd-notify; the island checks it against
 # the ignore list, keeps only its short name, and applies the threshold and
 # the "terminal in front" rule from Studio.
-if command -v 22nd-notify >/dev/null 2>&1 && [[ -z ${__dyn_notify_loaded-} ]]; then
+# The bridge: $DYN_NOTIFY_BIN (Studio's copy sets it to the one inside the
+# app; default `22nd-notify` on PATH).
+: "${DYN_NOTIFY_BIN:=22nd-notify}"
+if command -v "$DYN_NOTIFY_BIN" >/dev/null 2>&1 && [[ -z ${__dyn_notify_loaded-} ]]; then
   __dyn_notify_loaded=1
   # Microseconds (bash 5: $EPOCHREALTIME; older: whole seconds).
   __dyn_notify_us() {
@@ -22,7 +25,7 @@ if command -v 22nd-notify >/dev/null 2>&1 && [[ -z ${__dyn_notify_loaded-} ]]; t
       __dyn_notify_us
       local ms=$(((__dyn_notify_now - __dyn_notify_t0) / 1000))
       if ((ms >= ${DYN_NOTIFY_MIN_SECS:-3} * 1000)); then
-        (22nd-notify command-done --exit "$code" --duration-ms "$ms" \
+        ("$DYN_NOTIFY_BIN" command-done --exit "$code" --duration-ms "$ms" \
           --term "${TERM_PROGRAM-}" --bundle "${__CFBundleIdentifier-}" --rex-block "${REX_BLOCK-}" \
           -- "$__dyn_notify_cmd" >/dev/null 2>&1 &)
       fi

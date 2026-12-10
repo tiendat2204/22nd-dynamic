@@ -144,8 +144,17 @@ pub fn action(name: &str) -> bool {
         return true;
     }
     if name == dyn_win_studio::DEV_SNIPPET_ACTION {
-        // Studio › Developer › Shell integration: the PowerShell snippet on the clipboard.
-        dyn_win_notify::copy_to_clipboard(include_str!("../../assets/shell/22nd-notify.ps1"));
+        // Studio › Developer › Shell integration: the PowerShell snippet on the
+        // clipboard, pointing at the bridge beside the exe by its absolute path
+        // (nothing goes into PATH).
+        let snippet = include_str!("../../assets/shell/22nd-notify.ps1");
+        let bridge = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("22nd-notify.exe"))).filter(|p| p.is_file());
+        let text = match bridge {
+            Some(p) => dyn_core::dev::snippet_with_bridge(dyn_core::dev::SnippetShell::PowerShell, snippet, &p.to_string_lossy())
+                .unwrap_or_else(|_| snippet.to_string()),
+            None => snippet.to_string(),
+        };
+        dyn_win_notify::copy_to_clipboard(&text);
         return true;
     }
     if name == "weather-refresh" {

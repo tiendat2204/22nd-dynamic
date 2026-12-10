@@ -118,6 +118,9 @@ pub fn to_line<T: Serialize>(v: &T) -> String {
     s
 }
 
+/// Longest terminal name / bundle id / Rex block id kept from a command report.
+pub const SOURCE_FIELD_MAX: usize = 128;
+
 /// Parse a client's line: known version, sane message (sanitised).
 pub fn parse_hello(line: &str) -> Option<Hello> {
     let h: Hello = serde_json::from_str(line).ok()?;
@@ -126,6 +129,11 @@ pub fn parse_hello(line: &str) -> Option<Hello> {
         command: h.command.map(|mut c| {
             // Matched against the ignore rules only; never shown whole.
             c.name = dyn_core::agent::clean(&c.name, 2000);
+            if let dyn_core::dev::CommandSource::Shell { term, bundle, rex_block } = &mut c.source {
+                for f in [term, bundle, rex_block] {
+                    *f = dyn_core::agent::clean(f, SOURCE_FIELD_MAX);
+                }
+            }
             c
         }),
         ..h
@@ -162,6 +170,22 @@ mod tests {
         // The message is sanitised on the way in.
         let dirty = Hello { msg: AgentMsg { detail: "a\u{7}b\u{202E}\nc".into(), ..Default::default() }, ..h };
         assert_eq!(parse_hello(to_line(&dirty).trim_end()).unwrap().msg.detail, "ab\nc");
+    }
+
+    #[test]
+    fn command_reports_are_cleaned_and_capped() {
+        let cmd = dyn_core::dev::CommandEvent {
+            name: "make\u{202E}x".into(),
+            exit: Some(0),
+            duration_ms: None,
+            source: dyn_core::dev::CommandSource::Shell { term: "iTerm\u{200B}.app\n".into(), bundle: "b".repeat(500), rex_block: "r\u{E0041}1".into() },
+        };
+        let h = Hello { v: VERSION, wait: false, command: Some(cmd), msg: AgentMsg::default() };
+        let got = parse_hello(to_line(&h).trim_end()).unwrap().command.unwrap();
+        assert_eq!(got.name, "makex");
+        let dyn_core::dev::CommandSource::Shell { term, bundle, rex_block } = got.source else { panic!() };
+        assert_eq!((term.as_str(), rex_block.as_str()), ("iTerm.app", "r1"));
+        assert_eq!(bundle.chars().count(), SOURCE_FIELD_MAX);
     }
 
     #[test]

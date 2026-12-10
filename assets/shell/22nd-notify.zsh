@@ -3,7 +3,10 @@
 # reported to the island through 22nd-notify; the island applies the
 # threshold, ignore list and "terminal in front" rule from Studio.
 # 22nd-notify keeps only the command's name (arguments are dropped).
-if (( $+commands[22nd-notify] )) && [[ -z ${__dyn_notify_loaded-} ]]; then
+# The bridge: $DYN_NOTIFY_BIN (Studio's copy sets it to the one inside the
+# app; default `22nd-notify` on PATH).
+: "${DYN_NOTIFY_BIN:=22nd-notify}"
+if { [[ -x $DYN_NOTIFY_BIN ]] || (( $+commands[$DYN_NOTIFY_BIN] )) } && [[ -z ${__dyn_notify_loaded-} ]]; then
   typeset -g __dyn_notify_loaded=1
   zmodload zsh/datetime 2>/dev/null
   autoload -Uz add-zsh-hook
@@ -15,7 +18,7 @@ if (( $+commands[22nd-notify] )) && [[ -z ${__dyn_notify_loaded-} ]]; then
     if [[ -n ${__dyn_notify_t0-} ]]; then
       local -i ms=$(( (EPOCHREALTIME - __dyn_notify_t0) * 1000 ))
       if (( ms >= ${DYN_NOTIFY_MIN_SECS:-3} * 1000 )); then
-        22nd-notify command-done --exit $code --duration-ms $ms \
+        "$DYN_NOTIFY_BIN" command-done --exit $code --duration-ms $ms \
           --term "${TERM_PROGRAM-}" --bundle "${__CFBundleIdentifier-}" --rex-block "${REX_BLOCK-}" \
           -- "$__dyn_notify_cmd" &>/dev/null &!
       fi

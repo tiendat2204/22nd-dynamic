@@ -322,12 +322,13 @@ define_class!(
             let Some(sender) = sender else { return };
             let tag: isize = unsafe { msg_send![sender, tag] };
             if let Some(shell) = crate::dev::Shell::ALL.get(tag as usize).copied() {
-                crate::dev::copy_snippet(shell);
+                let copied = crate::dev::copy_snippet(shell);
                 let set_title = |b: &AnyObject, text: &str| {
                     let title = NSString::from_str(text);
                     let _: () = unsafe { msg_send![b, setTitle: &*title] };
                 };
-                set_title(sender, t("dev.snippet.copied"));
+                // Run from App Translocation: nothing copied, say why.
+                set_title(sender, t(if copied { "dev.snippet.copied" } else { "dev.snippet.moved" }));
                 // Back to the shell's name after a moment.
                 let button: Option<Retained<AnyObject>> = unsafe { Retained::retain(sender as *const AnyObject as *mut AnyObject) };
                 if let Some(button) = button {

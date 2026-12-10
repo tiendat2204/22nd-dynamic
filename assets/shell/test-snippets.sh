@@ -39,5 +39,19 @@ if command -v zsh >/dev/null 2>&1; then
     check "$tmp/out.txt" "command-done|--exit|0|" "zsh reports"
     check "$tmp/out.txt" "command-done|--exit|1|" "zsh exit code"
 fi
+# The Studio's copy: the bridge by absolute path (a folder with a space and a
+# quote), not on PATH.
+alt="$tmp/My App's/MacOS"
+mkdir -p "$alt"
+printf '#!/bin/sh\nprintf "alt|%%s|" "$@" >> "%s/alt.txt"; echo >> "%s/alt.txt"\n' "$tmp" "$tmp" > "$alt/22nd-notify"
+chmod +x "$alt/22nd-notify"
+q=$(printf '%s' "$alt/22nd-notify" | sed "s/'/'\\\\''/g")
+for sh in bash zsh; do
+    command -v "$sh" >/dev/null 2>&1 || continue
+    : > "$tmp/alt.txt"
+    { printf "DYN_NOTIFY_BIN='%s'\n" "$q"; cat "$here/22nd-notify.$sh"; printf 'sleep 1.2\n\n'; } > "$tmp/s.$sh"
+    if [ "$sh" = bash ]; then cat "$tmp/s.$sh" | run bash --norc -i; else printf 'source %s\nsleep 1.2\n\n' "$tmp/s.$sh" | run zsh -fi; fi
+    check "$tmp/alt.txt" "alt|command-done|alt|--exit|alt|0|" "$sh calls the bridge by its absolute path"
+done
 [ "$fail" = 0 ] && echo "snippets ok"
 exit "$fail"

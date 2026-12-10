@@ -3,9 +3,12 @@
 # is reported to the island through 22nd-notify, started detached (the prompt
 # never waits); the island checks it against the ignore list, keeps only its
 # short name, and applies the threshold and the "terminal in front" rule.
-if ((Get-Command 22nd-notify -CommandType Application -ErrorAction SilentlyContinue) -and -not $global:__DynNotifyLoaded) {
+# The bridge: $env:DYN_NOTIFY_BIN (Studio's copy sets it to the one beside
+# the app; default 22nd-notify on PATH).
+$__dynNotifyBin = if ($env:DYN_NOTIFY_BIN) { $env:DYN_NOTIFY_BIN } else { '22nd-notify' }
+if ((Get-Command $__dynNotifyBin -CommandType Application -ErrorAction SilentlyContinue) -and -not $global:__DynNotifyLoaded) {
     $global:__DynNotifyLoaded = $true
-    $global:__DynNotifyExe = (Get-Command 22nd-notify -CommandType Application | Select-Object -First 1).Source
+    $global:__DynNotifyExe = (Get-Command $__dynNotifyBin -CommandType Application | Select-Object -First 1).Source
     $global:__DynNotifyPrompt = $function:prompt
 
     # One Windows command-line argument (CommandLineToArgvW rules).

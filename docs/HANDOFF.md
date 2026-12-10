@@ -1175,8 +1175,18 @@ Claude Code / Codex sessions on the island, permission requests answered from it
 - `22nd-notify command-done --exit N --duration-ms N [--term] [--bundle] [--rex-block] -- <cmd>` (what
   `assets/shell/22nd-notify.*` call) now reaches the island: `Hello.command` → `server::Incoming::Command`
   → `Event::Dev(DevEvent::CommandDone)`. The listener runs while Agents **or** Developer › long commands
-  is on; agent messages are still ignored (passed) while Agents is off. The snippets need `22nd-notify` on
-  `PATH` (the app ships it inside the bundle / beside the exe): owner / dev lane to decide how it gets there.
+  is on; agent messages are still ignored (passed) while Agents is off.
+- **No PATH install** (owner decision): the snippets call `$DYN_NOTIFY_BIN` (default `22nd-notify` on
+  PATH; a shell variable cannot start with a digit, hence not `22ND_NOTIFY`). Studio › Developer's copy
+  (both apps) prepends a line setting it to the bridge inside the app by absolute path, shell-quoted
+  (`dyn_core::dev::snippet_with_bridge`; macOS `Contents/MacOS/22nd-notify`, Windows beside the exe). Run
+  from App Translocation, nothing is copied and the button reads "Move to Applications first".
+  `assets/shell/test-snippets.sh` checks bash / zsh calling the bridge by an absolute path with a space
+  and a quote.
+- **Keyboard answers nothing**: macOS ask buttons refuse first responder, and a press delivered with a
+  key event is ignored (VoiceOver's AXPress still works once armed). Windows' buttons are composition
+  visuals and never take focus.
+- Command reports: `term`, `bundle`, `rex_block` cleaned (control / Cf) and capped at 128 like `name`.
 
 ### Hand-check — macOS (owner)
 0. Click a button within 0.7 s of a card appearing: nothing happens; after that it answers.

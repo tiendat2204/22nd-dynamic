@@ -107,10 +107,11 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("dev.snippet", "Shell integration", "Tích hợp shell", "Shell 集成"),
     (
         "dev.snippet.desc",
-        "For terminals other than Rex, and for exit codes in Rex: add the snippet to your shell's startup file. It calls 22nd-notify.",
-        "Cho các terminal khác Rex, và để có mã thoát trong Rex: thêm đoạn mã vào tệp khởi động của shell. Đoạn mã gọi 22nd-notify.",
-        "用于 Rex 以外的终端，以及在 Rex 中获取退出码：将代码片段添加到 shell 的启动文件。它会调用 22nd-notify。",
+        "For terminals other than Rex, and for exit codes in Rex: add the snippet to your shell's startup file. It calls the 22nd-notify inside the app; nothing is added to PATH.",
+        "Cho các terminal khác Rex, và để có mã thoát trong Rex: thêm đoạn mã vào tệp khởi động của shell. Đoạn mã gọi 22nd-notify bên trong ứng dụng; không thêm gì vào PATH.",
+        "用于 Rex 以外的终端，以及在 Rex 中获取退出码：将代码片段添加到 shell 的启动文件。它会调用应用内的 22nd-notify，不会修改 PATH。",
     ),
+    ("dev.snippet.moved", "Move to Applications first", "Hãy chuyển vào Applications trước", "请先移到“应用程序”"),
     ("dev.snippet.copied", "Copied", "Đã chép", "已拷贝"),
     (
         "motion.specular.desc",

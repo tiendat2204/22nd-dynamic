@@ -496,6 +496,44 @@ pub fn key_of(text: &str) -> u64 {
     h.max(1)
 }
 
+// ---------------------------------------------------------------- shell snippets
+
+/// The variable the shell snippets (`assets/shell/`) call the bridge through;
+/// it defaults to `22nd-notify` (on `PATH`). The Studio's copy sets it to the
+/// bridge inside the app, so nothing is installed into `PATH`.
+pub const BRIDGE_VAR: &str = "DYN_NOTIFY_BIN";
+
+/// Which quoting a snippet's first line uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnippetShell {
+    /// zsh, bash.
+    Posix,
+    Fish,
+    PowerShell,
+}
+
+/// Why the snippet cannot point at the bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnippetError {
+    /// The app runs from macOS App Translocation (a temporary path): move it
+    /// to Applications first.
+    Translocated,
+}
+
+/// `snippet` with a first line that sets [`BRIDGE_VAR`] to the absolute
+/// `bridge` path, quoted for `shell`.
+pub fn snippet_with_bridge(shell: SnippetShell, snippet: &str, bridge: &str) -> Result<String, SnippetError> {
+    if bridge.contains("/AppTranslocation/") {
+        return Err(SnippetError::Translocated);
+    }
+    let line = match shell {
+        SnippetShell::Posix => format!("{BRIDGE_VAR}='{}'", bridge.replace('\'', "'\\''")),
+        SnippetShell::Fish => format!("set -g {BRIDGE_VAR} '{}'", bridge.replace('\\', "\\\\").replace('\'', "\\'")),
+        SnippetShell::PowerShell => format!("$env:{BRIDGE_VAR} = '{}'", bridge.replace('\'', "''")),
+    };
+    Ok(format!("# The bridge inside 22nd Dynamic (no PATH change needed).\n{line}\n{snippet}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,5 +732,19 @@ mod tests {
         assert_eq!(key_of("block:1"), key_of("block:1"));
         assert_ne!(key_of("block:1"), key_of("block:2"));
         assert_ne!(key_of(""), 0);
+    }
+
+    #[test]
+    fn snippets_point_at_the_bundled_bridge_quoted() {
+        let p = "/Applications/22nd Dynamic.app/Contents/MacOS/22nd-notify";
+        let s = snippet_with_bridge(SnippetShell::Posix, "body\n", p).unwrap();
+        assert!(s.contains(&format!("{BRIDGE_VAR}='{p}'\nbody")), "{s}");
+        let odd = "/Users/o'neil/x $y/22nd-notify";
+        assert!(snippet_with_bridge(SnippetShell::Posix, "", odd).unwrap().contains("DYN_NOTIFY_BIN='/Users/o'\\''neil/x $y/22nd-notify'"));
+        assert!(snippet_with_bridge(SnippetShell::Fish, "", odd).unwrap().contains("set -g DYN_NOTIFY_BIN '/Users/o\\'neil/x $y/22nd-notify'"));
+        let win = r"C:\Users\o'neil\22nd Dynamic\22nd-notify.exe";
+        assert!(snippet_with_bridge(SnippetShell::PowerShell, "", win).unwrap().contains(r"$env:DYN_NOTIFY_BIN = 'C:\Users\o''neil\22nd Dynamic\22nd-notify.exe'"));
+        let moved = "/private/var/folders/x/AppTranslocation/1/d/22nd Dynamic.app/Contents/MacOS/22nd-notify";
+        assert_eq!(snippet_with_bridge(SnippetShell::Posix, "", moved), Err(SnippetError::Translocated));
     }
 }
