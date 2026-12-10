@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDRO
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY};
-use windows::Win32::System::SystemServices::GUID_POWER_SAVING_STATUS;
+use windows::Win32::System::SystemServices::{GUID_CONSOLE_DISPLAY_STATE, GUID_POWER_SAVING_STATUS};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
@@ -197,6 +197,9 @@ pub struct Panel {
     anchor: Cell<dyn_style::position::Anchor>,
     /// Energy Saver changes are posted to the panel (`WM_POWERBROADCAST`); unregistered on drop.
     power_notify: Option<HPOWERNOTIFY>,
+    /// The display turning off / on (`GUID_CONSOLE_DISPLAY_STATE`): the AI quota feeder pauses
+    /// while it is off. Unregistered on drop.
+    display_notify: Option<HPOWERNOTIFY>,
 }
 
 /// The invisible window over the island that takes its mouse input, and what
@@ -273,13 +276,27 @@ impl HitWindow {
 impl Drop for Panel {
     fn drop(&mut self) {
         unsafe {
-            if let Some(n) = self.power_notify.take() {
+            for n in [self.power_notify.take(), self.display_notify.take()].into_iter().flatten() {
                 let _ = UnregisterPowerSettingNotification(n);
             }
             let _ = DestroyWindow(self.hit.hwnd);
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+/// A `WM_POWERBROADCAST` that reports the console display state: `Some(on)` (dimmed counts
+/// as on); `None` for every other power message.
+fn display_state(wparam: WPARAM, lparam: LPARAM) -> Option<bool> {
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    use windows::Win32::UI::WindowsAndMessaging::PBT_POWERSETTINGCHANGE;
+    if wparam.0 != PBT_POWERSETTINGCHANGE as usize || lparam.0 == 0 {
+        return None;
+    }
+    // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a POWERBROADCAST_SETTING the
+    // system keeps alive for the call; `Data` holds at least `DataLength` bytes.
+    let s = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
+    (s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && s.DataLength >= 1).then(|| s.Data[0] != 0)
 }
 
 type WndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -343,6 +360,8 @@ impl Panel {
                     DEVICE_NOTIFY_WINDOW_HANDLE,
                 )
                 .ok(),
+                display_notify: RegisterPowerSettingNotification(hwnd.into(), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE)
+                    .ok(),
             };
             panel.anchor();
             Ok(panel)
@@ -556,6 +575,12 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_POWERBROADCAST => {
+            // The display went off / on (`GUID_CONSOLE_DISPLAY_STATE`: 0 off, 1 on, 2 dimmed):
+            // the AI quota feeder pauses while it is off.
+            if let Some(on) = display_state(wparam, lparam) {
+                crate::backends::set_awake(on);
+                return LRESULT(1);
+            }
             // Energy Saver on/off (`PBT_POWERSETTINGCHANGE` for `GUID_POWER_SAVING_STATUS`,
             // registered in `Panel::create`) and the power source changing.
             dispatch(hwnd, Some(PanelEvent::Material));

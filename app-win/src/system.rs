@@ -327,7 +327,9 @@ impl SystemState {
             // The meeting pill / card go through `crate::meeting` (`push_meeting`, `offer_card`).
             Event::Quota(r) => {
                 let slot = &mut self.quota[r.provider as usize];
-                let next = (self.settings.quota_wants(r.provider) && !r.windows.is_empty()).then(|| r.clone());
+                // A refused login read has no windows but still has something to say.
+                let keep = !r.windows.is_empty() || r.source == dyn_core::quota::Source::LoginRefused;
+                let next = (self.settings.quota_wants(r.provider) && keep).then(|| r.clone());
                 // Sent every poll so the countdowns follow; redraw each time it is shown.
                 let refresh = slot.is_some() || next.is_some();
                 *slot = next;

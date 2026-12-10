@@ -5,13 +5,23 @@ use super::*;
 use dyn_core::quota::{ClaudeToken, Level, QuotaNotice, WindowKind};
 use std::sync::{Arc, Mutex};
 
-struct FakeToken(Arc<Mutex<u32>>, Option<&'static str>);
+/// A token store answering from a script of reads (the last answer repeats).
+struct FakeToken(Arc<Mutex<u32>>, Arc<Mutex<Vec<TokenRead>>>);
 
 impl TokenSource for FakeToken {
-    fn read(&self) -> Option<ClaudeToken> {
+    fn read(&self) -> TokenRead {
         *self.0.lock().unwrap() += 1;
-        self.1.map(|t| ClaudeToken::new(t, None))
+        let mut a = self.1.lock().unwrap();
+        if a.len() > 1 {
+            a.remove(0)
+        } else {
+            a.first().cloned().unwrap_or(TokenRead::Missing)
+        }
     }
+}
+
+fn found(t: &str) -> TokenRead {
+    TokenRead::Found(ClaudeToken::new(t, None))
 }
 
 #[derive(Clone, Default)]
@@ -22,7 +32,7 @@ struct FakeHttp {
 
 impl UsageHttp for FakeHttp {
     fn get_usage(&self, token: &ClaudeToken) -> Fetch {
-        self.seen.lock().unwrap().push(token.bearer());
+        self.seen.lock().unwrap().push(token.bearer().to_string());
         let mut a = self.answers.lock().unwrap();
         if a.is_empty() {
             Fetch::Failed("no answer".into())
@@ -35,6 +45,7 @@ impl UsageHttp for FakeHttp {
 struct Rig {
     dir: tempfile::TempDir,
     reads: Arc<Mutex<u32>>,
+    store: Arc<Mutex<Vec<TokenRead>>>,
     http: FakeHttp,
     p: Poller,
     t: Instant,
@@ -42,16 +53,21 @@ struct Rig {
 }
 
 fn rig(token: Option<&'static str>, answers: Vec<Fetch>) -> Rig {
+    rig_with(vec![token.map_or(TokenRead::Missing, found)], answers)
+}
+
+fn rig_with(store_answers: Vec<TokenRead>, answers: Vec<Fetch>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let reads = Arc::new(Mutex::new(0));
+    let store = Arc::new(Mutex::new(store_answers));
     let http = FakeHttp { answers: Arc::new(Mutex::new(answers)), ..Default::default() };
     let src = Sources {
         claude_dir: dir.path().join("claude"),
         codex_dir: dir.path().join("codex"),
-        token: Box::new(FakeToken(reads.clone(), token)),
+        token: Box::new(FakeToken(reads.clone(), store.clone())),
         http: Box::new(http.clone()),
     };
-    Rig { dir, reads, http, p: Poller::new(src), t: Instant::now(), unix: unix_now() }
+    Rig { dir, reads, store, http, p: Poller::new(src), t: Instant::now(), unix: unix_now() }
 }
 
 fn cfg() -> QuotaConfig {
@@ -85,6 +101,11 @@ fn iso(unix: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+fn set_mtime(path: &std::path::Path, unix: i64) {
+    let t = std::time::UNIX_EPOCH + Duration::from_secs(unix as u64);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
 }
 
 fn write(path: &std::path::Path, text: &str) {
@@ -177,8 +198,8 @@ fn codex_reads_the_newest_session_log() {
         )
     };
     write(&sessions.join("09/rollout-a.jsonl"), &format!("{}\n", line(50.0, r.unix + 3600)));
-    std::thread::sleep(Duration::from_millis(20));
     write(&sessions.join("10/rollout-b.jsonl"), &format!("{{\"type\":\"session_meta\"}}\n{}\n", line(96.0, r.unix + 3600)));
+    set_mtime(&sessions.join("09/rollout-a.jsonl"), r.unix - 600);
     r.p.set(Some(QuotaConfig { claude: false, ..cfg() }), r.t);
     let ev = r.p.step(r.t, r.unix);
     let q = quotas(&ev);
@@ -229,23 +250,129 @@ fn turning_off_clears_and_forgets_the_token() {
 #[test]
 fn token_stores_read_fixtures_only() {
     let dir = tempfile::tempdir().unwrap();
-    let json = r#"{"claudeAiOauth":{"accessToken":"FILE-TOKEN","expiresAt":4102444800000}}"#;
+    let json = r#"{"claudeAiOauth":{"accessToken":"FILE-TOKEN","refreshToken":"R","expiresAt":4102444800000}}"#;
     let file = dir.path().join(".credentials.json");
     write(&file, json);
-    assert_eq!(FileToken(file).read().unwrap().bearer(), "Bearer FILE-TOKEN");
-    assert_eq!(FileToken(dir.path().join("missing")).read(), None);
+    let TokenRead::Found(t) = FileToken(file).read() else { panic!("file token") };
+    assert_eq!(t.bearer().as_str(), "Bearer FILE-TOKEN");
+    assert_eq!(FileToken(dir.path().join("missing")).read(), TokenRead::Missing);
+    assert_eq!(NoToken.read(), TokenRead::Missing);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // A fake `security` that prints the item hex-encoded, as the real one may.
+        // A fake `security`: prints the item hex-encoded for one service, exits 44 (not
+        // found) for "Missing", 51 (denied) for "Denied", and hangs for "Hang".
         let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
         let tool = dir.path().join("fake-security");
-        write(&tool, &format!("#!/bin/sh\n[ \"$1\" = find-generic-password ] && [ \"$3\" = \"Fake-credentials\" ] && echo {hex}\n"));
+        write(
+            &tool,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = find-generic-password ] || exit 1\ncase \"$3\" in\n  Fake-credentials) echo {hex} ;;\n  Missing) exit 44 ;;\n  Hang) sleep 5 ;;\n  *) exit 51 ;;\nesac\n"
+            ),
+        );
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let k = KeychainToken { service: "Fake-credentials".into(), tool: tool.clone() };
-        assert_eq!(k.read().unwrap().bearer(), "Bearer FILE-TOKEN");
-        let none = KeychainToken { service: "Other".into(), tool };
-        assert_eq!(none.read(), None);
-        assert_eq!(NoToken.read(), None);
+        let k = |service: &str| KeychainToken { service: service.into(), tool: tool.clone(), timeout: Duration::from_millis(300) };
+        let TokenRead::Found(t) = k("Fake-credentials").read() else { panic!("keychain token") };
+        assert_eq!(t.bearer().as_str(), "Bearer FILE-TOKEN");
+        assert_eq!(k("Missing").read(), TokenRead::Missing, "exit 44: no item");
+        assert_eq!(k("Denied").read(), TokenRead::Refused, "any other failure: refused");
+        let started = Instant::now();
+        assert_eq!(k("Hang").read(), TokenRead::Refused, "a read left waiting is killed");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let missing = KeychainToken { tool: dir.path().join("no-such-tool"), ..k("x") };
+        assert_eq!(missing.read(), TokenRead::Refused);
+        // The chain: a refused Keychain still lets the file answer.
+        let chain = sources::Chain(Box::new(k("Denied")), Box::new(FileToken(dir.path().join(".credentials.json"))));
+        assert!(matches!(chain.read(), TokenRead::Found(_)));
+        let chain = sources::Chain(Box::new(k("Denied")), Box::new(NoToken));
+        assert_eq!(chain.read(), TokenRead::Refused);
+        let chain = sources::Chain(Box::new(k("Missing")), Box::new(NoToken));
+        assert_eq!(chain.read(), TokenRead::Missing);
     }
+}
+
+#[test]
+fn a_refused_store_is_not_asked_again_until_refresh_or_a_setting() {
+    let mut r = rig_with(vec![TokenRead::Refused], vec![usage(10.0, 1.0), usage(10.0, 1.0)]);
+    r.p.set(Some(QuotaConfig { codex: false, ..cfg() }), r.t);
+    let ev = r.p.step(r.t, r.unix);
+    assert_eq!(quotas(&ev)[0].source, Source::LoginRefused, "the estimate, marked");
+    assert_eq!(r.p.next_account, None);
+    for i in 1..20 {
+        let _ = r.p.step(r.t + LOCAL_POLL * i, r.unix);
+    }
+    assert_eq!(*r.reads.lock().unwrap(), 1, "never asked again on its own");
+    // Refresh asks again.
+    *r.store.lock().unwrap() = vec![found("T")];
+    r.p.refresh(r.t + MAX_BACKOFF);
+    let ev = r.p.step(r.t + MAX_BACKOFF, r.unix);
+    assert_eq!(quotas(&ev)[0].source, Source::Account);
+    // So does a settings change.
+    let mut r = rig_with(vec![TokenRead::Refused, found("T")], vec![usage(10.0, 1.0)]);
+    r.p.set(Some(QuotaConfig { codex: false, ..cfg() }), r.t);
+    let _ = r.p.step(r.t, r.unix);
+    r.p.set(Some(QuotaConfig { codex: false, alerts: false, ..cfg() }), r.t);
+    assert_eq!(r.p.next_account, Some(r.t));
+}
+
+#[test]
+fn no_login_backs_off_and_an_expired_one_is_never_sent() {
+    let mut r = rig_with(vec![TokenRead::Missing], vec![]);
+    r.p.set(Some(QuotaConfig { codex: false, ..cfg() }), r.t);
+    let _ = r.p.step(r.t, r.unix);
+    assert_eq!(r.p.next_account, Some(r.t + ACCOUNT_POLL));
+    let t1 = r.t + ACCOUNT_POLL;
+    let _ = r.p.step(t1, r.unix);
+    assert_eq!(r.p.next_account, Some(t1 + 2 * ACCOUNT_POLL), "backed off");
+    // A stored token that already expired: not sent, estimate, backoff.
+    let mut r = rig_with(vec![TokenRead::Found(ClaudeToken::new("OLD", Some(1_000)))], vec![usage(10.0, 1.0)]);
+    r.p.set(Some(QuotaConfig { codex: false, ..cfg() }), r.t);
+    let ev = r.p.step(r.t, r.unix);
+    assert!(r.http.seen.lock().unwrap().is_empty(), "a stale token is never sent");
+    assert_eq!(quotas(&ev)[0].source, Source::LocalEstimate);
+    assert!(r.p.token.is_none());
+}
+
+#[test]
+fn claude_logs_are_read_incrementally_and_stale_projects_skipped() {
+    let r = rig(None, vec![]);
+    let line = |at: i64, id: &str, n: u64| {
+        format!(r#"{{"type":"assistant","timestamp":"{}","requestId":"{id}","message":{{"id":"{id}","usage":{{"output_tokens":{n}}}}}}}"#, iso(at))
+    };
+    let live = r.dir.path().join("claude/projects/live/s.jsonl");
+    write(&live, &format!("{}\n", line(r.unix - 60, "a", 100)));
+    // A project last written two days ago.
+    let old = r.dir.path().join("claude/projects/old/s.jsonl");
+    write(&old, &format!("{}\n", line(r.unix - 172_800, "o", 7)));
+    set_mtime(&old, r.unix - 172_800);
+    let t = std::time::UNIX_EPOCH + Duration::from_secs((r.unix - 172_800) as u64);
+    std::fs::File::open(old.parent().unwrap()).unwrap().set_modified(t).unwrap();
+    let mut logs = scan::ClaudeLogs::default();
+    let claude = r.dir.path().join("claude");
+    assert_eq!(logs.estimate(&claude, r.unix).windows[0].tokens, Some(100));
+    // Appended, with a line still being written: only whole lines count.
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::options().append(true).open(&live).unwrap();
+        write!(f, "{}\n{{\"type\":\"assist", line(r.unix - 30, "b", 20)).unwrap();
+    }
+    assert_eq!(logs.estimate(&claude, r.unix).windows[0].tokens, Some(120));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::options().append(true).open(&live).unwrap();
+        writeln!(f, "ant\"}}").unwrap();
+    }
+    assert_eq!(logs.estimate(&claude, r.unix).windows[0].tokens, Some(120), "the finished junk line adds nothing");
+    // Replaced by a shorter file: read again from the start.
+    write(&live, &format!("{}\n", line(r.unix - 10, "c", 5)));
+    assert_eq!(logs.estimate(&claude, r.unix).windows[0].tokens, Some(5));
+    // A stale project is not looked into between listings: a resumed old session shows at the
+    // next listing (appending does not change the folder's time).
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::options().append(true).open(&old).unwrap();
+        writeln!(f, "{}", line(r.unix - 5, "d", 1000)).unwrap();
+    }
+    assert_eq!(logs.estimate(&claude, r.unix).windows[0].tokens, Some(5));
+    assert_eq!(logs.estimate(&claude, r.unix + scan::RELIST_SECS).windows[0].tokens, Some(1005), "seen at the next listing");
 }

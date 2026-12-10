@@ -16,6 +16,7 @@
 //! once; the first reading is the baseline), like the battery alerts in [`crate::notice`].
 
 use serde_json::Value;
+pub use zeroize::Zeroizing;
 use std::collections::HashSet;
 
 /// Which coding agent a reading is for.
@@ -64,8 +65,18 @@ pub enum Source {
     Account,
     /// Local Claude logs only: tokens in the current 5-hour block, no percentage.
     LocalEstimate,
+    /// The local estimate because reading Claude Code's login was refused (Keychain access
+    /// denied or timed out): no more reads until the setting is switched or Refresh is pressed.
+    LoginRefused,
     /// Codex's own session log (the percentages Codex was last told).
     SessionLog,
+}
+
+impl Source {
+    /// A local estimate (tokens, no percentage).
+    pub fn is_estimate(self) -> bool {
+        matches!(self, Source::LocalEstimate | Source::LoginRefused)
+    }
 }
 
 /// One window of one provider.
@@ -182,10 +193,11 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
 // ------------------------------------------------------------------ Claude: credentials
 
 /// Claude Code's OAuth access token. Never printed: `Debug` is redacted; read it with
-/// [`ClaudeToken::bearer`] only to build the request's `Authorization` header.
+/// [`ClaudeToken::bearer`] only to build the request's `Authorization` header. Its memory is
+/// zeroed when dropped.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClaudeToken {
-    access: String,
+    access: Zeroizing<String>,
     /// Expiry, Unix milliseconds, when the store says.
     pub expires_at_ms: Option<i64>,
 }
@@ -197,9 +209,12 @@ impl std::fmt::Debug for ClaudeToken {
 }
 
 impl ClaudeToken {
-    /// The `Authorization` header value.
-    pub fn bearer(&self) -> String {
-        format!("Bearer {}", self.access)
+    /// The `Authorization` header value (zeroed when dropped).
+    pub fn bearer(&self) -> Zeroizing<String> {
+        let mut s = Zeroizing::new(String::with_capacity(7 + self.access.len()));
+        s.push_str("Bearer ");
+        s.push_str(&self.access);
+        s
     }
 
     /// Expired at `now_ms` (a token without an expiry is tried).
@@ -209,8 +224,34 @@ impl ClaudeToken {
 
     /// A token from another store (tests use fakes).
     pub fn new(access: &str, expires_at_ms: Option<i64>) -> ClaudeToken {
-        ClaudeToken { access: access.into(), expires_at_ms }
+        ClaudeToken { access: Zeroizing::new(access.into()), expires_at_ms }
     }
+}
+
+/// Only the two fields used; everything else in the store (the refresh token, scopes) is
+/// skipped by serde, never held.
+#[derive(serde::Deserialize)]
+struct StoredCredentials {
+    #[serde(rename = "claudeAiOauth")]
+    oauth: Option<StoredOAuth>,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredOAuth {
+    #[serde(rename = "accessToken")]
+    access_token: Option<String>,
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<i64>,
+}
+
+fn token_from(c: StoredCredentials) -> Option<ClaudeToken> {
+    let o = c.oauth?;
+    let access = Zeroizing::new(o.access_token?);
+    let trimmed = access.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(ClaudeToken { access: Zeroizing::new(trimmed.to_string()), expires_at_ms: o.expires_at })
 }
 
 /// Claude Code's stored credentials (`~/.claude/.credentials.json`, or the Keychain item
@@ -220,23 +261,15 @@ impl ClaudeToken {
 /// Ported from codex-island's `decodeClaudeKeychainBlob` / `selectClaudeCreds` (MIT).
 pub fn parse_claude_credentials(text: &str) -> Option<ClaudeToken> {
     let text = text.trim();
-    let v: Value = match serde_json::from_str(text) {
-        Ok(v) => v,
-        Err(_) => {
-            if text.is_empty() || !text.len().is_multiple_of(2) || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return None;
-            }
-            let bytes: Option<Vec<u8>> =
-                (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect();
-            serde_json::from_slice(&bytes?).ok()?
-        }
-    };
-    let o = v.get("claudeAiOauth")?;
-    let access = o.get("accessToken")?.as_str()?.trim();
-    if access.is_empty() {
+    if let Ok(c) = serde_json::from_str::<StoredCredentials>(text) {
+        return token_from(c);
+    }
+    if text.is_empty() || !text.len().is_multiple_of(2) || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    Some(ClaudeToken { access: access.to_string(), expires_at_ms: o.get("expiresAt").and_then(Value::as_i64) })
+    let bytes: Option<Vec<u8>> = (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect();
+    let bytes = Zeroizing::new(bytes?);
+    token_from(serde_json::from_slice(&bytes).ok()?)
 }
 
 // ------------------------------------------------------------------ Claude: usage endpoint
@@ -456,7 +489,8 @@ pub struct QuotaAlerts {
 }
 
 impl QuotaAlerts {
-    pub fn observe(&mut self, r: &QuotaReading, th: &Thresholds) -> Vec<QuotaNotice> {
+    /// Fold a reading seen at `now` (Unix seconds).
+    pub fn observe(&mut self, r: &QuotaReading, th: &Thresholds, now: i64) -> Vec<QuotaNotice> {
         let mut out = Vec::new();
         for w in r.windows.iter().filter(|w| w.used.is_some()) {
             let level = th.level(w.used);
@@ -464,8 +498,11 @@ impl QuotaAlerts {
             match self.seen.insert(key, (level, w.resets_at)) {
                 None => {}
                 Some((was, was_reset)) => {
+                    // A reset: the reset time moved on, or the old one has passed (the
+                    // provider may leave the new one out until the window is used again).
                     let reset_moved = matches!((was_reset, w.resets_at), (Some(a), Some(b)) if b > a + 60);
-                    if was >= Level::Warning && level < was && reset_moved {
+                    let reset_passed = was_reset.is_some_and(|a| a <= now);
+                    if was >= Level::Warning && level < was && (reset_moved || reset_passed) {
                         out.push(QuotaNotice::Reset { provider: r.provider, kind: w.kind });
                     } else if level > was {
                         out.push(QuotaNotice::Crossed {
@@ -511,7 +548,7 @@ mod tests {
     fn credentials_parse_json_and_hex_and_never_print_the_token() {
         let json = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-FAKE","refreshToken":"r","expiresAt":1796911500000,"scopes":["user:inference","user:profile"],"subscriptionType":"max"}}"#;
         let t = parse_claude_credentials(json).unwrap();
-        assert_eq!(t.bearer(), "Bearer sk-ant-oat01-FAKE");
+        assert_eq!(t.bearer().as_str(), "Bearer sk-ant-oat01-FAKE");
         assert_eq!(t.expires_at_ms, Some(1_796_911_500_000));
         assert!(!format!("{t:?}").contains("FAKE"), "Debug is redacted");
         assert!(t.expired(1_796_911_500_000) && !t.expired(1_796_911_499_999));
@@ -609,23 +646,29 @@ mod tests {
         let th = Thresholds::default();
         let mut a = QuotaAlerts::default();
         let c = Provider::Claude;
-        assert!(a.observe(&reading(c, 0.85, NOW), &th).is_empty(), "baseline");
-        assert!(a.observe(&reading(c, 0.86, NOW), &th).is_empty());
-        let out = a.observe(&reading(c, 0.951, NOW), &th);
+        assert!(a.observe(&reading(c, 0.85, NOW), &th, NOW - 3600).is_empty(), "baseline");
+        assert!(a.observe(&reading(c, 0.86, NOW), &th, NOW - 3600).is_empty());
+        let out = a.observe(&reading(c, 0.951, NOW), &th, NOW - 3600);
         assert_eq!(out, [QuotaNotice::Crossed { provider: c, kind: WindowKind::FiveHour, level: Level::Critical, percent: 95, resets_at: Some(NOW) }]);
-        assert!(a.observe(&reading(c, 0.99, NOW), &th).is_empty());
+        assert!(a.observe(&reading(c, 0.99, NOW), &th, NOW - 3600).is_empty());
         // The window resets: usage drops and the reset time moves on.
-        assert_eq!(a.observe(&reading(c, 0.02, NOW + 5 * 3600), &th), [QuotaNotice::Reset { provider: c, kind: WindowKind::FiveHour }]);
-        let out = a.observe(&reading(c, 0.81, NOW + 5 * 3600), &th);
+        assert_eq!(a.observe(&reading(c, 0.02, NOW + 5 * 3600), &th, NOW - 3600), [QuotaNotice::Reset { provider: c, kind: WindowKind::FiveHour }]);
+        let out = a.observe(&reading(c, 0.81, NOW + 5 * 3600), &th, NOW - 3600);
         assert!(matches!(out[..], [QuotaNotice::Crossed { level: Level::Warning, percent: 81, .. }]));
         // A drop without a new reset time (a correction) re-arms silently.
-        assert!(a.observe(&reading(c, 0.5, NOW + 5 * 3600), &th).is_empty());
+        assert!(a.observe(&reading(c, 0.5, NOW + 5 * 3600), &th, NOW - 3600).is_empty());
         // Providers are separate; forgetting makes a new baseline.
-        assert!(a.observe(&reading(Provider::Codex, 0.97, NOW), &th).is_empty());
+        assert!(a.observe(&reading(Provider::Codex, 0.97, NOW), &th, NOW - 3600).is_empty());
         a.forget(c);
-        assert!(a.observe(&reading(c, 0.97, NOW), &th).is_empty());
+        assert!(a.observe(&reading(c, 0.97, NOW), &th, NOW - 3600).is_empty());
+        // The reset time passed and the provider left the new one out: still a reset.
+        let mut b = QuotaAlerts::default();
+        let _ = b.observe(&reading(c, 0.97, NOW), &th, NOW - 60);
+        let mut after = reading(c, 0.0, NOW);
+        after.windows[0].resets_at = None;
+        assert_eq!(b.observe(&after, &th, NOW + 5), [QuotaNotice::Reset { provider: c, kind: WindowKind::FiveHour }]);
         // Unknown usage (local estimate) never alerts.
-        assert!(a.observe(&local_estimate(&[entry(NOW, 5, "")], NOW + 1), &th).is_empty());
+        assert!(a.observe(&local_estimate(&[entry(NOW, 5, "")], NOW + 1), &th, NOW - 3600).is_empty());
     }
 
     #[test]

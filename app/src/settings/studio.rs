@@ -304,6 +304,14 @@ define_class!(
             refresh_live();
         }
 
+        /// System › AI usage › Refresh: read again now (and ask the login store again after a
+        /// refused read).
+        #[unsafe(method(quotaRefresh:))]
+        fn quota_refresh(&self, _sender: Option<&AnyObject>) {
+            crate::controller::action("quota-refresh");
+            refresh_live();
+        }
+
         /// Island › Keyboard shortcut: start (or stop) listening for a combination.
         #[unsafe(method(recordHotkey:))]
         fn record_hotkey(&self, _sender: Option<&AnyObject>) {
@@ -1441,9 +1449,16 @@ fn system_page(p: &mut Page) {
             c.ai_quota.critical_percent = v.max(c.ai_quota.warn_percent);
         },
     );
-    if let Some(desc) = p.row(t("quota.claude"), Some(""), None) {
+    let refresh = unsafe {
+        NSButton::buttonWithTitle_target_action(&NSString::from_str(t("quota.refresh")), Some(p.target()), Some(sel!(quotaRefresh:)), p.mtm)
+    };
+    refresh.setControlSize(NSControlSize::Small);
+    refresh.setBezelStyle(NSBezelStyle::Push);
+    refresh.setFrameSize(refresh.fittingSize());
+    if let Some(desc) = p.row(t("quota.claude"), Some(""), Some(&refresh)) {
         p.studio.bind(Binding::Text { get: |_| quota_status_text(dyn_core::quota::Provider::Claude), view: desc });
     }
+    p.enable_when(|c| c.ai_quota.enabled && c.ai_quota.claude, vec![Retained::into_super(refresh)]);
     if let Some(desc) = p.row(t("quota.codex"), Some(""), None) {
         p.studio.bind(Binding::Text { get: |_| quota_status_text(dyn_core::quota::Provider::Codex), view: desc });
     }

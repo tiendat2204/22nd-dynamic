@@ -17,11 +17,11 @@
 //! and a fake HTTP client; nothing here touches the real `~/.claude`, `~/.codex` or Keychain
 //! unless the app passes [`Sources::system`].
 
-mod scan;
-mod sources;
+pub(crate) mod scan;
+pub(crate) mod sources;
 
 pub use dyn_core::quota::CLAUDE_USAGE_URL;
-pub use sources::{FileToken, Fetch, KeychainToken, NoToken, TokenSource, UreqHttp, UsageHttp};
+pub use sources::{FileToken, Fetch, KeychainToken, NoToken, TokenRead, TokenSource, UreqHttp, UsageHttp, KEYCHAIN_TIMEOUT, SECURITY_NOT_FOUND};
 
 use dyn_core::notice::SysNotice;
 use dyn_core::quota::{self, Provider, QuotaAlerts, QuotaReading, Source, Thresholds};
@@ -94,6 +94,9 @@ pub struct Poller {
     cfg: Option<QuotaConfig>,
     /// In memory only; dropped when turned off, on 401 / 403, and when expired.
     token: Option<quota::ClaudeToken>,
+    /// The token store refused (Keychain access denied or timed out): no more reads until
+    /// the settings change or [`Poller::refresh`].
+    refused: bool,
     /// The token store was read and had nothing: wait for the next account poll to look again.
     next_account: Option<Instant>,
     backoff: Duration,
@@ -120,6 +123,7 @@ impl Poller {
             src,
             cfg: None,
             token: None,
+            refused: false,
             next_account: None,
             backoff: ACCOUNT_POLL,
             account: None,
@@ -137,6 +141,8 @@ impl Poller {
             return Vec::new();
         }
         let old = std::mem::replace(&mut self.cfg, cfg);
+        // A settings change is the user's go-ahead to ask the token store again.
+        let was_refused = std::mem::replace(&mut self.refused, false);
         let mut out = Vec::new();
         for p in Provider::ALL {
             let on = self.cfg.as_ref().is_some_and(|c| wants(c, p));
@@ -150,7 +156,7 @@ impl Poller {
             self.token = None;
             self.account = None;
             self.next_account = None;
-        } else if !old.as_ref().is_some_and(|c| c.claude && c.claude_account) {
+        } else if was_refused || !old.as_ref().is_some_and(|c| c.claude && c.claude_account) {
             self.next_account = Some(now);
             self.backoff = ACCOUNT_POLL;
         }
@@ -161,6 +167,8 @@ impl Poller {
     /// Look again now (Studio's refresh).
     pub fn refresh(&mut self, now: Instant) {
         if self.cfg.as_ref().is_some_and(|c| c.claude && c.claude_account) {
+            self.refused = false;
+            self.backoff = ACCOUNT_POLL;
             self.next_account = Some(now);
         }
         if self.cfg.is_some() {
@@ -188,31 +196,47 @@ impl Poller {
             if cfg.claude {
                 let reading = match &self.account {
                     Some(r) => r.clone(),
-                    None => self.claude_logs.estimate(&self.src.claude_dir, unix),
+                    None => {
+                        let mut r = self.claude_logs.estimate(&self.src.claude_dir, unix);
+                        if self.refused {
+                            r.source = Source::LoginRefused;
+                        }
+                        r
+                    }
                 };
-                out.extend(self.observe(reading, &cfg));
+                out.extend(self.observe(reading, &cfg, unix));
             }
             if cfg.codex {
                 let windows = self.codex_log.latest(&self.src.codex_dir, unix);
-                out.extend(self.observe(QuotaReading { provider: Provider::Codex, source: Source::SessionLog, windows }, &cfg));
+                out.extend(self.observe(QuotaReading { provider: Provider::Codex, source: Source::SessionLog, windows }, &cfg, unix));
             }
         }
         out
     }
 
     fn poll_account(&mut self, now: Instant, unix: i64) {
-        if self.token.as_ref().is_some_and(|t| t.expired(unix.saturating_mul(1000))) {
+        let now_ms = unix.saturating_mul(1000);
+        if self.token.as_ref().is_some_and(|t| t.expired(now_ms)) {
             self.token = None;
         }
         if self.token.is_none() {
-            self.token = self.src.token.read();
+            match self.src.token.read() {
+                // A stored token that has already expired is never sent: Claude Code refreshes
+                // it when it next runs; until then the estimate shows.
+                TokenRead::Found(t) if t.expired(now_ms) => return self.no_token(now, "stored login expired"),
+                TokenRead::Found(t) => self.token = Some(t),
+                TokenRead::Missing => return self.no_token(now, "no Claude login found"),
+                TokenRead::Refused => {
+                    debug("access to the Claude login refused: no more reads until Refresh");
+                    self.refused = true;
+                    self.account = None;
+                    self.next_account = None;
+                    self.next_local = Some(now);
+                    return;
+                }
+            }
         }
-        let Some(token) = self.token.as_ref() else {
-            debug("no Claude login found: local estimate");
-            self.account = None;
-            self.next_account = Some(now + ACCOUNT_POLL);
-            return;
-        };
+        let Some(token) = self.token.as_ref() else { return };
         match self.src.http.get_usage(token) {
             Fetch::Body(body) => match quota::parse_claude_usage(&body) {
                 Some(windows) => {
@@ -239,6 +263,16 @@ impl Poller {
         }
     }
 
+    /// No usable token: the local estimate shows; the store is asked again after a backoff.
+    fn no_token(&mut self, now: Instant, why: &str) {
+        debug(&format!("{why}: local estimate"));
+        if self.account.take().is_some() {
+            self.next_local = Some(now);
+        }
+        self.next_account = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+    }
+
     /// An endpoint failure: the local estimate shows until it works again; the next try backs off.
     fn fail(&mut self, now: Instant, why: &str) {
         debug(&format!("usage endpoint: {why}"));
@@ -248,9 +282,9 @@ impl Poller {
         self.next_local = Some(now);
     }
 
-    fn observe(&mut self, r: QuotaReading, cfg: &QuotaConfig) -> Vec<Event> {
+    fn observe(&mut self, r: QuotaReading, cfg: &QuotaConfig, unix: i64) -> Vec<Event> {
         let mut out = Vec::new();
-        let notices = self.alerts.observe(&r, &cfg.thresholds);
+        let notices = self.alerts.observe(&r, &cfg.thresholds, unix);
         out.extend(self.send(r));
         if cfg.alerts {
             out.extend(notices.into_iter().map(|n| Event::Notice(SysNotice::Quota(n))));
@@ -262,7 +296,9 @@ impl Poller {
     /// countdowns ("resets in 1h 12m") follow it.
     fn send(&mut self, r: QuotaReading) -> Option<Event> {
         let i = slot(r.provider);
-        if r.windows.is_empty() && self.sent[i].as_ref().is_some_and(|s| s.windows.is_empty()) {
+        // Nothing to show (and nothing to explain) is sent once.
+        let blank = |x: &QuotaReading| x.windows.is_empty() && x.source != Source::LoginRefused;
+        if blank(&r) && self.sent[i].as_ref().is_some_and(blank) {
             return None;
         }
         self.sent[i] = Some(r.clone());

@@ -147,7 +147,7 @@ pub fn rows(readings: &[QuotaReading], th: &Thresholds, lang: Language, now: i64
             if let Some(at) = w.resets_at {
                 parts.push(resets_text(lang, at, now));
             }
-            if r.source == Source::LocalEstimate {
+            if r.source.is_estimate() {
                 parts.push(t_in(lang, "quota.estimate").into());
             }
             let level = th.level(w.used);
@@ -185,9 +185,15 @@ pub fn status_line(r: &QuotaReading, lang: Language, now: i64) -> String {
         })
         .collect();
     let mut line = parts.join(SEP);
-    if r.source == Source::LocalEstimate && !line.is_empty() {
+    if r.source.is_estimate() && !line.is_empty() {
         line.push_str(SEP);
         line.push_str(t_in(lang, "quota.estimate"));
+    }
+    if r.source == Source::LoginRefused {
+        if !line.is_empty() {
+            line.push_str(SEP);
+        }
+        line.push_str(t_in(lang, "quota.login_refused"));
     }
     line
 }
@@ -330,6 +336,8 @@ mod tests {
         let c = claude(vec![win(WindowKind::Weekly, Some(0.4), None), win(WindowKind::FiveHour, Some(0.82), Some(72 * 60))]);
         assert_eq!(status_line(&c, Language::En, NOW), "5-hour 82% · resets in 1h 12m · Weekly 40%");
         assert_eq!(status_line(&QuotaReading::empty(Provider::Codex), Language::En, NOW), "");
+        let refused = QuotaReading { source: Source::LoginRefused, ..QuotaReading::empty(Provider::Claude) };
+        assert_eq!(status_line(&refused, Language::En, NOW), "Access to the Claude sign-in was refused. Press Refresh to try again.");
     }
 
     #[test]

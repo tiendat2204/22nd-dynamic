@@ -340,7 +340,9 @@ fn handle(ev: Event) {
         // The idle ring, the System page's rows and the Studio's status rows.
         Event::Quota(r) => {
             let i = r.provider as usize;
-            STATE.with(|s| s.borrow_mut().quota[i] = (!r.windows.is_empty()).then_some(r));
+            // A refused login read has no windows but still has something to say.
+            let keep = !r.windows.is_empty() || r.source == dyn_core::quota::Source::LoginRefused;
+            STATE.with(|s| s.borrow_mut().quota[i] = keep.then_some(r));
             refresh();
             crate::settings::refresh_studio();
         }

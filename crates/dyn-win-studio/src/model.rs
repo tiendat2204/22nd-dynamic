@@ -861,7 +861,7 @@ fn system(lang: Language) -> Vec<Group> {
                     },
                 )
                 .when(|c| c.ai_quota.enabled),
-                Row::new(t("quota.claude"), Desc::Live(|c, lang| quota_line(c, lang, 0)), Control::None).when(|c| c.ai_quota.enabled && c.ai_quota.claude),
+                Row::new(t("quota.claude"), Desc::Live(|c, lang| quota_line(c, lang, 0)), Control::Action { label: t("quota.refresh"), action: "quota-refresh" }).when(|c| c.ai_quota.enabled && c.ai_quota.claude),
                 Row::new(t("quota.codex"), Desc::Live(|c, lang| quota_line(c, lang, 1)), Control::None).when(|c| c.ai_quota.enabled && c.ai_quota.codex),
             ],
         ),

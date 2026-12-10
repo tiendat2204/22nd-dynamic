@@ -259,6 +259,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("quota.off", "Off.", "Đang tắt.", "已关闭。"),
     ("quota.waiting", "Waiting for usage…", "Đang chờ số liệu…", "正在等待用量…"),
     ("quota.none", "No usage found.", "Chưa thấy mức dùng.", "未找到用量。"),
+    ("quota.login_refused", "Access to the Claude sign-in was refused. Press Refresh to try again.", "Quyền đọc đăng nhập Claude bị từ chối. Bấm Làm mới để thử lại.", "读取 Claude 登录信息被拒绝。点按“刷新”重试。"),
+    ("quota.refresh", "Refresh", "Làm mới", "刷新"),
     ("quota.five_hour", "5-hour", "5 giờ", "5 小时"),
     ("quota.weekly", "Weekly", "Tuần", "每周"),
     ("quota.resets_in", "resets in {n}", "đặt lại sau {n}", "{n}后重置"),

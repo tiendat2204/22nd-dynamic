@@ -39,8 +39,9 @@ struct Backends {
     calendar: Option<CalendarWatch>,
     /// `ai_quota.*`: started the first time it is turned on (idle while off).
     quota: Option<QuotaService>,
-    /// The island is on screen: the quota feeder pauses otherwise.
-    visible: bool,
+    /// The island is on screen and the display on (`set_visible`, `set_awake`): the quota
+    /// feeder pauses otherwise.
+    shown: (bool, bool),
 }
 
 thread_local! {
@@ -52,7 +53,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, mixer: None, quota: None, visible: true, calendar: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, mixer: None, quota: None, shown: (true, true), calendar: None }));
     sink
 }
 
@@ -91,7 +92,7 @@ pub fn apply(cfg: &Config) {
         });
         if want.is_some() && b.quota.is_none() {
             let svc = QuotaService::start(b.sink.clone(), dyn_quota::Sources::system());
-            svc.set_active(b.visible);
+            svc.set_active(b.shown.0 && b.shown.1);
             b.quota = Some(svc);
         }
         if let Some(svc) = b.quota.as_ref() {
@@ -172,14 +173,25 @@ pub fn shutdown() {
     drop(old);
 }
 
-/// The island went off screen (fullscreen app, hidden by the user) or came back: the AI
-/// quota feeder polls only while it is visible.
+/// The island went off screen (fullscreen app, hidden by the user) or came back.
 pub fn set_visible(visible: bool) {
+    set_shown(|s| s.0 = visible);
+}
+
+/// The display turned off or on (`WM_POWERBROADCAST`, `GUID_CONSOLE_DISPLAY_STATE`).
+pub fn set_awake(awake: bool) {
+    set_shown(|s| s.1 = awake);
+}
+
+/// The AI quota feeder polls only while the island is visible and the display on.
+fn set_shown(f: impl FnOnce(&mut (bool, bool))) {
     B.with(|b| {
         if let Some(b) = b.borrow_mut().as_mut() {
-            if std::mem::replace(&mut b.visible, visible) != visible {
+            let was = b.shown;
+            f(&mut b.shown);
+            if b.shown != was {
                 if let Some(q) = b.quota.as_ref() {
-                    q.set_active(visible);
+                    q.set_active(b.shown.0 && b.shown.1);
                 }
             }
         }
