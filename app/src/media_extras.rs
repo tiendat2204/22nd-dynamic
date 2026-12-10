@@ -274,23 +274,28 @@ impl MediaExtras {
         })
     }
 
-    /// The icon of app `a`: its running process's, else the installed app's
-    /// (by bundle id), cached by key.
+    /// The icon of app `a`, cached by key: its running process's, else the
+    /// installed app's (by bundle id), else the system's generic app icon
+    /// (an app not installed here, as in the demo). `None` only when even
+    /// that is missing: the row then shows a glyph.
     fn icon_for(&self, a: &MixerApp) -> Option<Retained<NSImage>> {
         self.icons
             .borrow_mut()
             .entry(a.key.clone())
             .or_insert_with(|| {
-                let running = (a.pid != 0)
-                    .then(|| objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(a.pid as i32))
-                    .flatten()
-                    .and_then(|r| r.icon());
-                running.or_else(|| {
-                    let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
-                    let url = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(&a.key))?;
-                    let path = url.path()?;
-                    Some(ws.iconForFile(&path))
-                })
+                let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+                let running = (a.pid != 0).then(|| objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(a.pid as i32)).flatten();
+                // The bundle's own icon first: a helper process's `icon` can be
+                // the generic one.
+                let bundle = running.as_ref().and_then(|r| r.bundleURL()).and_then(|u| u.path()).map(|p| ws.iconForFile(&p));
+                bundle
+                    .or_else(|| running.and_then(|r| r.icon()))
+                    .or_else(|| {
+                        let url = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(&a.key))?;
+                        let path = url.path()?;
+                        Some(ws.iconForFile(&path))
+                    })
+                    .or_else(|| generic_app_icon(&ws))
             })
             .clone()
     }
@@ -527,6 +532,20 @@ impl MediaExtras {
 /// coordinates.
 fn on_page_media(r: TokRect) -> CGRect {
     flip(r, crate::widgets::EXPANDED.height)
+}
+
+/// The generic application icon (`UTType` `com.apple.application-bundle`),
+/// looked up at run time so no framework feature is needed.
+fn generic_app_icon(ws: &objc2_app_kit::NSWorkspace) -> Option<Retained<NSImage>> {
+    let cls = objc2::runtime::AnyClass::get(c"UTType")?;
+    let id = NSString::from_str("com.apple.application-bundle");
+    // SAFETY: `+[UTType typeWithIdentifier:]` takes an NSString and returns a
+    // UTType or nil; `-[NSWorkspace iconForContentType:]` takes a UTType and
+    // returns an NSImage (macOS 11+, below the app's minimum).
+    let ty: Option<Retained<AnyObject>> = unsafe { objc2::msg_send![cls, typeWithIdentifier: &*id] };
+    let ty = ty?;
+    let img: Retained<NSImage> = unsafe { objc2::msg_send![ws, iconForContentType: &*ty] };
+    Some(img)
 }
 
 /// The output button shows while media plays and there is a device to list.
