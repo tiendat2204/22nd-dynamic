@@ -84,8 +84,17 @@ design. Section 3 covers trademarks and section 4 the Rust crates the build link
 - Upstream: https://github.com/simple-icons/simple-icons (release 16.40.0)
 - Copyright: dedicated to the public domain by its authors under CC0-1.0
 - Licence: CC0-1.0 (summary in [section 5.4](#54-cc0-10))
-- Used: SVG path data of the `claude`, `googlegemini`, `cursor` and `githubcopilot` icons
-- Where: `crates/dyn-style/src/brand.rs`
+- Used: SVG path data of the `claude`, `googlegemini`, `cursor` and `githubcopilot` icons (AI agents); SVG path
+  data and brand colours of the developer-tool logos `vite`, `nextdotjs`, `nuxt`, `astro`, `remix`, `svelte`, `nodedotjs`, `bun`, `python`, `django`, `flask`, `fastapi`, `rubyonrails`, `laravel`, `go`, `docker`, `hugo`, `npm`, `pnpm`, `swift`, `xcode`, `github`, `terraform`, `kubernetes`, `helm`, `gradle`, `cmake`, `uv`, `pytest`, `dotnet`, `composer` (only icons whose own Simple Icons licence is CC0-1.0)
+- Where: `crates/dyn-style/src/brand.rs`, `crates/dyn-style/src/logo.rs`
+
+### Phosphor Icons
+
+- Upstream: https://github.com/phosphor-icons/core (tag `v2.0.8`, commit `d42782b2abe747d904b971ccab48b182a1455f86`)
+- Copyright: `Copyright (c) 2023 Phosphor Icons`
+- Licence: MIT (text in [section 5.1](#51-mit-license))
+- Used: SVG path data of `assets/{bold,fill}/*.svg` for `music-note-fill`, `play-fill`, `pause-fill`, `fast-forward-fill`, `rewind-fill`, `shuffle-bold`, `repeat-bold`, `repeat-once-bold`, `speaker-hifi-fill`, `television-simple-bold`, `check-bold`, `headphones-fill`, `speaker-slash-fill`, `speaker-slash-bold`, `speaker-none-fill`, `speaker-low-fill`, `speaker-high-fill`, `sun-fill`, `sun-dim-fill`, `arrow-fat-line-up-fill`, `arrow-fat-line-up-bold`, `usb-bold`, `plugs-bold`, `battery-charging-bold`, `battery-low-bold`, `battery-full-bold`, `battery-empty-bold`, `lightning-fill`, `check-circle-fill`, `x-circle-fill`, `warning-circle-fill`, `warning-fill`, `dots-three-bold`, `terminal-window-bold`, `terminal-window-fill`, `file-text-bold`, `timer-bold`, `tray-bold`, `cpu-bold`, `gear-six-fill`, `push-pin-bold`, `push-pin-fill`, `bell-fill`, `calendar-blank-bold`, `video-camera-fill`, `sparkle-fill`, `code-bold`, `hammer-fill`, `info-bold`, `x-bold`, `arrow-circle-down-bold`, `microphone-fill`, `microphone-slash-fill`, `globe-bold`, `wifi-slash-bold`, `coffee-fill`, `copy-bold`, `folder-bold`, `gauge-bold`, `arrow-counter-clockwise-bold`, `arrow-clockwise-bold`, `arrow-up-right-bold`, `arrow-down-bold`, `download-simple-bold`, `export-bold`, `moon-stars-fill`, `cloud-fill`, `cloud-sun-fill`, `cloud-moon-fill`, `cloud-rain-fill`, `cloud-lightning-fill`, `cloud-snow-fill`, `cloud-fog-fill`
+- Where: `crates/dyn-style/src/phosphor.rs`
 
 ### lobe-icons (LobeHub)
 
@@ -121,7 +130,8 @@ you to their authors.
 
 ## 3. Trademarks
 
-Brand logos and product names are trademarks of their owners. They are shown only to identify the tools they
+Brand logos and product names (the AI agents' marks and the developer tools' logos on the dev cards) are
+trademarks of their owners. They are shown only to identify the tools they
 represent, and the logos can be turned off in **Studio › Agents › Show brand logos**. 22nd Dynamic is not
 affiliated with or endorsed by Apple, Anthropic, OpenAI, Google, Anysphere, GitHub, Microsoft or Superlogical.
 "Dynamic Island" is a trademark of Apple Inc., used here only to describe the style of interface.
@@ -279,12 +289,14 @@ check with `cargo deny check licenses`.
 
 ### 5.1 MIT License
 
-Applies to the codex-island, ccusage and lobe-icons parts listed above, each under its own copyright line:
+Applies to the codex-island, ccusage, lobe-icons and Phosphor Icons parts listed above, each under its own
+copyright line:
 
 ```
 Copyright (c) 2026 Eric Park
 Copyright (c) 2025 ryoppippi
 Copyright (c) 2023 LobeHub
+Copyright (c) 2023 Phosphor Icons
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
