@@ -175,6 +175,28 @@ pub fn remote_control() -> Option<bool> {
 }
 
 static REMOTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The last refusal and how many in a row (the re-probe back-off).
+static REFUSED: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+/// After a refusal, the next Rex card probes again once this long has
+/// passed (the user may have turned Remote Control on from the Studio
+/// hint), doubling per refusal up to [`REPROBE_MAX`]. Never polled: only a
+/// card arriving asks.
+pub const REPROBE_AFTER: Duration = Duration::from_secs(30);
+pub const REPROBE_MAX: Duration = Duration::from_secs(600);
+
+/// A card arrived at `now`: ask Rex again? Unknown: yes; accepted: no;
+/// refused (`refused`: when, refusals in a row): once the back-off ran out.
+pub fn reprobe_due(state: Option<bool>, refused: Option<(Instant, u32)>, now: Instant) -> bool {
+    match (state, refused) {
+        (None, _) => true,
+        (Some(true), _) => false,
+        (Some(false), None) => true,
+        (Some(false), Some((at, n))) => {
+            let wait = REPROBE_AFTER.saturating_mul(1u32 << n.saturating_sub(1).min(5)).min(REPROBE_MAX);
+            now.saturating_duration_since(at) >= wait
+        }
+    }
+}
 static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Debug demos only (`demo-command:rex`): pretend the probe answered.
@@ -1036,10 +1058,14 @@ impl Hub {
     /// answer; `done` runs (on a worker thread) once it is known.
     pub fn probe_remote_control(&self, session: &str, block: &str, done: impl FnOnce(bool) + Send + 'static) {
         use std::sync::atomic::Ordering;
-        if remote_control().is_some() || PROBING.swap(true, Ordering::Relaxed) {
+        let due = REFUSED.lock().map(|r| reprobe_due(remote_control(), *r, Instant::now())).unwrap_or(false);
+        if !due || PROBING.swap(true, Ordering::Relaxed) {
             return;
         }
         let started = self.perform(session, &DoAction::Later { block: block.to_string() }, move |ok| {
+            if let Ok(mut r) = REFUSED.lock() {
+                *r = if ok { None } else { Some((Instant::now(), r.map_or(0, |(_, n)| n.saturating_add(1)))) };
+            }
             set_remote(ok);
             PROBING.store(false, Ordering::Relaxed);
             done(ok);
@@ -1133,6 +1159,20 @@ mod tests {
             assert_eq!(DoAction::Mute { window: bad.into() }.args(), None, "{bad}");
         }
         assert_eq!(DoAction::Mute { window: B.into() }.args(), None, "a block is not a window");
+    }
+
+    #[test]
+    fn a_refusal_is_asked_again_on_a_later_card_with_a_back_off() {
+        let t0 = Instant::now();
+        assert!(reprobe_due(None, None, t0), "never asked");
+        assert!(!reprobe_due(Some(true), None, t0), "accepted: no more probes");
+        let one = Some((t0, 1));
+        assert!(!reprobe_due(Some(false), one, t0 + Duration::from_secs(5)));
+        assert!(reprobe_due(Some(false), one, t0 + REPROBE_AFTER), "the next card after the back-off asks again");
+        let three = Some((t0, 3));
+        assert!(!reprobe_due(Some(false), three, t0 + REPROBE_AFTER * 3));
+        assert!(reprobe_due(Some(false), three, t0 + REPROBE_AFTER * 4), "doubles per refusal");
+        assert!(reprobe_due(Some(false), Some((t0, 40)), t0 + REPROBE_MAX), "capped");
     }
 
     #[test]

@@ -480,6 +480,8 @@ pub struct RexNotice {
     pub title: String,
     pub body: String,
     pub bell: bool,
+    /// The Rex window (tab) the block is in, when known (a muted tab's notices stay away).
+    pub window_id: String,
 }
 
 /// What a tracker update asks the app to do.
@@ -670,6 +672,8 @@ impl RexBoard {
         let b = self.block(session_id, block_id);
         b.running = foreground.filter(|f| !is_shell(f)).map(|name| Running { name, since: None });
         b.records = records.into_iter().map(|r| (r.id.clone(), r)).collect();
+        // Real OSC 7501 records: 9;4 progress no longer stands in.
+        b.real = !b.records.is_empty();
     }
 
     fn block(&mut self, session_id: &str, block_id: &str) -> &mut Block {
@@ -708,6 +712,10 @@ impl RexBoard {
             title: lead.title,
             msg: lead.msg,
         })
+    }
+
+    fn window_of(&self, block_id: &str) -> String {
+        self.blocks.get(block_id).map(|b| b.window.clone()).unwrap_or_default()
     }
 
     fn card_state_of(&self, block_id: &str) -> RexState {
@@ -795,15 +803,16 @@ impl RexBoard {
             }
             RexMsg::Notify { session_id, block_id, title, body } => {
                 if self.notice_due(&block_id, now) {
-                    let label = self.label_of(&block_id);
-                    out.push(RexOut::Notice(RexNotice { session_id, block_id, label, title, body, bell: false }));
+                    let (label, window_id) = (self.label_of(&block_id), self.window_of(&block_id));
+                    out.push(RexOut::Notice(RexNotice { session_id, block_id, label, title, body, bell: false, window_id }));
                 }
             }
             RexMsg::Bell { session_id, block_id } => {
-                // Only for a block the user is not looking at.
-                if !self.on_screen().contains(&block_id) && self.notice_due(&block_id, now) {
-                    let label = self.label_of(&block_id);
-                    out.push(RexOut::Notice(RexNotice { session_id, block_id, label, bell: true, ..Default::default() }));
+                // Always forwarded: whether the user is looking at the pane
+                // (Rex in front, the pane on screen) is the app's check.
+                if self.notice_due(&block_id, now) {
+                    let (label, window_id) = (self.label_of(&block_id), self.window_of(&block_id));
+                    out.push(RexOut::Notice(RexNotice { session_id, block_id, label, bell: true, window_id, ..Default::default() }));
                 }
             }
             RexMsg::ChildExited { block_id, .. } => {
@@ -1101,10 +1110,16 @@ mod tests {
         apply(&mut b, &p(2, 10), 5.0);
         assert_eq!(b.running()[0].progress, None);
         assert_eq!(parse_event_line(&p(9, 1)), None, "unknown state");
+        // A real record already there when watching began: 9;4 never stands in.
+        let mut b = board();
+        let working = StatusRecord { state: RexState::Working, progress: Some(60), ..Default::default() };
+        b.seed(S, B, Some("winget".into()), vec![working]);
+        assert!(apply(&mut b, &p(2, 10), 1.0).is_empty(), "no Error card from 9;4");
+        assert_eq!(b.running()[0].progress, Some(60));
     }
 
     #[test]
-    fn notifications_and_bells_are_rate_limited_and_bells_skip_the_shown_block() {
+    fn notifications_and_bells_are_rate_limited() {
         let mut b = board();
         let note = block_event("desktop_notification", r#"{"title":"Build\u0007 done","body":"3 warnings"}"#);
         let out = apply(&mut b, &note, 0.0);
@@ -1114,9 +1129,10 @@ mod tests {
         let bell = block_event("bell", "{}");
         assert!(apply(&mut b, &bell, 2.0).is_empty(), "still within the gap");
         assert!(matches!(apply(&mut b, &bell, 3.5).as_slice(), [RexOut::Notice(RexNotice { bell: true, .. })]));
-        // The block on screen: no bell.
+        // The pane selected in Rex still rings: the window may be minimised or
+        // behind; the app's foreground check decides.
         b.set_view(S, Some(B.into()));
-        assert!(apply(&mut b, &bell, 10.0).is_empty());
+        assert!(matches!(apply(&mut b, &bell, 10.0).as_slice(), [RexOut::Notice(RexNotice { bell: true, .. })]));
         assert_eq!(parse_event_line(&block_event("desktop_notification", r#"{"title":"","body":""}"#)), None);
     }
 
@@ -1130,6 +1146,10 @@ mod tests {
         let out = apply(&mut b, &status("", "blocked"), 0.0);
         let [RexOut::Status(ch)] = out.as_slice() else { panic!() };
         assert_eq!(ch.window_id, "window:1");
+        // Notices name the tab too (a muted tab's bell stays quiet).
+        let out = apply(&mut b, &block_event("bell", "{}"), 10.0);
+        let [RexOut::Notice(n)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!(n.window_id, "window:1");
     }
 
     #[test]
