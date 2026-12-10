@@ -44,6 +44,8 @@ const ACTIVATE_PREFIX: &str = "app-activate:";
 /// A port card's Open / × (`rex-port-open:5173`, `rex-port-dismiss:5173`).
 const PORT_OPEN_PREFIX: &str = "rex-port-open:";
 const PORT_DISMISS_PREFIX: &str = "rex-port-dismiss:";
+/// The Dev page's Open on a port row: opens it, no card to dismiss.
+const PORT_VISIT_PREFIX: &str = "rex-port-visit:";
 /// A port card's glyph and how long it stays (card and arbiter entry).
 const PORT_ICON: &str = "globe";
 const PORT_SECS: f64 = 8.0;
@@ -294,6 +296,7 @@ pub fn on_dev(ev: DevEvent) {
         }
         DevEvent::PortOpened(card) => on_port(&card),
         DevEvent::PortClosed { block_id, port } => {
+            crate::dev_page::on_port_closed(&block_id, port);
             if let Some(id) = DEV.with(|d| d.borrow_mut().ports.remove(&(block_id, port))) {
                 take_card(id);
             }
@@ -332,6 +335,7 @@ fn rex_on() -> bool {
 
 /// Drop every Rex activity (Rex quit, turned off).
 fn clear_rex() {
+    crate::dev_page::clear_rex();
     end_peek();
     let (running, cards) = DEV.with(|d| {
         let mut d = d.borrow_mut();
@@ -352,6 +356,7 @@ fn take_card(id: u64) {
 }
 
 fn clear_ports() {
+    crate::dev_page::clear_ports();
     let ids: Vec<u64> = DEV.with(|d| d.borrow_mut().ports.drain().map(|(_, id)| id).collect());
     for id in ids {
         take_card(id);
@@ -365,6 +370,7 @@ fn on_port(card: &PortCard) {
         d.rex_on && d.ports_on
     });
     if on {
+        crate::dev_page::on_port_opened(card);
         let id = show_port(card);
         DEV.with(|d| d.borrow_mut().ports.insert((card.block_id.clone(), card.port), id));
     }
@@ -482,6 +488,17 @@ fn focus_click(session: &str, block: &str) -> Option<String> {
     dyn_rex::focus_args(session, block).map(|_| format!("{FOCUS_PREFIX}{session} {block}"))
 }
 
+/// The Dev page's click on a Rex block's row: focus it, as its card does.
+pub fn focus_action(session: &str, block: &str) -> Option<String> {
+    focus_click(session, block)
+}
+
+/// The Dev page's Open on a port row (the port number only; validated again
+/// by `rex_ports::parse_port` on the way back).
+pub fn open_port_action(port: u16) -> String {
+    format!("{PORT_VISIT_PREFIX}{port}")
+}
+
 /// Blocks running something: the pill with the count (ignored commands left out).
 fn on_running(blocks: &[RunningBlock]) {
     if !rex_on() {
@@ -494,6 +511,7 @@ fn on_running(blocks: &[RunningBlock]) {
     });
     let shown: Vec<&RunningBlock> =
         blocks.iter().filter(|b| b.command.is_empty() || !dyn_core::dev::is_ignored(&b.command, &ignore)).collect();
+    crate::dev_page::on_running(&shown);
     follow_peek(&shown);
     let prev = DEV.with(|d| d.borrow().running.clone());
     // The running card / its pill stands for the one command: no second pill.
@@ -599,10 +617,8 @@ fn show_command(ev: &CommandEvent) {
         let d = d.borrow();
         (d.rules.clone(), d.on_screen.clone())
     });
-    if !rules.should_show(ev, terminal_is_frontmost(&ev.source, frontmost().as_deref(), on_screen.as_deref())) {
-        return;
-    }
     let key = key_of(ev.rex_block().unwrap_or(&ev.name));
+    let shown = rules.should_show(ev, terminal_is_frontmost(&ev.source, frontmost().as_deref(), on_screen.as_deref()));
     let resolved = in_known_block(ev);
     let ev = resolved.as_ref().unwrap_or(ev);
     let click = match &ev.source {
@@ -610,11 +626,16 @@ fn show_command(ev: &CommandEvent) {
         CommandSource::Shell { bundle, .. } if valid_bundle(bundle) => Some(format!("{ACTIVATE_PREFIX}{bundle}")),
         CommandSource::Shell { .. } => None,
     };
+    // The Dev page lists it whether or not a card shows.
+    let row = crate::dev_page::on_command_done(ev, click.clone());
+    if !shown {
+        return;
+    }
     // Its running card (if any) gives way: the finished card arrives afresh.
     if let Some(block) = ev.rex_block() {
         end_peek_of(block);
     }
-    if read_first_error(ev, key, click.clone()) {
+    if read_first_error(ev, key, click.clone(), row) {
         return;
     }
     controller::show_activity_keyed(Kind::DevStatus, key, command_activity(ev, click), DEV_DONE_SECS);
@@ -775,6 +796,9 @@ fn on_peek_read(gen: u64, read: PeekRead) {
                 p.line = line.or(p.line.take());
                 p.progress = progress;
                 p.total = total;
+                let (block, progress) = (p.block.clone(), p.progress.clone());
+                // The Dev page's running row (after the borrow ends).
+                island::dispatch_after(0.0, move || crate::dev_page::on_progress(&block, progress));
             }
             None => p.misses += 1,
         }
@@ -863,7 +887,7 @@ fn local_host() -> &'static str {
 /// block's directory) and show the card with its first error; the card
 /// shows without it if the read takes longer than [`ERROR_WAIT`]. Returns
 /// whether the card is now pending here.
-fn read_first_error(ev: &CommandEvent, key: u64, click: Option<String>) -> bool {
+fn read_first_error(ev: &CommandEvent, key: u64, click: Option<String>, row: Option<u64>) -> bool {
     if !matches!(ev.exit, Some(code) if code != 0) || !peek_allowed() {
         return false;
     }
@@ -887,7 +911,7 @@ fn read_first_error(ev: &CommandEvent, key: u64, click: Option<String>) -> bool 
                     });
                     Some((e, file))
                 });
-                island::dispatch_after(0.0, move || finish_failure(token, key, &ev2, click2, found));
+                island::dispatch_after(0.0, move || finish_failure(token, key, &ev2, click2, found, row));
             })
         })
     });
@@ -896,7 +920,7 @@ fn read_first_error(ev: &CommandEvent, key: u64, click: Option<String>) -> bool 
     }
     PENDING.with(|p| p.borrow_mut().push(token));
     let ev = ev.clone();
-    island::dispatch_after(ERROR_WAIT, move || finish_failure(token, key, &ev, click, None));
+    island::dispatch_after(ERROR_WAIT, move || finish_failure(token, key, &ev, click, None, None));
     true
 }
 
@@ -906,7 +930,7 @@ thread_local! {
     static PENDING: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
-fn finish_failure(token: u64, key: u64, ev: &CommandEvent, click: Option<String>, found: Option<(FirstError, Option<OpenFile>)>) {
+fn finish_failure(token: u64, key: u64, ev: &CommandEvent, click: Option<String>, found: Option<(FirstError, Option<OpenFile>)>, row: Option<u64>) {
     let pending = PENDING.with(|p| {
         let mut p = p.borrow_mut();
         let i = p.iter().position(|t| *t == token);
@@ -931,6 +955,9 @@ fn finish_failure(token: u64, key: u64, ev: &CommandEvent, click: Option<String>
                 tok
             });
             click = Some(format!("{OPEN_PREFIX}{tok}"));
+        }
+        if let Some(row) = row {
+            crate::dev_page::on_first_error(row, &e.message, click.clone());
         }
     }
     let act = Activity { logo: tool_logo(dyn_style::logo::for_command(&ev.name)), ..card_activity(card, click, None) };
@@ -1038,6 +1065,10 @@ pub fn action(name: &str) -> bool {
     }
     if let Some(port) = name.strip_prefix(PORT_DISMISS_PREFIX) {
         dismiss_port(port);
+        return true;
+    }
+    if let Some(port) = name.strip_prefix(PORT_VISIT_PREFIX) {
+        open_port(port);
         return true;
     }
     if let Some(tok) = name.strip_prefix(OPEN_PREFIX) {

@@ -88,6 +88,7 @@ pub fn apply(cfg: &crate::settings::Config) {
     }
     if !cfg.agents.enabled {
         STATE.with(|s| s.borrow_mut().board.pass_all());
+        crate::dev_page::clear_agents();
     }
     if !on {
         STATE.with(|s| s.borrow_mut().error = None);
@@ -108,6 +109,7 @@ pub fn on_event(ev: AgentEvent) {
         }
         return;
     }
+    crate::dev_page::on_agent(&ev.msg);
     let step = STATE.with(|s| s.borrow_mut().board.apply(ev, approvals, secs));
     show(step);
 }

@@ -66,6 +66,11 @@ define_class!(
             // Rex host, built locally (no Rex).
             let demo_port = args.iter().find_map(|a| a.strip_prefix("--demo-port")).map(|r| r == "=remote");
             let demo_remote = args.iter().any(|a| a == "--demo-remote");
+            // `--demo-dev[=empty]`: the Dev page with fake agents, running
+            // commands, ports and recent commands (or its empty state), open.
+            let demo_dev: Option<String> = args.iter().find_map(|a| {
+                (a == "--demo-dev").then(String::new).or_else(|| a.strip_prefix("--demo-dev=").map(str::to_string))
+            });
             // `--demo-command=fail|progress|fail-error`: the failed card, the
             // running card with Rex output, a failure with its first error.
             let demo_command_kind: Option<String> = args.iter().find_map(|a| {
@@ -86,6 +91,7 @@ define_class!(
                 || demo_port.is_some()
                 || demo_remote
                 || demo_track
+                || demo_dev.is_some()
                 || args.iter().any(|a| a == "--demo");
 
             // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
@@ -154,7 +160,14 @@ define_class!(
                 let idle_glance = crate::glance::IdleGlance { quota, ..Default::default() };
                 island.set_display(Display { clock: clock_string(), idle_glance, ..Default::default() });
             }
-            if let Some(kind) = demo_update {
+            if let Some(kind) = demo_dev {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                crate::dev_page::demo(&kind);
+                island.apply_settings(&cfg);
+                island.set_page(island::Page::Dev);
+                let i = island.clone();
+                island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));
+            } else if let Some(kind) = demo_update {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
                 island::dispatch_after(0.5, move || crate::update::demo(&kind));
             } else if let Some(remote) = demo_port.filter(|_| !demo_agent && !demo_command) {

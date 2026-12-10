@@ -2835,6 +2835,7 @@ impl Island {
             battery: d.monitor.battery.is_some(),
             picker: self.views.extras.picker_rows(&d),
             quota_rows: d.quota_rows.len(),
+            dev_rows: [0; 4],
         }
     }
 
@@ -2948,6 +2949,8 @@ impl Island {
 
     /// Switch the expanded page (tab row).
     pub fn set_page(&self, page: Page) -> Result<()> {
+        // The Dev page is not drawn on Windows yet (HANDOFF TODO): no tab, no page.
+        let page = if page == Page::Dev { Page::Media } else { page };
         if page != Page::Media {
             self.views.extras.set_open(self.compositor(), false, true)?;
         }
@@ -4182,7 +4185,7 @@ mod tests {
     #[test]
     fn pages_follow_the_content_height() {
         use layout::{page_heights, size_for, PageState};
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, picker: None, quota_rows: 0 };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, picker: None, quota_rows: 0, dev_rows: [0; 4] };
         let size = |page, s| size_for(Mode::Expanded, &SizeInput { page, page_state: Some(s), ..SizeInput::default() });
         for (page, s, h) in [
             (Page::Media, st(true, false, 0), page_heights::MEDIA),

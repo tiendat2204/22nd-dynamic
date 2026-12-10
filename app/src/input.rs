@@ -235,7 +235,7 @@ fn key(e: &NSEvent) {
             island::with(|i| i.host().fire("toggle"));
         }
         KeyCmd::NextPage | KeyCmd::PrevPage => {
-            island::with(|i| i.set_page(pure::cycle_page(i.page(), cmd == KeyCmd::NextPage)));
+            island::with(|i| i.set_page(pure::cycle_page(i.page(), cmd == KeyCmd::NextPage, i.dev_tab_shown())));
         }
         KeyCmd::Close => close(),
     }
@@ -320,7 +320,7 @@ fn release(action: Option<SwipeAction>) {
         SwipeAction::Next => i.host().fire("next"),
         SwipeAction::Prev => i.host().fire("prev"),
         SwipeAction::PageNext | SwipeAction::PagePrev => {
-            i.set_page(pure::cycle_page(i.page(), action == SwipeAction::PageNext));
+            i.set_page(pure::cycle_page(i.page(), action == SwipeAction::PageNext, i.dev_tab_shown()));
         }
         SwipeAction::Dismiss => i.dismiss_activity(),
     });

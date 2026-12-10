@@ -1699,6 +1699,9 @@ fn keep_awake_row(p: &mut Page) {
 fn developer_card(p: &mut Page) {
     p.card(Some(t("system.group.developer")));
     p.toggle(t("dev.rex"), Some(t("dev.rex.desc")), |c| c.developer.rex, |c, v| c.developer.rex = v);
+    // The island's Dev tab: greyed while nothing feeds it.
+    let tab = p.toggle(t("dev.page.setting"), Some(t("dev.page.setting.desc")), |c| c.developer.dev_tab, |c, v| c.developer.dev_tab = v);
+    p.enable_when(|c| c.developer.rex || c.developer.long_commands || c.agents.enabled, vec![Retained::into_super(tab)]);
     let mut rex_rows = vec![Retained::into_super(p.toggle(t("dev.ports"), Some(t("dev.ports.desc")), |c| c.developer.ports, |c, v| {
         c.developer.ports = v
     }))];

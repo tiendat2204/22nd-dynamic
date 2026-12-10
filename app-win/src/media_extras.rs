@@ -300,6 +300,7 @@ impl MediaExtras {
                 view: self.view(d),
                 apps: d.mixer.is_some(),
             }),
+            dev_tab: false,
         }
     }
 

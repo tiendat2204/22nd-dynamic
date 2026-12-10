@@ -575,8 +575,8 @@ impl Inner {
                 shelf_lay::hit(p, st.len(), self.shelf.scroll()).map(Target::Shelf)
             }
             Page::Timer => timer_lay::hit(p, PRESETS.len()).map(Target::Timer),
-            // Read-only pages have no controls.
-            Page::Media | Page::System => None,
+            // Read-only pages have no controls; the Dev page is not drawn here yet.
+            Page::Media | Page::System | Page::Dev => None,
         }
     }
 

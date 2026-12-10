@@ -315,7 +315,7 @@ pub struct Island {
     tabbar: Retained<NSView>,
     /// Shuffle / repeat, the output button and picker ([`extras`]).
     extras: extras::MediaExtras,
-    tabs: [Retained<NSButton>; 4],
+    tabs: [Retained<NSButton>; 5],
     gear: Retained<NSButton>,
     /// Keep expanded (pin), left of the gear; the neutral capsule behind it
     /// shows while pinned.
@@ -334,6 +334,14 @@ pub struct Island {
     shelf: Retained<crate::widgets::shelf::ShelfView>,
     timer: Retained<crate::widgets::timer::TimerView>,
     system: crate::widgets::system::SystemView,
+    /// The Dev page (`crate::dev_page`).
+    dev: crate::dev_page::DevPageView,
+    /// The Dev tab shows (`Config::dev_tab_shown`).
+    dev_tab: Cell<bool>,
+    /// The tab track (its width follows the tab count).
+    tab_track: Retained<NSView>,
+    /// The accent dot on the Dev tab: an agent waits for you.
+    dev_badge: Retained<NSView>,
     page: Cell<Page>,
     /// Progress-bar drag in flight: (track identity, position) to seek to on mouse-up.
     pending_seek: RefCell<Option<(String, f64)>>,
@@ -607,6 +615,10 @@ define_class!(
             if steps != 0 && with(|i| i.scroll_picker(-steps)).unwrap_or(false) {
                 return;
             }
+            // Over a Dev page taller than the island the wheel scrolls it.
+            if steps != 0 && with(|i| i.scroll_dev_page(-steps)).unwrap_or(false) {
+                return;
+            }
             let name = if steps > 0 { "volume-up" } else { "volume-down" };
             for _ in 0..steps.unsigned_abs() {
                 self.fire(name);
@@ -691,6 +703,24 @@ define_class!(
         fn action_tab_timer(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Timer)); }
         #[unsafe(method(actionTabSystem:))]
         fn action_tab_system(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::System)); }
+        #[unsafe(method(actionTabDev:))]
+        fn action_tab_dev(&self, _s: Option<&AnyObject>) { with(|i| i.set_page(Page::Dev)); }
+        /// A Dev page row (its tag is the visible slot).
+        #[unsafe(method(actionDevRow:))]
+        fn action_dev_row(&self, s: Option<&AnyObject>) {
+            let Some(slot) = s.and_then(|s| s.downcast_ref::<NSButton>()).map(|b| b.tag()) else { return };
+            if let Some(name) = with(|i| i.dev.click(slot.max(0) as usize, false)).flatten() {
+                self.fire(&name);
+            }
+        }
+        /// A Dev page port row's Open.
+        #[unsafe(method(actionDevOpen:))]
+        fn action_dev_open(&self, s: Option<&AnyObject>) {
+            let Some(slot) = s.and_then(|s| s.downcast_ref::<NSButton>()).map(|b| b.tag()) else { return };
+            if let Some(name) = with(|i| i.dev.click(slot.max(0) as usize, true)).flatten() {
+                self.fire(&name);
+            }
+        }
         #[unsafe(method(actionSettings:))]
         fn action_settings(&self, _s: Option<&AnyObject>) { self.fire("settings"); }
         #[unsafe(method(actionPin:))]
@@ -1558,9 +1588,9 @@ fn set_gradient_colors(layer: &CAGradientLayer, colors: &[Retained<NSColor>]) {
 
 /// The recessed track behind the four tabs (`layout::tab_track`) and its
 /// three 1 px dividers (shown between unselected tabs only).
-fn build_tab_track(mtm: MainThreadMarker) -> (Retained<NSView>, Vec<Retained<CALayer>>) {
+fn build_tab_track(mtm: MainThreadMarker, tabs: usize) -> (Retained<NSView>, Vec<Retained<CALayer>>) {
     use tok_layout::tab_track as tt;
-    let rect = tt::rect(4);
+    let rect = tt::rect(tabs);
     let track = layer_view(mtm, flip(rect, TAB_ROW));
     let l = layer(&track);
     l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::FILL_WHITE).CGColor()));
@@ -1568,7 +1598,7 @@ fn build_tab_track(mtm: MainThreadMarker) -> (Retained<NSView>, Vec<Retained<CAL
     l.setCornerCurve(unsafe { kCACornerCurveContinuous });
     crate::accessibility::set_decorative(&track);
     let h = CGFloat::from(tt::H * tt::DIVIDER_H);
-    let dividers = (0..3)
+    let dividers = (0..tabs - 1)
         .map(|i| {
             let (a, b) = (tt::capsule(i), tt::capsule(i + 1));
             let x = CGFloat::from((a.right() + b.x) / 2.0 - rect.x);
@@ -1870,6 +1900,20 @@ fn ask_button(host: &HostView, action: Sel, style: dyn_style::agent::ButtonStyle
     b
 }
 
+/// The system accent as the Dev page's waiting rows and badge use it.
+pub(crate) fn accent_color() -> Retained<NSColor> {
+    ask_accent()
+}
+
+/// The Dev tab's badge dot: side, points.
+const DEV_BADGE: f32 = 6.0;
+
+/// The badge dot on the Dev tab, top right of its glyph (tab-row coordinates).
+fn dev_badge_rect() -> tok_layout::Rect {
+    let c = tok_layout::tab_track::capsule(4);
+    tok_layout::Rect::new(c.right() - DEV_BADGE - 5.0, c.y + 3.0, DEV_BADGE, DEV_BADGE)
+}
+
 /// The primary button's fill: the system accent, darkened if needed so
 /// white text reads (`dyn_style::agent::on_accent`).
 fn ask_accent() -> Retained<NSColor> {
@@ -2025,6 +2069,9 @@ impl Island {
             self.shelf.localize();
             self.timer.localize();
         }
+        // The Dev tab follows its setting and the features that feed it.
+        self.set_dev_tab(cfg.dev_tab_shown() || crate::dev_page::demo_on());
+        self.dev_badge_restyle();
         // Ghost mode: hidden from screenshots and screen sharing.
         self.panel.setSharingType(if cfg.island.ghost_mode {
             objc2_app_kit::NSWindowSharingType::None
@@ -2343,12 +2390,15 @@ impl Island {
         let system = crate::widgets::system::SystemView::new(mtm, page_frame);
         system.root.setHidden(true);
         pages.addSubview(&system.root);
+        let dev = crate::dev_page::DevPageView::new(mtm, page_frame, &host);
+        dev.root.setHidden(true);
+        pages.addSubview(&dev.root);
         let tabbar = layer_view(mtm, NSRect::ZERO);
         // Rex tab track: the tabs sit in a recessed pill (glass + a little
         // white), concentric with the card's corner; the selected tab is a
         // raised capsule (lighter, a 1 px top highlight, a short shadow)
         // that springs between them (accent is for state only).
-        let (tab_track, tab_dividers) = build_tab_track(mtm);
+        let (tab_track, tab_dividers) = build_tab_track(mtm, Page::ALL.len());
         tabbar.addSubview(&tab_track);
         let tab_capsule = layer_view(mtm, flip(tok_layout::tab_track::capsule(0), TAB_ROW));
         raise_capsule(&tab_capsule);
@@ -2360,6 +2410,7 @@ impl Island {
             symbol_button(mtm, "tray.full.fill", pt(1), &host, sel!(actionTabShelf:)),
             symbol_button(mtm, "timer", pt(2), &host, sel!(actionTabTimer:)),
             symbol_button(mtm, "cpu", pt(3), &host, sel!(actionTabSystem:)),
+            symbol_button(mtm, dyn_style::dev_page::TAB_ICON, pt(4), &host, sel!(actionTabDev:)),
         ];
         for (n, t) in tabs.iter().enumerate() {
             t.setFrame(flip(tok_layout::tab_track::tab(n), TAB_ROW));
@@ -2386,6 +2437,17 @@ impl Island {
         for (t, name) in tabs.iter().zip(crate::accessibility::label::TABS) {
             crate::accessibility::set_label(t, name);
         }
+        crate::accessibility::set_label(&tabs[4], crate::settings::t(dyn_style::dev_page::TAB_KEY));
+        // The Dev tab's dot (an agent waits): top right of its glyph.
+        let dev_badge = layer_view(mtm, flip(dev_badge_rect(), TAB_ROW));
+        {
+            let l = layer(&dev_badge);
+            l.setCornerRadius(CGFloat::from(DEV_BADGE / 2.0));
+            l.setBackgroundColor(Some(&ask_accent().CGColor()));
+        }
+        dev_badge.setHidden(true);
+        crate::accessibility::set_decorative(&dev_badge);
+        tabbar.addSubview(&dev_badge);
         crate::accessibility::set_label(&gear, crate::accessibility::label::SETTINGS);
         crate::accessibility::set_label(&pin, crate::accessibility::label::KEEP_EXPANDED);
         let extras = extras::MediaExtras::build(mtm, &host, &expanded.root, &expanded.content, &tabbar);
@@ -2559,6 +2621,10 @@ impl Island {
             shelf,
             timer,
             system,
+            dev,
+            dev_tab: Cell::new(true),
+            tab_track,
+            dev_badge,
             page: Cell::new(Page::Media),
             pending_seek: RefCell::new(None),
             track_area: RefCell::new(None),
@@ -2855,6 +2921,7 @@ impl Island {
             battery: d.monitor.battery.is_some(),
             picker: self.extras.picker_rows(&d),
             quota_rows: d.quota_rows.len(),
+            dev_rows: crate::dev_page::counts(),
         }
     }
 
@@ -3008,6 +3075,82 @@ impl Island {
     /// Device id behind the picker's visible row `slot`.
     pub fn picker_device(&self, slot: usize) -> Option<u32> {
         self.extras.device_at(slot)
+    }
+
+    /// Wheel over the Dev page: scroll its rows (`steps` + = down). Whether
+    /// the page took the wheel (it has more rows than it shows).
+    pub fn scroll_dev_page(&self, steps: i32) -> bool {
+        if self.mode() != Mode::Expanded || self.page.get() != Page::Dev {
+            return false;
+        }
+        self.dev.scroll(steps, self.page_h() as f32)
+    }
+
+    /// `--demo-dev=hover`: a row as under the pointer.
+    pub fn demo_dev_hover(&self, slot: usize) {
+        self.dev.demo_hover(slot, self.page_h() as f32);
+    }
+
+    /// The Dev page is on screen (its clocks tick).
+    pub fn dev_page_visible(&self) -> bool {
+        self.mode() == Mode::Expanded && self.page.get() == Page::Dev && !self.pages.isHidden()
+    }
+
+    /// A second passed on the Dev page: its clocks.
+    pub fn dev_page_tick(&self) {
+        self.dev.render(self.page_h() as f32, false);
+    }
+
+    /// The Dev page's board changed: the badge, and the page (refit while
+    /// it shows).
+    pub fn dev_page_changed(&self) {
+        self.dev_badge_restyle();
+        if self.page.get() != Page::Dev {
+            return;
+        }
+        if self.mode() == Mode::Expanded {
+            let before = self.pages.frame().size.height;
+            let want = self.page_h() + TAB_ROW;
+            if (before - want).abs() > 0.5 {
+                self.apply(Mode::Expanded, true);
+            } else {
+                self.dev.render(self.page_h() as f32, false);
+            }
+            crate::dev_page::kick();
+        } else {
+            self.dev.render(self.page_h() as f32, false);
+        }
+    }
+
+    /// Show / hide the Dev tab (Studio, and what feeds it).
+    fn set_dev_tab(&self, on: bool) {
+        if self.dev_tab.replace(on) == on {
+            return;
+        }
+        self.tabs[4].setHidden(!on);
+        self.tab_track.setFrame(flip(tok_layout::tab_track::rect(Page::tabs(on).len()), TAB_ROW));
+        if !on && self.page.get() == Page::Dev {
+            self.set_page(Page::Media);
+        }
+        self.dev_badge_restyle();
+        if self.mode() == Mode::Expanded {
+            self.apply(Mode::Expanded, true);
+        }
+    }
+
+    /// The Dev tab shows.
+    pub fn dev_tab_shown(&self) -> bool {
+        self.dev_tab.get()
+    }
+
+    /// The dot on the Dev tab: an agent waits for you (the tab shows).
+    fn dev_badge_restyle(&self) {
+        let waiting = self.dev_tab.get() && crate::dev_page::waiting();
+        self.dev_badge.setHidden(!waiting);
+        layer(&self.dev_badge).setBackgroundColor(Some(&ask_accent().CGColor()));
+        let name = crate::settings::t(dyn_style::dev_page::TAB_KEY);
+        let label = if waiting { format!("{name}, {}", crate::settings::t(dyn_style::dev_page::WAITING_BADGE_KEY)) } else { name.to_string() };
+        crate::accessibility::set_label(&self.tabs[4], &label);
     }
 
     /// Wheel over the open picker: scroll its rows (`steps` + = down).
@@ -3791,6 +3934,11 @@ impl Island {
     /// The pointer moved over the hover area: the spot follows it along the
     /// island's top edge (throttled in `Rim::spot_move`).
     fn pointer_moved(&self, e: &NSEvent) {
+        // The Dev page's row under the pointer gets its hover look.
+        if self.page.get() == Page::Dev {
+            let over = (self.mode() == Mode::Expanded && self.event_in_island(e)).then(|| e.locationInWindow());
+            self.dev.hover_at(over, self.page_h() as f32);
+        }
         // The open picker's row under the pointer gets its hover look.
         if self.extras.is_open() {
             let over = (self.mode() == Mode::Expanded && self.page.get() == Page::Media && self.event_in_island(e)).then(|| e.locationInWindow());
@@ -4654,9 +4802,13 @@ impl Island {
                 self.tabbar.setFrame(self.align(f.tabbar));
                 let shelf_view: &NSView = &self.shelf;
                 let timer_view: &NSView = &self.timer;
-                for v in [&*self.expanded.root, shelf_view, timer_view, &*self.system.root] {
+                for v in [&*self.expanded.root, shelf_view, timer_view, &*self.system.root, &*self.dev.root] {
                     v.setFrame(self.align(f.page));
                     v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
+                }
+                if page == Page::Dev {
+                    self.dev.render(self.page_h() as f32, false);
+                    crate::dev_page::kick();
                 }
                 let lyric_row = has_media && lyrics && page == Page::Media;
                 self.expanded.lyrics.set_hidden(!lyric_row);
@@ -4675,7 +4827,7 @@ impl Island {
                 // simply there, not sliding over from the old tab.
                 let capsule = flip(tok_layout::tab_track::capsule(page as usize), TAB_ROW);
                 for (i, d) in self.tab_dividers.iter().enumerate() {
-                    let on = crate::polish::divider_visible(i, page as usize);
+                    let on = crate::polish::divider_visible(i, page as usize) && i + 1 < Page::tabs(self.dev_tab.get()).len();
                     if (d.opacity() > 0.5) != on {
                         motion::fade(d, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0);
                     }
@@ -4933,6 +5085,8 @@ impl Island {
         self.shelf.style_header(reveal_alpha(self.reveal.get(), high), 0.0, true);
         self.timer.restyle();
         self.system.restyle();
+        self.dev.restyle(self.page_h() as f32);
+        self.dev_badge_restyle();
         // The bubble's material is the island's (HC dim included); its
         // hairline (its own outline) follows in `apply` / `bubble_hairline`.
         self.shelf.reload();
@@ -5362,12 +5516,17 @@ impl Island {
         if page != Page::Media {
             self.extras.set_open(false);
         }
+        let page = if page == Page::Dev && !self.dev_tab.get() { Page::Media } else { page };
         let prev = self.page.replace(page);
-        let views: [(&NSView, Page); 4] = [
+        if prev == Page::Dev && page != Page::Dev {
+            self.dev.reset_scroll();
+        }
+        let views: [(&NSView, Page); 5] = [
             (&self.expanded.root, Page::Media),
             (&self.shelf, Page::Shelf),
             (&self.timer, Page::Timer),
             (&self.system.root, Page::System),
+            (&self.dev.root, Page::Dev),
         ];
         for (v, p) in views {
             let on = p == page;
@@ -5382,11 +5541,12 @@ impl Island {
         dispatch_after(motion::secs(timing::PAGE_HIDE_DELAY), move || {
             with(|i| {
                 if i.page.get() == token {
-                    let views: [(&NSView, Page); 4] = [
+                    let views: [(&NSView, Page); 5] = [
                         (&i.expanded.root, Page::Media),
                         (&i.shelf, Page::Shelf),
                         (&i.timer, Page::Timer),
                         (&i.system.root, Page::System),
+                        (&i.dev.root, Page::Dev),
                     ];
                     for (v, p) in views {
                         v.setHidden(p != token);
@@ -6130,6 +6290,7 @@ fn tok_page(page: Page) -> tok_layout::Page {
         Page::Shelf => tok_layout::Page::Shelf,
         Page::Timer => tok_layout::Page::Timer,
         Page::System => tok_layout::Page::System,
+        Page::Dev => tok_layout::Page::Dev,
     }
 }
 

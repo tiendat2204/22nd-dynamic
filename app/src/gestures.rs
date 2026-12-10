@@ -51,9 +51,10 @@ pub fn key_command(code: u16, shift: bool, plain: bool, repeat: bool) -> Option<
     (!repeat).then_some(cmd)
 }
 
-/// The page after (or before) `page` in tab order, wrapping.
-pub fn cycle_page(page: Page, forward: bool) -> Page {
-    let all = Page::ALL;
+/// The page after (or before) `page` in tab order, wrapping; `dev`: the
+/// Dev tab shows (`Page::tabs`).
+pub fn cycle_page(page: Page, forward: bool, dev: bool) -> Page {
+    let all = Page::tabs(dev);
     let i = all.iter().position(|p| *p == page).unwrap_or(0);
     let n = all.len();
     all[if forward { (i + 1) % n } else { (i + n - 1) % n }]
@@ -248,10 +249,13 @@ mod tests {
 
     #[test]
     fn pages_cycle_both_ways() {
-        assert_eq!(cycle_page(Page::Media, true), Page::Shelf);
-        assert_eq!(cycle_page(Page::System, true), Page::Media);
-        assert_eq!(cycle_page(Page::Media, false), Page::System);
-        assert_eq!(cycle_page(Page::Timer, false), Page::Shelf);
+        assert_eq!(cycle_page(Page::Media, true, false), Page::Shelf);
+        assert_eq!(cycle_page(Page::System, true, false), Page::Media);
+        assert_eq!(cycle_page(Page::Media, false, false), Page::System);
+        assert_eq!(cycle_page(Page::Timer, false, false), Page::Shelf);
+        assert_eq!(cycle_page(Page::System, true, true), Page::Dev);
+        assert_eq!(cycle_page(Page::Dev, true, true), Page::Media);
+        assert_eq!(cycle_page(Page::Media, false, true), Page::Dev);
     }
 
     #[test]

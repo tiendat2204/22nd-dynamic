@@ -85,11 +85,24 @@ pub enum Page {
     Timer,
     /// System Monitor: CPU, RAM and (when there is one) the battery.
     System,
+    /// Developer: agents, Rex commands, dev server ports and recent
+    /// commands (`crate::dev_page`); its tab shows only while enabled.
+    Dev,
 }
 
 impl Page {
     /// The pages in tab order (the enum order).
-    pub const ALL: [Page; 4] = [Page::Media, Page::Shelf, Page::Timer, Page::System];
+    pub const ALL: [Page; 5] = [Page::Media, Page::Shelf, Page::Timer, Page::System, Page::Dev];
+
+    /// The pages whose tabs show, in tab order: the Dev tab is last, so
+    /// every other tab keeps its place whether it shows or not.
+    pub fn tabs(dev: bool) -> &'static [Page] {
+        if dev {
+            &Page::ALL
+        } else {
+            &Page::ALL[..4]
+        }
+    }
 
     /// `--page=<name>` / the debug `page:<name>` action.
     pub fn from_name(name: &str) -> Option<Page> {
@@ -98,6 +111,7 @@ impl Page {
             "shelf" => Page::Shelf,
             "timer" => Page::Timer,
             "system" => Page::System,
+            "dev" => Page::Dev,
             _ => return None,
         })
     }
@@ -188,6 +202,8 @@ pub struct PageState {
     /// AI usage rows on the System page (`crate::quota::rows`, at most
     /// [`crate::quota::MAX_ROWS`]).
     pub quota_rows: usize,
+    /// Rows per section of the Dev page (`dev_page::Board::counts`).
+    pub dev_rows: [usize; 4],
 }
 
 /// Natural page heights, points, without the tab row (the macOS round-3
@@ -240,6 +256,7 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
         }
         Page::System if state.battery => SYSTEM_BATTERY,
         Page::System => SYSTEM,
+        Page::Dev => crate::dev_page::layout::content_height(&state.dev_rows),
     }
 }
 
@@ -1072,6 +1089,8 @@ pub struct MediaChrome {
     pub output: bool,
     /// The output picker is open.
     pub picker: Option<PickerState>,
+    /// The Dev tab shows (`Page::tabs`).
+    pub dev_tab: bool,
 }
 
 /// An open output picker.
@@ -1111,7 +1130,7 @@ pub fn control_at_with(p: (f32, f32), pages: Rect, page: Page, chrome: &MediaChr
     if chrome.output && inside(output_rect(), local) {
         return Some(Control::Output);
     }
-    for (n, tab) in Page::ALL.into_iter().enumerate() {
+    for (n, &tab) in Page::tabs(chrome.dev_tab).iter().enumerate() {
         if inside(tab_rect(n), local) {
             return Some(Control::Tab(tab));
         }
@@ -1321,7 +1340,7 @@ pub fn needs_rearm(
 }
 
 /// Tab glyph point sizes so the glyphs read optically equal: Media, Shelf, Timer, System (audit #10).
-pub const TAB_GLYPH_PT: [f32; 4] = [14.0, 13.0, 13.0, 13.0];
+pub const TAB_GLYPH_PT: [f32; 5] = [14.0, 13.0, 13.0, 13.0, 13.0];
 /// Gear glyph point size.
 pub const GEAR_GLYPH_PT: f32 = 13.0;
 /// Pin glyph point size.
@@ -1566,7 +1585,7 @@ mod tests {
 
     #[test]
     fn page_heights_follow_content() {
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, picker: None, quota_rows: 0 };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, picker: None, quota_rows: 0, dev_rows: [0; 4] };
         // Media unchanged: 178, + the three-line lyric area.
         assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
         assert_eq!(page_height(Page::Media, st(true, true, 0)), 178.0 + LYRIC_AREA);
@@ -1592,7 +1611,7 @@ mod tests {
     #[test]
     fn size_for_uses_the_page_height_when_given() {
         let with = |page, s| SizeInput { page, page_state: Some(s), ..input() };
-        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false, picker: None, quota_rows: 0 };
+        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false, picker: None, quota_rows: 0, dev_rows: [0; 4] };
         let lyrics = PageState { lyrics: true, ..playing };
         // Media heights are today's.
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
@@ -1750,7 +1769,7 @@ mod tests {
 
     #[test]
     fn translation_row_adds_height_under_the_lyric() {
-        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false, picker: None, quota_rows: 0 };
+        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false, picker: None, quota_rows: 0, dev_rows: [0; 4] };
         assert_eq!(page_height(Page::Media, st), page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         assert_eq!(page_heights::MEDIA_TRANSLATION, page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         // Only with the lyric row, only on the media page.
@@ -1851,7 +1870,7 @@ mod tests {
 
     #[test]
     fn system_page_height_follows_its_rows() {
-        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery, picker: None, quota_rows: 0 };
+        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery, picker: None, quota_rows: 0, dev_rows: [0; 4] };
         assert_eq!(page_height(Page::System, st(false)), page_heights::SYSTEM);
         assert_eq!(page_height(Page::System, st(true)), page_heights::SYSTEM_BATTERY);
         const { assert!(page_heights::SYSTEM_BATTERY > page_heights::SYSTEM) };
