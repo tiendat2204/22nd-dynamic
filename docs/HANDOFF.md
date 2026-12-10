@@ -1488,3 +1488,16 @@ rows in `docs/research/copied-sources.md`).
 - [ ] Keychain access denied (if macOS ever asks and you deny): the Claude row says the sign-in was
       refused, no further prompts; Refresh asks once more.
 - [ ] Windows: Studio group, "◕ 86%" in the idle status, System page rows, alert card; `%USERPROFILE%\.claude\.credentials.json` is read.
+
+## Hand check results — 2026-12-10 (installed v0.2.0 DMG)
+
+- **Per-app volume (macOS): passed.** Studio › Media › Per-app volume on; output picker ›
+  Apps › browser to ~30 %: macOS TCC granted `io.github.tiendat2204.22nd-dynamic`, coreaudiod
+  started the process tap, the owner heard the browser get quieter. Back to 100 %: tap
+  unregistered, `app_levels` empty (as designed).
+- **Agent ask card: passed.** A Claude `PermissionRequest` JSON piped into the bundled
+  `22nd-notify hook PermissionRequest --agent claude` showed the card; Allow printed
+  `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`.
+  Not yet tried with real hooks installed in `~/.claude`.
+- **Command-done:** `22nd-notify command-done` sent (exit 0); card not confirmed by eye.
+- **Media card:** YT Music via browser shows artwork, source, marquee title, progress.
