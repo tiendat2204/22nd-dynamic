@@ -845,6 +845,53 @@ pub mod picker {
         let first = clamp_first(view, first, rows, page_h);
         first..(first + max_rows(view, page_h)).min(rows)
     }
+
+    /// What the pointer is over in the open sheet (it gets the hover look:
+    /// a soft rounded rect behind a row or the footer, a grown slider track).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Hover {
+        /// A device row (visible slot).
+        Row(usize),
+        /// A mixer row's slider (visible slot).
+        Mix(usize),
+        /// The Outputs view's volume slider.
+        Volume,
+        /// "Sound Settings…".
+        Footer,
+    }
+
+    fn contains(r: Rect, (x, y): (f32, f32)) -> bool {
+        x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+    }
+
+    /// The part of `view` under point `p` (pages-rect coordinates) with
+    /// `shown` visible rows.
+    pub fn hover_at(view: PickerView, shown: usize, p: (f32, f32)) -> Option<Hover> {
+        match view {
+            PickerView::Outputs => {
+                if contains(slider_grab(volume_parts().track), p) {
+                    return Some(Hover::Volume);
+                }
+                if footer(view, shown).is_some_and(|f| contains(f, p)) {
+                    return Some(Hover::Footer);
+                }
+                (0..shown).find(|&slot| contains(row(view, slot), p)).map(Hover::Row)
+            }
+            PickerView::Apps => {
+                (0..shown).find(|&slot| contains(super::mixer::grab(&super::mixer::row_parts(super::mixer::row(slot))), p)).map(Hover::Mix)
+            }
+        }
+    }
+
+    /// The rounded highlight behind a hovered row or the footer (the
+    /// sliders grow instead).
+    pub fn hover_rect(view: PickerView, shown: usize, hover: Hover) -> Option<Rect> {
+        match hover {
+            Hover::Row(slot) if view == PickerView::Outputs && slot < shown => Some(row(view, slot)),
+            Hover::Footer => footer(view, shown),
+            _ => None,
+        }
+    }
 }
 
 /// What the output picker sheet lists.
@@ -1593,6 +1640,32 @@ mod tests {
         let idle = PageState { picker: Some((PickerView::Apps, 6)), has_media: false, ..st };
         assert_eq!(page_height(Page::Media, idle), page_heights::NOT_PLAYING);
         assert_eq!(mixer::fraction_at(&mixer::row_parts(mixer::row(0)), -50.0), 0.0);
+    }
+
+    #[test]
+    fn picker_hover_hits_rows_sliders_and_footer() {
+        use picker::{hover_at, hover_rect, Hover};
+        let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let outputs = PickerView::Outputs;
+        assert_eq!(hover_at(outputs, 3, mid(picker::volume_parts().track)), Some(Hover::Volume));
+        assert_eq!(hover_at(outputs, 3, mid(picker::row(outputs, 1))), Some(Hover::Row(1)));
+        // A slot past the shown rows is not a row.
+        assert_eq!(hover_at(outputs, 1, mid(picker::row(outputs, 2))), None);
+        let footer = picker::footer(outputs, 3).unwrap();
+        assert_eq!(hover_at(outputs, 3, mid(footer)), Some(Hover::Footer));
+        assert_eq!(hover_rect(outputs, 3, Hover::Footer), Some(footer));
+        assert_eq!(hover_rect(outputs, 3, Hover::Row(2)), Some(picker::row(outputs, 2)));
+        assert_eq!(hover_rect(outputs, 2, Hover::Row(2)), None);
+        assert_eq!(hover_rect(outputs, 3, Hover::Volume), None);
+        let track = mixer::row_parts(mixer::row(1)).track;
+        assert_eq!(hover_at(PickerView::Apps, 2, mid(track)), Some(Hover::Mix(1)));
+        assert_eq!(hover_rect(PickerView::Apps, 2, Hover::Mix(1)), None);
+        assert_eq!(hover_at(outputs, 3, (-5.0, -5.0)), None);
+        // The track grows about its centre while hovered.
+        let rest = picker::volume_parts().track;
+        let grown = picker::slider_track(rest, true);
+        assert!(grown.h > rest.h);
+        assert!((grown.y + grown.h / 2.0 - (rest.y + rest.h / 2.0)).abs() < 1e-4);
     }
 
     #[test]
