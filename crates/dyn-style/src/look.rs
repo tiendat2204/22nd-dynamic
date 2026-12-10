@@ -189,8 +189,8 @@ impl Label {
     pub const fn alpha(self) -> f64 {
         match self {
             Label::Primary => 0.92,
-            Label::Secondary => 0.60,
-            Label::Tertiary => 0.38,
+            Label::Secondary => 0.72,
+            Label::Tertiary => 0.50,
             Label::Quaternary => 0.18,
         }
     }
@@ -500,8 +500,8 @@ mod tests {
     #[test]
     fn label_ramp() {
         assert_eq!(Label::Primary.alpha(), 0.92);
-        assert_eq!(Label::Secondary.alpha(), 0.60);
-        assert_eq!(Label::Tertiary.alpha(), 0.38);
+        assert_eq!(Label::Secondary.alpha(), 0.72);
+        assert_eq!(Label::Tertiary.alpha(), 0.50);
         assert_eq!(Label::Quaternary.alpha(), 0.18);
         let ramp = Label::ALL.map(Label::alpha);
         assert!(ramp.windows(2).all(|w| w[0] > w[1]));

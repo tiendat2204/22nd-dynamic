@@ -836,6 +836,17 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("focus.status.on", "Focus is on — island cards: {n}", "Tập trung đang bật — thẻ trên đảo: {n}", "专注已开启 — 灵动岛卡片：{n}"),
     ("focus.status.ignored", "Focus is on — the island is not quieted", "Tập trung đang bật — đảo không bị làm yên lặng", "专注已开启 — 灵动岛未静音"),
     ("focus.status.unknown", "This system does not report Focus", "Hệ thống này không báo trạng thái Tập trung", "此系统不报告专注状态"),
+    // ---- two activities at once (`dyn_core::pair`, `island.multi_activity`)
+    ("island.multi_activity", "Second activity", "Hoạt động thứ hai", "第二个活动"),
+    (
+        "island.multi_activity.desc",
+        "Side by side shows both in the island, each with its value. Bubble shows the second as an icon beside it.",
+        "Song song hiện cả hai trong đảo, mỗi bên kèm giá trị. Bong bóng hiện hoạt động thứ hai thành biểu tượng bên cạnh.",
+        "并排：两个活动都显示在灵动岛内，各带数值。气泡：第二个活动以图标显示在旁边。",
+    ),
+    ("island.multi_activity.pair", "Side by side", "Song song", "并排"),
+    ("island.multi_activity.bubble", "Bubble (iPhone 14–17 style)", "Bong bóng (kiểu iPhone 14–17)", "气泡（iPhone 14–17 样式）"),
+    ("island.pair.agents", "{n} agents working", "{n} tác tử đang làm việc", "{n} 个智能体正在工作"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

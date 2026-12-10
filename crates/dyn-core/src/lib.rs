@@ -22,6 +22,7 @@ pub mod karaoke;
 pub mod mixer;
 pub mod meeting_link;
 pub mod notice;
+pub mod pair;
 pub mod paths;
 pub mod peek;
 pub mod privacy;
