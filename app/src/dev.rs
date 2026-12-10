@@ -1382,7 +1382,13 @@ fn schedule_init() {
         return;
     }
     SCHED.with(|s| *s.borrow_mut() = Some(dyn_core::schedule::load()));
-    fire_schedule();
+    // Once the island is up (a card that came due while closed shows then).
+    let gen = SCHED_GEN.with(|g| g.get());
+    island::dispatch_after(3.0, move || {
+        if SCHED_GEN.with(|g| g.get()) == gen {
+            fire_schedule();
+        }
+    });
 }
 
 /// `22nd-notify schedule` added or cancelled a card (on the main queue).

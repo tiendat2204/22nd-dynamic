@@ -933,6 +933,12 @@ fn show_status(ch: &StatusChange) {
         d.rex_cards.insert(key, id);
         d.card_info.insert(key, info);
     });
+    // `show` drew the card before its info was known (`card_actions` found
+    // nothing): with Remote Control already known on, redraw it now with
+    // Later / Mute (same id and dwell).
+    if dyn_rex::remote_control() == Some(true) {
+        crate::controller::with_island(|i| i.redraw_alert());
+    }
     probe_remote_control(&ch.session_id, &ch.block_id);
 }
 
@@ -1225,7 +1231,8 @@ fn peek_activity(p: &Peek, card: bool) -> Activity {
             id: 0,
         };
     }
-    let lang = lang();
+    // Called inside `DEV`'s borrow (`on_peek_read`): the language from the settings.
+    let lang = settings::read(|c| c.system.language);
     let c = dyn_style::dev::running_card(&p.command, &p.label, p.line.as_deref(), p.progress.as_ref(), t(lang));
     let logo = dyn_style::logo::for_program(&p.command).filter(|_| logos()).map(|l| l.token());
     let hints = crate::glance::CardHints { focus: DevAction::focus(&p.session, &p.block).is_some(), open: false };
@@ -1559,8 +1566,12 @@ fn schedule_init() {
         return;
     }
     SCHED.with(|s| *s.borrow_mut() = Some(dyn_core::schedule::load()));
-    fire_schedule();
+    // Once the island is up (a card that came due while closed shows then).
+    SCHED_T.with(|t| t.schedule(SCHEDULE_LAUNCH_DELAY, fire_schedule));
 }
+
+/// Seconds after launch before the scheduled cards are looked at.
+const SCHEDULE_LAUNCH_DELAY: f64 = 3.0;
 
 /// `22nd-notify schedule` added or cancelled a card (listener thread → here).
 pub fn on_schedule(op: dyn_core::schedule::ScheduleOp) {
@@ -1708,6 +1719,23 @@ pub fn demo(kind: &str) {
             ui::dispatch_after(2.0, move || {
                 with_system(|sys| (sys.update_activity(id, at("Compiling twentysecond-dynamic-win v0.3.2 (C:\\src\\app-win)", 431)), ()));
             });
+            // As the real peek: after its dwell the card rests as the pill.
+            fn rest(id: u64) {
+                if with_system(|sys| (Reaction::default(), sys.hovered())) {
+                    ui::dispatch_after(1.0, move || rest(id));
+                    return;
+                }
+                let pill = Activity {
+                    icon: dyn_style::dev::RUNNING_ICON.into(),
+                    text: "cargo".into(),
+                    level: Some(431.0 / 432.0),
+                    tint: dyn_style::dev::running_tint(),
+                    command: None,
+                    id: 0,
+                };
+                with_system(|sys| (sys.update_activity(id, pill), ()));
+            }
+            ui::dispatch_after(PEEK_CARD_DWELL, move || rest(id));
             return;
         }
         "fail-error" => {
