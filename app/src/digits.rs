@@ -15,7 +15,7 @@ use objc2::runtime::AnyObject;
 use objc2::{msg_send, AllocAnyThread, Message};
 use objc2_app_kit::{NSColor, NSFont, NSFontAttributeName, NSTextAlignment, NSTextField};
 use objc2_core_foundation::{CFType, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSDictionary, NSNumber, NSSize, NSString};
+use objc2_foundation::{NSDictionary, NSNumber, NSObjectProtocol, NSSize, NSString};
 use objc2_quartz_core::{
     kCAAlignmentCenter, kCAMediaTimingFunctionEaseIn, CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming,
     CAMediaTimingFunction, CASpringAnimation, CATextLayer, CATransform3D,
@@ -41,6 +41,8 @@ pub struct DigitRoll {
     align: Align,
     /// When the value last rolled (`CACurrentMediaTime`), for the coalesce.
     rolled_at: Cell<f64>,
+    /// Colour and label size of the last render (`set` skips a repeat).
+    shown: RefCell<Option<(Retained<NSColor>, NSSize)>>,
 }
 
 impl DigitRoll {
@@ -68,6 +70,7 @@ impl DigitRoll {
             text: RefCell::new(text),
             align,
             rolled_at: Cell::new(0.0),
+            shown: RefCell::new(None),
         }
     }
 
@@ -76,6 +79,15 @@ impl DigitRoll {
     /// the old. At most one roll per `DIGIT_ROLL.coalesce`; changes in
     /// between land without one.
     pub fn set(&self, text: &str, color: &NSColor, roll: Option<RollDir>) {
+        // The same text in the same colour at the same size: nothing to
+        // draw (refreshes call this every tick).
+        let size = self.label.bounds().size;
+        if *self.text.borrow() == text
+            && self.shown.borrow().as_ref().is_some_and(|(c, s)| *s == size && c.isEqual(Some(color)))
+        {
+            return;
+        }
+        *self.shown.borrow_mut() = Some((color.retain(), size));
         let old = self.text.replace(text.to_owned());
         if self.label.stringValue().to_string() != text {
             self.label.setStringValue(&NSString::from_str(text));
@@ -90,6 +102,7 @@ impl DigitRoll {
 
     /// Re-place the glyphs after the label moved or resized.
     pub fn relayout(&self, color: &NSColor) {
+        *self.shown.borrow_mut() = Some((color.retain(), self.label.bounds().size));
         let text = self.text.borrow().clone();
         self.render(&text, &text, color, None);
     }
@@ -200,13 +213,22 @@ fn glyph_layer(c: char, font: &NSFont, scale: CGFloat) -> Retained<CATextLayer> 
     l
 }
 
-/// Advance width of `c` in `font`.
+/// Advance width of `c` in `font`, measured once per (character, font).
 fn char_width(c: char, font: &NSFont) -> CGFloat {
+    thread_local! {
+        /// Keyed by the font's name and size (a few fonts, digits and ':').
+        static WIDTHS: RefCell<std::collections::HashMap<(char, String, u64), CGFloat>> = RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (c, font.fontName().to_string(), font.pointSize().to_bits());
+    if let Some(w) = WIDTHS.with(|m| m.borrow().get(&key).copied()) {
+        return w;
+    }
     let s = NSString::from_str(&c.to_string());
     let keys = [unsafe { NSFontAttributeName }];
     let values: [&AnyObject; 1] = [font];
     let attrs = NSDictionary::from_slices(&keys, &values);
     let size: NSSize = unsafe { msg_send![&*s, sizeWithAttributes: &*attrs] };
+    WIDTHS.with(|m| m.borrow_mut().insert(key, size.width));
     size.width
 }
 

@@ -166,7 +166,7 @@ pub fn start() {
         s._observers = observers;
     });
     crate::dev::start(main_sink());
-    tick_progress();
+    arm_progress();
 }
 
 /// Start the HUD interceptor. Replacing the system HUD needs Accessibility to
@@ -1082,6 +1082,8 @@ pub fn refresh() {
     refresh_island();
     // A request whose card went (timed out, swiped away) asks in the terminal.
     crate::agents::sweep();
+    // Playback started / stopped: the progress tick follows.
+    arm_progress();
 }
 
 fn refresh_island() {
@@ -1301,9 +1303,11 @@ fn update_load_sampling() {
     let idle = crate::settings::read(|c| c.island.show_cpu_ram)
         && island::with(|i| i.shows_idle_status()).unwrap_or(false);
     let page = island::with(|i| i.system_page_visible()).unwrap_or(false);
-    // A hidden island is not a page on screen (`system_page_visible`); the idle pill, as before,
-    // has no fullscreen rule on macOS.
-    let want = dyn_style::sysmon::wants_load_sampling(idle, page, false);
+    // A hidden island (fullscreen app, or hidden from the menu) shows neither.
+    let hidden = island::with(|i| i.hidden()).unwrap_or(false);
+    let want = dyn_style::sysmon::wants_load_sampling(idle, page, hidden);
+    // The progress tick follows the same mode / visibility changes.
+    arm_progress();
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if s.load_on != want {
@@ -1315,14 +1319,33 @@ fn update_load_sampling() {
     });
 }
 
-/// Keep the progress bar moving while expanded and playing (2 Hz), else sleep.
-fn tick_progress() {
-    let busy = island::with(|i| i.mode() == island::Mode::Expanded).unwrap_or(false)
-        && STATE.with(|s| s.borrow().now.as_ref().is_some_and(|n| n.is_playing));
-    if busy {
-        refresh();
+thread_local! {
+    /// A progress tick is scheduled.
+    static PROGRESS_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The progress tick is wanted: expanded, shown and playing (the bar itself
+/// runs on Core Animation; the tick only moves the time labels).
+fn progress_busy() -> bool {
+    island::with(|i| i.mode() == island::Mode::Expanded && !i.hidden()).unwrap_or(false)
+        && STATE.with(|s| s.borrow().now.as_ref().is_some_and(|n| n.is_playing))
+}
+
+/// Start the 2 Hz progress tick when it is wanted and not running (called on
+/// mode / visibility changes and play state changes); idle, nothing wakes.
+fn arm_progress() {
+    if progress_busy() && !PROGRESS_ARMED.with(|a| a.replace(true)) {
+        island::dispatch_after(0.5, tick_progress);
     }
-    island::dispatch_after(if busy { 0.5 } else { 1.0 }, tick_progress);
+}
+
+/// One progress tick (2 Hz) while expanded and playing; it stops itself after.
+fn tick_progress() {
+    PROGRESS_ARMED.with(|a| a.set(false));
+    if progress_busy() {
+        refresh();
+        arm_progress();
+    }
 }
 
 pub fn action(name: &str) {
