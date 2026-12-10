@@ -1272,6 +1272,20 @@ rows in `docs/research/copied-sources.md`).
   Safe local run: `HOME=<scratch> CLAUDE_CONFIG_DIR=<scratch>/.claude CODEX_HOME=<scratch>/.codex` with a
   scratch `config.json` that has `"ai_quota":{"enabled":true,"claude_account":false}` (the Keychain is never read).
 
+### Review fixes (2026-12-10)
+- Token store answers `Found` / `Missing` / `Refused`. Keychain: exit 44 = no item (backoff 5 → 30 min);
+  any other failure, or no answer within 10 s (child killed) = refused → no more Keychain reads until the
+  AI usage settings change or Studio › AI usage › Refresh; the Claude row says so (`quota.login_refused`).
+- A stored token that is already expired is never sent (estimate + backoff). Only `accessToken` /
+  `expiresAt` are deserialised (typed struct); the token, the bearer string and the `security` output
+  buffer are zeroed on drop (`zeroize` =1.9.2, MIT/Apache-2.0, already in the tree via rustls).
+- Claude logs are read incrementally (per-file offset, whole lines only); project folders are listed
+  again only when they change or every 10 min; stale projects are skipped between listings (a resumed
+  old session shows within 10 min). A log first seen over 4 MiB is read from its last 4 MiB only
+  (under-count for that file's older part of the block).
+- Reset alert also when the old reset time has passed and the new one is missing.
+- Windows: the feeder pauses while the display is off (`GUID_CONSOLE_DISPLAY_STATE`).
+
 ### Hand-check — AI quota (owner)
 - [ ] Studio › System › AI usage: turn on with "Use Claude sign-in" on. Expect no Keychain prompt (the read goes
       through `security`); if macOS asks, note which app it names. Within a few seconds the Claude row shows
@@ -1285,4 +1299,6 @@ rows in `docs/research/copied-sources.md`).
 - [ ] System page: one row per window; long Vietnamese names ("CLAUDE · 5 GIỜ") fit the 100 pt label column.
 - [ ] Alert card when crossing 80 % / 95 % and when a window resets (each once).
 - [ ] Hide the island (status menu): no `[quota]` lines while hidden; show it: one poll at once.
+- [ ] Keychain access denied (if macOS ever asks and you deny): the Claude row says the sign-in was
+      refused, no further prompts; Refresh asks once more.
 - [ ] Windows: Studio group, "◕ 86%" in the idle status, System page rows, alert card; `%USERPROFILE%\.claude\.credentials.json` is read.
