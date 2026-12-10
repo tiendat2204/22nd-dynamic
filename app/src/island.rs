@@ -94,6 +94,20 @@ pub struct Activity {
     /// An AI agent's permission request: the card is the ask card
     /// (`dyn_style::agent`) with Allow / Deny, and stays until answered.
     pub ask: Option<AgentAsk>,
+    /// A long command finished: the card is the compact command card
+    /// (`dyn_style::dev::command_rects`), `text` in the monospaced face.
+    pub command: Option<CommandLook>,
+}
+
+/// The compact command card's parts besides the glyph and the command.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandLook {
+    /// Second row: the state and where it ran ("Failed · exit 101 · api").
+    pub line: String,
+    /// Trailing value on the first row: the duration ("2m 10s"); may be empty.
+    pub trailing: String,
+    /// A click jumps to the command's Rex block: show the hint glyph.
+    pub hint: bool,
 }
 
 impl Activity {
@@ -422,6 +436,8 @@ pub struct Island {
 struct AlertCard {
     act: Activity,
     dwell: dyn_style::alert::Dwell,
+    /// The compact command card's layout (measured once on arrival).
+    cmd: Option<dyn_style::dev::CommandRects>,
 }
 
 /// Alert card content: a concentric tile with the glyph, title, subtitle.
@@ -443,6 +459,12 @@ struct AlertView {
     allow: Retained<NSButton>,
     deny: Retained<NSButton>,
     always: Retained<NSButton>,
+    /// The compact command card (`Activity::command`): the command in the
+    /// monospaced face, the trailing duration (tabular figures) and the
+    /// "jump to the Rex block" hint. Hidden on other cards.
+    cmd_title: Retained<NSTextField>,
+    cmd_trailing: Retained<NSTextField>,
+    cmd_hint: Retained<NSImageView>,
 }
 
 /// The `--glass-merge` experiment's views (see `GlassMerge::build`).
@@ -1594,11 +1616,50 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         b.setHidden(true);
         root.addSubview(b);
     }
+    // The compact command card (`dyn_style::dev::layout`): Rex's monospaced
+    // command, the duration in tabular figures, the jump hint.
+    let cmd_title = label(mtm, CGFloat::from(dyn_style::dev::layout::TITLE_PT), unsafe { NSFontWeightSemibold }, 1.0);
+    cmd_title.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(CGFloat::from(dyn_style::dev::layout::TITLE_PT), unsafe { NSFontWeightSemibold })));
+    cmd_title.setTextColor(Some(&ramp(Label::Primary)));
+    // Keeps the program and the end of a long name.
+    cmd_title.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+    let cmd_trailing = mono_label(mtm, CGFloat::from(dyn_style::dev::layout::TRAILING_PT), 1.0);
+    cmd_trailing.setTextColor(Some(&ramp(Label::Secondary)));
+    cmd_trailing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+    let hint_img = symbol(dyn_style::dev::FOCUS_HINT_ICON, CGFloat::from(dyn_style::dev::layout::HINT_PT));
+    let cmd_hint = match hint_img {
+        Some(img) => NSImageView::imageViewWithImage(&img, mtm),
+        None => NSImageView::new(mtm),
+    };
+    cmd_hint.setImageScaling(NSImageScaling::ScaleNone);
+    cmd_hint.setContentTintColor(Some(&ramp(Label::Tertiary)));
+    for v in [&*cmd_title as &NSView, &cmd_trailing, &cmd_hint] {
+        v.setHidden(true);
+        crate::accessibility::set_decorative(v);
+        root.addSubview(v);
+    }
     root.setAccessibilityElement(true);
     root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
     layer(&root).setOpacity(0.0);
     root.setHidden(true);
-    AlertView { root, tile, icon, title, subtitle, primary, close, shown_icon: RefCell::new(String::new()), command, caption, allow, deny, always }
+    AlertView {
+        root,
+        tile,
+        icon,
+        title,
+        subtitle,
+        primary,
+        close,
+        shown_icon: RefCell::new(String::new()),
+        command,
+        caption,
+        allow,
+        deny,
+        always,
+        cmd_title,
+        cmd_trailing,
+        cmd_hint,
+    }
 }
 
 /// The command label shows its text in `rows` lines (no wrapped overflow):
@@ -3059,9 +3120,27 @@ impl Island {
         if self.mouse_inside() {
             dwell.pause(now);
         }
-        *self.alert.borrow_mut() = Some(AlertCard { act, dwell });
+        let cmd = act.command.as_ref().map(|c| self.measure_command(&act.text, c));
+        *self.alert.borrow_mut() = Some(AlertCard { act, dwell, cmd });
         self.alert_arrived.set(replacing);
         self.arm_alert();
+    }
+
+    /// The compact command card's layout for its texts, measured in the
+    /// card's own fonts.
+    fn measure_command(&self, title: &str, c: &CommandLook) -> dyn_style::dev::CommandRects {
+        let v = &self.alert_view;
+        let width = |t: &NSTextField, s: &str| {
+            if s.is_empty() {
+                return 0.0;
+            }
+            t.setStringValue(&NSString::from_str(s));
+            label_width(t) as f32
+        };
+        let title_w = width(&v.cmd_title, title);
+        let trailing_w = width(&v.cmd_trailing, &c.trailing);
+        let line_w = width(&v.subtitle, &c.line);
+        dyn_style::dev::command_rects(title_w, trailing_w, line_w, c.hint)
     }
 
     /// (Re-)arm the card's expiry for its dwell's deadline.
@@ -3126,15 +3205,19 @@ impl Island {
             let (r, g, b, _) = s.tint();
             (r, g, b)
         });
-        if *v.shown_icon.borrow() != a.icon {
-            if let Some(img) = symbol(&a.icon, CGFloat::from(dyn_style::alert::GLYPH_PT)) {
+        let cmd = c.cmd.zip(a.command.as_ref());
+        let pt = if cmd.is_some() { dyn_style::dev::layout::GLYPH_PT } else { dyn_style::alert::GLYPH_PT };
+        let shown = format!("{}@{pt}", a.icon);
+        if *v.shown_icon.borrow() != shown {
+            if let Some(img) = symbol(&a.icon, CGFloat::from(pt)) {
                 v.icon.setImage(Some(&img));
-                *v.shown_icon.borrow_mut() = a.icon.clone();
+                *v.shown_icon.borrow_mut() = shown;
             }
         }
         v.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
         v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
-        layer(&v.tile).setBackgroundColor(Some(&color(r, g, b, 0.18).CGColor()));
+        let fill = if cmd.is_some() { dyn_style::dev::layout::DISC_ALPHA } else { 0.18 };
+        layer(&v.tile).setBackgroundColor(Some(&color(r, g, b, fill).CGColor()));
         let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
         v.title.setStringValue(&NSString::from_str(&a.text));
         v.subtitle.setStringValue(&NSString::from_str(&subtitle));
@@ -3201,6 +3284,26 @@ impl Island {
             v.title.setFrame(flip(title_r, h));
             v.subtitle.setFrame(flip(sub_r, h));
         }
+        // The compact command card: the leading status glyph, the
+        // monospaced command, the trailing duration, state and place below.
+        v.title.setHidden(cmd.is_some());
+        v.cmd_title.setHidden(cmd.is_none());
+        v.cmd_trailing.setHidden(cmd.is_none_or(|(_, l)| l.trailing.is_empty()));
+        v.cmd_hint.setHidden(cmd.is_none_or(|(r, _)| r.hint.is_none()));
+        if let Some((r, look)) = cmd {
+            v.tile.setFrame(flip(r.disc, h));
+            layer(&v.tile).setCornerRadius(CGFloat::from(r.disc.w / 2.0));
+            v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
+            v.cmd_title.setStringValue(&NSString::from_str(&a.text));
+            v.cmd_title.setFrame(flip(r.title, h));
+            v.cmd_trailing.setStringValue(&NSString::from_str(&look.trailing));
+            v.cmd_trailing.setFrame(flip(r.trailing, h));
+            v.subtitle.setStringValue(&NSString::from_str(&look.line));
+            v.subtitle.setFrame(flip(r.line, h));
+            if let Some(hint) = r.hint {
+                v.cmd_hint.setFrame(flip(hint, h));
+            }
+        }
         let words = if ask.is_some() { format!("{words}. {}", crate::settings::t(dyn_style::agent::HINT_KEY)) } else { words };
         crate::accessibility::set_label(&v.root, &words);
     }
@@ -3255,9 +3358,11 @@ impl Island {
 
     /// The card's size: the ask card's (it grows with the command), or the alert card's.
     fn card_size(&self) -> NSSize {
-        let (w, h) = match self.ask_ref() {
-            Some(q) => dyn_style::agent::rects(q.rows.len(), q.full, q.always_rule.is_some()).size,
-            None => dyn_style::alert::SIZE,
+        let cmd = self.alert.borrow().as_ref().and_then(|c| c.cmd);
+        let (w, h) = match (self.ask_ref(), cmd) {
+            (Some(q), _) => dyn_style::agent::rects(q.rows.len(), q.full, q.always_rule.is_some()).size,
+            (None, Some(r)) => r.size,
+            (None, None) => dyn_style::alert::SIZE,
         };
         NSSize::new(CGFloat::from(w), CGFloat::from(h))
     }

@@ -49,7 +49,9 @@ define_class!(
             // `--demo-agent` / `--demo-command`: an AI agent's ask card / a
             // long command's "finished" card, built locally (no listener, no shell).
             let demo_agent = args.iter().any(|a| a == "--demo-agent");
-            let demo_command = args.iter().any(|a| a == "--demo-command");
+            // `--demo-command=fail`: the failed card instead.
+            let demo_command_fail = args.iter().any(|a| a == "--demo-command=fail");
+            let demo_command = demo_command_fail || args.iter().any(|a| a == "--demo-command");
             let demo = demo_split
                 || demo_mixer
                 || demo_calendar.is_some()
@@ -128,7 +130,7 @@ define_class!(
                     if demo_agent {
                         crate::agents::demo();
                     } else {
-                        crate::dev::demo();
+                        crate::dev::demo(demo_command_fail);
                     }
                 });
             } else if let Some(secs) = demo_calendar {

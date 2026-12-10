@@ -44,6 +44,10 @@ struct Dev {
     merger: DoneMerger,
     /// The Rex blocks on screen (`None`: not known; then every Rex block counts).
     on_screen: Option<Vec<String>>,
+    /// Rex blocks seen running or reporting: block id -> (session id, label).
+    /// A shell report names only its block (`$REX_BLOCK`); this gives its
+    /// card the session to focus and the block's name.
+    rex_blocks: HashMap<String, (String, String)>,
     /// App launch / quit observers (Rex started / quit).
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
@@ -139,8 +143,16 @@ pub fn on_settings(cfg: &settings::Config) {
 /// An `Event::Dev` on the main thread.
 pub fn on_dev(ev: DevEvent) {
     match ev {
-        DevEvent::RexRunning(blocks) => on_running(&blocks),
-        DevEvent::RexStatus(ch) => on_status(&ch),
+        DevEvent::RexRunning(blocks) => {
+            for b in &blocks {
+                remember_block(&b.session_id, &b.block_id, &b.label);
+            }
+            on_running(&blocks)
+        }
+        DevEvent::RexStatus(ch) => {
+            remember_block(&ch.session_id, &ch.block_id, &ch.label);
+            on_status(&ch)
+        }
         DevEvent::CommandDone(ev) => on_done(ev),
         DevEvent::RexOnScreen(blocks) => DEV.with(|d| d.borrow_mut().on_screen = Some(blocks)),
         DevEvent::RexGone => {
@@ -148,6 +160,31 @@ pub fn on_dev(ev: DevEvent) {
             clear_rex();
         }
     }
+}
+
+/// At most this many Rex blocks are remembered (then the map starts over).
+const MAX_REX_BLOCKS: usize = 512;
+
+fn remember_block(session: &str, block: &str, label: &str) {
+    if session.is_empty() || block.is_empty() {
+        return;
+    }
+    DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.rex_blocks.len() >= MAX_REX_BLOCKS && !d.rex_blocks.contains_key(block) {
+            d.rex_blocks.clear();
+        }
+        d.rex_blocks.insert(block.to_string(), (session.to_string(), label.to_string()));
+    });
+}
+
+/// A shell report from inside a Rex block the watcher has seen: as that
+/// block's report (its session, to focus it on a click, and its name), with
+/// the shell's exit code and duration kept.
+fn in_known_block(ev: &CommandEvent) -> Option<CommandEvent> {
+    let CommandSource::Shell { rex_block, .. } = &ev.source else { return None };
+    let (session_id, label) = DEV.with(|d| d.borrow().rex_blocks.get(rex_block).cloned())?;
+    Some(CommandEvent { source: CommandSource::Rex { session_id, block_id: rex_block.clone(), label }, ..ev.clone() })
 }
 
 fn rex_on() -> bool {
@@ -158,6 +195,7 @@ fn rex_on() -> bool {
 fn clear_rex() {
     let (running, cards) = DEV.with(|d| {
         let mut d = d.borrow_mut();
+        d.rex_blocks.clear();
         (d.running.take(), std::mem::take(&mut d.rex_cards))
     });
     for id in running.map(|(id, _)| id).into_iter().chain(cards.into_values()) {
@@ -282,53 +320,59 @@ fn show_command(ev: &CommandEvent) {
     if !rules.should_show(ev, terminal_is_frontmost(&ev.source, frontmost().as_deref(), on_screen.as_deref())) {
         return;
     }
-    let card = dyn_style::dev::command_card(ev, t);
     let key = key_of(ev.rex_block().unwrap_or(&ev.name));
+    let resolved = in_known_block(ev);
+    let ev = resolved.as_ref().unwrap_or(ev);
     let click = match &ev.source {
         CommandSource::Rex { session_id, block_id, .. } => focus_click(session_id, block_id),
         CommandSource::Shell { bundle, .. } if valid_bundle(bundle) => Some(format!("{ACTIVATE_PREFIX}{bundle}")),
         CommandSource::Shell { .. } => None,
     };
-    let (r, g, b, _) = card.status.tint();
-    controller::show_activity_keyed(
-        Kind::DevStatus,
-        key,
-        Activity {
-            icon: card.icon.into(),
-            text: card.title,
-            tint: (r, g, b),
-            status: Some(card.status),
-            detail: Some(card.subtitle),
-            click,
-            ..Default::default()
-        },
-        DEV_DONE_SECS,
-    );
+    controller::show_activity_keyed(Kind::DevStatus, key, command_activity(ev, click), DEV_DONE_SECS);
 }
 
-/// `--demo-command`: a long build finished in Rex (the card, without a shell).
-pub fn demo() {
-    let ev = CommandEvent {
-        name: "cargo build".into(),
-        exit: Some(0),
-        duration_ms: Some(214_000),
-        source: CommandSource::Shell { term: "rex".into(), bundle: String::new(), rex_block: String::new() },
-    };
-    let card = dyn_style::dev::command_card(&ev, t);
+/// The compact command card for `ev`; a click that focuses a Rex block gets
+/// the jump hint.
+fn command_activity(ev: &CommandEvent, click: Option<String>) -> Activity {
+    let card = dyn_style::dev::command_card(ev, t);
     let (r, g, b, _) = card.status.tint();
-    controller::show_activity_keyed(
-        Kind::DevStatus,
-        key_of(&ev.name),
-        Activity {
-            icon: card.icon.into(),
-            text: card.title,
-            tint: (r, g, b),
-            status: Some(card.status),
-            detail: Some(card.subtitle),
-            ..Default::default()
-        },
-        600.0,
-    );
+    let hint = click.as_deref().is_some_and(|c| c.starts_with(FOCUS_PREFIX));
+    Activity {
+        icon: card.icon.into(),
+        text: card.title,
+        tint: (r, g, b),
+        status: Some(card.status),
+        detail: Some(card.subtitle),
+        command: Some(island::CommandLook { line: card.line, trailing: card.trailing, hint }),
+        click,
+        ..Default::default()
+    }
+}
+
+/// `--demo-command[=fail]`: a long build finished in a Rex block (the jump
+/// hint shows; without the watcher a click only brings Rex forward), or
+/// `=fail`: tests failed in Terminal. No shell, no IPC.
+pub fn demo(fail: bool) {
+    let ev = if fail {
+        CommandEvent {
+            name: "cargo test --workspace".into(),
+            exit: Some(101),
+            duration_ms: Some(130_000),
+            source: CommandSource::Shell { term: "Apple_Terminal".into(), bundle: "com.apple.Terminal".into(), rex_block: String::new() },
+        }
+    } else {
+        CommandEvent {
+            name: "cargo build --release".into(),
+            exit: Some(0),
+            duration_ms: Some(214_000),
+            source: CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() },
+        }
+    };
+    let click = match &ev.source {
+        CommandSource::Rex { session_id, block_id, .. } => focus_click(session_id, block_id),
+        CommandSource::Shell { .. } => None,
+    };
+    controller::show_activity_keyed(Kind::DevStatus, key_of(&ev.name), command_activity(&ev, click), 600.0);
 }
 
 /// A bundle id we activate on click (reverse-DNS characters only).
