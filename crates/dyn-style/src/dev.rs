@@ -188,13 +188,14 @@ pub mod layout {
     /// Narrowest / widest card (the widest is the alert card's width).
     pub const MIN_W: f32 = 220.0;
     pub const MAX_W: f32 = crate::alert::SIZE.0;
-    /// The leading glyph's subtle disc, centred on the leading cap.
+    /// The leading glyph's box, centred on the leading cap. The filled status
+    /// glyph is its own disc: nothing heavy behind it.
     pub const DISC: f32 = 34.0;
-    pub const GLYPH_PT: f32 = 16.0;
-    /// The disc's fill: the status tint at this alpha.
-    pub const DISC_ALPHA: f64 = 0.16;
-    /// Disc to text.
-    pub const GAP: f32 = 10.0;
+    pub const GLYPH_PT: f32 = 22.0;
+    /// The fill behind the glyph: the status tint at this alpha (none).
+    pub const DISC_ALPHA: f64 = 0.0;
+    /// Glyph box to text (the glyph sits inset in its box).
+    pub const GAP: f32 = 6.0;
     /// Text to the trailing end (inside the cap's curve).
     pub const TRAIL: f32 = 22.0;
     /// Title / line to the trailing column.
@@ -239,7 +240,8 @@ pub mod layout {
             size: (w, H),
             disc: Rect::new(inset, inset, DISC, DISC),
             title: Rect::new(x, TITLE.0, (right - x - trailing_w - gap(trailing_w)).max(0.0), TITLE.1),
-            trailing: Rect::new(right - trailing_w, TITLE.0, trailing_w, TITLE.1),
+            // One point lower: its smaller face sits on the command's baseline.
+            trailing: Rect::new(right - trailing_w, TITLE.0 + 1.0, trailing_w, TITLE.1),
             line: Rect::new(x, LINE.0, (right - x - hint_w - gap(hint_w)).max(0.0), LINE.1),
             hint: hint.then(|| Rect::new(right - HINT, LINE.0 + (LINE.1 - HINT) / 2.0, HINT, HINT)),
         }
