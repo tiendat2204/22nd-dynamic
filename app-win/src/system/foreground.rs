@@ -5,10 +5,16 @@
 //! - `EVENT_SYSTEM_FOREGROUND` (system-wide): the foreground window changed. The state is
 //!   checked at once and once more after [`SETTLE_MS`] (a game or video player resizes
 //!   itself a moment after it is activated; macOS re-checks after 0.6 s for the same reason).
-//! - `EVENT_OBJECT_LOCATIONCHANGE`, scoped to the foreground window's process and filtered to
-//!   that top-level window: an app going fullscreen *in place* (F11 in a browser, the YouTube
-//!   fullscreen button, a player toggling) never changes the foreground window. The checks
-//!   are throttled to one per [`LOCATION_MS`].
+//! - The shell's own signal for an app going fullscreen *in place* (F11 in a browser, the
+//!   YouTube fullscreen button, a player toggling), which never changes the foreground window:
+//!   a hidden window registered as an app bar (`ABM_NEW` only: no `ABM_SETPOS`, so it reserves
+//!   no screen space) gets `ABN_FULLSCREENAPP` when a fullscreen app opens or closes.
+//! - Until that notification has been seen once (and whenever the island is not on the
+//!   primary monitor, the one an app bar without a position hears about):
+//!   `EVENT_OBJECT_LOCATIONCHANGE`, scoped to the foreground window's process and filtered to
+//!   that top-level window, throttled to one check per [`LOCATION_MS`]. This hook wakes the
+//!   thread for every caret blink, cursor move and scroll in the foreground app, which is
+//!   why it goes once the shell's signal is known to work.
 //!
 //! Nothing polls: the thread blocks in `GetMessageW` and wakes only for those events and its
 //! own one-shot timer. Only transitions are reported.
@@ -23,19 +29,33 @@ use std::time::Duration;
 
 use dyn_core::{Event, EventSink};
 use dyn_win_system::is_fullscreen_app_active;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_NEW, ABM_REMOVE, ABN_FULLSCREENAPP, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, KillTimer, PeekMessageW,
-    PostThreadMessageW, SetTimer, TranslateMessage, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, MSG,
-    OBJID_WINDOW, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER, WM_USER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// Re-check this long after a foreground change (the new window may still be resizing).
 const SETTLE_MS: u32 = 600;
 /// At most one check per this long while the foreground window keeps moving / resizing.
 const LOCATION_MS: u32 = 250;
+/// The app bar's callback message.
+const WM_APPBAR: u32 = WM_APP + 0x2D;
+
+/// The location hook is still needed: the shell's fullscreen notification was not seen yet,
+/// or the island is on a monitor an unpositioned app bar does not hear about.
+fn needs_location_hook(shell_signal_seen: bool, panel_on_primary: bool) -> bool {
+    !(shell_signal_seen && panel_on_primary)
+}
 
 /// Reports a value only when it differs from the last one reported.
 #[derive(Debug, Default)]
@@ -68,6 +88,8 @@ struct Watch {
     location_hook: Option<(HWINEVENTHOOK, u32)>,
     /// Thread timer id of the pending re-check (0 = none).
     timer: usize,
+    /// `ABN_FULLSCREENAPP` arrived at least once: the shell's signal works here.
+    shell_signal_seen: bool,
 }
 
 thread_local! {
@@ -133,8 +155,10 @@ fn run(sink: EventSink, panel: isize, ready: mpsc::Sender<u32>) {
                 foreground: 0,
                 location_hook: None,
                 timer: 0,
+                shell_signal_seen: false,
             });
         });
+        let appbar = register_appbar();
         let foreground_hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -163,6 +187,11 @@ fn run(sink: EventSink, panel: isize, ready: mpsc::Sender<u32>) {
 
         if !foreground_hook.0.is_null() {
             let _ = UnhookWinEvent(foreground_hook);
+        }
+        if let Some(hwnd) = appbar {
+            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+            let _ = DestroyWindow(hwnd);
         }
         WATCH.with(|w| {
             if let Some(mut w) = w.borrow_mut().take() {
@@ -197,6 +226,81 @@ unsafe extern "system" fn on_event(
     }
 }
 
+/// A hidden window registered as an app bar (no position: it reserves no space), so the
+/// shell tells it when a fullscreen app opens or closes. `None` if the shell refused.
+unsafe fn register_appbar() -> Option<HWND> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None).ok()?;
+        let class = w!("22ndDynamic.FullscreenAppBar");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(appbar_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let hwnd =
+            CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinstance.into()), None)
+                .ok()?;
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uCallbackMessage: WM_APPBAR,
+            ..Default::default()
+        };
+        if SHAppBarMessage(ABM_NEW, &mut abd) == 0 {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
+        TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
+        Some(hwnd)
+    }
+}
+
+thread_local! {
+    /// Explorer restarted (it forgot every app bar): register again.
+    static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn appbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APPBAR {
+        if wparam.0 as u32 == ABN_FULLSCREENAPP {
+            WATCH.with(|w| {
+                if let Some(w) = w.borrow_mut().as_mut() {
+                    w.shell_signal_seen = true;
+                }
+            });
+            // SAFETY: plain query.
+            foreground_changed(unsafe { GetForegroundWindow() });
+        }
+        return LRESULT(0);
+    }
+    if msg != 0 && msg == TASKBAR_CREATED.with(std::cell::Cell::get) {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uCallbackMessage: WM_APPBAR,
+            ..Default::default()
+        };
+        // SAFETY: re-registers our own window.
+        unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+        return LRESULT(0);
+    }
+    // SAFETY: default handling for our own window.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// The island (`panel`, `0` = primary) is on the primary monitor.
+fn panel_on_primary(panel: isize) -> bool {
+    if panel == 0 {
+        return true;
+    }
+    // SAFETY: plain monitor queries.
+    unsafe {
+        MonitorFromWindow(HWND(panel as *mut _), MONITOR_DEFAULTTOPRIMARY)
+            == MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+    }
+}
+
 /// The foreground window changed to `hwnd`: follow it with the location hook, check now and
 /// again once things settle.
 fn foreground_changed(hwnd: HWND) {
@@ -215,6 +319,7 @@ fn follow(hwnd: HWND) {
     WATCH.with(|w| {
         if let Some(w) = w.borrow_mut().as_mut() {
             w.foreground = hwnd.0 as isize;
+            let pid = if needs_location_hook(w.shell_signal_seen, panel_on_primary(w.panel)) { pid } else { 0 };
             set_location_hook(w, pid);
         }
     });
@@ -324,6 +429,26 @@ mod tests {
         assert_eq!(t.update(true), None);
         assert_eq!(t.update(false), Some(false));
         assert_eq!(t.update(false), None);
+    }
+
+    #[test]
+    fn the_location_hook_goes_once_the_shell_signal_works_for_the_islands_monitor() {
+        assert!(needs_location_hook(false, true), "not seen yet");
+        assert!(needs_location_hook(false, false));
+        assert!(needs_location_hook(true, false), "island on another monitor");
+        assert!(!needs_location_hook(true, true));
+    }
+
+    /// The shell takes the hidden app bar (no position, so no screen space) and lets it go.
+    #[test]
+    fn appbar_registers_and_unregisters() {
+        // SAFETY: our own hidden window, removed and destroyed on this thread.
+        unsafe {
+            let hwnd = register_appbar().expect("ABM_NEW");
+            let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
+            assert_ne!(SHAppBarMessage(ABM_REMOVE, &mut abd), 0);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]
