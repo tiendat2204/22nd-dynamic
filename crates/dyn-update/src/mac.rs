@@ -162,10 +162,11 @@ pub fn check_bundle(mount: &Path, version: &Version) -> Result<PathBuf, InstallE
     Ok(app)
 }
 
-/// `<bundle>.new` beside the running bundle (`/Applications/22nd Dynamic.app.new`).
+/// `<bundle>.new-<pid>` beside the running bundle: a name of this
+/// process's own, so a user's `.app.new` is never touched.
 pub fn staged_path(bundle: &Path) -> PathBuf {
     let mut s = bundle.as_os_str().to_owned();
-    s.push(".new");
+    s.push(format!(".new-{}", std::process::id()));
     PathBuf::from(s)
 }
 
@@ -179,7 +180,7 @@ pub fn old_path(bundle: &Path) -> PathBuf {
 }
 
 /// Copy the checked app next to the running one (`ditto`, keeps signatures
-/// and attributes). An earlier `.new` is removed first.
+/// and attributes). An earlier attempt of this same process is removed first.
 pub fn stage(app: &Path, bundle: &Path) -> Result<PathBuf, InstallError> {
     let new = staged_path(bundle);
     if new.exists() {
@@ -286,7 +287,7 @@ mod tests {
     #[test]
     fn staged_and_old_paths() {
         let b = Path::new("/Applications/22nd Dynamic.app");
-        assert_eq!(staged_path(b), PathBuf::from("/Applications/22nd Dynamic.app.new"));
+        assert_eq!(staged_path(b), PathBuf::from(format!("/Applications/22nd Dynamic.app.new-{}", std::process::id())));
         assert_eq!(old_path(b), PathBuf::from(format!("/Applications/22nd Dynamic.app.old-{}", std::process::id())));
     }
 
