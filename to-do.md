@@ -66,6 +66,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] Screen-recording dot
 - [ ] AI-agent status (Claude Code / Codex), notify CLI for scripts
 - [x] Per-app volume mixer, both platforms (output picker › Apps; macOS 14.4+ process taps, Windows audio sessions); hand check pending — see HANDOFF "Per-app volume mixer"
+  - [x] macOS levels remembered across restarts (`media.app_levels`, 50 apps, LRU) + Studio "Reset all"; Windows relies on its own session memory; hand check pending — HANDOFF "Per-app volume mixer › Remembered levels"
 - [ ] Focus/DND, call activity, multi-display follow
 - [x] AI quota ring + reset countdown (Claude Code / Codex; Studio › System › AI usage, off by default) — built on `feat-quota`, hand check pending (HANDOFF › AI quota)
 - [ ] Lua `init.lua` config/scripting (Rex-style): keys, actions, event hooks

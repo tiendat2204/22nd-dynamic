@@ -1224,6 +1224,31 @@ Dev: `--demo-mixer` (both apps) opens the picker on fake apps, no audio touched.
 5. Deny the permission → moving a slider shows the Privacy hint row; allow it in System Settings → works.
 6. Off → APPS caption gone, every app back to its own volume.
 
+### Remembered levels (macOS) — 2026-12-10, branch `feat-mixer-persist`
+
+- What is kept: the level and mute of each app the user turned down or muted, in config `media.app_levels`
+  (`[{key, level, muted}]`, oldest adjustment first; serde default empty, no version bump). The key is the canonical
+  bundle id the mixer uses after the helper / responsible-PID roll-up. At most 50 apps (`mixer::SAVED_MAX`): an
+  adjustment moves the app to the end and the oldest is dropped. An app back at 100 % unmuted is removed. Loading
+  cleans the list (`normalize_saved`: empty keys, out-of-range levels, duplicates; a malformed list → empty).
+- Writes: `backends::action` keeps a pending copy and writes it after 1 s without a slider / mute change
+  (`mixer::SAVE_IDLE_S`), and on quit before `settings::flush`, so a drag does not write the file per step.
+- Re-apply: `AppVolumeMixer::start(sink, saved)` seeds its `Levels` (`merge_saved`) when the feature is on at launch
+  or turned on. Taps are still built only for apps that have audio processes, and only once the audio-capture
+  permission is granted. Without the permission the sheet shows the Allow hint for those apps.
+- List: an app with a saved level stays listed while it runs, even silent (`mixer::listed`: playing, heard this
+  session, or adjusted), so it can be brought back to 100 %.
+- Studio › Media › Per-app volume › Remembered levels shows the count and a **Reset all** button. Reset all clears the
+  list, cancels a pending write, and retires every tap, so the apps ramp back to 100 %. Studio › Reset to defaults does
+  the same first.
+- Windows: no persistence. Windows remembers each app's session volume itself; the field is unused there, and the
+  feature stays on by default.
+
+Hand check (macOS): turn Spotify to 30 % and mute Music, wait 1 s → `config.json` has both under
+`media.app_levels`. Quit and relaunch with Spotify running → Spotify plays at 30 % at once, and is listed under APPS
+even while paused. Studio › Reset all → both back to 100 %, the list is empty, and Audio MIDI Setup shows no tap
+device.
+
 ### Hand-check — Windows
 
 1. Media › Per-app volume is on by default. Play Spotify + a browser video; output button → APPS lists both with
@@ -1234,7 +1259,7 @@ Dev: `--demo-mixer` (both apps) opens the picker on fake apps, no audio touched.
 ### Deferred
 
 - VoiceOver / UIA: the mixer row is one labelled element ("Spotify volume, 30%"); not an adjustable slider yet.
-- Levels are not persisted (macOS: by design, after a restart every app is at 100 %).
+- Levels: macOS keeps them (see Remembered levels); Windows leaves it to the system's own per-app memory.
 - No crossfade on macOS output change (FineTune's `CrossfadeOrchestrator`): taps are torn down and rebuilt.
 - Pre-existing (not this lane): `--demo` with `island.keep_expanded = true` panics at launch in `render_content`
   (`layer(&e.toggle)` on a view that has no layer yet).
