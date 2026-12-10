@@ -9,6 +9,7 @@
 //! behind). Nothing runs between events.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -38,6 +39,9 @@ struct State {
     hot: Cell<bool>,
     /// Slider: the position last painted (a change repaints the whole control).
     pos: Cell<isize>,
+    /// `WM_NCDESTROY` ran (inside a nested dispatch, say a page rebuild from a
+    /// confirmation dialog): the window is gone, touch nothing after the default call.
+    gone: Cell<bool>,
 }
 
 /// Paint a push button as a Windows 11 button.
@@ -56,11 +60,13 @@ pub fn slider(hwnd: HWND) {
 }
 
 fn attach(hwnd: HWND, kind: Kind) {
-    let state = Box::into_raw(Box::new(State { kind, hot: Cell::new(false), pos: Cell::new(isize::MIN) }));
+    // The subclass owns one reference; each callback holds another while it runs, so a
+    // nested destroy cannot free the state under a callback still on the stack.
+    let state = Rc::into_raw(Rc::new(State { kind, hot: Cell::new(false), pos: Cell::new(isize::MIN), gone: Cell::new(false) }));
     let ok = unsafe { SetWindowSubclass(hwnd, Some(proc), SUBCLASS_ID, state as usize) };
     if !ok.as_bool() {
         // SAFETY: the subclass did not take the pointer.
-        drop(unsafe { Box::from_raw(state) });
+        drop(unsafe { Rc::from_raw(state) });
     }
 }
 
@@ -246,8 +252,13 @@ fn over_thumb(hwnd: HWND, lparam: LPARAM) -> bool {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
-    // SAFETY: `data` is the `State` box leaked by `attach`, alive until WM_NCDESTROY.
-    let st = unsafe { &*(data as *const State) };
+    // SAFETY: `data` is the subclass's `Rc` from `attach`, alive until WM_NCDESTROY drops
+    // it; this callback takes its own reference first, so `st` outlives a nested destroy.
+    let st: Rc<State> = unsafe {
+        Rc::increment_strong_count(data as *const State);
+        Rc::from_raw(data as *const State)
+    };
+    let st = &*st;
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
@@ -267,6 +278,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if st.gone.get() {
+                return r;
+            }
             if st.hot.replace(hot) != hot {
                 invalidate(hwnd);
             }
@@ -275,19 +289,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_MOUSELEAVE => {
             let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            if st.hot.replace(false) {
+            if !st.gone.get() && st.hot.replace(false) {
                 invalidate(hwnd);
             }
             r
         }
         WM_NCDESTROY => unsafe {
+            st.gone.set(true);
             let _ = RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS_ID);
-            // SAFETY: the subclass is gone; nothing else holds the pointer.
-            drop(Box::from_raw(data as *mut State));
+            // SAFETY: the subclass is gone: drop its reference (callbacks still on the
+            // stack keep their own).
+            drop(Rc::from_raw(data as *const State));
             DefSubclassProc(hwnd, msg, wparam, lparam)
         },
         _ => {
             let r = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if st.gone.get() {
+                return r;
+            }
             if matches!(
                 msg,
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_KEYDOWN | WM_KEYUP | WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_UPDATEUISTATE | WM_SETTEXT
