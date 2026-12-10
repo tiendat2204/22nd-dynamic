@@ -38,6 +38,7 @@ use dyn_core::rex_hosts;
 use dyn_core::rex_ports::{self, PortBoard, PortNudges, PortOut};
 use dyn_core::{Event, EventSink};
 
+pub mod action;
 pub mod output;
 
 /// First pause before reconnecting after the stream ended; it doubles up to
@@ -276,6 +277,8 @@ pub fn read_line_bounded(r: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) ->
 struct Ctl {
     stop: bool,
     rex_running: bool,
+    /// Try to connect now, ending a back-off pause ([`Watcher::reconnect_now`]).
+    nudge: bool,
 }
 
 struct Shared {
@@ -311,8 +314,13 @@ impl Shared {
     /// Sleep `d` unless the watcher stops or Rex quits first. Returns false once stopped.
     fn pause(&self, d: Duration) -> bool {
         let Ok(g) = self.ctl.lock() else { return false };
-        let r = self.cv.wait_timeout_while(g, d, |c| !c.stop && c.rex_running);
+        let r = self.cv.wait_timeout_while(g, d, |c| !c.stop && c.rex_running && !c.nudge);
         r.is_ok_and(|(c, _)| !c.stop)
+    }
+
+    /// A nudge ended the last pause (and is used up): reconnect without the back-off.
+    fn take_nudge(&self) -> bool {
+        self.ctl.lock().map(|mut c| std::mem::take(&mut c.nudge)).unwrap_or(false)
     }
 }
 
@@ -332,6 +340,16 @@ impl Watcher {
         if !on {
             self.shared.kill_child();
         }
+    }
+
+    /// Rex was seen (Windows: its window came to the front) while the
+    /// watcher waits out a reconnect back-off: try to connect now. Nothing
+    /// happens while connected or while Rex counts as not running.
+    pub fn reconnect_now(&self) {
+        if let Ok(mut c) = self.shared.ctl.lock() {
+            c.nudge = true;
+        }
+        self.shared.cv.notify_all();
     }
 
     /// The user clicked a Rex card: focus that block with the CLI the
@@ -445,12 +463,17 @@ fn supervise(sh: &Shared, sink: &EventSink, find: &Finder) {
             *b = Some(bin.clone());
         }
         let began = Instant::now();
+        // A nudge from before this attempt is stale.
+        sh.take_nudge();
         connect(sh, sink, &Cli { bin, server: sh.server.clone() });
         sh.kill_child();
         sink(Event::Dev(DevEvent::RexGone));
         backoff = if began.elapsed() >= HEALTHY { RECONNECT } else { (backoff * 2).min(RECONNECT_MAX) };
         if !sh.pause(backoff) {
             break;
+        }
+        if sh.take_nudge() {
+            backoff = RECONNECT;
         }
     }
 }
@@ -820,6 +843,14 @@ impl Hub {
         }
     }
 
+    /// This machine's Rex was seen: reconnect now if the local watcher is
+    /// waiting out a back-off ([`Watcher::reconnect_now`]).
+    pub fn reconnect_now(&self) {
+        if let Some(w) = &self.local {
+            w.reconnect_now();
+        }
+    }
+
     /// Watch exactly these remote hosts ([`rex_hosts::watch_list`]): new
     /// ones start, the others stop (their `rex events` child is killed).
     pub fn set_remotes(&mut self, labels: &[String]) {
@@ -915,6 +946,31 @@ mod tests {
         assert_eq!(Call::View { session: "x".into() }.args(), None);
         assert_eq!(focus_args(S, "block:\"}"), None);
         assert_eq!(focus_args(S, B).unwrap()[2..], ["focus", "-s", S, B]);
+    }
+
+    #[test]
+    fn a_nudge_ends_the_back_off_pause_once() {
+        let sh = Arc::new(Shared {
+            ctl: Mutex::new(Ctl { rex_running: true, ..Ctl::default() }),
+            cv: Condvar::new(),
+            child: Mutex::new(None),
+            bin: Mutex::new(None),
+            server: None,
+        });
+        let w = Watcher { shared: sh.clone() };
+        let t = Instant::now();
+        let sh2 = sh.clone();
+        let pausing = thread::spawn(move || sh2.pause(Duration::from_secs(30)));
+        thread::sleep(Duration::from_millis(50));
+        w.reconnect_now();
+        assert!(pausing.join().unwrap(), "not stopped");
+        assert!(t.elapsed() < Duration::from_secs(10), "the nudge ended the pause");
+        assert!(sh.take_nudge());
+        assert!(!sh.take_nudge(), "used up");
+        // Rex not running: a nudge does not start a connection.
+        w.set_rex_running(false);
+        w.reconnect_now();
+        assert!(!sh.ctl.lock().unwrap().rex_running);
     }
 
     #[test]

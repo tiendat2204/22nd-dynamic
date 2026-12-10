@@ -398,6 +398,26 @@ impl DevRules {
 /// The Rex app (client) bundle id.
 pub const REX_BUNDLE: &str = "com.superlogical.rex";
 
+/// Executable names of the Rex app / server on Windows (lower case).
+const REX_EXES: &[&str] = &["rex.exe", "rex server.exe", "rex-server.exe", "rexserver.exe"];
+
+/// Windows: `exe` (a process's executable name, any case) is Rex's.
+pub fn is_rex_exe(exe: &str) -> bool {
+    let exe = exe.trim();
+    REX_EXES.iter().any(|r| r.eq_ignore_ascii_case(exe))
+}
+
+/// The frontmost app as [`terminal_is_frontmost`] wants it: on Windows a
+/// Rex executable stands for Rex's bundle id (so a Rex block on screen is
+/// recognised as on macOS); anything else is passed on as it is.
+pub fn frontmost_id(front: &str) -> &str {
+    if is_rex_exe(front) {
+        REX_BUNDLE
+    } else {
+        front
+    }
+}
+
 /// `$TERM_PROGRAM` → the terminal app (macOS bundle id / Windows exe name).
 const TERM_APPS: &[(&str, &str)] = &[
     ("Apple_Terminal", "com.apple.Terminal"),
@@ -695,6 +715,23 @@ mod tests {
         assert!(terminal_is_frontmost(&rex("block:9", "make", 1).source, Some(REX_BUNDLE), Some(&on)));
         assert!(!terminal_is_frontmost(&s("rex", "", "block:1"), Some(REX_BUNDLE), Some(&on)), "shell in another tab");
         assert!(terminal_is_frontmost(&s("rex", "", "block:9"), Some(REX_BUNDLE), Some(&on)));
+    }
+
+    #[test]
+    fn rex_on_windows_reads_as_rex() {
+        for exe in ["rex.exe", "Rex.exe", "REX SERVER.EXE", " rex-server.exe "] {
+            assert!(is_rex_exe(exe), "{exe}");
+            assert_eq!(frontmost_id(exe), REX_BUNDLE);
+        }
+        for exe in ["rexx.exe", "windowsterminal.exe", "rex", ""] {
+            assert!(!is_rex_exe(exe), "{exe}");
+            assert_eq!(frontmost_id(exe), exe);
+        }
+        // A Rex window in front hides the card of the block on screen only.
+        let r = rex("block:9", "make", 1);
+        let on = ["block:9".to_string()];
+        assert!(terminal_is_frontmost(&r.source, Some(frontmost_id("rex.exe")), Some(&on)));
+        assert!(!terminal_is_frontmost(&rex("block:1", "make", 1).source, Some(frontmost_id("rex.exe")), Some(&on)));
     }
 
     #[test]
