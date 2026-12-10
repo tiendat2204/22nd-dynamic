@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dyn_core::{Event, EventSink};
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -74,10 +74,11 @@ pub fn init() -> Result<()> {
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinstance, lpszClassName: CLASS, ..Default::default() });
+        let title = instance_title();
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("22nd Dynamic"),
+            &title,
             WINDOW_STYLE(0),
             0,
             0,
@@ -255,6 +256,13 @@ pub fn trim_working_set() {
     }
 }
 
+/// The message window's title: the instance tag (`DYN_INSTANCE`, debug builds)
+/// is part of it, so `--action=` reaches the instance it was started for.
+fn instance_title() -> HSTRING {
+    let tag = if cfg!(debug_assertions) { std::env::var("DYN_INSTANCE").unwrap_or_default() } else { String::new() };
+    HSTRING::from(format!("22nd Dynamic{tag}"))
+}
+
 /// How long [`send_action`] waits for the running instance.
 const SEND_TIMEOUT_MS: u32 = 2000;
 
@@ -262,7 +270,7 @@ const SEND_TIMEOUT_MS: u32 = 2000;
 /// answer within [`SEND_TIMEOUT_MS`] / is hung).
 pub fn send_action(action: &str) -> bool {
     unsafe {
-        let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, None) else { return false };
+        let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, CLASS, &instance_title()) else { return false };
         let bytes = action.as_bytes();
         let data = COPYDATASTRUCT { dwData: ACTION_TAG, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut _ };
         let answered = SendMessageTimeoutW(

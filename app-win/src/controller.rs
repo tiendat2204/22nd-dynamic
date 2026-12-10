@@ -241,6 +241,13 @@ pub fn island_hidden() -> bool {
 /// The tray's "Hide island" / "Show island".
 pub fn set_island_hidden(hide: bool) {
     log_err("hide island", with_island(|i| i.set_user_hidden(hide)).unwrap_or(Ok(())));
+    // A hidden island shows no banners, so Windows shows its own meanwhile.
+    let hide_system = settings::read(|c| c.notifications.hide_system_banner) && !hide;
+    STATE.with(|s| {
+        if let Some(m) = s.borrow().notify.as_ref() {
+            m.set_hide_system_banners(hide_system);
+        }
+    });
     if hide {
         // Banners don't wait for the island to come back.
         let r = STATE.with(|s| s.borrow_mut().sys.clear_banners());
@@ -306,12 +313,13 @@ fn on_settings(cfg: &Config) {
         }
     });
     sync_spectrum();
+    let island_hidden = island_hidden();
     let turned_on = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let on = cfg.notifications.enabled;
         // Both ignore a repeat of the same value (this also runs at launch).
         if let Some(m) = s.notify.as_ref() {
-            m.set_hide_system_banners(cfg.notifications.hide_system_banner);
+            m.set_hide_system_banners(cfg.notifications.hide_system_banner && !island_hidden);
         }
         if let Some(h) = s.hooks.as_ref() {
             h.set_replace_windows_osd(cfg.system.replace_windows_osd);
