@@ -1,6 +1,6 @@
 # To-do — 22nd Dynamic
 
-State on 2026-12-11: `main` @ `c2692ce`, pushed. 1774 tests pass on Windows, clippy `-D warnings` clean,
+State on 2026-12-11 (wave 3 done): `main` @ `f117da6`, pushed. 1848 tests pass on Windows, clippy `-D warnings` clean,
 `bash scripts/check-macos.sh` clean. **Everything from the 2026-12-11 polish wave on macOS is type-checked only.**
 Details and full hand-check lists: `docs/HANDOFF.md`.
 
@@ -20,13 +20,30 @@ Research behind it: `docs/research/2026-12-11-{perf-audit,uiux-audit,rex-apple-n
 - [ ] Windows: Dev tab keyboard (↑/↓, ⌃P/⌃N, Return) with real focus; AirPods / battery alert cards (earbuds glyph, trailing %)
 - [ ] Windows: visualizer CPU while music really plays (not measured — nothing was playing)
 
+### Wave 3 (2026-12-11) — test
+
+Second audit: `docs/research/2026-12-11-uiux-audit-2.md`. HANDOFF sections: w3win, w3mac, studio, rexnext, portfix, motion2.
+
+- [ ] Mac: walk HANDOFF "— w3mac" (VoiceOver per pair side via `PairAxView`, notch art glide jitter, update card Later = hover ×), "— studio" (search index builds pages off screen — riskiest; onboarding dots), "— rexnext", "— portfix"
+- [ ] Mac: lyric pill — fixed-width / same-size title ↔ lyric switch relayouts (fixes 7f4c464, 6ae0a0c, 4335646)
+- [ ] Mac: likely still has Windows' motion2 issues — text-only HUD width, card ↔ pill hard cut, pair timer ring rebase (HANDOFF "— motion2")
+- [ ] Windows: pointer specular with a real mouse (now one prebuilt glide per move); default-output switch (spectrum); Narrator on pair sides; real GSMTC session (15 s resync)
+- [ ] Windows: Studio search (Vietnamese without tones), export refuses the live config.json, import while dragging the island keeps the move
+- [ ] Windows: first-run setup window shows on a normal launch (the agent's hidden launch kept it hidden)
+- [ ] Rex: Quick Terminal tuck with real Rex (window floats / titled "Quick Terminal" from the top edge); `22nd-notify schedule --at/--in`, list, cancel; missed card ≈3 s after launch
+- [ ] Windows: taller banner replacing a banner — card empty ~4 frames before the new body (accepted trade-off; judge by eye)
+
 ### Left from the wave
 
-- [ ] Windows Studio: no "Second activity" row yet (`island.multi_activity` only via config.json); Mac has the popup
-- [ ] Mac: port Windows' alert-card trailing slot, action cards (84 pt, trailing capsule, × on hover), empty shelf full-page drop zone, per-side VoiceOver press
-- [ ] Both: agents / Rex sides show no elapsed time (arbiter entries carry no start time)
-- [ ] Windows: UIA exposes the pair as one element ("leading, trailing"), no per-side press
-- [ ] Studio Remote Control hint on Mac appears only after Studio is reopened
+- [x] Windows Studio "Second activity" row — wave 3 (studio)
+- [x] Mac: alert-card trailing slot, action cards, empty shelf drop zone, per-side VoiceOver press — wave 3 (w3mac)
+- [x] Both: elapsed time on agent / Rex sides — wave 3 (rexnext)
+- [x] Windows: UIA pair sides as two Invoke elements — wave 3 (w3win)
+- [x] Mac Studio Remote Control hint updates live — wave 3 (studio)
+- [ ] Known minor: two seeks within ~0.3 s in Wipe mode can flash the superseded lyric once
+- [ ] Known minor: Windows "Not Playing" page, update-card height (first audit, partly fixed)
+- [ ] Known minor: Shelf "+N" pill not on Mac; settings export doesn't detect a hard link to config.json
+- [ ] Skipped: Rex program resume count (Rex exposes no source)
 
 ## 1. Test on the Mac (first)
 
