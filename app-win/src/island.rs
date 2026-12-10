@@ -276,6 +276,21 @@ pub struct Display {
     pub agent_ask: Option<AgentAskView>,
 }
 
+/// One lyric step's part of the [`Display`] ([`Island::set_lyric`]).
+#[derive(Clone, Debug, Default)]
+pub struct LyricStep {
+    pub lyric: Option<String>,
+    pub next: Vec<String>,
+    pub prev: Option<String>,
+    pub after: Option<String>,
+    pub idx: Option<usize>,
+    pub karaoke: Option<dyn_core::karaoke::LineFill>,
+    pub translation: Option<String>,
+    /// As on the [`Display`]: a change of either needs the full refresh.
+    pub has_lyrics: bool,
+    pub has_translation: bool,
+}
+
 /// What the ask card shows and answers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentAskView {
@@ -883,6 +898,12 @@ impl Button {
         }
         if let Some(a) = &self.alt {
             a.set_frame(r)?;
+        }
+        // A toggle's dot follows (it may have been made before the first layout).
+        if let Some(v) = self.dot.borrow().as_ref() {
+            let d = state_dot_rect(r);
+            v.SetOffset(Vector3 { X: d.x, Y: d.y, Z: 0.0 })?;
+            v.SetSize(Vector2 { X: d.w, Y: d.h })?;
         }
         self.label.set_frame(r)
     }
@@ -3466,6 +3487,83 @@ impl Island {
         Ok(())
     }
 
+    /// The minute clock ticked: only the idle pill's clock (and a paired
+    /// agent's minutes) is redrawn. The idle pill re-fits when its width
+    /// changed. While hidden the text is only kept (drawn on show).
+    pub fn set_clock(&self, clock: String) -> Result<()> {
+        if self.suppressed.get() {
+            return self.update_display(|d| d.clock = clock);
+        }
+        if self.display.borrow().clock == clock {
+            return Ok(());
+        }
+        let mode = self.mode();
+        let idle = mode == Mode::Idle && self.resting_mode() == Mode::Idle;
+        let old_w = if idle { Some(self.size_for(Mode::Idle)?.0) } else { None };
+        self.display.borrow_mut().clock = clock;
+        let text = self.idle_text();
+        let v = &self.views;
+        let how = digits::change_for(&v.idle.clock.text(), &text, mode == Mode::Idle, &self.springs.get(), None);
+        v.idle.clock.set_text(self.compositor(), &text, how)?;
+        self.tick_pair_minutes()?;
+        self.update_accessible_name();
+        if old_w.is_some_and(|w| w != self.size_for(Mode::Idle).map_or(w, |s| s.0)) {
+            return self.apply(Mode::Idle, true);
+        }
+        Ok(())
+    }
+
+    /// A lyric line stepped on (the controller's one-shot at each line):
+    /// only the lyric parts — the compact line, the expanded lyric area, the
+    /// translation and the karaoke fills — are redrawn, and the pill re-fits
+    /// when its width changed. `false`: a line came or went (the pill's
+    /// content, the island's resting mode may change) — refresh fully.
+    /// While hidden the lines are only kept (drawn on show).
+    pub fn set_lyric(&self, step: LyricStep) -> Result<bool> {
+        let shown = |l: &Option<String>| l.as_deref().is_some_and(|l| !l.trim().is_empty());
+        {
+            let d = self.display.borrow();
+            if shown(&d.lyric) != shown(&step.lyric) || d.has_lyrics != step.has_lyrics || d.has_translation != step.has_translation {
+                return Ok(false);
+            }
+        }
+        let write = |d: &mut Display| {
+            d.lyric = step.lyric;
+            d.lyric_next = step.next;
+            d.lyric_prev = step.prev;
+            d.lyric_after = step.after;
+            d.lyric_idx = step.idx;
+            d.karaoke = step.karaoke;
+            d.translation = step.translation;
+        };
+        if self.suppressed.get() {
+            self.update_display(write)?;
+            return Ok(true);
+        }
+        let mode = self.mode();
+        let resting = self.resting_mode();
+        // Mid-way between modes (an activity just ended): the full path settles it.
+        if mode != resting && mode != Mode::Expanded {
+            return Ok(false);
+        }
+        let old_size = self.size_for(mode)?;
+        write(&mut self.display.borrow_mut());
+        let comp = self.compositor();
+        let v = &self.views;
+        v.morph.text.set_text(comp, &self.compact_text(), self.text_transition(mode == Mode::Compact))?;
+        let lyric_on = mode == Mode::Expanded && self.page.get() == Page::Media;
+        {
+            let d = self.display.borrow();
+            self.render_lyrics(&d, lyric_on)?;
+            v.expanded.translation.set_text(comp, d.translation.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
+        }
+        if matches!(mode, Mode::Compact | Mode::Expanded) && self.size_for(mode)? != old_size {
+            // The lyric pill stretches to each line; the page's height follows its rows.
+            self.apply(mode, true)?;
+        }
+        Ok(true)
+    }
+
     /// The elapsed / remaining labels (re-fitted only when their text changed).
     fn render_times(&self, position: f64, duration: f64) -> Result<()> {
         let e = &self.views.expanded;
@@ -4721,12 +4819,7 @@ impl Island {
     /// opens it): the trailing slot's, or the leading media's / timer's.
     pub fn pair_page_under_pointer(&self) -> Option<Page> {
         let side = self.pair_side_at(self.pointer.get().or(self.press_at.get())?)?;
-        let d = self.display.borrow();
-        match side {
-            dyn_core::pair::Side::Trailing => d.pair.as_ref()?.page(),
-            dyn_core::pair::Side::Leading if d.activity.is_none() => Some(if d.timer_compact() { Page::Timer } else { Page::Media }),
-            dyn_core::pair::Side::Leading => None,
-        }
+        self.pair_side(side)?.1
     }
 
     /// The attached activity's id (its click), if any.
@@ -4766,7 +4859,8 @@ impl Island {
         };
         let v = &self.views;
         // The bubble's and the trailing side's art only while they show the
-        // media (each decodes its own copy).
+        // media. Every tile scales from the one decode the renderer keeps
+        // per cover (`render::DecodeCache`).
         for f in &v.pair.faces {
             if f.member.get() == Some(dyn_core::pair::Member::Media) {
                 f.art.set_image(bytes.clone(), true)?;
@@ -4959,7 +5053,7 @@ impl Island {
     /// The island's accessible name (`dyn_style::speech`, [`crate::uia`]).
     fn update_accessible_name(&self) {
         let idle = self.idle_text();
-        let name = {
+        let (name, sides) = {
             let d = self.display.borrow();
             let activity = d.activity.as_ref().map(|a| speech::speech(&a.icon, &a.text, a.level));
             let media = d.has_media.then_some((d.title.as_str(), d.artist.as_str(), d.playing));
@@ -4971,19 +5065,57 @@ impl Island {
                 Bubble::Timer => speech::timer_name(d.timer.as_deref()),
                 Bubble::Activity(a) => speech::speech(&a.icon, &a.text, a.level),
             });
-            // Side by side: the trailing side is named after the leading one.
-            let bubble = bubble.or_else(|| {
-                d.pair.as_ref().map(|p| match (&p.member, &p.activity) {
-                    (dyn_core::pair::Member::Media, _) => speech::media_name(&d.title, &d.artist, d.playing),
-                    (dyn_core::pair::Member::Timer, _) => speech::timer_name(d.timer.as_deref()),
-                    (_, Some(a)) => speech::speech(&a.icon, &a.text, a.level),
-                    (_, None) => String::new(),
-                })
+            // Side by side: the trailing side is named after the leading one,
+            // and each side is its own element (with its own press).
+            let trailing = d.pair.as_ref().map(|p| match (&p.member, &p.activity) {
+                (dyn_core::pair::Member::Media, _) => speech::media_name(&d.title, &d.artist, d.playing),
+                (dyn_core::pair::Member::Timer, _) => speech::timer_name(d.timer.as_deref()),
+                (_, Some(a)) => speech::speech(&a.icon, &a.text, a.level),
+                (_, None) => String::new(),
             });
-            speech::with_bubble(attached, bubble)
+            let sides = trailing.clone().filter(|_| bubble.is_none()).map(|t| [attached.clone(), t]);
+            (speech::with_bubble(attached, bubble.or(trailing)), sides)
         };
         // Not while holding the display: UIA may pump messages.
         crate::uia::set_name(&name);
+        crate::uia::set_sides(sides);
+    }
+
+    /// A paired side's own click: the activity it shows (a Rex pill or an
+    /// agent focuses its block) and the page it opens. `None` while not paired.
+    pub fn pair_side(&self, side: dyn_core::pair::Side) -> Option<(Option<u64>, Option<Page>)> {
+        let d = self.display.borrow();
+        let p = d.pair.as_ref()?;
+        Some(match side {
+            dyn_core::pair::Side::Trailing => (p.activity.as_ref().map(|a| a.id), p.page()),
+            dyn_core::pair::Side::Leading => (
+                d.activity.as_ref().map(|a| a.id),
+                d.activity.is_none().then(|| if d.timer_compact() { Page::Timer } else { Page::Media }),
+            ),
+        })
+    }
+
+    /// The paired sides on screen (physical pixels: the panel's origin plus
+    /// the island's rect, split at the divider), for screen readers.
+    /// `None` while not paired, not on screen or between modes.
+    pub fn pair_side_rects(&self) -> Option<[windows::Win32::UI::Accessibility::UiaRect; 2]> {
+        use windows::Win32::UI::Accessibility::UiaRect;
+        let mode = self.mode();
+        if self.suppressed.get() || !matches!(mode, Mode::Compact | Mode::Activity) {
+            return None;
+        }
+        let wide = self.display.borrow().pair.as_ref()?.content.wide();
+        let size = self.shown_size.get();
+        let island = self.placement(mode, size).island;
+        let k = f64::from(self.scale());
+        let o = self.panel.origin();
+        let (x, y) = (f64::from(o.x) + f64::from(island.x) * k, f64::from(o.y) + f64::from(island.y) * k);
+        let (w, h) = (f64::from(size.0) * k, f64::from(size.1) * k);
+        let seg = (f64::from(dyn_style::pair::segment_w(wide)) * k).min(w);
+        Some([
+            UiaRect { left: x, top: y, width: w - seg, height: h },
+            UiaRect { left: x + w - seg, top: y, width: seg, height: h },
+        ])
     }
 
     /// Rim colour for what the island shows now: the accent (30 %) while it

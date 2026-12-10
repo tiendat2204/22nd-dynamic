@@ -1652,9 +1652,10 @@ fn apply_art(s: &mut State, d: ArtDecision, n: &NowPlaying) {
     }
 }
 
-/// Decode the artwork once at the accent sample size: `None` if undecodable,
-/// else the album tint (if it has a vibrant hue).
-fn decode_accent(bytes: &[u8]) -> Option<Option<(f64, f64, f64)>> {
+/// Decode the artwork (kept by the renderer for the tiles that draw it
+/// next) and sample its accent: `None` if undecodable, else the album tint
+/// (if it has a vibrant hue).
+fn decode_accent(bytes: &Rc<[u8]>) -> Option<Option<(f64, f64, f64)>> {
     let rgba = with_island(|i| i.renderer().thumbnail_rgba(bytes, crate::tint::SIDE))?.ok()?;
     Some(crate::tint::dominant(&rgba))
 }
@@ -1762,8 +1763,16 @@ fn lyric_view(lines: &[LyricLine], pos: f64, offset: f64, extra: usize, playing:
     LyricView { idx, lyric, next, prev, after, next_in }
 }
 
-/// Show the active lyric line and schedule a wake-up exactly at the next one.
+/// Show the active lyric line and schedule a wake-up exactly at the next
+/// one. The caller changed more than the line (a track, a seek, lyrics
+/// loaded): everything is refreshed.
 fn schedule_lyrics() {
+    show_lyrics(true);
+}
+
+/// [`schedule_lyrics`]; `full: false` is the one-shot's own step, which
+/// redraws only the lyric labels ([`refresh_lyric`]).
+fn show_lyrics(full: bool) {
     let next_in = STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.translation = None;
@@ -1802,11 +1811,66 @@ fn schedule_lyrics() {
         s.translation = settings::read(|c| c.lyrics.translation_of(view.idx.map(|i| &s.lines[i])));
         view.next_in
     });
-    refresh();
+    if full {
+        refresh();
+    } else {
+        refresh_lyric();
+    }
     LYRIC_T.with(|t| match next_in {
-        Some(secs) => t.schedule(secs + 0.01, schedule_lyrics),
+        Some(secs) => t.schedule(secs + 0.01, || show_lyrics(false)),
         None => t.cancel(),
     });
+}
+
+/// A screen reader invoked one side of a paired island (`uia`): the same
+/// as a click on it — a Rex pill or an agent focuses its block, otherwise
+/// the island opens on that side's page.
+pub fn invoke_side(side: dyn_core::pair::Side) {
+    let Some((id, page)) = with_island(|i| i.pair_side(side)).flatten() else { return };
+    if id.is_some_and(crate::dev::click) {
+        return;
+    }
+    let r = with_island(|i| -> windows::core::Result<()> {
+        if let Some(page) = page {
+            i.set_page(page)?;
+        }
+        if i.mode() == Mode::Expanded {
+            return Ok(());
+        }
+        i.apply(Mode::Expanded, true)
+    });
+    log_err("invoke", r.unwrap_or(Ok(())));
+}
+
+/// The lyric line moved on: only the lyric labels are redrawn
+/// ([`Island::set_lyric`]); a full [`refresh`] when more changed (a line
+/// came or went, lyrics loaded). Built as `refresh` builds those fields.
+fn refresh_lyric() {
+    let step = STATE.with(|s| {
+        let s = s.borrow();
+        if !s.started {
+            return None;
+        }
+        let has_lyrics = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
+        let keep = |v: &Option<String>| if has_lyrics { v.clone() } else { None };
+        Some(crate::island::LyricStep {
+            lyric: s.lyric.clone(),
+            next: if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() },
+            prev: keep(&s.lyric_prev),
+            after: keep(&s.lyric_after),
+            idx: s.lyric_idx.filter(|_| has_lyrics),
+            karaoke: s.karaoke.clone().filter(|_| has_lyrics),
+            translation: s.lyric.as_ref().and(s.translation.clone()),
+            has_lyrics,
+            has_translation: has_lyrics
+                && settings::read(|c| s.lines.iter().any(|l| c.lyrics.translation_of(Some(l)).is_some())),
+        })
+    });
+    match step.and_then(|step| with_island(|i| i.set_lyric(step))) {
+        Some(Ok(true)) => {}
+        Some(Err(e)) => log_err("lyric", Err(e)),
+        Some(Ok(false)) | None => refresh(),
+    }
 }
 
 // ---------------------------------------------------------------- render

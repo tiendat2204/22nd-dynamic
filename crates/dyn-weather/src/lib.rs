@@ -3,7 +3,10 @@
 //!
 //! [`WeatherService`] runs one thread that is idle (no network, no timer) until it is given a
 //! city; then it fetches at once and every [`REFRESH`] while enabled, retrying after
-//! [`RETRY`] on a failure. The city's coordinates are looked up once per city.
+//! [`RETRY`] on a failure. The city's coordinates are looked up once per city. While paused
+//! ([`WeatherService::set_active`]: the island hidden, the display off) it fetches nothing and
+//! arms no timer; a fetch that fell due meanwhile runs on resume. Every request goes through
+//! one `ureq` agent.
 //!
 //! The JSON parsing and URL building are pure ([`parse_place`], [`parse_forecast`],
 //! [`forecast_query`]) and unit-tested; the network test is `#[ignore]`d.
@@ -166,24 +169,38 @@ fn get(agent: &ureq::Agent, url: &str, query: &[(&'static str, String)]) -> Resu
     req.call().map_err(|e| e.to_string())?.into_string().map_err(|e| e.to_string())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .user_agent(USER_AGENT)
-        .build()
+/// One agent for every request (its TLS setup and any kept-alive connection are reused).
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .user_agent(USER_AGENT)
+            .build()
+    })
 }
 
 /// Looks `city` up (one request).
 pub fn geocode(city: &str) -> Result<Place, String> {
-    let body = get(&agent(), GEOCODE_URL, &geocode_query(city))?;
+    let body = get(agent(), GEOCODE_URL, &geocode_query(city))?;
     parse_place(&body, city).ok_or_else(|| format!("no place called {city:?}"))
 }
 
 /// The weather at `place` now (one request).
 pub fn fetch(place: &Place, unit: TempUnit) -> Result<WeatherNow, String> {
-    let body = get(&agent(), FORECAST_URL, &forecast_query(place, unit))?;
+    let body = get(agent(), FORECAST_URL, &forecast_query(place, unit))?;
     parse_forecast(&body, &place.name, unit).ok_or_else(|| "unexpected forecast answer".to_string())
+}
+
+/// The city's coordinates (looked up once per city), then its weather.
+fn lookup_and_fetch(place: &mut Option<(String, Place)>, c: &WeatherConfig) -> Result<WeatherNow, String> {
+    let p = match place.as_ref().filter(|(city, _)| *city == c.city) {
+        Some((_, p)) => p.clone(),
+        None => geocode(&c.city)?,
+    };
+    *place = Some((c.city.clone(), p.clone()));
+    fetch(&p, c.unit)
 }
 
 // ------------------------------------------------------------------ service
@@ -191,6 +208,8 @@ pub fn fetch(place: &Place, unit: TempUnit) -> Result<WeatherNow, String> {
 enum Msg {
     Set(Option<WeatherConfig>),
     Refresh,
+    /// The island is on screen and the display on (`true`), or not.
+    Active(bool),
 }
 
 /// The weather thread; dropping it lets the thread end (after a request in flight, without
@@ -203,8 +222,17 @@ impl WeatherService {
     /// Starts the (idle) thread; nothing is fetched until [`WeatherService::set`] gives a city.
     pub fn start(sink: EventSink) -> WeatherService {
         let (tx, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new().name("dyn-weather".into()).spawn(move || run(rx, sink));
+        let _ = std::thread::Builder::new().name("dyn-weather".into()).spawn(move || {
+            let mut place = None;
+            run(rx, sink, move |c| lookup_and_fetch(&mut place, c))
+        });
         WeatherService { tx }
+    }
+
+    /// Pause (`false`: the island is hidden or the display off) or resume. Paused, nothing is
+    /// fetched and no timer runs; a fetch that fell due meanwhile runs on resume.
+    pub fn set_active(&self, active: bool) {
+        let _ = self.tx.send(Msg::Active(active));
     }
 
     /// `Some` = enabled for that city and unit (fetches now when it changed); `None` = off
@@ -220,12 +248,15 @@ impl WeatherService {
     }
 }
 
-fn run(rx: Receiver<Msg>, sink: EventSink) {
+/// The service loop: `fetch` gets the weather for a config (the network in the app, a stub in
+/// the tests).
+fn run(rx: Receiver<Msg>, sink: EventSink, mut fetch: impl FnMut(&WeatherConfig) -> Result<WeatherNow, String>) {
     let mut cfg: Option<WeatherConfig> = None;
-    let mut place: Option<(String, Place)> = None;
     let mut next: Option<Instant> = None;
+    let mut active = true;
     loop {
-        let msg = match next {
+        // Paused: no timer; the due fetch waits for the resume.
+        let msg = match next.filter(|_| active) {
             Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
@@ -237,6 +268,7 @@ fn run(rx: Receiver<Msg>, sink: EventSink) {
                 }
             }
             Ok(Msg::Refresh) => next = cfg.as_ref().map(|_| Instant::now()),
+            Ok(Msg::Active(a)) => active = a,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -244,18 +276,10 @@ fn run(rx: Receiver<Msg>, sink: EventSink) {
             next = None;
             continue;
         };
-        if next.is_some_and(|t| Instant::now() < t) {
+        if !active || next.is_some_and(|t| Instant::now() < t) {
             continue;
         }
-        let looked_up = match place.as_ref().filter(|(city, _)| *city == c.city) {
-            Some((_, p)) => Ok(p.clone()),
-            None => geocode(&c.city),
-        };
-        let result = looked_up.and_then(|p| {
-            place = Some((c.city.clone(), p.clone()));
-            fetch(&p, c.unit)
-        });
-        match result {
+        match fetch(&c) {
             Ok(w) => {
                 sink(Event::Weather(w));
                 next = Some(Instant::now() + REFRESH);
@@ -328,6 +352,60 @@ mod tests {
         assert!(q.contains(&("temperature_unit", "fahrenheit".to_string())));
         assert!(q.contains(&("latitude", "21.0245".to_string())));
         assert!(q.contains(&("current", "temperature_2m,weather_code,is_day".to_string())));
+    }
+
+    /// The loop on a thread with a counting stub for the network.
+    fn stub_service() -> (Sender<Msg>, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let (tx, rx) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        let sink: EventSink = Arc::new(|_| {});
+        let t = std::thread::spawn(move || {
+            run(rx, sink, move |c| {
+                n.fetch_add(1, Ordering::SeqCst);
+                parse_forecast(FORECAST, &c.city, c.unit).ok_or_else(|| "stub".to_string())
+            })
+        });
+        (tx, calls, t)
+    }
+
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    #[test]
+    fn paused_service_fetches_nothing_until_resumed() {
+        use std::sync::atomic::Ordering;
+        let (tx, calls, t) = stub_service();
+        let hanoi = || Some(WeatherConfig { city: "Hanoi".into(), unit: TempUnit::Celsius });
+        // Hidden before the city came: nothing.
+        tx.send(Msg::Active(false)).unwrap();
+        tx.send(Msg::Set(hanoi())).unwrap();
+        tx.send(Msg::Refresh).unwrap();
+        settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Shown again: the due fetch runs once.
+        tx.send(Msg::Active(true)).unwrap();
+        settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Hiding and showing again before the next one is due: nothing more.
+        tx.send(Msg::Active(false)).unwrap();
+        tx.send(Msg::Active(true)).unwrap();
+        settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // A refresh while shown: at once.
+        tx.send(Msg::Refresh).unwrap();
+        settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        drop(tx);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn one_agent_serves_every_request() {
+        assert!(std::ptr::eq(agent(), agent()));
     }
 
     /// Network: `cargo test -p dyn-weather -- --ignored`.

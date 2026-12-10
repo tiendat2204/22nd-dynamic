@@ -62,7 +62,7 @@ use windows::UI::Composition::{
     AnimationDelayBehavior, CompositionBrush, CompositionColorBrush, CompositionColorGradientStop,
     CompositionLinearGradientBrush, CompositionMappingMode, CompositionObject, CompositionPropertySet,
     CompositionRadialGradientBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
-    ExpressionAnimation, ShapeVisual, SpriteVisual,
+    ExpressionAnimation, ScalarKeyFrameAnimation, ShapeVisual, SpriteVisual,
 };
 use windows_numerics::{Vector2, Vector3};
 
@@ -338,8 +338,17 @@ pub struct Glass {
     /// Pointer-following spot on the rim ([`Glass::set_specular`]).
     specular: ShapeVisual,
     specular_brush: CompositionRadialGradientBrush,
-    /// `x`: the spot's centre (island DIPs), sprung per pointer event.
+    /// `x`: the spot's centre (island DIPs); `tx`: where the pointer is
+    /// (written per pointer event), which `x` glides to.
     spot: CompositionPropertySet,
+    spot_keys: SpotKeys,
+    /// `x` from where it shows to `spot.tx` (built once per spring, then
+    /// restarted per pointer event: no Composition object or string per move).
+    spot_follow: RefCell<Option<(Spring, ScalarKeyFrameAnimation)>>,
+    /// The spot's fade in and out (built once).
+    spot_fades: (ScalarKeyFrameAnimation, ScalarKeyFrameAnimation),
+    /// The spot radius set on the brush.
+    spot_radius: Cell<f32>,
     specular_shown: Cell<bool>,
     /// Rim colour shown (sRGB, before the stop alphas).
     rim_rgb: Cell<(f64, f64, f64)>,
@@ -383,6 +392,44 @@ fn rim_alphas() -> [(f64, f64); 4] {
 /// Specular spot fade in / out (seconds).
 const SPECULAR_FADE_IN: f64 = 0.15;
 const SPECULAR_FADE_OUT: f64 = 0.3;
+
+/// The property names the specular path uses, made once.
+struct SpotKeys {
+    x: HSTRING,
+    tx: HSTRING,
+    opacity: HSTRING,
+}
+
+impl SpotKeys {
+    fn new() -> SpotKeys {
+        SpotKeys { x: HSTRING::from("x"), tx: HSTRING::from("tx"), opacity: HSTRING::from("Opacity") }
+    }
+}
+
+/// A scalar from the value it shows now to `to` over `secs` (Composition's
+/// default easing), reusable: `StartAnimation` copies it.
+fn fade_to(c: &Compositor, to: f32, secs: f64) -> Result<ScalarKeyFrameAnimation> {
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+    a.InsertKeyFrame(1.0, to)?;
+    a.SetDuration(motion::secs(secs))?;
+    Ok(a)
+}
+
+/// The spot's glide: `x` from where it shows to `spot.tx` over the spring's
+/// duration on the content ease-out, which, restarted at every pointer
+/// event (≤ `SPECULAR.max_hz`), follows the pointer like the
+/// critically damped `Springs::interactive` without a new spring per move.
+fn spot_follow(c: &Compositor, spot: &CompositionPropertySet, spring: Spring) -> Result<ScalarKeyFrameAnimation> {
+    let a = c.CreateScalarKeyFrameAnimation()?;
+    a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+    let motion::Curve((x1, y1), (x2, y2)) = motion::CONTENT_EASE;
+    let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 })?;
+    a.InsertExpressionKeyFrameWithEasingFunction(1.0, &HSTRING::from("spot.tx"), &ease)?;
+    a.SetReferenceParameter(&HSTRING::from("spot"), &spot.cast::<CompositionObject>()?)?;
+    a.SetDuration(motion::secs(spring.duration))?;
+    Ok(a)
+}
 
 /// Rim opacity for the settings: the intensity, or 0 with the rim off.
 fn rim_opacity(look: &GlassLook) -> f32 {
@@ -510,7 +557,9 @@ impl Glass {
         // to `spot.x` on the top edge; shown while the pointer is over the
         // island, the spot springing after it.
         let spot = compositor.CreatePropertySet()?;
-        spot.InsertScalar(&HSTRING::from("x"), 0.0)?;
+        let spot_keys = SpotKeys::new();
+        spot.InsertScalar(&spot_keys.x, 0.0)?;
+        spot.InsertScalar(&spot_keys.tx, 0.0)?;
         let specular_brush = compositor.CreateRadialGradientBrush()?;
         specular_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
         for (offset, share) in SPECULAR.falloff {
@@ -528,6 +577,7 @@ impl Glass {
         specular.Shapes()?.Append(&spec_stroke)?;
         specular.SetOpacity(0.0)?;
         island.Children()?.InsertAtTop(&specular)?;
+        let spot_fades = (fade_to(&compositor, 1.0, SPECULAR_FADE_IN)?, fade_to(&compositor, 0.0, SPECULAR_FADE_OUT)?);
 
         // Glint (after the macOS `Rim::sweep`): the same hairline stroke,
         // painted with a narrow white band (absolute gradient, transparent
@@ -595,6 +645,10 @@ impl Glass {
             specular,
             specular_brush,
             spot,
+            spot_keys,
+            spot_follow: RefCell::new(None),
+            spot_fades,
+            spot_radius: Cell::new(r0),
             specular_shown: Cell::new(false),
             rim_rgb: Cell::new((1.0, 1.0, 1.0)),
             rim_light: Cell::new(look.rim_light),
@@ -626,29 +680,43 @@ impl Glass {
     /// when it was hidden) and springs to `x` on `spring` (`None`: jumps);
     /// `None` = it left (or the feature is off): the spot fades out.
     /// `width` (the island's) sizes the spot.
+    ///
+    /// Per pointer event this writes `spot.tx` and restarts one prebuilt
+    /// glide ([`spot_follow`]): no Composition object or string is made.
     pub fn set_specular(&self, x: Option<f32>, width: f32, spring: Option<Spring>) -> Result<()> {
-        let c = &self._compositor;
-        let key = HSTRING::from("x");
+        let k = &self.spot_keys;
         let Some(x) = x else {
             if self.specular_shown.replace(false) {
-                motion::ease(c, &self.specular, "Opacity", 0.0, SPECULAR_FADE_OUT, 0.0, None)?;
+                self.specular.StartAnimation(&k.opacity, &self.spot_fades.1)?;
             }
             return Ok(());
         };
         let r = SPECULAR.radius(width);
-        self.specular_brush.SetEllipseRadius(Vector2 { X: r, Y: r })?;
-        if !self.specular_shown.replace(true) {
-            motion::rest(&self.spot, "x", x)?;
-            self.spot.InsertScalar(&key, x)?;
-            return motion::ease(c, &self.specular, "Opacity", 1.0, SPECULAR_FADE_IN, 0.0, None);
+        if self.spot_radius.replace(r) != r {
+            self.specular_brush.SetEllipseRadius(Vector2 { X: r, Y: r })?;
         }
-        match spring {
-            Some(s) => motion::spring_to(&self.spot, "x", x, &motion::natural_motion(c, s)?),
+        self.spot.InsertScalar(&k.tx, x)?;
+        let shown = self.specular_shown.replace(true);
+        match spring.filter(|_| shown) {
+            Some(s) => {
+                let mut follow = self.spot_follow.borrow_mut();
+                if follow.as_ref().is_none_or(|(had, _)| *had != s) {
+                    *follow = Some((s, spot_follow(&self._compositor, &self.spot, s)?));
+                }
+                if let Some((_, a)) = follow.as_ref() {
+                    self.spot.StartAnimation(&k.x, a)?;
+                }
+            }
+            // Placed at once: when it fades in, or without a spring.
             None => {
-                motion::rest(&self.spot, "x", x)?;
-                self.spot.InsertScalar(&key, x)
+                self.spot.StopAnimation(&k.x)?;
+                self.spot.InsertScalar(&k.x, x)?;
             }
         }
+        if !shown {
+            self.specular.StartAnimation(&k.opacity, &self.spot_fades.0)?;
+        }
+        Ok(())
     }
 
     /// DIP → pixel factor of the window's monitor.

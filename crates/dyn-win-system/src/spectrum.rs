@@ -2,6 +2,11 @@
 //! FFT and five perceptual bands with automatic gain, sent as `Event::Spectrum` at most ~30
 //! times a second, and only while active. Inactive, the thread is parked in a blocking
 //! `recv` with the capture client stopped and released: no CPU, no audio session.
+//!
+//! A switch of the default output is pushed (`IMMNotificationClient::OnDefaultDeviceChanged`,
+//! registered only while capturing) and reopens the capture on the new output; nothing is
+//! polled for it. Only if the callback can't be registered is the default output re-read
+//! every [`DEVICE_CHECK`].
 
 use crate::audio::{create_enumerator, default_render_id, ComGuard};
 use dyn_core::{Event, EventSink};
@@ -10,17 +15,19 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::GUID;
+use windows::core::{implement, GUID, PCWSTR};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    WAVEFORMATEX,
+    eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 
 /// One frame every 34 ms: at most ~29.4 events a second.
 pub(crate) const FRAME: Duration = Duration::from_millis(34);
-/// How often to check whether the default output changed (then capture is reopened on it).
+/// How often to check whether the default output changed (then capture is reopened on it),
+/// only when the change can't be pushed (see the module docs).
 const DEVICE_CHECK: Duration = Duration::from_secs(2);
 /// Retry delay while no output can be captured (only while active).
 const OPEN_RETRY: Duration = Duration::from_millis(1200);
@@ -343,31 +350,98 @@ impl Drop for Capture {
 
 enum Ctl {
     Wake,
+    /// The default output changed (`OnDefaultDeviceChanged`).
+    Device,
     Stop,
 }
 
 /// Outcome of waiting for the next frame.
+#[derive(Debug, PartialEq)]
 enum Wait {
     Tick,
     Woken,
+    /// The default output changed: reopen on the new one.
+    Device,
     Stop,
 }
 
 fn wait_until(rx: &Receiver<Ctl>, deadline: Instant) -> Wait {
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ctl::Wake) => Wait::Woken,
+        Ok(Ctl::Device) => Wait::Device,
         Ok(Ctl::Stop) | Err(RecvTimeoutError::Disconnected) => Wait::Stop,
         Err(RecvTimeoutError::Timeout) => Wait::Tick,
     }
 }
 
-fn run(rx: Receiver<Ctl>, active: Arc<AtomicBool>, sink: EventSink) {
+/// Wakes the capture loop when the default output (render, multimedia: the one captured)
+/// changes.
+#[implement(IMMNotificationClient)]
+struct DefaultOutput {
+    tx: Sender<Ctl>,
+}
+
+impl IMMNotificationClient_Impl for DefaultOutput_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eMultimedia {
+            let _ = self.tx.send(Ctl::Device);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// The default-output callback, registered while a capture runs; unregistered on drop.
+struct DeviceWatch {
+    en: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+impl DeviceWatch {
+    /// `None` when the callback can't be registered (the caller polls instead).
+    fn register(en: &IMMDeviceEnumerator, tx: &Sender<Ctl>) -> Option<Self> {
+        let client: IMMNotificationClient = DefaultOutput { tx: tx.clone() }.into();
+        // SAFETY: the client stays alive (held here) until unregistered in `drop`.
+        unsafe { en.RegisterEndpointNotificationCallback(&client) }.ok()?;
+        Some(Self { en: en.clone(), client })
+    }
+}
+
+impl Drop for DeviceWatch {
+    fn drop(&mut self) {
+        // SAFETY: unregisters the callback registered in `register`.
+        let _ = unsafe { self.en.UnregisterEndpointNotificationCallback(&self.client) };
+    }
+}
+
+/// When the capture loop next re-reads the default output by itself: never while the change
+/// is pushed (`watched`), else [`DEVICE_CHECK`] from `now`.
+fn device_check_after(now: Instant, watched: bool) -> Option<Instant> {
+    (!watched).then(|| now + DEVICE_CHECK)
+}
+
+fn run(rx: Receiver<Ctl>, tx: Sender<Ctl>, active: Arc<AtomicBool>, sink: EventSink) {
     let _com = ComGuard::new();
     loop {
         if !active.load(Relaxed) {
             // Parked: no capture, no timer.
             match rx.recv() {
-                Ok(Ctl::Wake) => continue,
+                Ok(Ctl::Wake | Ctl::Device) => continue,
                 Ok(Ctl::Stop) | Err(_) => return,
             }
         }
@@ -375,23 +449,26 @@ fn run(rx: Receiver<Ctl>, active: Arc<AtomicBool>, sink: EventSink) {
         let Some((en, cap)) = opened else {
             match wait_until(&rx, Instant::now() + OPEN_RETRY) {
                 Wait::Stop => return,
-                Wait::Tick | Wait::Woken => continue,
+                Wait::Tick | Wait::Woken | Wait::Device => continue,
             }
         };
+        // Lives as long as this capture (any `break` / `return` below unregisters it).
+        let watch = DeviceWatch::register(&en, &tx);
         let mut an = Analyzer::new();
         let mut last_sent: Option<[f32; 5]> = None;
-        let mut next_check = Instant::now() + DEVICE_CHECK;
+        let mut next_check = device_check_after(Instant::now(), watch.is_some());
         let mut next_frame = Instant::now() + FRAME;
         while active.load(Relaxed) {
             match wait_until(&rx, next_frame) {
                 Wait::Stop => return, // `cap` drops: stream stopped
                 Wait::Woken => continue, // re-check `active`; same deadline
+                Wait::Device => break, // default output changed: reopen on the new one
                 Wait::Tick => {}
             }
             let now = Instant::now();
             next_frame = (next_frame + FRAME).max(now);
-            if now >= next_check {
-                next_check = now + DEVICE_CHECK;
+            if next_check.is_some_and(|t| now >= t) {
+                next_check = device_check_after(now, false);
                 if default_render_id(&en).as_deref() != Some(cap.device_id.as_str()) {
                     break; // default output changed: reopen on the new one
                 }
@@ -426,10 +503,11 @@ impl SpectrumMonitor {
         let active = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let a = active.clone();
+        let wake = tx.clone();
         let thread = std::thread::Builder::new()
             .name("dyn-win-spectrum".into())
             .stack_size(256 * 1024)
-            .spawn(move || run(rx, a, sink))
+            .spawn(move || run(rx, wake, a, sink))
             .expect("spawn dyn-win-spectrum");
         Self { active, tx, thread: Some(thread) }
     }
@@ -563,6 +641,27 @@ mod tests {
         assert_eq!(frame_to_send([0.001; 5], Some(loud)), Some([0.0; 5]));
         assert_eq!(frame_to_send([0.001; 5], Some([0.0; 5])), None);
         assert_eq!(frame_to_send(loud, Some([0.0; 5])), Some(loud));
+    }
+
+    #[test]
+    fn a_pushed_device_change_needs_no_polling() {
+        let now = Instant::now();
+        assert_eq!(device_check_after(now, true), None);
+        assert_eq!(device_check_after(now, false), Some(now + DEVICE_CHECK));
+    }
+
+    #[test]
+    fn a_device_change_wakes_the_wait() {
+        let (tx, rx) = channel();
+        tx.send(Ctl::Device).unwrap();
+        let t = Instant::now();
+        assert_eq!(wait_until(&rx, t + Duration::from_secs(5)), Wait::Device);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        tx.send(Ctl::Wake).unwrap();
+        assert_eq!(wait_until(&rx, Instant::now() + Duration::from_secs(5)), Wait::Woken);
+        assert_eq!(wait_until(&rx, Instant::now()), Wait::Tick);
+        drop(tx);
+        assert_eq!(wait_until(&rx, Instant::now() + Duration::from_secs(5)), Wait::Stop);
     }
 
     #[test]
