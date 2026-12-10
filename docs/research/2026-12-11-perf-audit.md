@@ -189,3 +189,48 @@ Left for other lanes or files:
 - #21: the `update.rs` tick.
 - #22: weather is not paused while hidden (`dyn-weather` + `backends.rs`).
 - The macOS items.
+
+## After wave 3
+
+Lane w3win, measured 2026-12-11 on the same PC: release builds of `2fd0782` (before) and of the lane (after), each
+with an empty temp `APPDATA` / `LOCALAPPDATA` (`island.hover_open` off, Specular highlights on). Each phase started
+only after no other `22nd-dynamic-win` had run for 1.5 s; the instance was ended by its own process id. After a
+12 s warm-up, `TotalProcessorTime` over a 60 s window. Demo mode (no controller, no backends): these rows are the UI
+thread and compositor cost alone. CPU time ticks in 15.6 ms steps, so a difference of one tick is noise.
+
+| Phase | Before (CPU / 60 s) | After (CPU / 60 s) | Private |
+|---|---|---|---|
+| idle pill with the clock (`--demo-mode=idle`, one minute tick in the window) | 0 ms | 0 ms | 12.0 → 12.4 MB |
+| compact with artwork (`--demo-mode=compact`) | 0 ms | 0 ms | 12.8 → 12.6 MB |
+| expanded, lyrics demo (`--demo-mode=expanded --demo-lyrics`, a line every 3.2 s) | 46.9 ms (0.08 %) | 62.5 ms (0.10 %) | 13.0 → 13.0 MB |
+| pointer over the island: `WM_MOUSEMOVE` posted to our own hit window every ~16 ms (≈ 2 100 moves) | 1 781 ms (2.97 %) | 1 719 ms (2.86 %) | 12.8 → 13.0 MB |
+
+Reading the numbers:
+- Idle and compact were already at 0 in demo mode; a minute tick and a once-per-track decode don't show in a
+  60 s window. What changed there is per event: a clock tick no longer re-runs `render_content` (artwork, lyrics,
+  extras, bubble, pair, activity), and a track change decodes its cover once instead of 3–4 times.
+- Expanded with lyrics: 3 vs 4 ticks, within noise. The lyric step now redraws only the lyric parts, but the demo's
+  steps were already cheap (labels redraw only on change).
+- Pointer: posted moves cannot hold the hover. `TrackMouseEvent` posts `WM_MOUSELEAVE` at once because the real
+  pointer is elsewhere, so every move runs enter + leave and the specular's fade in / out, not the glide. The cost
+  is the input path (hover state, reveal, pair hit-test); the specular is a few percent of it. Per move the glide
+  now writes one property and restarts one prebuilt animation (before: a new spring animation, a boxed value and
+  three `HSTRING`s, plus a new keyframe animation per fade).
+- Not measurable here: the spectrum's device change (#18, no music played on purpose), GSMTC (#23, needs a playing
+  session), weather (#22, off by default) and the update tick (#21: no timer with `auto_check` off, instead of one
+  every 30 min).
+
+What changed (audit numbering):
+
+15. **Artwork.** One WIC decode per cover, kept by the renderer (short side ≥ 256 px, at most four covers, dropped
+    once nothing else holds the bytes); the tiles and the accent sample scale from it.
+18. **Spectrum.** The default output's change is pushed by `IMMNotificationClient` while capturing; the 2 s
+    `default_render_id` poll runs only if the callback can't be registered.
+19. **Clock and lyrics.** `Island::set_clock` and `Island::set_lyric`: labels only; the full refresh only when a line
+    comes or goes (or lyrics load, a seek, a new track). Hidden, both only keep the text.
+20. **Pointer specular.** One prebuilt glide (`x` → `spot.tx`) restarted per move; fades, names and radius cached.
+21. **Update tick.** Armed only while `updates.auto_check` is on. A check's answer and the install's progress / end
+    are posted to the UI thread (no 0.5 s / 0.2 s polls).
+22. **Weather.** Paused while hidden or display-off (`WeatherService::set_active`); one `ureq` agent.
+23. **GSMTC.** Safety-net resync 5 s → 15 s once the session's events reported a change and three resyncs found
+    nothing new; a resync that catches a missed change keeps that session on 5 s.
