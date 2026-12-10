@@ -186,6 +186,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-focus"
+version = "0.3.2"
+dependencies = [
+ "dyn-core",
+ "serde_json",
+]
+
+[[package]]
 name = "dyn-ipc"
 version = "0.3.2"
 dependencies = [
@@ -1254,6 +1262,7 @@ dependencies = [
  "block2",
  "dispatch2",
  "dyn-core",
+ "dyn-focus",
  "dyn-ipc",
  "dyn-lyrics",
  "dyn-mac-hud",

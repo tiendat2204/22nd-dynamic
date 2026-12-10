@@ -3,8 +3,8 @@
 #
 # On a Mac this is plain `cargo clippy`. On Windows/Linux it cross-checks the
 # `aarch64-apple-darwin` target without linking: zig stands in as the C
-# compiler for crates with C code (ring), and the media helper build is
-# skipped. The app still has to be run on a Mac.
+# compiler for crates with C code (ring), and the media helper and Focus
+# filter (Swift) builds are skipped. The app still has to be run on a Mac.
 #
 # Usage: scripts/check-macos.sh [clippy|check]   (default: clippy)
 # Needs: rustup target add aarch64-apple-darwin; zig on PATH or `pip install ziglang`.
@@ -84,6 +84,8 @@ case "$(uname -s)" in
 esac
 
 export DYN_MEDIA_SKIP_HELPER_BUILD=1
+# No swiftc here: dyn-focus builds its Rust stub (the Focus filter needs a Mac build).
+export DYN_FOCUS_SKIP_SWIFT_BUILD=1
 export CC_aarch64_apple_darwin="$cc"
 export AR_aarch64_apple_darwin="$ar"
 

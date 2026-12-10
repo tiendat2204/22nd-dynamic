@@ -140,7 +140,9 @@ pub fn start() {
     crate::meeting::observe_clock();
     crate::widgets::timer::set_on_update(refresh);
     crate::widgets::timer::set_on_finish(|| {
-        crate::widgets::timer::play_finish_sound();
+        if dyn_core::focus::current().sounds {
+            crate::widgets::timer::play_finish_sound();
+        }
         show_activity(
             Kind::FocusDone,
             Activity {
@@ -166,7 +168,40 @@ pub fn start() {
         s._observers = observers;
     });
     crate::dev::start(main_sink());
+    start_focus();
     tick_progress();
+}
+
+// ---------------------------------------------------------------- focus
+
+thread_local! {
+    /// The Focus filter's last values (`dyn_focus`).
+    static FOCUS_FILTER: Cell<dyn_focus::FocusFilterState> = const { Cell::new(dyn_focus::FocusFilterState::INACTIVE) };
+}
+
+/// Listen for the island's Focus filter (System Settings › Focus): the system calls us
+/// when a Focus with it turns on / off; no polling.
+fn start_focus() {
+    let has = dyn_focus::start(|f| dispatch2::DispatchQueue::main().exec_async(move || on_focus_filter(f)));
+    if !has {
+        dyn_core::focus::set_system_focus(None);
+    }
+}
+
+fn on_focus_filter(f: dyn_focus::FocusFilterState) {
+    FOCUS_FILTER.with(|c| c.set(f));
+    dyn_core::focus::set_system_focus(Some(f.is_active()));
+    on_settings(&crate::settings::current());
+    crate::settings::refresh_studio();
+}
+
+/// Put the quiet layer in force: the filter's values (the Studio preset fills unset ones).
+fn apply_quiet(cfg: &crate::settings::Config) {
+    let f = FOCUS_FILTER.with(Cell::get);
+    let layer = if cfg.focus.follow_system { f.layer(&cfg.focus.layer()) } else { dyn_core::focus::QuietLayer::OFF };
+    if dyn_core::focus::set_current(layer) {
+        eprintln!("22nd Dynamic: quiet layer {layer:?}");
+    }
 }
 
 /// Start the HUD interceptor. Replacing the system HUD needs Accessibility to
@@ -191,6 +226,7 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
+    apply_quiet(cfg);
     crate::backends::apply(cfg);
     // The hot process sampler runs only while its alert is on.
     STATE.with(|s| {
@@ -207,8 +243,10 @@ pub fn on_settings(cfg: &crate::settings::Config) {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
         s.web_filter = cfg.media.web_browsing_mode;
-        let relyric = s.lyrics_enabled != cfg.lyrics.enabled;
-        s.lyrics_enabled = cfg.lyrics.enabled;
+        // A Focus can hold the lyrics back (`dyn_core::focus`) without changing the setting.
+        let lyrics_on = cfg.lyrics.enabled && dyn_core::focus::current().lyrics;
+        let relyric = s.lyrics_enabled != lyrics_on;
+        s.lyrics_enabled = lyrics_on;
         if relyric {
             s.lines = Arc::new(Vec::new());
             s.lyric = None;
@@ -241,7 +279,7 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             h.set_caps_lock_hud(cfg.system.system_huds);
         }
     });
-    if relyric && cfg.lyrics.enabled {
+    if relyric && STATE.with(|s| s.borrow().lyrics_enabled) {
         if let Some(n) = STATE.with(|s| s.borrow().now.clone()) {
             request_lyrics(&n);
         }
@@ -279,6 +317,8 @@ fn cache_dir() -> PathBuf {
 }
 
 fn handle(ev: Event) {
+    // A Focus holds some cards back (`dyn_core::focus`).
+    let Some(ev) = dyn_core::focus::gate(ev, &dyn_core::focus::current()) else { return };
     match ev {
         Event::NowPlaying(np) => on_now_playing(np),
         Event::Lyrics(u) => {
@@ -324,7 +364,9 @@ fn handle(ev: Event) {
         }
         Event::Privacy(p) => {
             // Name who just started capturing (a short pill), then the dots.
-            crate::privacy_cue::on_state(&p);
+            if dyn_core::focus::allows(dyn_core::focus::Card::PrivacyCue) {
+                crate::privacy_cue::on_state(&p);
+            }
             STATE.with(|s| s.borrow_mut().privacy = p);
             refresh();
         }
@@ -424,7 +466,7 @@ fn on_now_playing(np: Option<NowPlaying>) {
     });
     schedule_guard_recheck(guard_expiry);
     if let Some((input, text)) = peek_input {
-        if input.changed {
+        if input.changed && dyn_core::focus::current().peeks {
             start_peek(input, text);
         }
     }
@@ -848,6 +890,9 @@ pub(crate) fn activity_live(id: u64) -> bool {
 
 /// [`show_activity`] for `secs` seconds.
 fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
+    if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+        return 0;
+    }
     let id = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let push = s.arbiter.push_for(kind, a, clock(), secs);
@@ -864,6 +909,9 @@ fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
 /// [`show_activity_for`] into a keyed slot (`dyn_core::activity::Kind::is_keyed`:
 /// one live entry per key, e.g. per Rex block). Developer activities.
 pub(crate) fn show_activity_keyed(kind: Kind, key: u64, a: Activity, secs: f64) -> u64 {
+    if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+        return 0;
+    }
     let id = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let push = s.arbiter.push_keyed_for(kind, key, a, clock(), secs);
@@ -880,6 +928,11 @@ pub(crate) fn show_activity_keyed(kind: Kind, key: u64, a: Activity, secs: f64) 
 /// An agent session's activity (`crate::agents`): its own keyed slot, so
 /// several sessions coexist.
 pub(crate) fn show_agent(kind: Kind, key: u64, a: Activity, secs: f64) -> u64 {
+    // A Focus holds this card: the session's older one goes too.
+    if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+        remove_agent(key);
+        return 0;
+    }
     show_activity_keyed(kind, key, a, secs)
 }
 

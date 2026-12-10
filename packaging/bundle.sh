@@ -69,6 +69,60 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# The Focus filter's App Intents metadata (crates/dyn-focus): without
+# Contents/Resources/Metadata.appintents the filter never shows in System Settings › Focus.
+# Needs full Xcode (appintentsmetadataprocessor). The processor's flags are undocumented
+# and change with Xcode: replace the command below with the one captured from a reference
+# Xcode build (docs/HANDOFF.md, "Polish wave 2026-12-11 — focus") and keep XCODE_PINNED.
+# DYN_FOCUS_SKIP_METADATA=1 skips the step (the app runs; the filter is just not offered).
+XCODE_PINNED="${XCODE_PINNED:-}"
+CONSTVALS="$(find target -path '*release/build/dyn-focus-*' -name 'DynFocus.swiftconstvalues' -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1 || true)"
+if [[ -n "${DYN_FOCUS_SKIP_METADATA:-}" ]]; then
+  echo "warning: DYN_FOCUS_SKIP_METADATA set: no Focus filter metadata" >&2
+elif ! xcrun --find appintentsmetadataprocessor >/dev/null 2>&1; then
+  echo "warning: appintentsmetadataprocessor not found (needs full Xcode, not just the Command Line Tools):" >&2
+  echo "warning: the Focus filter will not appear in System Settings › Focus" >&2
+elif [[ -z "$CONSTVALS" ]]; then
+  echo "warning: dyn-focus was built as a stub (no DynFocus.swiftconstvalues): no Focus filter" >&2
+else
+  XCODE_BUILD="$(xcodebuild -version 2>/dev/null | awk '/Build version/ {print $3}')"
+  if [[ -n "$XCODE_PINNED" && "$XCODE_BUILD" != "$XCODE_PINNED" ]]; then
+    echo "warning: Xcode $XCODE_BUILD, the metadata command was pinned on $XCODE_PINNED: re-capture it if this fails" >&2
+  fi
+  META_TMP="target/bundle/focus-metadata"
+  rm -rf "$META_TMP" && mkdir -p "$META_TMP"
+  printf '%s\n' "$PWD/$CONSTVALS" > "$META_TMP/constvalues.list"
+  printf '%s\n' "$PWD/crates/dyn-focus/swift/FocusFilter.swift" > "$META_TMP/sources.list"
+  : > "$META_TMP/metadata.list"
+  : > "$META_TMP/static-metadata.list"
+  TOOLCHAIN="$(dirname "$(dirname "$(dirname "$(xcrun --find swiftc)")")")"
+  xcrun appintentsmetadataprocessor \
+    --toolchain-dir "$TOOLCHAIN" \
+    --module-name DynFocus \
+    --sdk-root "$(xcrun --sdk macosx --show-sdk-path)" \
+    --xcode-version "$XCODE_BUILD" \
+    --platform-family macOS \
+    --deployment-target 14.0 \
+    --bundle-identifier io.github.tiendat2204.22nd-dynamic \
+    --output "$OUT/Contents/Resources" \
+    --target-triple arm64-apple-macos14.0 \
+    --binary-file "$OUT/Contents/MacOS/$BIN" \
+    --dependency-file "$META_TMP/deps.d" \
+    --stringsdata-file "$META_TMP/ExtractedAppShortcutsMetadata.stringsdata" \
+    --source-file-list "$META_TMP/sources.list" \
+    --metadata-file-list "$META_TMP/metadata.list" \
+    --static-metadata-file-list "$META_TMP/static-metadata.list" \
+    --swift-const-vals-list "$META_TMP/constvalues.list" \
+    --compile-time-extraction \
+    --deployment-aware-processing \
+    --force
+  # Loud, not silent: a bundle without the metadata ships a filter nobody can add.
+  [[ -e "$OUT/Contents/Resources/Metadata.appintents" ]] || {
+    echo "error: Metadata.appintents missing after appintentsmetadataprocessor (DYN_FOCUS_SKIP_METADATA=1 to skip)" >&2
+    exit 1
+  }
+fi
+
 # Nested code first, with no entitlements of its own: the media helper's framework and
 # executables (signing the app with --deep would stamp the app's entitlements on them).
 H="$OUT/Contents/Resources/media-helper"

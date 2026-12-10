@@ -13,6 +13,7 @@ pub mod calendar;
 pub mod clock;
 pub mod dev;
 pub mod download;
+pub mod focus;
 pub mod hold;
 pub mod hot;
 pub mod hotkey;
