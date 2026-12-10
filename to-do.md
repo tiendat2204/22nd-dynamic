@@ -6,23 +6,23 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 
 ## 1. Test on the Mac (first)
 
-- [ ] `git pull` → `cargo test --workspace` (app unit tests have never run on a Mac).
-- [ ] `cargo run -p twentysecond-dynamic` and walk the HANDOFF lists, in order:
-  - [ ] "DynamicRust gap fill" — Hand-check macOS (9 items)
+- [x] `git pull` → `cargo test --workspace` (app unit tests have never run on a Mac). — 819 pass on the Mac (2026-12-10)
+- [ ] `cargo run -p twentysecond-dynamic` and walk the HANDOFF lists, in order (first pass 2026-12-10, partial — see `.superpowers/sdd/2026-12-09-motion-glass-polish/todo-handpass-report.md`):
+  - [ ] "DynamicRust gap fill" — Hand-check macOS (9 items) — 1, 5 pass; 2, 6, 9 partial; rest not run
   - [ ] "Apple + Rex polish (macOS)"
   - [ ] "Wave C (macOS)" and "Wave C input (macOS)"
   - [ ] Older lists still unchecked: round 3, round 2, round 1, macOS gap fill
 - [ ] Highest-risk spots flagged by reviewers:
-  - [ ] Hotkey opens island → keys work → **Esc gives the keyboard back** to the previous app (also when the island closes another way)
-  - [ ] Swipe with Size ≠ 100 % keeps the size (log `sublayerTransform` with `DYN_DEBUG=1`)
-  - [ ] Digit roll: vertical alignment vs the label, roll direction in each label, crisp at Size ≠ 100 %
+  - [x] Hotkey opens island → keys work → **Esc gives the keyboard back** to the previous app (also when the island closes another way) — pointer route checked; volume-key route not run
+  - [ ] Swipe with Size ≠ 100 % keeps the size (log `sublayerTransform` with `DYN_DEBUG=1`) — passes on 1×; Retina not run
+  - [ ] Digit roll: vertical alignment vs the label, roll direction in each label, crisp at Size ≠ 100 % — direction + crisp pass (2×, 1.15); label overlay and compact timer not run
   - [ ] Alert card on notch and floating screens; same-kind notices replace the card
   - [ ] Native SF Symbol effects not cut short on volume ticks; rim specular follows the pointer
   - [ ] Download ring starts at 12 o'clock, spins only while needed (no idle animation)
-  - [ ] Shortcut recorder in Studio stops on Esc / save / Studio closing
+  - [ ] Shortcut recorder in Studio stops on Esc / save / Studio closing — records the current shortcut without toggling; rest not run
   - [ ] YouTube in a browser: Automation prompt once, lyrics then match the video
-  - [ ] `--glass-merge` (macOS 26): bubble glass placement
-  - [ ] Natural-scrolling on/off: swipe direction is right
+  - [ ] `--glass-merge` (macOS 26): bubble glass placement — FAIL on macOS 27: square grey container behind island + bubble while split
+  - [ ] Natural-scrolling on/off: swipe direction is right — off passes (synthetic); on not run
 
 ## 2. Test on Windows by hand
 
@@ -37,6 +37,9 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] Narrator / High Contrast / DPI change / charger / Bluetooth (older round-3 list)
 
 ## 3. Known issues / follow-ups
+
+- [ ] macOS: hover-open (90 ms) expands the pill before a two-finger swipe starts, so compact swipes rarely reach the track skip
+- [ ] macOS: Shelf and Timer pages are not localised (English under vi); Studio vi subtitles truncated
 
 - [ ] Windows: first toast of each app still shows twice when "hide system banner" is on; if the app crashes with it on, banners stay hidden until the option is turned off (no guard)
 - [ ] Windows: volume key at 0 % / 100 % still shows the native flyout when replacing it
