@@ -128,6 +128,10 @@ fn checked(result: Result<Checked, NetError>) {
         };
         Some(s.updater.checked(latest, &dyn_update::current_version(), &announced, &skipped))
     });
+    // A newer release: keep its notes for What's New (no network after the update).
+    if let Some(r) = STATE.with(|s| s.borrow().updater.release().cloned()) {
+        crate::onboarding::cache(&r);
+    }
     if let Some(Outcome::Announce(r)) = outcome {
         let v = r.version.to_string();
         eprintln!("22nd Dynamic: update {v} available");
@@ -274,6 +278,7 @@ fn install() {
     if demo {
         return demo_install(version, 0);
     }
+    crate::onboarding::cache(&release);
     // Not a bundle (`cargo run`): the release page only.
     let Some(bundle) = mac::running_bundle() else {
         open_url(&release.page);

@@ -37,6 +37,7 @@ dyn-win-system = { path = "../crates/dyn-win-system" }
 dyn-weather = { path = "../crates/dyn-weather" }
 dyn-quota = { path = "../crates/dyn-quota" }
 dyn-update = { path = "../crates/dyn-update" }
+dyn-onboard = { path = "../crates/dyn-onboard" }
 dyn-ipc = { path = "../crates/dyn-ipc" }
 # The read-only Rex watcher (`rex` CLI, hidden console).
 dyn-rex = { path = "../crates/dyn-rex" }

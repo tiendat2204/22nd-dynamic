@@ -15,6 +15,10 @@ use crate::version::Version;
 pub const MAX_JSON: u64 = 512 * 1024;
 /// Characters of the notes' first line kept for the card.
 pub const NOTE_MAX: usize = 90;
+/// Items of the notes kept for What's New ([`notes`]).
+pub const NOTES_MAX: usize = 8;
+/// Characters kept of one What's New item.
+pub const NOTE_ITEM_MAX: usize = 160;
 
 /// Which build an update is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +77,8 @@ pub struct Release {
     pub page: String,
     /// The notes' first meaningful line, cleaned ([`first_line`]); may be empty.
     pub note: String,
+    /// The notes as short plain items for What's New ([`notes`]); may be empty.
+    pub notes: Vec<String>,
     assets: Vec<Asset>,
 }
 
@@ -124,7 +130,8 @@ pub fn parse(json: &str) -> Result<Option<Release>, ParseError> {
     }
     let page = if valid_page(&raw.html_url) { raw.html_url } else { crate::releases_page() };
     let assets = raw.assets.into_iter().map(|a| Asset { name: a.name, url: a.browser_download_url, size: a.size }).collect();
-    Ok(Some(Release { version, page, note: first_line(raw.body.as_deref().unwrap_or("")), assets }))
+    let body = raw.body.as_deref().unwrap_or("");
+    Ok(Some(Release { version, page, note: first_line(body), notes: notes(body), assets }))
 }
 
 /// Only this repository's release pages are opened.
@@ -136,7 +143,7 @@ impl Release {
     /// A made-up release for `--demo-update` (no assets: never installable).
     pub fn demo(version: Version, note: &str) -> Release {
         let page = format!("{}/tag/v{version}", crate::releases_page());
-        Release { version, page, note: first_line(note), assets: Vec::new() }
+        Release { version, page, note: first_line(note), notes: notes(note), assets: Vec::new() }
     }
 
     /// The asset named exactly `name`, from an allowed host and whose URL
@@ -173,6 +180,63 @@ pub fn first_line(body: &str) -> String {
         return shorten(&text, NOTE_MAX);
     }
     String::new()
+}
+
+/// The notes as What's New items: list items and plain lines, Markdown
+/// reduced to text (as in [`first_line`]). Skipped: headings, badges, the
+/// sections about installing / checksums, and checksum or byline lines. A
+/// line listing several changes with " · " ("**New:** a · b · c") gives one
+/// item each. At most [`NOTES_MAX`] items of [`NOTE_ITEM_MAX`] characters.
+pub fn notes(body: &str) -> Vec<String> {
+    const SKIP_SECTIONS: [&str; 6] = ["install", "sha", "checksum", "verify", "download", "signature"];
+    let mut out: Vec<String> = Vec::new();
+    let mut skipping = false;
+    for line in body.lines() {
+        let l = line.trim();
+        if let Some(h) = l.strip_prefix('#') {
+            let h = h.trim_start_matches('#').trim().to_ascii_lowercase();
+            skipping = SKIP_SECTIONS.iter().any(|k| h.contains(k));
+            continue;
+        }
+        if skipping || l.is_empty() || l.starts_with("![") || l.starts_with('<') || l.starts_with("---") || l.starts_with("```") {
+            continue;
+        }
+        let item = l.trim_start_matches(['-', '*', '+', '>', ' ']);
+        // "1. A change" → "A change".
+        let item = item
+            .split_once(". ")
+            .filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            .map_or(item, |(_, rest)| rest);
+        let text = plain(item);
+        let lower = text.to_ascii_lowercase();
+        if text.is_empty() || lower.starts_with("sha-256") || lower.starts_with("sha256") || lower.starts_with("by ") {
+            continue;
+        }
+        let parts: Vec<&str> = text.split(" · ").map(str::trim).filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 3 {
+            for (i, p) in parts.iter().enumerate() {
+                // "New: AI status" → "AI status" (a short label before the first change).
+                let p = if i == 0 { p.split_once(": ").filter(|(label, _)| label.chars().count() <= 20).map_or(*p, |(_, rest)| rest) } else { p };
+                out.push(shorten(&capitalized(p), NOTE_ITEM_MAX));
+            }
+        } else {
+            out.push(shorten(&text, NOTE_ITEM_MAX));
+        }
+        if out.len() >= NOTES_MAX {
+            break;
+        }
+    }
+    out.truncate(NOTES_MAX);
+    out
+}
+
+/// The first letter upper-cased ("calendar …" → "Calendar …").
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
 }
 
 /// Markdown inline syntax off: `[text](url)` → text, `**`, `__`, `` ` `` gone.
@@ -309,5 +373,35 @@ mod tests {
         assert_eq!(s.chars().count(), NOTE_MAX);
         assert!(s.ends_with('…'));
         assert_eq!(first_line("[unclosed link"), "[unclosed link");
+    }
+
+    #[test]
+    fn notes_of_the_real_v0_2_0_release() {
+        let r = parse(SAMPLE).unwrap().unwrap();
+        assert_eq!(
+            r.notes,
+            vec![
+                "A native Dynamic Island for macOS (and Windows, preview) — written in Rust.",
+                "AI-agent status with Allow / Deny for Claude Code and Codex",
+                "AI usage ring (Claude / Codex)",
+                "Rex integration and long-command cards",
+                "Calendar next meeting with Join (macOS)",
+                "Per-app volume mixer",
+                "Split island polish, accessibility, many fixes.",
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_keep_list_items_and_skip_install_steps() {
+        let body = "## 0.3.3\n\n### What's new\n- **Faster** lyrics\n* A [new card](https://x.y)\n+ Smoother springs\n1. Numbered change\n\n### Install\n1. Download it\n- Drag it\n\n## Fixes\n- Crash on wake\n\nSHA-256: abc\nBy someone";
+        assert_eq!(notes(body), vec!["Faster lyrics", "A new card", "Smoother springs", "Numbered change", "Crash on wake"]);
+        assert!(notes("").is_empty());
+        assert!(notes("# Only a heading\n![badge](x)").is_empty());
+        let many: String = (0..20).map(|i| format!("- item {i}\n")).collect();
+        assert_eq!(notes(&many).len(), NOTES_MAX);
+        let long = format!("- {}", "y".repeat(400));
+        assert_eq!(notes(&long)[0].chars().count(), NOTE_ITEM_MAX);
+        assert_eq!(notes("- a\u{7}b"), vec!["a b"]);
     }
 }

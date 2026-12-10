@@ -16,6 +16,9 @@ use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
 
+mod onboard;
+pub use onboard::{onboarding_step, set_onboarding_step, set_whats_new_text, whats_new_text};
+
 pub const GITHUB_URL: &str = "https://github.com/tiendat2204/22nd-dynamic";
 /// Settings › Privacy & security › Notifications (notification access for apps).
 pub const NOTIFICATION_PRIVACY_URL: &str = "ms-settings:privacy-notifications";
@@ -303,6 +306,8 @@ pub fn page(section: Section, lang: Language) -> Page {
             Section::System => t("system.subtitle"),
             Section::Agents => t("agents.subtitle"),
             Section::About => "",
+            Section::WhatsNew => t("whatsnew.subtitle"),
+            Section::Welcome => "",
         },
     );
     let (hero, groups) = match section {
@@ -313,6 +318,11 @@ pub fn page(section: Section, lang: Language) -> Page {
         Section::System => (None, system(lang)),
         Section::Agents => (None, agents(lang)),
         Section::About => about(lang),
+        Section::WhatsNew => (None, onboard::whats_new(lang)),
+        Section::Welcome => {
+            let (title, subtitle, groups) = onboard::welcome(lang);
+            return Page { section, title, subtitle, hero: None, groups };
+        }
     };
     Page { section, title, subtitle, hero, groups }
 }
@@ -1061,7 +1071,7 @@ fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
             Row::new(t("update.auto"), text(t("update.auto.desc")), Control::Toggle { get: |c| c.updates.auto_check, set: |c, v| c.updates.auto_check = v }),
         ],
     );
-    (Some(hero), vec![updates, credits])
+    (Some(hero), vec![updates, onboard::about_group(lang), credits])
 }
 
 #[cfg(test)]
@@ -1136,7 +1146,8 @@ mod tests {
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices.
-        assert_eq!(shape(Section::About), [4, 4]);
+        // Between them, Getting started (the tour, What's New).
+        assert_eq!(shape(Section::About), [4, 2, 4]);
         assert_eq!(shape(Section::Agents), [4, 4]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);

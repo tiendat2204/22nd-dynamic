@@ -1379,7 +1379,7 @@ fn tick_progress() {
 }
 
 pub fn action(name: &str) {
-    if crate::backends::action(name) || crate::dev::action(name) || crate::update::action(name) {
+    if crate::backends::action(name) || crate::dev::action(name) || crate::update::action(name) || crate::onboarding::action(name) {
         return;
     }
     match name {
