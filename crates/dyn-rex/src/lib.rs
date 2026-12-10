@@ -1064,7 +1064,7 @@ impl Hub {
         }
         let started = self.perform(session, &DoAction::Later { block: block.to_string() }, move |ok| {
             if let Ok(mut r) = REFUSED.lock() {
-                *r = if ok { None } else { Some((Instant::now(), r.map_or(0, |(_, n)| n.saturating_add(1)))) };
+                *r = if ok { None } else { Some((Instant::now(), r.map_or(1, |(_, n)| n.saturating_add(1)))) };
             }
             set_remote(ok);
             PROBING.store(false, Ordering::Relaxed);
