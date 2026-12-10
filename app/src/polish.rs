@@ -277,6 +277,23 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
     }
 }
 
+// ---------------------------------------------------------------- volume HUD guard
+
+/// A reported volume at or below this is "0" (1/16 steps never land between).
+const ZERO_VOLUME: f32 = 1e-3;
+
+/// The level a volume HUD shows, or `None` to show none. A muted or non-zero
+/// report shows as is. A level of 0 shows only when the system's live volume
+/// (`live`, read again at that moment) agrees: a 0 from a stale or unknown
+/// state shows the live level instead, and nothing when the live volume is
+/// unknown — a HUD never claims "0" the system does not report.
+pub fn volume_hud_level(reported: f32, muted: bool, live: Option<f32>) -> Option<f32> {
+    if muted || reported > ZERO_VOLUME {
+        return Some(reported);
+    }
+    live.map(|v| v.clamp(0.0, 1.0))
+}
+
 // ---------------------------------------------------------------- dev flags
 
 /// `--glass-merge`: the macOS 26 `NSGlassEffectContainerView` experiment.
@@ -291,6 +308,17 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_zero_volume_hud_needs_the_system_to_agree() {
+        assert_eq!(volume_hud_level(0.5, false, None), Some(0.5));
+        assert_eq!(volume_hud_level(0.0, true, None), Some(0.0));
+        // Stale 0: the live level wins; unknown: no HUD.
+        assert_eq!(volume_hud_level(0.0, false, Some(0.375)), Some(0.375));
+        assert_eq!(volume_hud_level(0.0, false, None), None);
+        // The system really is at 0.
+        assert_eq!(volume_hud_level(0.0, false, Some(0.0)), Some(0.0));
     }
 
     #[test]

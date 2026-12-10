@@ -845,6 +845,16 @@ fn on_lock_key(h: HudState) {
 }
 
 fn on_hud(h: HudState) {
+    let mut h = h;
+    if h.kind == HudKind::Volume {
+        // Never a "0" HUD the system does not report (hand pass: one
+        // unexplained 0 during a swipe test) — re-read a 0 before showing it.
+        let live = if h.level <= 0.0 && !h.muted { dyn_mac_system::output_volume() } else { None };
+        match crate::polish::volume_hud_level(h.level, h.muted, live) {
+            Some(level) => h.level = level,
+            None => return,
+        }
+    }
     let icon = match h.kind {
         HudKind::CapsLock | HudKind::NumLock => return on_lock_key(h),
         // Slashed only when actually muted (VoiceOver: "Volume muted");

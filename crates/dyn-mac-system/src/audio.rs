@@ -249,6 +249,12 @@ pub(crate) fn device_volume(id: u32) -> Option<f32> {
     (!chans.is_empty()).then(|| (chans.iter().sum::<f32>() / chans.len() as f32).clamp(0.0, 1.0))
 }
 
+/// The default output's volume 0..=1 as the system reports it right now; `None` with no
+/// default output or no software volume (never a made-up 0 or 1).
+pub fn output_volume() -> Option<f32> {
+    default_output().and_then(device_volume)
+}
+
 pub(crate) fn device_muted(id: u32) -> bool {
     get::<u32>(id, MUTE).unwrap_or(0) != 0
 }
