@@ -420,12 +420,14 @@ impl MediaExtras {
         self.shuffle.root.SetIsVisible(shuffle.is_some())?;
         if let Some(on) = shuffle {
             self.shuffle.label.set_color(tint(on))?;
+            self.shuffle.set_on(c, on)?;
         }
         let repeat = d.repeat.filter(|_| d.has_media);
         self.repeat.root.SetIsVisible(repeat.is_some())?;
         if let Some(m) = repeat {
             self.repeat.label.set_text(&glyph_str(m.symbol()))?;
             self.repeat.label.set_color(tint(m.is_on()))?;
+            self.repeat.set_on(c, m.is_on())?;
         }
         let outputs = has_outputs(d);
         self.output.root.SetIsVisible(outputs)?;
