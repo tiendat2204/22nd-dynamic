@@ -276,7 +276,7 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
         },
         // Shared wording (`dyn_style::quota::card`), in the current language.
         SysNotice::Quota(q) => {
-            let c = dyn_style::quota::card(q, crate::settings::language(), crate::controller::unix_now());
+            let c = dyn_style::quota::card(q, quota_language(), quota_now());
             NoticeCard { icon: c.icon, status: c.status, title: Literal(c.title), subtitle: Some(Literal(c.subtitle)) }
         }
         // Shown as a plain pill, not a card (`controller::on_notice`).
@@ -287,6 +287,27 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
             subtitle: Some(Key(if *muted { "island.mixer.cue.muted" } else { "island.mixer.cue.quiet" })),
         },
     }
+}
+
+/// The quota card's language: the app's setting; English in host-side unit tests,
+/// where the macOS-only settings module is not built.
+#[cfg(target_os = "macos")]
+fn quota_language() -> dyn_settings::Language {
+    crate::settings::language()
+}
+#[cfg(not(target_os = "macos"))]
+fn quota_language() -> dyn_settings::Language {
+    dyn_settings::Language::En
+}
+
+/// Unix seconds now (the macOS-only controller's clock on the Mac).
+#[cfg(target_os = "macos")]
+fn quota_now() -> i64 {
+    crate::controller::unix_now()
+}
+#[cfg(not(target_os = "macos"))]
+fn quota_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- volume HUD guard

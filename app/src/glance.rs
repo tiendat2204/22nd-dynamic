@@ -695,14 +695,16 @@ mod tests {
     #[test]
     fn a_finished_download_reads_as_on_windows() {
         let tr = |k: &'static str| dyn_settings::i18n::t_in(dyn_settings::Language::En, k).to_string();
-        assert_eq!(download_done_text("report.pdf", tr), ("Downloaded".to_string(), "report.pdf · Click to show in Finder".to_string()));
-        assert_eq!(download_done_text("", tr).1, "Download · Click to show in Finder");
+        // The hint follows the platform (`.win` rows name the folder), so read it back.
+        let hint = tr(download::REVEAL_KEY);
+        assert_eq!(download_done_text("report.pdf", tr), ("Downloaded".to_string(), format!("report.pdf · {hint}")));
+        assert_eq!(download_done_text("", tr).1, format!("Download · {hint}"));
         let vi = |k: &'static str| dyn_settings::i18n::t_in(dyn_settings::Language::Vi, k).to_string();
-        assert_eq!(download_done_text(" ", vi).1, "Tệp tải xuống · Nhấn để xem trong Finder");
+        assert_eq!(download_done_text(" ", vi).1, format!("Tệp tải xuống · {}", vi(download::REVEAL_KEY)));
         // A long name is cut (as on Windows), the hint kept whole.
         let long = format!("{}.zip", "a".repeat(80));
         let sub = download_done_text(&long, tr).1;
-        assert_eq!(sub, format!("{}… · Click to show in Finder", "a".repeat(download::NAME_MAX - 1)));
+        assert_eq!(sub, format!("{}… · {hint}", "a".repeat(download::NAME_MAX - 1)));
     }
 
     #[test]
