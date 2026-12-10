@@ -511,7 +511,8 @@ fn handle(ev: Event) {
         Event::Bluetooth(b) => on_bluetooth(b),
         Event::Hud(h) => on_hud(h),
         Event::Fullscreen(on) => {
-            let hide = on && crate::settings::read(|c| c.island.fullscreen_autohide);
+            // Also hidden while Rex's Quick Terminal is down over the top edge.
+            let hide = crate::dev::hide_for(on && crate::settings::read(|c| c.island.fullscreen_autohide));
             island::with(|i| i.set_suppressed(hide)).unwrap_or(())
         }
         Event::Privacy(p) => {
@@ -1374,6 +1375,7 @@ fn refresh_island() {
             };
             let entry = |id: u64| s.arbiter.get(id).map(|e| (e.kind, activity_now(id, &e.payload, arrival)));
             view = paired(v, view, media, timer_now.as_ref(), entry);
+            crate::dev::fill_elapsed(view.pair.as_mut(), v, &s.arbiter, clock());
         }
         let has = s.now.as_ref().is_some_and(|n| n.track_key() == s.lyrics_key) && !s.lines.is_empty();
         let pos = s.clock.position(Instant::now());

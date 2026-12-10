@@ -296,18 +296,19 @@ pub mod layout {
         pub bar: Option<Rect>,
     }
 
-    /// Lay the card out for the measured widths of its texts: as wide as the
-    /// longer row needs, within [`MIN_W`]..=[`MAX_W`]; a title too long for
-    /// [`MAX_W`] gets what is left (its label truncates it).
+    /// Lay the card out for the measured widths of its texts. Every command
+    /// card is [`MAX_W`] wide (the alert card's width) whatever its state
+    /// says: done, failed and running keep one shape, so a state change
+    /// springs the content, never the width. A title too long gets what is
+    /// left (its label truncates it); `line_w` no longer sizes the card.
     pub fn command_rects(title_w: f32, trailing_w: f32, line_w: f32, hint: bool) -> CommandRects {
+        let _ = (title_w, line_w);
         let inset = (H - DISC) / 2.0;
         let x = inset + DISC + GAP;
         let trailing_w = trailing_w.max(0.0).ceil();
         let gap = |w: f32| if w > 0.0 { COL_GAP } else { 0.0 };
         let hint_w = if hint { HINT } else { 0.0 };
-        let row1 = title_w.max(0.0).ceil() + gap(trailing_w) + trailing_w;
-        let row2 = line_w.max(0.0).ceil() + gap(hint_w) + hint_w;
-        let w = (x + row1.max(row2) + TRAIL).clamp(MIN_W, MAX_W).round();
+        let w = MAX_W;
         let right = w - TRAIL;
         CommandRects {
             size: (w, H),
@@ -423,33 +424,31 @@ mod tests {
     }
 
     #[test]
-    fn compact_card_fits_its_content() {
+    fn every_command_card_has_one_width() {
         use layout::*;
-        // "cargo build" (11 mono cells) and "3m 34s": far narrower than the alert card.
+        // "cargo build" and "3m 34s": short, yet the family's (the alert card's) width.
         let r = command_rects(94.0, 44.0, 52.0, false);
         let x = (H - DISC) / 2.0 + DISC + GAP;
-        assert_eq!(r.size, (x + 94.0 + COL_GAP + 44.0 + TRAIL, H));
-        assert!(r.size.0 < crate::alert::SIZE.0);
+        assert_eq!(r.size, (crate::alert::SIZE.0, H));
         assert_eq!(r.title.x, x);
-        assert_eq!(r.title.w, 94.0);
         assert_eq!(r.trailing.right(), r.size.0 - TRAIL);
         assert!(r.title.right() + COL_GAP <= r.trailing.x);
         assert!(r.line.y >= r.title.bottom() && r.line.bottom() <= H);
         assert_eq!(r.hint, None);
         // The disc is centred on the leading cap.
         assert_eq!((r.disc.x + DISC / 2.0, r.disc.y + DISC / 2.0), (H / 2.0, H / 2.0));
-        // Tiny content: the minimum width; huge: the maximum, the title truncates.
-        assert_eq!(command_rects(10.0, 10.0, 10.0, false).size.0, MIN_W);
+        // Done, failed or running, tiny or huge content: one width (the title truncates).
+        assert_eq!(command_rects(10.0, 10.0, 10.0, false).size.0, MAX_W);
+        assert_eq!(live_rects(94.0, 44.0, false, false).size.0, MAX_W);
         let wide = command_rects(900.0, 44.0, 50.0, true);
         assert_eq!(wide.size.0, MAX_W);
         assert_eq!(wide.title.right() + COL_GAP, wide.trailing.x);
         assert_eq!(wide.trailing.right(), MAX_W - TRAIL);
-        // A long second row widens the card; the hint ends it.
+        // The hint ends the second row.
         let r = command_rects(94.0, 44.0, 200.0, true);
         let hint = r.hint.unwrap();
         assert_eq!(hint.right(), r.size.0 - TRAIL);
         assert_eq!(r.line.right() + COL_GAP, hint.x);
-        assert_eq!(r.line.w, 200.0);
         // No duration: the title takes the row.
         let r = command_rects(94.0, 0.0, 52.0, false);
         assert_eq!(r.title.right(), r.size.0 - TRAIL);

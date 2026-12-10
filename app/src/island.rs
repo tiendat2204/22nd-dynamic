@@ -512,6 +512,9 @@ pub struct Island {
     /// A clock minute / lyric line came while hidden: drawn on the next show.
     clock_stale: Cell<bool>,
     lyric_stale: Cell<bool>,
+    /// Compact / expanded sizes before the lyric changed (taken once, before
+    /// the first change since the last draw), so the draw can tell a resize.
+    lyric_base: Cell<Option<(NSSize, NSSize, bool)>>,
 }
 
 /// The lyric parts of the display ([`Island::set_lyric`]: a line change
@@ -2946,6 +2949,7 @@ impl Island {
             pair_hover: Cell::new(None),
             clock_stale: Cell::new(false),
             lyric_stale: Cell::new(false),
+            lyric_base: Cell::new(None),
         }
     }
 
@@ -4512,6 +4516,7 @@ impl Island {
         let bubble_changed = old_bubble != d.bubble.is_some();
         let old_compact = self.size_for(Mode::Compact);
         let old_expanded = self.size_for(Mode::Expanded);
+        let old_pill = self.lyric_pill();
         let old_idle_w = self.resting_idle_w();
         // Side by side: a side whose member changes in place cross-fades
         // (set up before its new content lands).
@@ -4536,7 +4541,7 @@ impl Island {
         }
         if self.mode() == Mode::Compact
             && self.resting_mode() == Mode::Compact
-            && self.size_for(Mode::Compact) != old_compact
+            && (self.size_for(Mode::Compact) != old_compact || self.lyric_pill() != old_pill)
         {
             // Lyric pill stretches to each line; notch island grows its lyric row.
             self.apply(Mode::Compact, true);
@@ -6187,6 +6192,9 @@ impl Island {
     /// parts redraw, and the island resizes only if a lyric pill / row needs
     /// it — no full refresh. Off screen: kept, drawn on the next show.
     pub fn set_lyric(&self, l: LyricLine) {
+        if self.lyric_base.get().is_none() {
+            self.lyric_base.set(Some((self.size_for(Mode::Compact), self.size_for(Mode::Expanded), self.lyric_pill())));
+        }
         {
             let mut d = self.display.borrow_mut();
             d.lyric = l.lyric;
@@ -6205,8 +6213,10 @@ impl Island {
     }
 
     fn draw_lyric(&self) {
-        let old_compact = self.size_for(Mode::Compact);
-        let old_expanded = self.size_for(Mode::Expanded);
+        let (old_compact, old_expanded, old_pill) = self
+            .lyric_base
+            .take()
+            .unwrap_or_else(|| (self.size_for(Mode::Compact), self.size_for(Mode::Expanded), self.lyric_pill()));
         {
             let d = self.display.borrow();
             self.render_compact_text(&d);
@@ -6215,7 +6225,9 @@ impl Island {
         }
         self.sync_karaoke();
         let mode = self.mode();
-        if mode == Mode::Compact && self.resting_mode() == Mode::Compact && self.size_for(Mode::Compact) != old_compact {
+        // Title <-> lyric layout can switch at the same size (art, text frame).
+        let relayout = self.size_for(Mode::Compact) != old_compact || self.lyric_pill() != old_pill;
+        if mode == Mode::Compact && self.resting_mode() == Mode::Compact && relayout {
             // A lyric pill stretches to the line; the notch grows its lyric row.
             self.apply(Mode::Compact, true);
         } else if mode == Mode::Expanded && self.size_for(Mode::Expanded) != old_expanded {
