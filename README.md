@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/now-playing-expanded.png" width="600" alt="Expanded island showing the track that is playing, with artwork, progress and controls">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/now-playing-expanded-dark.webp"><img src="docs/screenshots/now-playing-expanded-light.webp" width="720" alt="Expanded island playing a demo track: artwork, title, progress, controls and synced lyrics"></picture>
 </p>
 
 ## What it is
@@ -38,16 +38,27 @@ loop, so an idle island costs close to nothing. There is no Electron and no web 
 
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/notch-compact.png" width="380" alt="Black compact island merged with the notch"><br><sub>Notch mode: black, merged with the notch</sub></td>
-    <td align="center"><img src="docs/screenshots/notch-expanded.png" width="380" alt="Expanded island growing out of the notch"><br><sub>Notch mode, expanded</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notch-compact-dark.webp"><img src="docs/screenshots/notch-compact-light.webp" width="380" alt="Black compact island merged with the notch, showing the current lyric"></picture><br><sub>Notch mode: black, merged with the notch</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notch-expanded-dark.webp"><img src="docs/screenshots/notch-expanded-light.webp" width="380" alt="Expanded island growing out of the notch"></picture><br><sub>Notch mode, expanded</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/now-playing-compact.png" width="380" alt="Compact glass pill"><br><sub>Floating pill on displays without a notch</sub></td>
-    <td align="center"><img src="docs/screenshots/demo-expanded.png" width="380" alt="Expanded island in Liquid Glass"><br><sub>Liquid Glass with rim light (macOS 26)</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/now-playing-compact-dark.webp"><img src="docs/screenshots/now-playing-compact-light.webp" width="380" alt="Compact pill under the menu bar on a display without a notch"></picture><br><sub>Floating pill on displays without a notch</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/split-island-dark.webp"><img src="docs/screenshots/split-island-light.webp" width="380" alt="Compact media pill with a charging bubble split off beside it"></picture><br><sub>Split island: a second activity as a bubble</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/widget-shelf.png" width="380" alt="Shelf tab holding files"><br><sub>Shelf</sub></td>
-    <td align="center"><img src="docs/screenshots/widget-timer.png" width="380" alt="Focus timer tab"><br><sub>Focus timer</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/agent-ask-dark.webp"><img src="docs/screenshots/agent-ask-light.webp" width="380" alt="Claude Code asking to run a two-line command, with Always Allow, Deny and Allow"></picture><br><sub>AI agent asks: Allow / Deny from the island</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/long-command-dark.webp"><img src="docs/screenshots/long-command-light.webp" width="380" alt="Card saying cargo build finished after 3 minutes 34 seconds"></picture><br><sub>Long command finished (Rex or any shell)</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/calendar-join-dark.webp"><img src="docs/screenshots/calendar-join-light.webp" width="380" alt="Meeting card for Design standup starting in 1 minute, with a Join button"></picture><br><sub>Next meeting with Join</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mixer-apps-dark.webp"><img src="docs/screenshots/mixer-apps-light.webp" width="380" alt="Output picker on its Apps view with a volume slider per app"></picture><br><sub>Per-app volume mixer</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/widget-shelf-dark.webp"><img src="docs/screenshots/widget-shelf-light.webp" width="380" alt="Shelf tab holding four files, with AirDrop and Clear"></picture><br><sub>Shelf</sub></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/widget-timer-dark.webp"><img src="docs/screenshots/widget-timer-light.webp" width="380" alt="Focus timer tab set to 25 minutes"></picture><br><sub>Focus timer</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ai-usage-ring-dark.webp"><img src="docs/screenshots/ai-usage-ring-light.webp" width="380" alt="Idle island with the clock and an orange AI usage ring at 86 percent"></picture><br><sub>AI usage ring</sub></td>
   </tr>
 </table>
 
@@ -195,7 +206,7 @@ packaging/make-dmg.sh                         # universal .app + DMG → target/
 ```
 
 Set `CODESIGN_IDENTITY="Developer ID Application: …"` to sign with a real identity; the default is ad-hoc.
-Useful flags: `--demo`, `--fake-notch`, `--expanded`, `--demo-split`, `--demo-calendar`.
+Useful flags: `--demo`, `--fake-notch`, `--expanded`, `--page=shelf|timer|system`, `--demo-split`, `--demo-calendar`, `--demo-mixer`, `--demo-agent`, `--demo-command`, `--demo-no-media --demo-quota`. The demo track is made up and its artwork is `assets/demo/artwork.jpg`.
 
 **Windows**
 
