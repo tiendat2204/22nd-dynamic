@@ -14,11 +14,16 @@
 //!   streaming download (redirects only to allowed hosts).
 //! - [`mac`] (macOS): the install steps (mount, check the bundle, copy,
 //!   relaunch script).
+//! - [`archive`]: the Windows zip's defensive reader and extractor.
+//! - [`win`]: the Windows install plan (names, the package check, argument
+//!   quoting, the `--apply-update` swap and its rollback), pure and tested
+//!   everywhere; `app-win` supplies the Win32 calls.
 //!
 //! Nothing here runs anything taken from the release (notes, names, URLs):
 //! names are rebuilt from a validated version, paths are passed to tools as
 //! separate arguments.
 
+pub mod archive;
 pub mod hosts;
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -28,6 +33,7 @@ pub mod release;
 pub mod state;
 pub mod verify;
 pub mod version;
+pub mod win;
 
 pub use release::{Platform, Release};
 pub use state::{Outcome, Phase, Trigger, Updater};
