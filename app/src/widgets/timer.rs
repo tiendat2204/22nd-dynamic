@@ -691,7 +691,10 @@ impl TimerView {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         let running = matches!(phase, Phase::Running { .. }) && left > 0.0;
-        p.setStrokeEnd(if running { 0.0 } else { frac });
+        // At rest (Ready) only the grey track shows: a full accent ring
+        // would read as "done" (UI/UX audit, timer).
+        let ready = matches!(phase, Phase::Ready);
+        p.setStrokeEnd(if running || ready { 0.0 } else { frac });
         CATransaction::commit();
         if running {
             let anim = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("strokeEnd")));

@@ -50,6 +50,40 @@ pub fn rects() -> AlertRects {
     }
 }
 
+/// The trailing slot (Apple's trailing presentation: a battery level, the
+/// time): the leading tile mirrored, so it shares the trailing cap's centre.
+pub const SLOT: f32 = TILE;
+/// The two small capsules (Later over Mute) of a Rex card in the slot.
+pub const BUTTON_W: f32 = 64.0;
+pub const BUTTON_H: f32 = 24.0;
+pub const BUTTON_GAP: f32 = 6.0;
+
+/// The trailing slot's rect, `w` wide (a value's measured width, at most
+/// [`SLOT`] + 8; the buttons' [`BUTTON_W`]), right-aligned on the mirrored tile.
+pub fn slot(w: f32) -> Rect {
+    let w = w.clamp(0.0, BUTTON_W);
+    Rect::new(SIZE.0 - INSET - w, INSET, w, SLOT)
+}
+
+/// The card's parts with a trailing slot `w` wide (0: none): the text
+/// stops [`GAP`] before it.
+pub fn rects_with(w: f32) -> AlertRects {
+    let mut r = rects();
+    if w > 0.0 {
+        let right = slot(w).x - GAP;
+        r.title.w = (right - r.title.x).max(0.0);
+        r.subtitle.w = r.title.w;
+    }
+    r
+}
+
+/// Later and Mute, stacked in the trailing slot.
+pub fn buttons() -> [Rect; 2] {
+    let s = slot(BUTTON_W);
+    let top = s.y + (s.h - 2.0 * BUTTON_H - BUTTON_GAP) / 2.0;
+    [Rect::new(s.x, top, BUTTON_W, BUTTON_H), Rect::new(s.x, top + BUTTON_H + BUTTON_GAP, BUTTON_W, BUTTON_H)]
+}
+
 /// The card's dwell: counts down while shown, holds while hovered. Times are
 /// seconds on any monotonic clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +172,25 @@ mod tests {
             assert!(((x - cx).powi(2) + (y - cy).powi(2)).sqrt() < RADIUS, "({x}, {y})");
         }
         const { assert!(GLYPH_PT < TILE) };
+    }
+
+    #[test]
+    fn the_trailing_slot_mirrors_the_tile_inside_the_cap() {
+        let s = slot(30.0);
+        assert_eq!((s.right(), s.y, s.h), (SIZE.0 - INSET, INSET, TILE));
+        assert_eq!(slot(500.0).w, BUTTON_W, "never wider than the buttons");
+        let r = rects_with(30.0);
+        assert_eq!(r.title.right(), s.x - GAP);
+        assert_eq!(rects_with(0.0), rects());
+        let [later, mute] = buttons();
+        assert!(later.bottom() + BUTTON_GAP <= mute.y + 0.01);
+        let (cx, cy) = (SIZE.0 - RADIUS, RADIUS);
+        for b in [later, mute] {
+            for (x, y) in [(b.right(), b.y), (b.right(), b.bottom())] {
+                assert!(((x - cx).powi(2) + (y - cy).powi(2)).sqrt() < RADIUS, "({x}, {y}) inside the cap");
+            }
+        }
+        assert!(rects_with(BUTTON_W).title.w > 150.0, "the title keeps room");
     }
 
     #[test]

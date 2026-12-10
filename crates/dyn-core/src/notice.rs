@@ -40,6 +40,20 @@ pub enum SysNotice {
     MixerQuiet { name: String, muted: bool },
 }
 
+/// The glyph (SF Symbol name) for the "output changed" notice: the same
+/// earbuds / headphones mark the Bluetooth alert and the output button use
+/// for such a device, else the speaker.
+pub fn output_symbol(name: &str) -> &'static str {
+    let n = name.to_lowercase();
+    if ["airpods", "buds", "earbuds", "earphones"].iter().any(|k| n.contains(k)) {
+        "airpods"
+    } else if ["headphone", "headset", "wh-", "wf-", "beats", "hands-free"].iter().any(|k| n.contains(k)) {
+        "headphones"
+    } else {
+        "hifispeaker.fill"
+    }
+}
+
 /// Which alert groups are on (`system.notify_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NoticeKinds {
@@ -198,6 +212,15 @@ pub fn gated(inner: EventSink) -> (EventSink, NoticeHandle) {
 mod tests {
     use super::*;
     use crate::{AudioDevice, AudioDeviceKind};
+
+    #[test]
+    fn the_output_notice_uses_the_devices_own_mark() {
+        assert_eq!(output_symbol("AirPods Pro"), "airpods");
+        assert_eq!(output_symbol("Galaxy Buds2"), "airpods");
+        assert_eq!(output_symbol("Headphones (WH-1000XM5)"), "headphones");
+        assert_eq!(output_symbol("Speakers (Realtek Audio)"), "hifispeaker.fill");
+        assert_eq!(output_symbol(""), "hifispeaker.fill");
+    }
 
     fn bat(percent: u8, on_ac: bool) -> PowerState {
         PowerState { has_battery: true, percent, charging: on_ac && percent < 100, on_ac, minutes_remaining: None }

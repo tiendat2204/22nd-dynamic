@@ -80,6 +80,8 @@ mod meeting;
 #[cfg(windows)]
 mod update;
 #[cfg(windows)]
+mod onboarding;
+#[cfg(windows)]
 mod menu;
 #[cfg(windows)]
 mod morph;
@@ -364,7 +366,9 @@ fn run() -> windows::core::Result<()> {
     window::set_dpi_awareness();
     let queue = window::dispatcher_queue()?;
     ui::init()?;
+    onboarding::probe();
     let cfg = settings::load();
+    onboarding::launch(demo);
 
     let panel = Panel::create()?;
     // Screen readers: activities are announced on the hit window's element.

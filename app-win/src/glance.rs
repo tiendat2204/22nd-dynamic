@@ -214,7 +214,7 @@ pub fn notice_activity(n: &SysNotice, lang: Language) -> Activity {
     let (icon, text, tint) = match n {
         SysNotice::OutputChanged { name } => {
             let name = if name.trim().is_empty() { t("island.output") } else { crate::system::short(name.trim(), 32) };
-            ("hifispeaker.fill", format!("{name}{SEP}{}", t("island.notice.output")), BLUE)
+            (dyn_core::notice::output_symbol(&name), format!("{name}{SEP}{}", t("island.notice.output")), BLUE)
         }
         SysNotice::MicMuted(true) => ("mic.slash.fill", t("island.notice.mic_muted"), SYSTEM_RED),
         SysNotice::MicMuted(false) => ("mic.fill", t("island.notice.mic_on"), SYSTEM_GREEN),
@@ -433,7 +433,9 @@ mod tests {
             let a = notice_activity(&n, Language::En);
             assert!(crate::icons::glyph(&a.icon).is_some(), "{n:?}: no glyph for {}", a.icon);
             let al = crate::polish::alert_for(&a.icon, &a.text).unwrap_or_else(|| panic!("{n:?} is not a card"));
-            assert_eq!((al.title.as_str(), al.subtitle.as_str(), al.status), (title, sub, status), "{n:?}");
+            // A level ("100%", "65 W") sits in the trailing slot instead of the subtitle.
+            let line = if al.subtitle.is_empty() { al.trailing.as_str() } else { al.subtitle.as_str() };
+            assert_eq!((al.title.as_str(), line, al.status), (title, sub, status), "{n:?}");
             for lang in [Language::Vi, Language::Zh] {
                 let a = notice_activity(&n, lang);
                 assert!(crate::polish::alert_for(&a.icon, &a.text).is_some_and(|al| !al.title.is_empty()), "{n:?} {lang:?}");

@@ -528,6 +528,7 @@ mod tests {
             app: "claude-code".into(),
             title: String::new(),
             msg: msg.into(),
+            ..Default::default()
         };
         let c = rex_card(&ch(RexState::Blocked, "Allow edit?"), en).unwrap();
         assert_eq!((c.status, c.title.as_str(), c.subtitle.as_str()), (Status::Blocked, "api", "Waiting for you · Allow edit?"));

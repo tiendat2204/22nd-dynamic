@@ -52,6 +52,14 @@
 //! offset in its slot) and fades out while the incoming one fades in at its
 //! rest rect.
 //!
+//! Shape first, content last: incoming content that doesn't travel (a mode
+//! root, an unshared view) waits for the shape ([`content_hold`]). On a
+//! collapse it comes in once the height is within [`SETTLE_RATIO`] of the
+//! compact height — before, the compact lyric sat at its final spot while
+//! the shape was still ~150 pt tall and then overlapped the shrinking art;
+//! on an expand once the shape has covered [`GROW_SHARE`] of its travel, so
+//! the content isn't cut by a shape that is still small.
+//!
 //! Marquee: the expanded title's scroll is off whenever the island isn't
 //! expanded on the Media page, so a collapse stops it at once; an expand
 //! (re)starts it, and its first `MARQUEE.dwell` (1.5 s, `DelayTime` on the
@@ -59,9 +67,7 @@
 //! once the title is at rest — no timer needed.
 
 use dyn_style::layout::{media, CompactRects, Mode, Page, Rect, TAB_ROW};
-use dyn_style::{timing, Motion};
-#[cfg(test)]
-use dyn_style::Spring;
+use dyn_style::{timing, Motion, Spring};
 
 // The scalar decisions shared with macOS (slots, FLIP scales and corners,
 // the content lag, the shared fade, the settle time) are `dyn_style::morph`.
@@ -233,6 +239,55 @@ pub fn title_places(compact: &CompactRects, pages: Rect, compact_pt: f32, expand
     Places {
         anchor: [left_mid(compact.text), left_mid(Rect::new(mx + t.x, my + t.y, t.w, t.h))],
         refs: [compact_pt, expanded_pt],
+    }
+}
+
+/// Collapsing: incoming content waits until the height is within this
+/// factor of where it is going.
+pub const SETTLE_RATIO: f32 = 1.3;
+/// Expanding: incoming content waits until the shape has covered this
+/// share of its height travel.
+pub const GROW_SHARE: f32 = 0.5;
+/// Longest a hold can be (a slow spring still shows its content).
+const HOLD_MAX: f64 = 0.6;
+
+/// Seconds after the shape starts until incoming content may fade in: its
+/// height springs `from` → `to` on `spring` after `delay` (the axis plan's
+/// height leg). Growing, it also waits until the height reaches `clear`
+/// (capped at `to`): the bottom of the content's always-visible controls,
+/// so the shape's edge doesn't cut them as they appear. 0 when the height
+/// doesn't change.
+pub fn content_hold(spring: Spring, delay: f64, from: f32, to: f32, clear: f32) -> f64 {
+    let (from, to) = (f64::from(from), f64::from(to));
+    let clear = if clear.is_finite() { f64::from(clear).min(to) } else { 0.0 };
+    if !(from.is_finite() && to.is_finite()) || (to - from).abs() < 1.0 {
+        return 0.0;
+    }
+    let ready = |h: f64| {
+        if to < from {
+            h <= to * f64::from(SETTLE_RATIO)
+        } else {
+            (h - from) / (to - from) >= f64::from(GROW_SHARE) && h >= clear
+        }
+    };
+    const STEP: f64 = 1.0 / 240.0;
+    let mut t = 0.0;
+    while t < HOLD_MAX {
+        if ready(spring.state_at(t, from, to, 0.0).0) {
+            break;
+        }
+        t += STEP;
+    }
+    (delay.max(0.0) + t).min(HOLD_MAX)
+}
+
+/// `step` (an incoming view's fade) held until `hold`: its delay is at
+/// least that. Outgoing steps are left alone.
+pub fn held(step: Step, hold: f64) -> Step {
+    if step.to > 0.0 && hold > step.delay {
+        Step { delay: hold, ..step }
+    } else {
+        step
     }
 }
 
@@ -410,6 +465,58 @@ mod tests {
         assert_eq!(title.refs, [12.0, 15.0]);
         // Expanded is an enlarged compact: the art stays leading, the title follows it.
         assert!(art.anchor[0].0 < title.anchor[0].0 && art.anchor[1].0 < title.anchor[1].0);
+    }
+
+    #[test]
+    fn collapse_holds_content_until_the_height_has_nearly_settled() {
+        let compact = size(Mode::Compact).1;
+        let expanded = 220.0;
+        for s in [Spring::SMOOTH, Spring { duration: 0.45, bounce: 0.0 }] {
+            let hold = content_hold(s, 0.0, expanded, compact, 0.0);
+            let (h, _) = s.state_at(hold, f64::from(expanded), f64::from(compact), 0.0);
+            assert!(h <= f64::from(compact * SETTLE_RATIO) + 0.5, "{s:?}: h {h} at {hold}");
+            // Not much earlier: the shape was still tall just before.
+            let (before, _) = s.state_at(hold - 0.03, f64::from(expanded), f64::from(compact), 0.0);
+            assert!(before > f64::from(compact) * 1.2, "{s:?}");
+            // Well after the old 0.08 s in-delay, still under the budget.
+            assert!(hold > timing::CONTENT.in_delay + 0.08 && hold < HOLD_MAX, "{s:?} {hold}");
+        }
+    }
+
+    #[test]
+    fn expand_holds_content_until_half_the_travel() {
+        let s = Spring::SNAPPY;
+        let hold = content_hold(s, 0.02, 36.0, 220.0, 0.0);
+        let (h, _) = s.state_at(hold - 0.02, 36.0, 220.0, 0.0);
+        assert!(h >= 36.0 + 0.5 * 184.0 - 0.5);
+        assert!(hold < 0.2, "{hold}");
+    }
+
+    #[test]
+    fn expand_waits_until_the_controls_clear_the_edge() {
+        let s = Spring { duration: 0.5 * 1.04, bounce: 0.15 };
+        let clear = 184.0;
+        let hold = content_hold(s, 0.02, 36.0, 214.0, clear);
+        let (h, _) = s.state_at(hold - 0.02, 36.0, 214.0, 0.0);
+        assert!(h >= f64::from(clear) - 0.5, "h {h}");
+        assert!(hold > content_hold(s, 0.02, 36.0, 214.0, 0.0) && hold < HOLD_MAX, "{hold}");
+        // A clear past the target never waits for more than the target.
+        assert!(content_hold(s, 0.0, 36.0, 214.0, 900.0) < HOLD_MAX);
+    }
+
+    #[test]
+    fn no_height_change_no_hold() {
+        assert_eq!(content_hold(Spring::SMOOTH, 0.0, 36.0, 36.0, 0.0), 0.0);
+        assert_eq!(content_hold(Spring::SMOOTH, 0.0, f32::NAN, 36.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn held_delays_only_incoming_fades() {
+        let inn = Step { to: 1.0, duration: 0.3, delay: 0.08 };
+        assert_eq!(held(inn, 0.25), Step { delay: 0.25, ..inn });
+        assert_eq!(held(inn, 0.02), inn);
+        let out = Step { to: 0.0, duration: 0.12, delay: 0.0 };
+        assert_eq!(held(out, 0.25), out);
     }
 
     #[test]

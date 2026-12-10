@@ -175,7 +175,124 @@ fn ease_scale(layer: &CALayer, from: f64, to: f64, duration: f64) {
     layer.addAnimation_forKey(&a, Some(&NSString::from_str("scale")));
 }
 
+// ---------------------------------------------------------------- OS version gates
+
+/// The running macOS is at least `major.minor` (asked once per pair).
+pub fn os_at_least(major: isize, minor: isize) -> bool {
+    use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+    thread_local! {
+        static SEEN: RefCell<HashMap<(isize, isize), bool>> = RefCell::new(HashMap::new());
+    }
+    SEEN.with(|s| {
+        *s.borrow_mut().entry((major, minor)).or_insert_with(|| {
+            NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+                majorVersion: major,
+                minorVersion: minor,
+                patchVersion: 0,
+            })
+        })
+    })
+}
+
+/// The system's own volume / brightness HUD is the segmented bar under the
+/// menu-bar icon (macOS 27.2+): `HudStyle::Auto` draws segments too.
+pub fn system_hud_segmented() -> bool {
+    os_at_least(27, 2)
+}
+
+/// macOS 27's Liquid Glass follows System Settings › Appearance (the clear
+/// ↔ opaque slider): `glass.follow_system` leaves the darkening to it.
+pub fn system_glass_slider() -> bool {
+    os_at_least(27, 0)
+}
+
+/// SF Symbols 7 Variable Draw (`NSImageSymbolVariableValueModeDraw`,
+/// macOS 26+): the symbol configuration class answers the selector.
+pub fn variable_draw() -> bool {
+    thread_local! {
+        static ON: bool = AnyClass::get(c"NSImageSymbolConfiguration")
+            .is_some_and(|c| c.class_method(sel!(configurationWithVariableValueMode:)).is_some())
+            && os_at_least(26, 0);
+    }
+    ON.with(|o| *o)
+}
+
 // ---------------------------------------------------------------- symbol effects
+
+/// SF Symbols 7 Draw On (`NSSymbolDrawOnEffect`, by layer) and the Draw Off
+/// that hides the glyph first, when the system has them (macOS 26+).
+fn draw_effects() -> Option<(Retained<AnyObject>, Retained<AnyObject>)> {
+    if !os_at_least(26, 0) {
+        return None;
+    }
+    let on_cls = AnyClass::get(c"NSSymbolDrawOnEffect")?;
+    let off_cls = AnyClass::get(c"NSSymbolDrawOffEffect")?;
+    unsafe {
+        let on: Option<Retained<AnyObject>> = msg_send![on_cls, effect];
+        let on = on?;
+        let off: Option<Retained<AnyObject>> = msg_send![off_cls, effect];
+        let off = off?;
+        let by_layer: bool = msg_send![&*on, respondsToSelector: sel!(effectWithByLayer)];
+        let layered: Option<Retained<AnyObject>> = if by_layer { msg_send![&*on, effectWithByLayer] } else { None };
+        let on = layered.unwrap_or(on);
+        Some((on, off))
+    }
+}
+
+/// How long a Draw On arrival may take before its effects are cleared (the
+/// glyph then simply shows, whatever the effect did).
+const DRAW_ON_CLEANUP: f64 = 1.0;
+
+/// An arriving glyph (HUD, alert card): Draw On where SF Symbols 7 has it
+/// and the glyph is an SF Symbol (macOS 26+), replacing the default bounce
+/// (`effect` Bounce); every other effect, a drawn mark (Phosphor, logo) and
+/// older systems keep [`symbol_effect`].
+pub fn arrival_effect(view: &NSImageView, effect: SymbolEffect, delay: f64) {
+    let s = motion::springs();
+    let drawn = view.image().is_some_and(|i| crate::island::is_drawn(&i));
+    let can = effect == SymbolEffect::Bounce
+        && effect.allowed(&s)
+        && !s.fade
+        && !drawn
+        && view.respondsToSelector(sel!(addSymbolEffect:options:animated:));
+    let Some((on, off)) = draw_effects().filter(|_| can) else {
+        symbol_effect(view, effect, delay);
+        return;
+    };
+    let Some(once) = native_options(false) else {
+        symbol_effect(view, effect, delay);
+        return;
+    };
+    let gen = effect_gen(view);
+    let view = view.retain();
+    let run = move || {
+        if effect_gen(&view) != gen {
+            return;
+        }
+        unsafe {
+            // Hidden at once, then drawn in stroke by stroke.
+            let _: () = msg_send![&*view, addSymbolEffect: &*off, options: &*once, animated: false];
+            let _: () = msg_send![&*view, addSymbolEffect: &*on, options: &*once, animated: true];
+        }
+        // Whatever the system made of the pair, the glyph ends up plainly
+        // shown (no glyph left drawn off).
+        let view2 = view.clone();
+        crate::island::dispatch_after(secs(DRAW_ON_CLEANUP), move || {
+            if effect_gen(&view2) == gen && view2.respondsToSelector(sel!(removeAllSymbolEffectsWithOptions:animated:)) {
+                if let Some(o) = native_options(false) {
+                    unsafe {
+                        let _: () = msg_send![&*view2, removeAllSymbolEffectsWithOptions: &*o, animated: false];
+                    }
+                }
+            }
+        });
+    };
+    if delay > 0.0 {
+        crate::island::dispatch_after(secs(delay), run);
+    } else {
+        run();
+    }
+}
 
 /// `cls.effect` (an `NSSymbolEffect`), if the class exists (macOS 14+,
 /// wiggle 15+).

@@ -196,7 +196,20 @@ fn sync_rex_running() {
 /// Follow app launches / quits (event-driven: no polling while Rex is closed).
 fn observe_rex() -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
-    let block = block2::RcBlock::new(|_n: std::ptr::NonNull<NSNotification>| sync_rex_running());
+    let block = block2::RcBlock::new(|n: std::ptr::NonNull<NSNotification>| {
+        // Only Rex coming or going matters (every other launch / quit would
+        // ask the running-apps list for nothing). Unknown app: check.
+        // SAFETY: the notification is live for the block's call.
+        let n = unsafe { n.as_ref() };
+        let app = n
+            .userInfo()
+            .and_then(|info| unsafe { info.objectForKey(objc2_app_kit::NSWorkspaceApplicationKey) })
+            .and_then(|a| a.downcast::<NSRunningApplication>().ok());
+        let bundle = app.as_ref().and_then(|a| a.bundleIdentifier()).map(|b| b.to_string());
+        if bundle.is_none_or(|b| b == REX_BUNDLE) {
+            sync_rex_running();
+        }
+    });
     let names = unsafe { [NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification] };
     names.iter().map(|name| unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) }).collect()
 }
@@ -301,6 +314,8 @@ pub fn on_dev(ev: DevEvent) {
                 take_card(id);
             }
         }
+        // TODO(macOS): a terminal's notification / bell card (Windows: `app-win/src/dev.rs` `on_notice`).
+        DevEvent::RexNotice(n) => remember_block(&n.session_id, &n.block_id, &n.label),
     }
 }
 

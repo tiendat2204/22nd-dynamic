@@ -160,11 +160,17 @@ pub fn demo(kind: &str) {
     let mut b = Board::default();
     if kind != "empty" {
         let agent = |source, session: &str, phase, project: &str| AgentMsg { source, session: session.into(), phase, project: project.into(), ..Default::default() };
-        b.on_agent(&agent(Source::Claude, "a", Phase::Working, "22nd-dynamic"), t0 - 754.0);
+        let mut working = agent(Source::Claude, "a", Phase::Working, "22nd-dynamic");
+        working.tool = "Bash".into();
+        working.detail = "cargo test -p dyn-core".into();
+        b.on_agent(&working, t0 - 754.0);
         b.on_agent(&agent(Source::Codex, "b", Phase::Ask, "website"), t0 - 41.0);
         b.on_agent(&agent(Source::Claude, "c", Phase::Done, "api-server"), t0 - 380.0);
-        let block = |s: &str, l: &str, c: &str| RunningBlock { session_id: format!("session:{s}"), block_id: format!("block:{s}"), label: l.into(), command: c.into() };
-        b.set_running(&[block("1", "api", "cargo"), block("2", "web", "pnpm")], t0 - 96.0);
+        let block = |s: &str, l: &str, c: &str| RunningBlock { session_id: format!("session:{s}"), block_id: format!("block:{s}"), label: l.into(), command: c.into(), ..Default::default() };
+        let blocked = RunningBlock { state: dyn_core::rex::RexState::Blocked, msg: "Allow edit to src/main.rs?".into(), ..block("4", "docs", "claude") };
+        let working = RunningBlock { msg: "Compiling dyn-core".into(), ..block("1", "api", "cargo") };
+        let remote = RunningBlock { stale: true, ..block("5", "ci · studio-win", "make") };
+        b.set_running(&[working, block("2", "web", "pnpm"), blocked, remote], t0 - 96.0);
         b.set_progress("block:1", Some(Progress { fraction: 0.66, label: "287/432".into() }));
         b.port_opened(PortCard { session_id: "session:2".into(), block_id: "block:2".into(), port: 5173, program: "vite".into(), label: "web".into(), host: None });
         b.port_opened(PortCard { session_id: "session:3".into(), block_id: "block:3".into(), port: 3000, program: "node".into(), label: "api".into(), host: Some("studio-win".into()) });

@@ -99,6 +99,16 @@ pub fn glyph(symbol: &str) -> Option<char> {
 /// icon font's glyph. An unknown name falls back to the music note so the
 /// slot never renders as an empty box.
 pub fn glyph_str(symbol: &str) -> String {
+    // Windows stand-ins for names it has no picture of: one earbuds mark
+    // everywhere (Segoe's Earbuds reads as "pq" at the island's sizes), Rex's
+    // hourglass ("Waiting", "No updates") as the timer, a terminal's own
+    // notification as the bell.
+    let symbol = match symbol {
+        "airpods" => "headphones",
+        "hourglass" => "timer",
+        "bell.badge" => "bell.fill",
+        s => s,
+    };
     if let Some(mark) = dyn_style::mark::Mark::resolve(symbol) {
         return mark.key();
     }
@@ -211,7 +221,12 @@ mod tests {
         // Mapped names draw the Phosphor path; kept names stay Segoe glyphs.
         assert_eq!(glyph_str("play.fill"), "ph:play-fill");
         assert_eq!(glyph_str("brand:claude"), "brand:claude");
-        for kept in dyn_style::phosphor::KEPT_SYSTEM {
+        // One earbuds mark for alert, notice and header (never Segoe's "pq").
+        assert_eq!(glyph_str("airpods"), glyph_str("headphones"));
+        assert!(glyph_str("airpods").starts_with("ph:"));
+        assert_eq!(glyph_str("hourglass"), glyph_str("timer"));
+        assert_eq!(glyph_str("bell.badge"), glyph_str("bell.fill"));
+        for kept in dyn_style::phosphor::KEPT_SYSTEM.iter().filter(|k| **k != "airpods") {
             if let Some(g) = glyph(kept) {
                 assert_eq!(glyph_str(kept), g.to_string(), "{kept}");
             }

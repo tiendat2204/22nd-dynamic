@@ -26,6 +26,10 @@ const CLASS: PCWSTR = w!("DynStudioWindow");
 /// Posted to re-label / rebuild outside the handler that caused it.
 const WM_REBUILD: u32 = WM_APP + 1;
 
+/// About › "This app uses": one sample a second, only while the page shows.
+const RESOURCES_TIMER: usize = 0x5253; // "RS"
+const RESOURCES_MS: u32 = 1000;
+
 const WIN_H: i32 = 560;
 const MIN_H: i32 = 440;
 const NAV_ITEM_H: i32 = 40;
@@ -51,6 +55,18 @@ pub fn open(host: Rc<StudioHost>, section: Option<&str>) {
 pub fn refresh() {
     if let Some(s) = studio() {
         sync(&s);
+    }
+}
+
+/// Rebuild the current page after the current message, scrolled to the top.
+pub fn rebuild_page() {
+    if let Some(s) = studio() {
+        s.ui.borrow_mut().scroll = 0;
+        if !s.rebuild_pending.replace(true) {
+            unsafe {
+                let _ = PostMessageW(Some(s.hwnd.get()), WM_REBUILD, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -235,6 +251,7 @@ fn show(s: &Studio) {
             let _ = SetFocus(Some(nav));
         }
     }
+    arm_resources(s);
 }
 
 // ------------------------------------------------------------------ state
@@ -263,9 +280,68 @@ fn select(s: &Rc<Studio>, section: Section) {
     s.section.set(section);
     send(s.nav.get(), LB_SETCURSEL, section.index(), 0);
     s.ui.borrow_mut().scroll = 0;
+    arm_resources(s);
     pane::build(s);
     pane::layout(s);
     pane::sync(s);
+}
+
+// ------------------------------------------------------------------ own resource use
+
+thread_local! {
+    /// The sampler runs, and its last reading: (CPU time in 100 ns units, when).
+    static SAMPLER: std::cell::Cell<(bool, Option<(u64, std::time::Instant)>)> = const { std::cell::Cell::new((false, None)) };
+}
+
+/// Sample while the About page shows in a window that is not minimized; stop otherwise
+/// (and forget the reading, so a later visit starts fresh).
+fn arm_resources(s: &Studio) {
+    let hwnd = s.hwnd.get();
+    let want = !hwnd.0.is_null() && s.section.get() == Section::About && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+    let (running, _) = SAMPLER.with(|c| c.get());
+    if want && !running {
+        SAMPLER.with(|c| c.set((true, None)));
+        unsafe {
+            SetTimer(Some(hwnd), RESOURCES_TIMER, RESOURCES_MS, None);
+        }
+        sample_resources();
+    } else if !want && running {
+        SAMPLER.with(|c| c.set((false, None)));
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), RESOURCES_TIMER);
+            }
+        }
+        crate::model::set_resources(None);
+    }
+}
+
+/// Read this process's CPU time and working set; CPU % is the share of the whole machine
+/// since the previous sample.
+fn sample_resources() {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ft = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let mut mem = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    let (cpu_ok, mem_ok) = unsafe {
+        let me = GetCurrentProcess();
+        (GetProcessTimes(me, &mut created, &mut exited, &mut kernel, &mut user).is_ok(), GetProcessMemoryInfo(me, &mut mem, mem.cb).is_ok())
+    };
+    let now = std::time::Instant::now();
+    let busy = cpu_ok.then(|| ft(kernel) + ft(user));
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let (running, last) = SAMPLER.with(|c| c.get());
+    let cpu = match (busy, last) {
+        (Some(b), Some((b0, t0))) => {
+            let wall = now.duration_since(t0).as_secs_f64();
+            (wall > 0.0).then(|| (b.saturating_sub(b0) as f64 * 1e-7) / wall / cores * 100.0)
+        }
+        _ => None,
+    };
+    SAMPLER.with(|c| c.set((running, busy.map(|b| (b, now)))));
+    crate::model::set_resources(Some(crate::model::Resources { cpu, ram: if mem_ok { mem.WorkingSetSize as u64 } else { 0 } }));
 }
 
 fn fill_nav(s: &Studio) {
@@ -408,6 +484,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_SIZE => {
             apply_layout(&s);
+            // Minimized: no sampling; restored: again.
+            arm_resources(&s);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == RESOURCES_TIMER => {
+            sample_resources();
+            pane::sync(&s);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -485,6 +568,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
         WM_DESTROY => {
             keys::remove(&s);
+            // The timer dies with the window; the next window starts afresh.
+            SAMPLER.with(|c| c.set((false, None)));
+            crate::model::set_resources(None);
             LRESULT(0)
         }
         WM_NCDESTROY => {

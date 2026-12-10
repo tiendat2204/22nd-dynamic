@@ -10,10 +10,14 @@ use dyn_settings::config::{
     VisualizerStyle,
 };
 use dyn_core::calendar::LEAD_CHOICES;
+use dyn_core::focus::Cards;
 use dyn_settings::config::AiQuota;
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
+
+mod onboard;
+pub use onboard::{onboarding_step, set_onboarding_step, set_whats_new_text, whats_new_text};
 
 pub const GITHUB_URL: &str = "https://github.com/tiendat2204/22nd-dynamic";
 /// Settings › Privacy & security › Notifications (notification access for apps).
@@ -92,6 +96,9 @@ pub struct LiveStatus {
     /// Developer › Remote hosts: the hosts Rex lists ("Rex hosts: studio,
     /// attic"), none yet, or Rex did not answer.
     pub rex_hosts_line: String,
+    /// Rex refused a client action (its Remote Control is off): Developer
+    /// shows how to turn it on (Later / Mute on Rex cards need it).
+    pub rex_remote_refused: bool,
 }
 
 thread_local! {
@@ -108,6 +115,40 @@ pub fn set_live_status(s: LiveStatus) {
 /// The app state last recorded with [`set_live_status`].
 pub fn live_status() -> LiveStatus {
     LIVE.with(|l| l.borrow().clone())
+}
+
+/// What the app itself uses (About › "This app uses"): sampled once a second, and only
+/// while the About page shows (the window samples, nothing runs otherwise).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Resources {
+    /// Percent of the whole machine (all cores); `None` until a second sample.
+    pub cpu: Option<f64>,
+    /// Working set, bytes.
+    pub ram: u64,
+}
+
+thread_local! {
+    static RESOURCES: std::cell::Cell<Option<Resources>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn set_resources(r: Option<Resources>) {
+    RESOURCES.with(|c| c.set(r));
+}
+
+pub fn resources() -> Option<Resources> {
+    RESOURCES.with(|c| c.get())
+}
+
+/// "CPU 0.4% · RAM 38 MB" ("CPU —" before the second sample; "—" before any).
+pub fn resources_line(r: Option<Resources>) -> String {
+    let Some(r) = r else { return "\u{2014}".to_string() };
+    let cpu = match r.cpu {
+        None => "\u{2014}".to_string(),
+        Some(c) if c < 10.0 => format!("{:.1}%", c.max(0.0)),
+        Some(c) => format!("{:.0}%", c.min(100.0)),
+    };
+    let mb = (r.ram as f64 / (1024.0 * 1024.0)).round();
+    format!("CPU {cpu} \u{00B7} RAM {mb:.0} MB")
 }
 
 /// The shortcut field's error (an i18n key), shown in its row until fixed.
@@ -240,6 +281,16 @@ fn nearest(choices: &[u8], v: u8) -> usize {
     (0..choices.len()).min_by_key(|&i| choices[i].abs_diff(v)).unwrap_or(0)
 }
 
+/// System › Focus status: what Windows says, and what the island holds meanwhile.
+fn focus_line(c: &Config, lang: Language) -> String {
+    match dyn_core::focus::system_focus() {
+        None => tr(lang, "focus.status.unknown").to_string(),
+        Some(false) => tr(lang, "focus.status.off").to_string(),
+        Some(true) if !c.focus.follow_system => tr(lang, "focus.status.ignored").to_string(),
+        Some(true) => tr(lang, "focus.status.on").replace("{n}", tr(lang, c.focus.cards.key())),
+    }
+}
+
 /// A provider's AI usage row (0 Claude, 1 Codex): the host's line, or why there is none.
 fn quota_line(_c: &Config, lang: Language, provider: usize) -> String {
     match live_status().quota_lines[provider].clone() {
@@ -292,6 +343,8 @@ pub fn page(section: Section, lang: Language) -> Page {
             Section::System => t("system.subtitle"),
             Section::Agents => t("agents.subtitle"),
             Section::About => "",
+            Section::WhatsNew => t("whatsnew.subtitle"),
+            Section::Welcome => "",
         },
     );
     let (hero, groups) = match section {
@@ -302,6 +355,11 @@ pub fn page(section: Section, lang: Language) -> Page {
         Section::System => (None, system(lang)),
         Section::Agents => (None, agents(lang)),
         Section::About => about(lang),
+        Section::WhatsNew => (None, onboard::whats_new(lang)),
+        Section::Welcome => {
+            let (title, subtitle, groups) = onboard::welcome(lang);
+            return Page { section, title, subtitle, hero: None, groups };
+        }
     };
     Page { section, title, subtitle, hero, groups }
 }
@@ -795,6 +853,23 @@ fn system(lang: Language) -> Vec<Group> {
             ],
         ),
         group(
+            Some(t("focus.group")),
+            vec![
+                toggle(t("focus.follow"), text(t("focus.follow.desc")), |c| c.focus.follow_system, |c, v| c.focus.follow_system = v),
+                choice(
+                    t("focus.cards"),
+                    text(t("focus.cards.desc")),
+                    Cards::ALL.iter().map(|k| t(k.key())).collect(),
+                    |c| Cards::ALL.iter().position(|k| *k == c.focus.cards).unwrap_or(1),
+                    |c, i| c.focus.cards = Cards::ALL[i.min(Cards::ALL.len() - 1)],
+                )
+                .when(|c| c.focus.follow_system),
+                toggle(t("focus.peeks"), Desc::None, |c| c.focus.peeks, |c, v| c.focus.peeks = v).when(|c| c.focus.follow_system),
+                toggle(t("focus.lyrics"), Desc::None, |c| c.focus.lyrics, |c, v| c.focus.lyrics = v).when(|c| c.focus.follow_system),
+                Row::new(t("focus.status"), Desc::Live(focus_line), Control::None),
+            ],
+        ),
+        group(
             Some(t("system.group.weather")),
             vec![
                 toggle(t("weather.enabled"), text(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v),
@@ -896,6 +971,9 @@ fn system(lang: Language) -> Vec<Group> {
                     },
                 )
                 .when(|c| c.developer.rex),
+                // Only once a Rex card's probe found Remote Control off (never polled).
+                Row::new(t("dev.rex.remote"), Desc::Live(|_, lang| tr(lang, "dev.rex.remote_hint").to_string()), Control::None)
+                    .when(|c| c.developer.rex && live_status().rex_remote_refused),
                 toggle(t("dev.output"), text(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v)
                     .when(|c| c.developer.rex),
                 toggle(t("dev.vscode"), text(t("dev.vscode.desc")), |c| c.developer.open_in_vscode, |c, v| c.developer.open_in_vscode = v)
@@ -1033,7 +1111,9 @@ fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
             Row::new(t("update.auto"), text(t("update.auto.desc")), Control::Toggle { get: |c| c.updates.auto_check, set: |c, v| c.updates.auto_check = v }),
         ],
     );
-    (Some(hero), vec![updates, credits])
+    // What the app itself costs, sampled only while this page shows.
+    let usage = group(None, vec![Row::new(t("about.resources"), Desc::Live(|_, _| resources_line(resources())), Control::None)]);
+    (Some(hero), vec![usage, updates, onboard::about_group(lang), credits])
 }
 
 #[cfg(test)]
@@ -1055,6 +1135,17 @@ mod tests {
 
     fn en(section: Section) -> Page {
         page(section, Language::En)
+    }
+
+    #[test]
+    fn the_resources_line_reads_cpu_and_ram() {
+        assert_eq!(resources_line(None), "\u{2014}");
+        assert_eq!(resources_line(Some(Resources { cpu: None, ram: 38 * 1024 * 1024 })), "CPU \u{2014} \u{00B7} RAM 38 MB");
+        assert_eq!(resources_line(Some(Resources { cpu: Some(0.04), ram: 40_000_000 })), "CPU 0.0% \u{00B7} RAM 38 MB");
+        assert_eq!(resources_line(Some(Resources { cpu: Some(12.6), ram: 0 })), "CPU 13% \u{00B7} RAM 0 MB");
+        let about = en(Section::About);
+        let row = find(&about, "This app uses");
+        assert!(matches!(row.desc, Desc::Live(_)));
     }
 
     #[test]
@@ -1102,13 +1193,15 @@ mod tests {
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
         // provider rows; Developer (Rex, ports, remote hosts as a text field, live output, VS Code,
-        // long commands, threshold, always, ignore, snippet, Dev tab); then Keep Awake (switch, for
-        // an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 11, 2, 3]);
+        // long commands, threshold, always, ignore, snippet, Dev tab, and the Rex Remote Control hint
+        // that shows only once Rex refused a client action); then Keep Awake (switch, for an hour).
+        // Focus: switch, cards, peeks, lyrics, status (macOS adds Sounds: Windows has none).
+        assert_eq!(shape(Section::System), [5, 4, 4, 5, 4, 3, 9, 12, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
-        // licence, copyright, third-party notices.
-        assert_eq!(shape(Section::About), [4, 4]);
+        // licence, copyright, third-party notices. Windows adds "This app uses" (its own CPU
+        // and RAM) above them; Getting started (the tour, What's New) sits before the credits.
+        assert_eq!(shape(Section::About), [1, 4, 2, 4]);
         assert_eq!(shape(Section::Agents), [4, 4]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -1229,8 +1322,8 @@ mod tests {
         }
         // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: Rex, ports, live
         // output, VS Code, long commands, always show, Dev tab; + Agents: enabled, approvals, brand
-        // logos; + About: check for updates automatically.
-        assert_eq!(n, 53);
+        // logos; + About: check for updates automatically; + Focus: follow, peeks, lyrics.
+        assert_eq!(n, 56);
     }
 
     #[test]
@@ -1273,8 +1366,8 @@ mod tests {
                 }
             }
         }
-        // + AI usage: warning and critical thresholds.
-        assert_eq!(n, 13);
+        // + AI usage: warning and critical thresholds; + Focus: island cards.
+        assert_eq!(n, 14);
     }
 
     #[test]

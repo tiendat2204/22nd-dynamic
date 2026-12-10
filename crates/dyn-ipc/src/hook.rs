@@ -212,6 +212,13 @@ pub fn has_shell_control(cmd: &str) -> bool {
     cmd.contains(['\n', '\r', ';', '|', '&', '`', '>', '<']) || cmd.contains("$(")
 }
 
+/// `msg` with the Rex pane it runs in (`$REX_BLOCK`), when that is a valid
+/// block id; anything else is dropped.
+pub fn with_rex_block(mut msg: AgentMsg, rex_block: Option<&str>) -> AgentMsg {
+    msg.rex_block = rex_block.map(str::trim).filter(|b| dyn_core::agent::valid_rex_block(b)).unwrap_or("").to_string();
+    msg
+}
+
 /// What the hook prints for `decision` (`None`: print nothing — no decision).
 pub fn decision_output(d: Decision, always_rule: Option<&Value>) -> Option<String> {
     let decision = match d {
@@ -371,6 +378,17 @@ mod tests {
         let c = parse(Source::Copilot, Some("agentStop"), &json!({ "sessionId": "p1", "cwd": "/w/api" })).unwrap();
         assert_eq!((c.msg.phase, c.msg.session.as_str()), (Phase::Done, "p1"));
         assert!(parse(Source::Cursor, Some("beforeShellExecution"), &json!({})).is_none(), "never a blocking hook");
+    }
+
+    #[test]
+    fn the_rex_pane_rides_along_when_valid() {
+        let c = parse(Source::Claude, None, &input(json!({ "hook_event_name": "Stop" }))).unwrap();
+        let b = "block:01a258a1-2192-7d0b-a07c-000000000000";
+        assert_eq!(with_rex_block(c.msg.clone(), Some(b)).rex_block, b);
+        assert_eq!(with_rex_block(c.msg.clone(), Some(&format!(" {b}\n"))).rex_block, b);
+        for bad in [Some(""), Some("--all"), Some("block:x y"), Some("session:a"), None] {
+            assert_eq!(with_rex_block(c.msg.clone(), bad).rex_block, "", "{bad:?}");
+        }
     }
 
     #[test]

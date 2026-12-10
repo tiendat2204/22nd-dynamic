@@ -38,7 +38,8 @@ define_class!(
         fn did_finish_launching(&self, _n: &NSNotification) {
             let mtm = self.mtm();
             let args: Vec<String> = std::env::args().collect();
-            let cfg = settings::load();
+            crate::onboarding::probe();
+            let cfg = crate::onboarding::launch(settings::load());
             let fake_notch = args.iter().any(|a| a == "--fake-notch") || cfg.island.fake_notch;
             let demo_split = args.iter().any(|a| a == "--demo-split");
             let demo_track = args.iter().any(|a| a == "--demo-track-change");

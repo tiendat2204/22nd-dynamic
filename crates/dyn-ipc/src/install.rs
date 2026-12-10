@@ -771,6 +771,44 @@ mod tests {
         }
     }
 
+    /// `rex skill setup` installs its own Claude Code / Codex hooks: ours are
+    /// merged beside them (never replacing or removing them), including a
+    /// group where the user put both handlers together.
+    #[test]
+    fn rex_skill_hooks_are_kept_through_install_and_uninstall() {
+        let rex = r#"{
+  "hooks": {
+    "SessionStart": [ { "hooks": [ { "type": "command", "command": "rex skill hook claude-code session-start" } ] } ],
+    "Stop": [ { "matcher": "", "hooks": [ { "type": "command", "command": "rex skill hook claude-code stop", "timeout": 5 } ] } ],
+    "Notification": [ { "hooks": [ { "type": "command", "command": "\"/opt/rex/rex\" skill hook claude-code notify" } ] } ]
+  }
+}"#;
+        for agent in [Agent::Claude, Agent::Codex] {
+            let after = add_hooks(rex, bridge(), agent).unwrap();
+            let v: Value = serde_json::from_str(&after).unwrap();
+            for (event, cmd) in [("SessionStart", "session-start"), ("Stop", "stop"), ("Notification", "notify")] {
+                let groups = v["hooks"][event].as_array().map(Vec::as_slice).unwrap_or_default();
+                assert!(groups.iter().any(|g| g["hooks"][0]["command"].as_str().is_some_and(|c| c.ends_with(cmd) && c.contains("rex"))), "{agent:?} {event}");
+            }
+            // Reinstalling keeps exactly one of ours and theirs.
+            let again = add_hooks(&after, bridge(), agent).unwrap();
+            assert_eq!(again, after);
+            // Uninstall gives back exactly what Rex had.
+            let back: Value = serde_json::from_str(&remove_hooks(&after).unwrap()).unwrap();
+            assert_eq!(back, serde_json::from_str::<Value>(rex).unwrap(), "{agent:?}");
+        }
+        // One group holding Rex's handler and ours: only ours goes.
+        let mixed = format!(
+            r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"rex skill hook claude-code stop"}},{{"type":"command","command":"\"{BRIDGE_PATH}\" hook Stop"}}]}}]}}}}"#
+        );
+        let v: Value = serde_json::from_str(&remove_hooks(&mixed).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"], json!([{ "type": "command", "command": "rex skill hook claude-code stop" }]));
+        let v: Value = serde_json::from_str(&add_hooks(&mixed, bridge(), Agent::Claude).unwrap()).unwrap();
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop[0]["hooks"], json!([{ "type": "command", "command": "rex skill hook claude-code stop" }]), "theirs stays in place");
+        assert_eq!(stop.len(), 2, "ours added once, in its own group");
+    }
+
     #[test]
     fn uninstall_drops_hooks_only_when_we_emptied_it() {
         let mine = add_hooks("", bridge(), Agent::Claude).unwrap();

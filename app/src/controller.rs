@@ -140,7 +140,9 @@ pub fn start() {
     crate::meeting::observe_clock();
     crate::widgets::timer::set_on_update(refresh);
     crate::widgets::timer::set_on_finish(|| {
-        crate::widgets::timer::play_finish_sound();
+        if dyn_core::focus::current().sounds {
+            crate::widgets::timer::play_finish_sound();
+        }
         show_activity(
             Kind::FocusDone,
             Activity {
@@ -166,7 +168,40 @@ pub fn start() {
         s._observers = observers;
     });
     crate::dev::start(main_sink());
-    tick_progress();
+    start_focus();
+    arm_progress();
+}
+
+// ---------------------------------------------------------------- focus
+
+thread_local! {
+    /// The Focus filter's last values (`dyn_focus`).
+    static FOCUS_FILTER: Cell<dyn_focus::FocusFilterState> = const { Cell::new(dyn_focus::FocusFilterState::INACTIVE) };
+}
+
+/// Listen for the island's Focus filter (System Settings › Focus): the system calls us
+/// when a Focus with it turns on / off; no polling.
+fn start_focus() {
+    let has = dyn_focus::start(|f| dispatch2::DispatchQueue::main().exec_async(move || on_focus_filter(f)));
+    if !has {
+        dyn_core::focus::set_system_focus(None);
+    }
+}
+
+fn on_focus_filter(f: dyn_focus::FocusFilterState) {
+    FOCUS_FILTER.with(|c| c.set(f));
+    dyn_core::focus::set_system_focus(Some(f.is_active()));
+    on_settings(&crate::settings::current());
+    crate::settings::refresh_studio();
+}
+
+/// Put the quiet layer in force: the filter's values (the Studio preset fills unset ones).
+fn apply_quiet(cfg: &crate::settings::Config) {
+    let f = FOCUS_FILTER.with(Cell::get);
+    let layer = if cfg.focus.follow_system { f.layer(&cfg.focus.layer()) } else { dyn_core::focus::QuietLayer::OFF };
+    if dyn_core::focus::set_current(layer) {
+        eprintln!("22nd Dynamic: quiet layer {layer:?}");
+    }
 }
 
 /// Start the HUD interceptor. Replacing the system HUD needs Accessibility to
@@ -189,17 +224,37 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
     }
 }
 
-/// Apply Studio settings that live in the controller (called at launch and on change).
-pub fn on_settings(cfg: &crate::settings::Config) {
-    crate::backends::apply(cfg);
-    // The hot process sampler runs only while its alert is on.
+thread_local! {
+    /// The displays are asleep: the hot-process sampler pauses (nobody sees its alert).
+    static SCREENS_ASLEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The hot-process sampler runs only while its alert is on and the displays are awake.
+fn sync_hot_process(cfg: &crate::settings::Config) {
+    let on = cfg.hot_process.enabled && !SCREENS_ASLEEP.with(|a| a.get());
     STATE.with(|s| {
         if let Some(m) = s.borrow().system.as_ref() {
-            m.set_hot_process(cfg.hot_process.enabled.then(|| cfg.hot_process.config()));
+            m.set_hot_process(on.then(|| cfg.hot_process.config()));
         }
     });
+}
+
+/// Displays slept / woke: pause / resume the hot-process sampler.
+fn set_hot_process_awake(awake: bool) {
+    if SCREENS_ASLEEP.with(|a| a.replace(!awake)) != !awake {
+        crate::settings::read(sync_hot_process);
+    }
+}
+
+/// Apply Studio settings that live in the controller (called at launch and on change).
+pub fn on_settings(cfg: &crate::settings::Config) {
+    apply_quiet(cfg);
+    crate::backends::apply(cfg);
+    // The hot process sampler runs only while its alert is on.
+    sync_hot_process(cfg);
     crate::dev::on_settings(cfg);
     crate::agents::apply(cfg);
+    crate::update::on_settings(cfg);
     if !cfg.system.downloads {
         clear_downloads();
     }
@@ -207,8 +262,10 @@ pub fn on_settings(cfg: &crate::settings::Config) {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
         s.web_filter = cfg.media.web_browsing_mode;
-        let relyric = s.lyrics_enabled != cfg.lyrics.enabled;
-        s.lyrics_enabled = cfg.lyrics.enabled;
+        // A Focus can hold the lyrics back (`dyn_core::focus`) without changing the setting.
+        let lyrics_on = cfg.lyrics.enabled && dyn_core::focus::current().lyrics;
+        let relyric = s.lyrics_enabled != lyrics_on;
+        s.lyrics_enabled = lyrics_on;
         if relyric {
             s.lines = Arc::new(Vec::new());
             s.lyric = None;
@@ -241,7 +298,7 @@ pub fn on_settings(cfg: &crate::settings::Config) {
             h.set_caps_lock_hud(cfg.system.system_huds);
         }
     });
-    if relyric && cfg.lyrics.enabled {
+    if relyric && STATE.with(|s| s.borrow().lyrics_enabled) {
         if let Some(n) = STATE.with(|s| s.borrow().now.clone()) {
             request_lyrics(&n);
         }
@@ -267,7 +324,10 @@ fn observe_fullscreen() -> Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2
     // The AI quota feeder pauses while the displays sleep.
     use objc2_app_kit::{NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification};
     for (name, awake) in unsafe { [(NSWorkspaceScreensDidSleepNotification, false), (NSWorkspaceScreensDidWakeNotification, true)] } {
-        let b = block2::RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| crate::backends::set_awake(awake));
+        let b = block2::RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+            crate::backends::set_awake(awake);
+            set_hot_process_awake(awake);
+        });
         out.push(unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &b) });
     }
     out
@@ -279,6 +339,8 @@ fn cache_dir() -> PathBuf {
 }
 
 fn handle(ev: Event) {
+    // A Focus holds some cards back (`dyn_core::focus`).
+    let Some(ev) = dyn_core::focus::gate(ev, &dyn_core::focus::current()) else { return };
     match ev {
         Event::NowPlaying(np) => on_now_playing(np),
         Event::Lyrics(u) => {
@@ -324,7 +386,9 @@ fn handle(ev: Event) {
         }
         Event::Privacy(p) => {
             // Name who just started capturing (a short pill), then the dots.
-            crate::privacy_cue::on_state(&p);
+            if dyn_core::focus::allows(dyn_core::focus::Card::PrivacyCue) {
+                crate::privacy_cue::on_state(&p);
+            }
             STATE.with(|s| s.borrow_mut().privacy = p);
             refresh();
         }
@@ -424,7 +488,7 @@ fn on_now_playing(np: Option<NowPlaying>) {
     });
     schedule_guard_recheck(guard_expiry);
     if let Some((input, text)) = peek_input {
-        if input.changed {
+        if input.changed && dyn_core::focus::current().peeks {
             start_peek(input, text);
         }
     }
@@ -848,6 +912,9 @@ pub(crate) fn activity_live(id: u64) -> bool {
 
 /// [`show_activity`] for `secs` seconds.
 fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
+    if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+        return 0;
+    }
     let id = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let push = s.arbiter.push_for(kind, a, clock(), secs);
@@ -864,6 +931,9 @@ fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
 /// [`show_activity_for`] into a keyed slot (`dyn_core::activity::Kind::is_keyed`:
 /// one live entry per key, e.g. per Rex block). Developer activities.
 pub(crate) fn show_activity_keyed(kind: Kind, key: u64, a: Activity, secs: f64) -> u64 {
+    if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+        return 0;
+    }
     let id = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let push = s.arbiter.push_keyed_for(kind, key, a, clock(), secs);
@@ -880,6 +950,11 @@ pub(crate) fn show_activity_keyed(kind: Kind, key: u64, a: Activity, secs: f64) 
 /// An agent session's activity (`crate::agents`): its own keyed slot, so
 /// several sessions coexist.
 pub(crate) fn show_agent(kind: Kind, key: u64, a: Activity, secs: f64) -> u64 {
+    // A Focus holds this card: the session's older one goes too.
+    if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+        remove_agent(key);
+        return 0;
+    }
     show_activity_keyed(kind, key, a, secs)
 }
 
@@ -1082,6 +1157,8 @@ pub fn refresh() {
     refresh_island();
     // A request whose card went (timed out, swiped away) asks in the terminal.
     crate::agents::sweep();
+    // Playback started / stopped: the progress tick follows.
+    arm_progress();
 }
 
 fn refresh_island() {
@@ -1301,9 +1378,11 @@ fn update_load_sampling() {
     let idle = crate::settings::read(|c| c.island.show_cpu_ram)
         && island::with(|i| i.shows_idle_status()).unwrap_or(false);
     let page = island::with(|i| i.system_page_visible()).unwrap_or(false);
-    // A hidden island is not a page on screen (`system_page_visible`); the idle pill, as before,
-    // has no fullscreen rule on macOS.
-    let want = dyn_style::sysmon::wants_load_sampling(idle, page, false);
+    // A hidden island (fullscreen app, or hidden from the menu) shows neither.
+    let hidden = island::with(|i| i.hidden()).unwrap_or(false);
+    let want = dyn_style::sysmon::wants_load_sampling(idle, page, hidden);
+    // The progress tick follows the same mode / visibility changes.
+    arm_progress();
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if s.load_on != want {
@@ -1315,18 +1394,37 @@ fn update_load_sampling() {
     });
 }
 
-/// Keep the progress bar moving while expanded and playing (2 Hz), else sleep.
-fn tick_progress() {
-    let busy = island::with(|i| i.mode() == island::Mode::Expanded).unwrap_or(false)
-        && STATE.with(|s| s.borrow().now.as_ref().is_some_and(|n| n.is_playing));
-    if busy {
-        refresh();
+thread_local! {
+    /// A progress tick is scheduled.
+    static PROGRESS_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The progress tick is wanted: expanded, shown and playing (the bar itself
+/// runs on Core Animation; the tick only moves the time labels).
+fn progress_busy() -> bool {
+    island::with(|i| i.mode() == island::Mode::Expanded && !i.hidden()).unwrap_or(false)
+        && STATE.with(|s| s.borrow().now.as_ref().is_some_and(|n| n.is_playing))
+}
+
+/// Start the 2 Hz progress tick when it is wanted and not running (called on
+/// mode / visibility changes and play state changes); idle, nothing wakes.
+fn arm_progress() {
+    if progress_busy() && !PROGRESS_ARMED.with(|a| a.replace(true)) {
+        island::dispatch_after(0.5, tick_progress);
     }
-    island::dispatch_after(if busy { 0.5 } else { 1.0 }, tick_progress);
+}
+
+/// One progress tick (2 Hz) while expanded and playing; it stops itself after.
+fn tick_progress() {
+    PROGRESS_ARMED.with(|a| a.set(false));
+    if progress_busy() {
+        refresh();
+        arm_progress();
+    }
 }
 
 pub fn action(name: &str) {
-    if crate::backends::action(name) || crate::dev::action(name) || crate::update::action(name) {
+    if crate::backends::action(name) || crate::dev::action(name) || crate::update::action(name) || crate::onboarding::action(name) {
         return;
     }
     match name {

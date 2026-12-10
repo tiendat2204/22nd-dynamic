@@ -19,12 +19,11 @@ use crate::render::{Face, Weight};
 use dyn_style::dev::layout as tok;
 use dyn_style::dev::CommandRects;
 
-/// The command: monospaced, semibold.
-const TITLE_TEXT: TextStyle = {
-    let mut s = TextStyle::text(tok::TITLE_PT, Weight::Semibold, Label::Primary.alpha() as f32);
-    s.face = Face::Mono;
-    s
-};
+/// The program's name: the UI font, semibold (Rex: mono only for output).
+const TITLE_TEXT: TextStyle = TextStyle::text(tok::TITLE_PT, Weight::Semibold, Label::Primary.alpha() as f32);
+/// The tile's corner, × its side: one squircle-ish tile for every state
+/// and every Dev row (Rex's tab tile), the status as a badge on its corner.
+const TILE_RADIUS: f32 = 0.3;
 /// The duration: tabular figures, right-aligned.
 const TRAILING_TEXT: TextStyle = TextStyle::mono(tok::TRAILING_PT, Label::Secondary.alpha() as f32).align(HAlign::Right);
 /// The state line (the alert card's subtitle) ...
@@ -128,26 +127,28 @@ impl CommandView {
     /// Fill the card: `icon` the status glyph, `tint` its colour, `title` the command.
     pub(super) fn show(&self, r: &CommandRects, icon: &str, tint: Rgba, title: &str, look: &CommandLook) -> Result<()> {
         let logo = look.logo.as_deref().filter(|l| dyn_style::logo::Logo::from_token(l).is_some());
-        // The disc: nothing behind the status glyph; the neutral tile behind a logo.
-        let fill = match logo {
-            Some(_) => label(Label::Quaternary),
-            None => (tint.0, tint.1, tint.2, tok::DISC_ALPHA as f32),
-        };
-        self.disc_brush.SetColor(color(fill))?;
+        // One tile in every state: the neutral tile with the tool's logo (or
+        // the terminal glyph), the status as a badge on its corner.
+        let status = dyn_style::status::Status::ALL.into_iter().find(|s| s.symbol() == icon).filter(|s| *s != dyn_style::status::Status::Working);
+        self.disc_brush.SetColor(color(label(Label::Quaternary)))?;
         frame_rect(&self.disc, r.disc)?;
-        set_round(&self.disc_clip, (r.disc.w, r.disc.h), r.disc.w / 2.0)?;
+        set_round(&self.disc_clip, (r.disc.w, r.disc.h), r.disc.w * TILE_RADIUS)?;
         let pt = if logo.is_some() { dyn_style::logo::LOGO_PT } else { tok::GLYPH_PT };
         if self.glyph.style().size != pt {
             self.glyph.set_style(TextStyle::icon(pt, label(Label::Primary)))?;
         }
-        self.glyph.set_text(&glyph_str(logo.unwrap_or(icon)))?;
-        self.glyph.set_color(tint)?;
+        // Without a logo the tile shows the program's glyph; a status-only
+        // glyph (no program known) keeps its own tint in the tile.
+        let program = if status.is_some() { dyn_style::dev::FINISHED_ICON } else { icon };
+        self.glyph.set_text(&glyph_str(logo.unwrap_or(program)))?;
+        self.glyph.set_color(if status.is_some() || logo.is_some() { label(Label::Primary) } else { tint })?;
         self.glyph.set_frame(r.disc)?;
         self.glyph_root.SetCenterPoint(Vector3 { X: r.disc.x + r.disc.w / 2.0, Y: r.disc.y + r.disc.h / 2.0, Z: 0.0 })?;
-        // The status as a badge on the logo's corner.
-        self.badge.SetIsVisible(logo.is_some())?;
-        self.badge_glyph.visual().SetIsVisible(logo.is_some())?;
-        if logo.is_some() {
+        // The status as a badge on the tile's corner.
+        let badged = status.is_some();
+        self.badge.SetIsVisible(badged)?;
+        self.badge_glyph.visual().SetIsVisible(badged)?;
+        if badged {
             let b = dyn_style::logo::badge_rect(r.disc);
             frame_rect(&self.badge, b)?;
             set_round(&self.badge_clip, (b.w, b.h), b.w / 2.0)?;

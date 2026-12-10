@@ -21,6 +21,7 @@ pub mod lyric_scroll;
 pub mod mark;
 pub mod marquee;
 pub mod morph;
+pub mod pair;
 pub mod phosphor;
 pub mod pin;
 pub mod position;

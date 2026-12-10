@@ -1469,6 +1469,270 @@ lines); check the pipe refuses another user (`\\.\pipe\22nd-dynamic-<user>`).
 - Whether Claude Code shows its terminal prompt while the hook waits (or only after) was not tested
   live (no real Claude Code was run against the bridge, by instruction).
 
+## Polish wave 2026-12-11 — cards
+
+Windows cards, Dev tab and Rex / agent behaviour (UI/UX audit #8, #11, #12, #14; Rex/Apple-next R1–R6, R12).
+Shared logic is in `dyn-core` / `dyn-rex` / `dyn-style` / `dyn-ipc`; the Windows side is wired and was
+checked live on a tagged instance; the Mac side is type-checked only.
+
+Shared (both apps):
+- `dyn_core::rex`: only the main program's record raises a card (a sub-agent's — a record whose parent
+  exists — only when blocked); OSC 9;4 `progress_report` stands in for the root record until a real
+  OSC 7501 record arrives; `desktop_notification` and `bell` become `RexOut::Notice` (one per block per
+  3 s; a bell or notification is dropped by the app while its pane is in front); `RunningBlock` carries state, latest message, progress
+  and `stale`; `StatusChange` carries `seen_key` and the block's `window_id` (`parse_view_windows`).
+  `SeenSet` + `dyn_rex::seen` (`rex-seen.txt` in the data folder): a Done / Error the user saw (clicked,
+  viewed the pane with Rex in front, Later) is never raised again, across relaunches and reconnects.
+- `dyn_core::dev`: exit 130 / `STATUS_CONTROL_C_EXIT` is a cancel, never a card.
+- `dyn_core::agent`: `AgentMsg::rex_block` (`$REX_BLOCK`, checked), `AgentBlocks`: one card per pane —
+  the agent's; Rex's status card for that pane is suppressed. The bridge (`22nd-notify hook`) reads
+  `$REX_BLOCK` (or `--rex-block`); no reinstall needed.
+- `dyn_rex`: `DoAction::{Later, Mute}` (`rex do client.tab.unread` / `client.tab.mute`, `--autostart=false`),
+  `Hub::probe_remote_control` (once, when the first Rex card shows: marks that card's own pane unread,
+  which Rex already did), `remote_control()`; a remote host that stops answering keeps its rows as stale
+  ("Waiting") until it answers or is turned off.
+- `dyn_style::dev_page`: sections by priority (Needs you, Failed, Done, Working; ports under Working),
+  one tile + status badge, UI-font titles, message capsule, stale rows, `nav` (keyboard selection),
+  `layout::{viewport, fades, reveal}` (rows stop above the bottom corner, fade at the scroll edge).
+- `dyn_ipc::install`: test that Rex's `rex skill setup` hooks survive install / reinstall / uninstall.
+
+Windows: action cards (port Open, Join, Update, Copy code) put the action as a trailing capsule on an
+84 pt card, × on hover only (over the icon's corner); alert cards have a trailing slot (level, time) and
+Later / Mute on Rex cards once Rex accepts client actions (else Studio › System › Developer shows a
+"Rex Remote Control" hint row); `alert.rs` now holds the alert card; one earbuds mark (no Segoe "pq");
+command cards use the UI font and one tile with a status badge; Dev tab keyboard: ↑ / ↓, Ctrl+P / N /
+K / J, Return (keyboard mode). Debug demos: `demo-command:rex|rex-off|bell|notify`.
+
+Mac hand check / follow-ups (not done, type-check only):
+- [ ] Dev tab: draw the new `Row` fields (`badge`, `capsule`, `stale`) and the squircle tile; sentence-case
+      captions (`SECTION_KEYS` are now status keys); `layout::viewport` clip + bottom fade; keyboard
+      selection via `dev_page::nav` (↑↓, ⌃N/⌃P, ⌃J/⌃K, Return).
+- [ ] `DevEvent::RexNotice` → a card (only remembered now); Later / Mute buttons on Rex cards
+      (`dyn_rex::remote_control()`, `DoAction`) and the Studio hint; retract Rex cards when the pane is
+      viewed and mark `seen` (`dyn_rex::seen::init` in the data folder, then `seen::mark`); skip Rex cards
+      for panes an agent covers (`AgentBlocks`); agent card click → `rex focus <block>`.
+- [ ] Action banners / meeting / update cards: trailing capsule at 84 pt, × on hover.
+- [ ] Check on a real Rex: `rex do client.tab.unread` with Remote Control on and off (the probe), and
+      that `session.view` windows hold the block ids (`parse_view_windows` scans the layout for them).
+
+Windows hand check:
+- [ ] Rex with Remote Control on: a Done card shows Later / Mute; Later clears the card, Rex keeps the
+      unread dot; Mute silences that tab in Rex and on the island; with it off, Studio shows the hint.
+- [ ] Claude Code in a Rex pane with our hooks: one card (the agent's), its click opens the pane.
+- [ ] A program sending OSC 9;4 (winget) shows a progress bar on its Dev row; an OSC 9 notification and a
+      bell in a background pane show a card.
+
+## Polish wave 2026-12-11 — focus
+
+Lane G. Design: `docs/research/2026-12-11-two-activities-focus.md` Q2. Windows built, tested and read live
+(Focus state only); macOS type-checked with the Rust stub, **the Swift filter has never been compiled**.
+
+### What landed
+- `dyn_core::focus` (pure, tested): `QuietLayer` (island cards All / Important only / None, track peeks,
+  lyrics, sounds), `filter(Card, layer) -> Show | Suppress`, `gate(Event, layer)` (held events dropped; a
+  finished download leaves like a cancelled one so no "Downloaded" card; an agent ask held under *None* is
+  answered Pass so the agent asks in its terminal), `allows_kind(Kind, layer)` for arbiter pushes. Important =
+  agent permission asks, timer done, meeting starting now, battery at ≤ 10 %. Never held: HUDs, the user's own
+  feedback (charger, Bluetooth, USB), ongoing activities (download ring, meeting countdown, running commands).
+  Held cards are dropped, not queued. The layer is process-wide and never written to `settings.toml`.
+- `[focus]` settings: `follow_system` (on), `cards` (important), `peeks` (off), `lyrics` (on), `sounds` (off).
+  Studio › System › Focus on both apps, with a live status line.
+- Windows: `dyn_win_system::FocusWatch` (`FocusSessionManager.IsFocusActive` + `IsFocusActiveChanged`, one
+  subscription, feature `UI_Shell`). Focus on + "Quiet the island during Focus" → the preset is in force.
+- Windows Do Not Disturb break-through: `dyn-win-notify` now reads `SHQueryUserNotificationState` per new
+  banner: `QUNS_QUIET_TIME` = the island holds the toast too (stays in Action Center); busy / D3D full screen /
+  presentation / app keep today's "island shows it". With `DYN_DEBUG=1` the raw value is logged on change
+  (`[notify] SHQueryUserNotificationState = n`).
+- macOS: `crates/dyn-focus` — `swift/FocusFilter.swift` (`IslandFocusFilter: SetFocusFilterIntent`, four
+  optional parameters; a Focus that ends calls `perform()` with all unset = inactive), compiled by `build.rs`
+  with `xcrun swiftc` into `libdynfocus.a` on a Mac host only (falls back to the stub with a cargo warning if
+  swiftc fails; `DYN_FOCUS_SKIP_SWIFT_BUILD` forces the stub, `check-macos.sh` sets it). Unset filter values
+  come from the Studio preset. `packaging/bundle.sh` runs `appintentsmetadataprocessor` (skips with a warning
+  without full Xcode or with a stub build; fails loudly if the tool ran but `Metadata.appintents` is missing;
+  `DYN_FOCUS_SKIP_METADATA=1` skips it).
+
+### Mac spike checklist (about a day, before trusting the filter)
+1. In a throwaway Xcode macOS app target (module name `DynFocus`), add `crates/dyn-focus/swift/FocusFilter.swift`.
+   Build with `xcodebuild -verbose`. Save the full `ExtractAppIntentsMetadata` command and the
+   `*_const_extract_protocols.json`. Replace `swift/protocols.json` with that file and the processor call in
+   `packaging/bundle.sh` with the captured flags; set `XCODE_PINNED` to `xcodebuild -version`'s build number.
+2. `cargo build` on the Mac: no `dyn-focus: swiftc failed` warning; `nm target/debug/22nd-dynamic | grep
+   dyn_focus_register` finds the symbol; the `DynFocus.swiftconstvalues` file exists under `target/*/build/dyn-focus-*/out`.
+3. `packaging/bundle.sh`, install to /Applications, launch. `Contents/Resources/Metadata.appintents` exists.
+   Release build: check the `__swift5_*` sections survive `strip = true` and `-dead_strip`
+   (`otool -l … | grep __swift5_types`); the processor reads the types from the binary.
+4. System Settings › Focus › Work › Focus filters › Add filter: "22nd Dynamic" is listed (ad-hoc signed may
+   not register: retry with Developer ID). Set Island cards = Important only.
+5. Turn Work on and off from Control Center with the app running (objc2 `NSApp.run()`, not
+   `NSApplicationMain`): the log shows `quiet layer QuietLayer { cards: Important, … }` and back to `All`.
+   Quit the app, turn Work on, launch: the launch read of `.current` applies it.
+6. If 4 or 5 fail at runtime (not the metadata): fall back to an App Intents extension
+   (`PlugIns/FocusFilter.appex`, sandboxed) + an App Group `UserDefaults` for the values + a Darwin
+   notification (`notify_post`) that the app observes with `notify_register_dispatch`; keep `dyn_focus::start`'s API.
+
+### Hand check (macOS, after the spike)
+1. Work Focus with cards = Important only: a Bluetooth connect, an output change, a download done, an agent
+   "done" — no cards (Bluetooth connect still shows: feedback). An agent permission ask, the timer done, a
+   battery at 10 % — shown. The timer done plays no sound (Sounds off).
+2. Track change during Focus: no "Up Next" peek. Lyrics row stays (Lyrics on); set Lyrics off in the filter:
+   it goes, and comes back when Focus ends. Studio › System › Focus "Now" line follows.
+3. "Quiet the island during Focus" off: nothing held while Work is on.
+
+### Hand check (Windows)
+1. Studio › System › Focus "Now" line: "Focus is off". Start a Focus session (Clock app or Notification
+   Center › Focus) yourself: the line says on, the log prints `quiet layer …`; a Teams / Slack toast does not
+   show on the island; the timer page's "done" does. Stop Focus: everything shows again.
+2. **Do Not Disturb (no Focus session):** turn DND on in Notification Center, run with `DYN_DEBUG=1`, send a
+   toast (e.g. a test toast from an app) and read `[notify] SHQueryUserNotificationState = n`. If `n` is 6
+   (quiet time) the island holds it now; if it is 2 / 7 the island still breaks through DND (note the value;
+   a best-effort DND read via WNF would be the next step). Never toggle DND from code.
+3. A full-screen game / presentation: toasts still show on the island as before.
+
+### Risks / open points
+- Windows has no documented DND read; only Focus sessions and `QUNS_QUIET_TIME` quiet the island.
+- The meeting "starting now" card (a banner) is not held under Island cards = None; Rex status / port cards
+  are held under Important only, the Rex running pill is not.
+- A held card is dropped, not queued; a working agent pill that was up when Focus began is replaced by
+  nothing (its next card is held), so it goes with the session's next update.
+
+## Polish wave 2026-12-11 — onboard
+
+What's New after an update and a first-run setup that explains each permission before asking.
+Rules in `crates/dyn-onboard` (tested): the setup on the first run (no `config.json`) and on later
+launches until finished or skipped; What's New once on the first launch of a newer version
+(`welcome.last_seen_version`), never on the first run, never with the setup, never after a downgrade;
+a pre-feature config counts as an existing user (no setup, What's New shown). Notes: the updater keeps
+`whats-new.json` next to `config.json` when a check finds a newer release and at download time
+(`dyn_update::release::notes` turns the release body into short items); no network at launch.
+On the first run the settings whose switch makes the system ask start off (macOS: Replace system HUD;
+Windows: notification banners) until the setup's button. Windows was checked live (fresh APPDATA and a
+faked older version); macOS is type-checked only.
+
+macOS hand checks:
+- Fresh user (`mv ~/Library/Application\ Support/22nd\ Dynamic ~/x`, relaunch): the setup window opens
+  after ~1 s; no Accessibility prompt before step 2. Step 2 › Accessibility › Allow…: macOS asks (or, if
+  refused before, System Settings › Accessibility opens); the row reads "On" and the button greys out once
+  trusted; the HUD replacement then works. Calendar › Turn On: EventKit asks. Automation › Open Settings
+  opens Privacy › Automation.
+- Step 3: Layout / Style / Animation pop-ups change the island live. Back, Continue, Skip on every step;
+  Done or Skip closes the window and it does not come back on the next launch; closing with the red
+  button brings it back next launch.
+- Window look: labels fit (vi / zh too), footer buttons don't overlap, Return presses Continue.
+- What's New: set `"welcome": {"last_seen_version": "0.3.1"}` in `config.json`, put a
+  `whats-new.json` for the running version next to it, relaunch: the card "Updated to x · What's new"
+  shows (See What's New / Later); See What's New opens the window with the items; Release Notes opens
+  GitHub; the checkbox writes `welcome.whats_new`. Without the cache: the "notes are on GitHub" line.
+- Studio › About › Getting started: What's New and Open (the tour from step 1).
+
+Windows (done live, `DYN_INSTANCE=onboard`, temp APPDATA; screenshots in the lead's scratchpad
+`polish2/onboard/`): setup steps 1–4, notification Allow → "Allowed.", Done closes Studio and sets
+`welcome.onboarded`; faked 0.3.1 → card, `whats-new-open` → Studio › What's New with the cached items;
+About › Getting started; tour reopened and skipped. Not checked by hand: clicking the card with the
+pointer (routed like the update card), the Floating layout's look.
+
+## Polish wave 2026-12-11 — mac
+
+Type-checked only (`scripts/check-macos.sh`, host tests of `app/src/polish.rs`); nothing here ran on a Mac.
+Run the app from a terminal with `DYN_DEBUG=1` for the first check so the HUD log lines show.
+
+### Hand checks (macOS 27.2+ first)
+
+1. **27.2 HUD: one HUD only.** Studio › System › Replace system HUD on, Accessibility granted. Start from a
+   terminal. The log shows `HUD tap up: macOS 27.2+ menu-bar OSD true, swallow requested true, can swallow true,
+   self-check on`. Press volume up once, wait a second, then brightness up once, keyboard light up once.
+   - Only the island HUD shows; **no** segmented bar under the menu-bar Sound / Display icon.
+   - The log says `HUD check (Volume): the system HUD stays hidden (key swallowed)` (same for Brightness,
+     KeyboardBacklight). Each press moved the level by exactly one segment.
+   - If instead it says `macOS acted on the swallowed key too … leaving this key to the system HUD`: from then on
+     only the system HUD shows for that key and the level steps once. Report the line (set / read values): the
+     tap position (`kCGSessionEventTap`, head insert) no longer reaches the 27.2 key path and needs a rethink.
+   - Replace system HUD **off**: the system HUD shows, and ours mirrors it (two HUDs, as before; by design).
+   - Switch the output (AirPods / speakers) right after the first volume press: no verdict is logged, neither
+     device's volume is changed by the check, and the next lone press is checked instead.
+2. **Segmented HUD.** Studio › System › HUD style: Automatic (default) on 27.2+ draws 16 segments with 2 pt gaps,
+   empty ones white 18 %; each press fills one segment at once (no glide). ⌥⇧ + volume fills a quarter segment.
+   Bar: the old gliding bar. Segments on an older macOS also works. Battery levels keep the bar. Notch and floating.
+3. **Display hot-plug re-probe.** Plug / unplug an external display (or close / open the lid): brightness keys
+   keep working on the built-in display; with `DYN_DEBUG` the log says `displays changed: brightness …`. With
+   nothing happening, the HUD worker no longer wakes every 5 s (Activity Monitor › the app's idle wake-ups).
+4. **System glass (macOS 27).** Studio › Glass: "Follow system transparency" (on by default, shown on 27+ only)
+   greys out Glass Opacity. Move System Settings › Appearance › Liquid Glass between clear and opaque: the island
+   follows; no extra dark layer on top. Toggle it off: our opacity slider applies again. Reduce Transparency still
+   gives the solid fill; Increase Contrast keeps its darker floor.
+5. **SF Symbols 7 (macOS 26+).** An arriving SF Symbol glyph (an activity whose icon is not a Phosphor mark, e.g.
+   a notice card) draws on stroke by stroke instead of bouncing; status effects (Done wiggle, Working pulse) are
+   unchanged. After ~1 s the glyph is plainly visible (never left drawn off). Phosphor glyphs (volume, battery)
+   bounce as before.
+6. **Compact text swap.** Fade or Karaoke transition: on a track change, and between title and lyric, the old text
+   fades out before the new one fades in — never two legible lines on top of each other.
+7. **Collapse.** Expand on media with lyrics, then let it collapse: the compact lyric appears as the shape nears
+   the pill height, not at its final spot while the shape is still tall over the flying artwork.
+8. **Karaoke.** Lyrics › Transition Karaoke, a line with no word timing (or a long line): expanded current line
+   is full white, not stuck at 45 %. A timed line still waits dim, then fills.
+9. **Text-only HUD (floating pill).** Caps Lock HUD and other text-only activities: the label starts right after
+   the glyph (left-aligned), no wide gap. Under the notch the label still ends the right wing.
+10. **Timer.** At rest (Ready) the ring is the grey track only; it fills orange when started and drains.
+11. **Shelf overflow.** Put 6+ files on the shelf: the row fades at the right edge (and the left once scrolled);
+    no hard cut. All fit: no fade.
+12. **Expanded header and media (lane A follow-ups).** Pin, output and gear sit in one recessed track like the tabs
+    (2 slots without the output button, 3 with it); nothing overlaps after the shared 8 pt gear shift. The
+    equalizer trails the expanded title (the title stops before it; long titles still scroll). Active shuffle /
+    repeat show a small white dot under the glyph. Secondary / Tertiary labels (now 0.72 / 0.50) still recede
+    behind the title.
+13. **Glass density (macOS 26, Follow system off or before 27).** Crystal / Frosted over a white window: the
+    compact pill and the expanded card are dark enough to read (capsule ≥ 0.66, card ≥ 0.75 total darkening);
+    Liquid looks as before; the Glass Opacity slider still moves it.
+14. **Perf.** Idle (collapsed, paused): Activity Monitor shows ~0 % CPU and no 1 s wake-ups; expanded + playing,
+    the times still tick each second. Hidden island (fullscreen app, "Hide island") with CPU & RAM on: sampling
+    stops. Drag a window around for a while: no pasteboard work after the first moves (Instruments optional);
+    a Finder file drag still opens the shelf near the island, also one started after a long press-and-move. Display sleep pauses the hot-process sampler.
+    Automatic update checks off: no 30 min tick.
+
+### Audit items checked on macOS and left as they are
+
+- Stale HUD label on a kind change: the Mac hides the text label for level HUDs and re-sets it per render — not present.
+- Shuffle / repeat: Primary while on, Tertiary while off (`look::toggle_tint`) — the state reads.
+- Output picker: the accent well follows `dyn_core`'s default-output id — not the Windows mapping bug.
+- Dev tab: the Mac already fades the scroll edges; the bottom inset is shared `dyn_style::dev_page` (Windows lane).
+- Running timer while media plays: the shared arbiter gives it the bubble / attached slot.
+- Artwork: decoded once per track into one `NSImage` shared by compact, bubble and expanded views.
+- Not done: skipping `refresh_island` while hidden (the arbiter's deadlines run in it); Draw Off on dismiss (a glyph
+  could stay drawn off; the content root fades anyway); Variable Draw on the progress rings (they are CAShapeLayer
+  `strokeEnd`, already render-server; the HUD glyphs are Phosphor marks, so Variable Draw applies to SF Symbol
+  variable glyphs only); a "+N" shelf pill (the fade is the overflow cue).
+
+## Polish wave 2026-12-11 — pages
+
+Windows, checked live on a tagged instance (screenshots in the session scratchpad, `polish2/pages/`):
+
+- **Shelf:** no "Shelf" title (the tab says it): tray glyph + "8 items", Clear on hover. The empty shelf
+  has no header at all; the dashed zone fills the page (radius 24, concentric with the island). Tiles the
+  row's edge cuts fade to 30 %, and a "+N" pill counts the tiles past the trailing edge (click: scroll on).
+- **Timer:** semibold tabular digits; the ring at rest is grey (orange only once a run started); while a run
+  counts down the chips fade out and the status / digits / reset column springs down to centre on the ring
+  (back on pause). With media playing, a collapsed running timer shows in the split bubble (it always did
+  in a real session; the audit's `59b` came from the `--demo` path, which skips the arbiter).
+- **Output picker:** device names drop the endpoint wrapper ("Speakers (Wuzhi Audio)" → "Wuzhi Audio",
+  "MSI MP251L E2 (NVIDIA High Definition Audio)" → "MSI MP251L E2", `(R)` / `(TM)` dropped; display only,
+  `dyn_win_system::classify::output_display_name`). The current output's well takes the app accent when the
+  system accent is a grey (the owner's machine: `#4C4A48`). Mixer rows: the app icon in the same round well,
+  names from FileDescription, else ProductName when the description is just the exe name.
+- **Studio:** push buttons, drop-down boxes and sliders are painted as Windows 11 controls (rounded r 4,
+  chevron, accent slider with the thumb dot), staying native for keyboard / accessibility
+  (`win/controls.rs`); a grey system accent gives way to the app accent on switches and sliders. About gains
+  "This app uses: CPU x% · RAM y MB", sampled once a second only while About shows in a visible, restored
+  window.
+- System page: measured even (22 pt sides, 22 pt under the last bar), so no change.
+
+macOS hand check (shared `dyn-style`, type-checked only):
+
+- Output picker: "Sound Settings…" now starts on the device names' column (not the well column), and the
+  Outputs view is 6 pt taller under the footer. Check it clears the bottom-left corner and the rows still fit.
+
+For the Mac lane (not edited here): `app/src/widgets/shelf.rs` still has the "Shelf" title over the count
+(check Clear on an empty shelf and the cut trailing tile too); `app/src/widgets/timer.rs` still draws the
+digits `NSFontWeightLight` (check the idle ring colour and the chips during a run).
+
 ## Polish wave 2026-12-11 — perf
 
 Idle cost on Windows (numbers: `docs/research/2026-12-11-perf-audit.md`, "After lane P"). Shared changes:
@@ -2144,3 +2408,22 @@ numbers, neutral white-on-translucent controls, an 8 pt grid.
 - Source app icon (no `source_id` icon lookup); the System value's split colour (one `TextSurface` colour).
 - Nudge reveal uses the media-header band; not seen on a Windows machine.
 - The Dev page's section captions ("AGENTS") still use tracked caps (not touched here).
+
+## Polish wave 2026-12-11 — island
+
+Windows island fixes from `docs/research/2026-12-11-uiux-audit.md` (checked live on Windows). Shared tokens changed, so
+the macOS app shifts a little too — type-checked only:
+
+- **Label ramp** (`look::Label`): Secondary 0.60 → 0.72, Tertiary 0.38 → 0.50. Mac: artist, times, source eyebrow,
+  inactive tabs and the gear read brighter; check nothing that was meant to recede now competes with the title.
+- **Gear rect** (`layout::gear_rect`) moved 8 pt left (362, the last slot of the new trailing track
+  `layout::tab_track::trailing`, mirroring the first tab). Mac: gear, output and pin all shift 8 pt left; check hit
+  targets and that nothing overlaps. The trailing recessed track itself is drawn on Windows only (Mac lane: draw it
+  like the tab track).
+- **Activity text rect** (`layout::activity_rects`) now starts after the icon (`ACTIVITY_TEXT_GAP`); Windows
+  lead-aligns the label. Mac still right-aligns it inside the wider rect (same look); the audit's gap fix there is to
+  lead-align it too.
+- New on Windows only (the Mac lane can mirror): glass density floors per shape (`glass::COMPACT_FLOOR` 0.66 /
+  `CARD_FLOOR` 0.75), out-before-in Fade text transition, content held until the shape nearly settles
+  (`app-win/src/morph.rs::content_hold`), the expanded equalizer trailing the title (`media::EQ`,
+  `media::title_with_eq`), a dot under active shuffle / repeat, untitled media resting idle.

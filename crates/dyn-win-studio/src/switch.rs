@@ -159,6 +159,24 @@ const fn argb(a: u8, rgb: u32) -> u32 {
 /// Windows 11's default dark-mode accent (`SystemAccentColorLight2`).
 pub const FALLBACK_ACCENT: u32 = 0x4C_C2_FF;
 
+/// Below this HSL saturation the system accent is a grey (Windows' "dark grey" accents)
+/// and an ON switch would read as OFF: the app's accent takes its place.
+pub const MIN_ACCENT_SATURATION: f32 = 0.25;
+
+/// The accent the controls paint with (`0xRRGGBB`): the system's, unless it is a grey;
+/// then the app's own accent (`config.accent`), unless that is grey too (Graphite, album
+/// art); then [`FALLBACK_ACCENT`].
+pub fn effective_accent(system: u32, app: Option<u32>) -> u32 {
+    let colourful = |c: &u32| rgb_to_hsl(*c).1 >= MIN_ACCENT_SATURATION;
+    Some(system).filter(colourful).or(app.filter(colourful)).unwrap_or(FALLBACK_ACCENT)
+}
+
+/// `(r, g, b)` in 0..=1 to `0xRRGGBB`.
+pub fn rgb_u32((r, g, b): (f64, f64, f64)) -> u32 {
+    let ch = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    ch(r) << 16 | ch(g) << 8 | ch(b)
+}
+
 /// `DwmGetColorizationColor` result (`0xAARRGGBB`) to the `0xRRGGBB` accent.
 pub fn from_colorization(c: u32) -> u32 {
     c & 0x00FF_FFFF
@@ -438,6 +456,18 @@ mod tests {
         assert_eq!(accent_fill(0xE0_E0_E0), 0xE0_E0_E0);
         let grey = accent_fill(0x00_00_00);
         assert!(((grey >> 16) & 0xFF) == (grey & 0xFF) && (grey & 0xFF) > 0x90);
+    }
+
+    #[test]
+    fn a_grey_system_accent_gives_way_to_the_apps() {
+        let grey = 0x4C_4A_48;
+        let blue = 0x00_78_D4;
+        let pink = rgb_u32((1.0, 0.18, 0.47));
+        assert_eq!(effective_accent(blue, Some(pink)), blue, "a real system accent wins");
+        assert_eq!(effective_accent(grey, Some(pink)), pink);
+        assert_eq!(effective_accent(grey, None), FALLBACK_ACCENT);
+        assert_eq!(effective_accent(grey, Some(0x8E_8E_93)), FALLBACK_ACCENT, "graphite is grey too");
+        assert_eq!(rgb_u32((1.0, 0.0, 0.5)), 0xFF_00_80);
     }
 
     #[test]

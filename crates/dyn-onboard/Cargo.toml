@@ -1,0 +1,14 @@
+[package]
+name = "dyn-onboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "First-run setup and What's New for 22nd Dynamic: launch rules, the step model and the release-notes cache"
+
+[dependencies]
+dyn-settings.workspace = true
+# Only the version type and the release page (no HTTP client).
+dyn-update = { path = "../dyn-update", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

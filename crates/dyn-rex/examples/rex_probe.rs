@@ -29,6 +29,7 @@ fn main() {
                 DevEvent::RexGone => println!("gone"),
                 DevEvent::PortOpened(c) => println!("port opened: {} (remote: {})", c.port, c.host.is_some()),
                 DevEvent::PortClosed { port, .. } => println!("port closed: {port}"),
+                DevEvent::RexNotice(n) => println!("notice {}: {} {} (bell {})", n.label, n.title, n.body, n.bell),
             }
         }
     });

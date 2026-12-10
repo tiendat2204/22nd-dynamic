@@ -6,7 +6,9 @@
 //! * [`view_model`]: what the page shows for a timer state (pure, tested).
 //! * [`TimerPage`]: the Composition visuals: progress ring, start / pause
 //!   button, status line, big countdown, reset, preset chips and the "custom"
-//!   chip.
+//!   chip. At rest the ring is a neutral grey (orange reads as "done"); while
+//!   a run counts down the chips fade out and the countdown column springs
+//!   down to centre on the ring.
 //!
 //! The ring is a stroked ellipse whose `TrimEnd` runs one linear keyframe
 //! animation for the whole remaining time, so the ring never redraws per
@@ -26,7 +28,7 @@ use windows_numerics::{Vector2, Vector3};
 
 use super::layout::timer as lay;
 use super::strings::{self, Status};
-use super::vis::{add, color, container, secs, white, Rounded};
+use super::vis::{add, color, container, fade, secs, white, Rounded};
 use crate::contrast;
 use crate::layout::Rect;
 use crate::motion;
@@ -49,6 +51,16 @@ fn fill(a: f32, high_contrast: bool) -> Rgba {
 /// The ring's track, like every other track: Quaternary.
 fn ring_track(high_contrast: bool) -> Rgba {
     fill(Label::Quaternary.alpha() as f32, high_contrast)
+}
+
+/// The ring's arc: the timer's orange once a run started (running, paused,
+/// done); a neutral grey at rest, so a timer that has not run never reads
+/// as "done".
+fn ring_arc(status: Status, high_contrast: bool) -> Rgba {
+    match status {
+        Status::Ready(_) => fill(Label::Tertiary.alpha() as f32, high_contrast),
+        _ => (ACCENT.0, ACCENT.1, ACCENT.2, 1.0),
+    }
 }
 
 // ------------------------------------------------------------------ engine
@@ -204,6 +216,13 @@ pub struct TimerPage {
     track_brush: CompositionColorBrush,
     ring: ShapeVisual,
     ring_geo: CompositionEllipseGeometry,
+    ring_brush: CompositionColorBrush,
+    /// Status, countdown and reset: springs down while a run counts down.
+    column: ContainerVisual,
+    /// The preset and custom chips: faded out while a run counts down.
+    chip_row: ContainerVisual,
+    /// The running layout as last shown (`None`: not shown yet).
+    running: Cell<Option<bool>>,
     toggle: Rounded,
     toggle_glyph: TextSurface,
     status: TextSurface,
@@ -217,8 +236,10 @@ pub struct TimerPage {
     animating: Cell<bool>,
 }
 
+/// The countdown: semibold tabular figures (Apple asks for medium weight or
+/// more in the island; the light 50 pt read thin on the glass).
 const DIGITS: TextStyle = {
-    let mut s = TextStyle::text(50.0, Weight::Regular, Label::Primary.alpha() as f32);
+    let mut s = TextStyle::text(50.0, Weight::Semibold, Label::Primary.alpha() as f32);
     s.tabular = true;
     s.tracking = tokens::tracking(50.0, false) as f32;
     s
@@ -303,28 +324,30 @@ impl TimerPage {
 
         let track_brush = c.CreateColorBrushWithColor(color(ring_track(r.high_contrast())))?;
         let (track, _) = ring_shape(r, &root, &track_brush, false)?;
-        let accent = c.CreateColorBrushWithColor(color((ACCENT.0, ACCENT.1, ACCENT.2, 1.0)))?;
-        let (ring, ring_geo) = ring_shape(r, &root, &accent, true)?;
+        let ring_brush = c.CreateColorBrushWithColor(color(ring_arc(Status::Ready(0), r.high_contrast())))?;
+        let (ring, ring_geo) = ring_shape(r, &root, &ring_brush, true)?;
 
-        let text = |style: TextStyle, frame: Rect| -> Result<TextSurface> {
+        let text = |parent: &ContainerVisual, style: TextStyle, frame: Rect| -> Result<TextSurface> {
             let t = TextSurface::new(r, style)?;
-            add(&root, t.visual())?;
+            add(parent, t.visual())?;
             t.set_frame(frame)?;
             Ok(t)
         };
 
         let toggle = Rounded::new(c, &root, lay::TOGGLE, lay::TOGGLE.w / 2.0, white(0.08), k)?;
-        let toggle_glyph = text(TextStyle::icon(30.0, label(Label::Primary)), lay::TOGGLE)?;
-        let status = text(STATUS, lay::STATUS)?;
-        let digits = text(DIGITS, lay::DIGITS)?;
-        let reset = Rounded::new(c, &root, lay::RESET, lay::RESET.w / 2.0, white(0.12), k)?;
-        let reset_glyph = text(TextStyle::icon(13.0, label(Label::Primary)), lay::RESET)?;
+        let toggle_glyph = text(&root, TextStyle::icon(30.0, label(Label::Primary)), lay::TOGGLE)?;
+        let column = container(c, &root)?;
+        let status = text(&column, STATUS, lay::STATUS)?;
+        let digits = text(&column, DIGITS, lay::DIGITS)?;
+        let reset = Rounded::new(c, &column, lay::RESET, lay::RESET.w / 2.0, white(0.12), k)?;
+        let reset_glyph = text(&column, TextStyle::icon(13.0, label(Label::Primary)), lay::RESET)?;
         reset_glyph.set_text(super::glyph::RESET)?;
 
+        let chip_row = container(c, &root)?;
         let chip_style = TextStyle::mono(12.0, Label::Primary.alpha() as f32).align(HAlign::Center);
         let chip = |rect: Rect| -> Result<Chip> {
-            let bg = Rounded::new(c, &root, rect, lay::CHIP_H / 2.0, white(0.10), k)?;
-            let label = text(chip_style, rect)?;
+            let bg = Rounded::new(c, &chip_row, rect, lay::CHIP_H / 2.0, white(0.10), k)?;
+            let label = text(&chip_row, chip_style, rect)?;
             Ok(Chip { bg, label })
         };
         let mut chips = Vec::new();
@@ -341,6 +364,10 @@ impl TimerPage {
             track_brush,
             ring,
             ring_geo,
+            ring_brush,
+            column,
+            chip_row,
+            running: Cell::new(None),
             toggle,
             toggle_glyph,
             status,
@@ -370,8 +397,34 @@ impl TimerPage {
         }
         let custom = if vm.custom_selected { strings::chip_label(lang, vm.minutes) } else { vm.custom_title.clone() };
         self.custom.label.set_text(&custom)?;
+        self.set_running(vm.status == Status::Running)?;
         self.paint()?;
         self.set_ring(vm.ring)
+    }
+
+    /// A run counting down hides the chips (noise during a run) and centres
+    /// the countdown column on the ring; animated after the first showing.
+    fn set_running(&self, running: bool) -> Result<()> {
+        let was = self.running.replace(Some(running));
+        if was == Some(running) {
+            return Ok(());
+        }
+        let y = if running { lay::RUN_SHIFT } else { 0.0 };
+        let c = self.r.compositor();
+        let chips = if running { 0.0 } else { 1.0 };
+        if was.is_none() {
+            motion::rest(&self.column, "Offset.Y", y)?;
+            self.column.SetOffset(Vector3 { X: 0.0, Y: y, Z: 0.0 })?;
+            return fade(c, &self.chip_row, chips, 0.0);
+        }
+        let a = motion::natural_motion(c, motion::Spring { duration: 0.35, bounce: 0.0 })?;
+        motion::spring_to(&self.column, "Offset.Y", y, &a)?;
+        fade(c, &self.chip_row, chips, dyn_style::timing::REVEAL.fade)
+    }
+
+    /// The chips are shown (and take clicks): no run is counting down.
+    pub fn chips_shown(&self) -> bool {
+        self.running.get() != Some(true)
     }
 
     /// The displayed second changed: the countdown text only.
@@ -390,6 +443,9 @@ impl TimerPage {
             return Ok(());
         }
         self.track_brush.SetColor(color(ring_track(on)))?;
+        if let Some(vm) = self.state.borrow().vm.as_ref() {
+            self.ring_brush.SetColor(color(ring_arc(vm.status, on)))?;
+        }
         self.paint()
     }
 
@@ -451,6 +507,7 @@ impl TimerPage {
         self.reset_glyph.set_color(glyph)?;
 
         self.status.set_color(status_color(vm.hot))?;
+        self.ring_brush.SetColor(color(ring_arc(vm.status, hc)))?;
 
         let paint_chip = |chip: &Chip, selected: bool, hover: bool| -> Result<()> {
             let (bg, fg) = chip_look(selected, hover, hc);
@@ -515,6 +572,22 @@ mod tests {
             assert_eq!(chip_look(true, false, hc).1, (ACCENT.0, ACCENT.1, ACCENT.2, 1.0));
             assert!(toggle_fill(true, hc).3 > toggle_fill(false, hc).3);
         }
+    }
+
+    #[test]
+    fn the_ring_is_grey_at_rest_and_orange_once_a_run_started() {
+        assert_eq!(ring_arc(Status::Ready(25), false), label(Label::Tertiary));
+        for s in [Status::Running, Status::Paused, Status::Finished] {
+            assert_eq!(ring_arc(s, false), (ACCENT.0, ACCENT.1, ACCENT.2, 1.0), "{s:?}");
+        }
+        // High Contrast lifts the resting grey up its ramp.
+        assert!(ring_arc(Status::Ready(25), true).3 > ring_arc(Status::Ready(25), false).3);
+    }
+
+    #[test]
+    fn the_countdown_is_semibold_and_tabular() {
+        const { assert!(DIGITS.tabular) };
+        assert_eq!(DIGITS.weight, Weight::Semibold);
     }
 
     #[test]

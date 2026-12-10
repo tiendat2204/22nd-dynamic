@@ -160,6 +160,10 @@ fn checked(result: Result<Checked, NetError>) {
         };
         Some(s.updater.checked(latest, &dyn_update::current_version(), &announced, &skipped))
     });
+    // A newer release: keep its notes for What's New (no network after the update).
+    if let Some(r) = S.with(|s| s.borrow().updater.release().cloned()) {
+        crate::onboarding::cache(&r);
+    }
     if let Some(Outcome::Announce(r)) = outcome {
         let v = r.version.to_string();
         settings::update(|c| c.updates.announced = v);
@@ -274,6 +278,7 @@ fn install() {
     if demo {
         return demo_install(version, 0);
     }
+    crate::onboarding::cache(&release);
     // Not the packaged app (`cargo run`): the release page only.
     let install_dir = std::env::current_exe().ok().and_then(|e| win::install_dir_of(&e));
     let Some(install_dir) = install_dir else {

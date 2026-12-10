@@ -1,24 +1,28 @@
 //! The island's Dev page: one glanceable list of what the developer
 //! features already know, shared by both apps (model, wording, layout).
 //!
-//! Four sections, each shown only when it has rows:
+//! Rex's Activity "by priority": four sections, each shown only when it has
+//! rows, in the order of what needs you first (Rex's Idle group is left out,
+//! as Rex's "Include idle" is off by default):
 //!
-//! 1. **Agents**: Claude / Codex / … sessions the agent board reported
-//!    (working, waiting for you, done), the project and how long it has been
-//!    in that state. A waiting session takes the accent.
-//! 2. **Running**: Rex blocks running a command, the program, its progress
-//!    when the output peek found one, and the elapsed time.
-//! 3. **Servers**: dev server ports opened in Rex blocks (`localhost:5173`
-//!    over "vite · web") with an Open affordance; a remote host's port has none.
-//! 4. **Recent**: the last few finished commands (memory only), a tick or a
-//!    cross, the command, its duration, how long ago, and a failed one's
-//!    first error when it was read.
+//! 1. **Needs you**: agent sessions waiting for you, Rex blocks blocked.
+//! 2. **Failed**: failed agent turns and commands (a first error in mono).
+//! 3. **Done**: finished agent turns and commands, how long ago.
+//! 4. **Working**: agents working, Rex blocks running a command (progress
+//!    and elapsed time), dev server ports (`localhost:5173` with Open).
+//!
+//! Every row has the same tile (the tool's logo or glyph on the quiet well)
+//! with the status as a badge on its corner, the name in the UI font, and the
+//! program's latest message in a capsule. A remote host that stopped
+//! answering keeps its rows dimmed with "Waiting"; an agent that sent nothing
+//! for [`STALE_SECS`] says "No updates" (Apple's `staleDate`).
 //!
 //! [`Board`] is fed from the events the apps already receive (nothing is
 //! polled here); [`sections`] turns it into rows; [`layout`] places them on
-//! the picker's row grid (26 pt round icon well, name over a secondary line,
-//! a trailing value in monospaced digits) and fits the page to its rows up
-//! to [`layout::MAX_H`], then scrolls.
+//! the picker's row grid and fits the page to its rows up to
+//! [`layout::MAX_H`], then scrolls (rows never enter the bottom corner:
+//! [`layout::BOTTOM`], with a fade at the scroll edge). [`nav`] moves a
+//! keyboard selection (↑↓, ⌃N / ⌃P, ⌃J / ⌃K; Return opens the row).
 
 use std::collections::VecDeque;
 
@@ -44,9 +48,19 @@ pub const RECENT_MIN_MS: u64 = 2_000;
 /// Longest first-error line kept, characters.
 pub const ERROR_MAX: usize = 120;
 
+/// An agent working or waiting that sent nothing for this long reads "No updates".
+pub const STALE_SECS: f64 = 600.0;
+/// The glyph of a stale row (Rex's hourglass; Windows maps it).
+pub const STALE_ICON: &str = "hourglass";
+/// Longest message kept for a row's capsule (characters).
+pub const CAPSULE_MAX: usize = 48;
+
 /// i18n keys.
 pub const TAB_KEY: &str = "dev.page.tab";
-pub const SECTION_KEYS: [&str; 4] = ["dev.page.agents", "dev.page.running", "dev.page.ports", "dev.page.recent"];
+/// Section captions, by priority: Needs you, Failed, Done, Working.
+pub const SECTION_KEYS: [&str; 4] = ["status.blocked", "dev.page.failed", "status.done", "status.working"];
+pub const STALE_KEY: &str = "dev.page.stale";
+pub const HOST_WAITING_KEY: &str = "dev.page.host_waiting";
 pub const EMPTY_KEY: &str = "dev.page.empty";
 pub const HINT_KEY: &str = "dev.page.hint";
 pub const NOW_KEY: &str = "dev.page.now";
@@ -100,6 +114,12 @@ pub struct AgentSession {
     pub state: AgentState,
     /// When it entered `state` (seconds, the app's clock).
     pub since: f64,
+    /// When it last sent anything (stale after [`STALE_SECS`]).
+    pub heard: f64,
+    /// Its latest message: the tool and what it runs, or what it asks.
+    pub msg: String,
+    /// The Rex pane it runs in (`$REX_BLOCK`), when the hook said.
+    pub rex_block: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +131,26 @@ pub struct RunningRow {
     /// First seen running this command.
     pub since: f64,
     pub progress: Option<Progress>,
+    /// Working, or blocked (waiting for the user).
+    pub blocked: bool,
+    /// The program's latest message.
+    pub msg: String,
+    /// Progress the program reported (OSC 7501 / 9;4), 0–100.
+    pub reported: Option<u8>,
+    /// Its host stopped answering.
+    pub stale: bool,
+}
+
+/// An agent message's capsule text: what it waits for, or the tool and what
+/// it runs (one line).
+fn agent_msg(msg: &AgentMsg) -> String {
+    let detail = msg.detail.lines().next().unwrap_or("").trim();
+    let text = match (msg.tool.trim(), detail) {
+        ("", d) => d.to_string(),
+        (t, "") => t.to_string(),
+        (t, d) => format!("{t} · {d}"),
+    };
+    dyn_core::dev::ellipsize(&text, CAPSULE_MAX)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,8 +204,12 @@ impl Board {
             (None, None) => false,
             (Some(state), Some(i)) => {
                 let a = &mut self.agents[i];
+                a.heard = now;
                 let project = if msg.project.is_empty() { a.project.clone() } else { msg.project.clone() };
-                if a.state == state && a.project == project {
+                let text = agent_msg(msg);
+                let text = if text.is_empty() && a.state == state { a.msg.clone() } else { text };
+                let block = if msg.rex_block.is_empty() { a.rex_block.clone() } else { msg.rex_block.clone() };
+                if a.state == state && a.project == project && a.msg == text && a.rex_block == block {
                     return false;
                 }
                 if a.state != state {
@@ -173,6 +217,8 @@ impl Board {
                 }
                 a.state = state;
                 a.project = project;
+                a.msg = text;
+                a.rex_block = block;
                 true
             }
             (Some(state), None) => {
@@ -181,7 +227,16 @@ impl Board {
                     let drop = self.agents.iter().position(|a| matches!(a.state, AgentState::Done | AgentState::Failed)).unwrap_or(0);
                     self.agents.remove(drop);
                 }
-                self.agents.push(AgentSession { key, source: msg.source, project: msg.project.clone(), state, since: now });
+                self.agents.push(AgentSession {
+                    key,
+                    source: msg.source,
+                    project: msg.project.clone(),
+                    state,
+                    since: now,
+                    heard: now,
+                    msg: agent_msg(msg),
+                    rex_block: msg.rex_block.clone(),
+                });
                 true
             }
         }
@@ -223,6 +278,10 @@ impl Board {
                     command: b.command.clone(),
                     since: old.map_or(now, |o| o.since),
                     progress: old.and_then(|o| o.progress.clone()),
+                    blocked: b.state == dyn_core::rex::RexState::Blocked,
+                    msg: dyn_core::dev::ellipsize(&b.msg, CAPSULE_MAX),
+                    reported: b.progress,
+                    stale: b.stale,
                 }
             })
             .collect();
@@ -331,9 +390,21 @@ impl Board {
         !self.agents.is_empty() || !self.running.is_empty() || !self.recent.is_empty()
     }
 
-    /// Rows per section, in section order ([`layout::content_height`]).
+    /// Rows per section, in section order ([`layout::content_height`]):
+    /// needs you, failed, done, working.
     pub fn counts(&self) -> [usize; 4] {
-        [self.agents.len(), self.running.len(), self.ports.len(), self.recent.len()]
+        let mut c = [0; 4];
+        for a in &self.agents {
+            c[group_of(a.state.status())] += 1;
+        }
+        for r in &self.running {
+            c[if r.blocked { 0 } else { 3 }] += 1;
+        }
+        c[3] += self.ports.len();
+        for r in &self.recent {
+            c[if failed(r.exit) { 1 } else { 2 }] += 1;
+        }
+        c
     }
 }
 
@@ -361,13 +432,21 @@ pub enum Well {
     Logo,
 }
 
-/// One row: icon well, title over a secondary line, a trailing value.
+/// One row: the tile (glyph or logo, a status badge on its corner), title
+/// over a secondary line (or the message capsule), a trailing value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     /// SF Symbol name or a mark token (`logo:vite`, `brand:claude`).
     pub glyph: String,
     pub well: Well,
+    /// The status on the tile's corner (Rex's tab badge); `None` while working.
+    pub badge: Option<Status>,
+    /// The program's latest message, drawn in a capsule after the detail.
+    pub capsule: String,
+    /// Its source stopped updating: drawn at 60 % with the hourglass.
+    pub stale: bool,
     pub title: String,
+    /// Always false now (program names in the UI font); kept for the apps.
     pub title_mono: bool,
     pub detail: String,
     pub detail_mono: bool,
@@ -418,154 +497,179 @@ fn join(parts: &[&str]) -> String {
     parts.iter().copied().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(DOT)
 }
 
+/// Section index (needs you, failed, done, working) of a status.
+fn group_of(s: Status) -> usize {
+    match s {
+        Status::Blocked => 0,
+        Status::Error => 1,
+        Status::Done => 2,
+        Status::Working => 3,
+    }
+}
+
+/// A finished command failed (a known non-zero exit; a cancel counts as done).
+fn failed(exit: Option<i32>) -> bool {
+    exit.is_some_and(|c| c != 0) && !matches!(exit, Some(130) | Some(-1_073_741_510))
+}
+
 /// The page's sections at `now`, empty ones left out. `logos`: Studio's
-/// "Show brand logos" (marks in the wells, else glyphs); `t` translates.
+/// "Show brand logos" (marks in the tiles, else glyphs); `t` translates.
 pub fn sections<'a>(b: &Board, now: f64, logos: bool, t: impl Fn(&'static str) -> &'a str) -> Vec<Section> {
-    let mut out = Vec::new();
-    // Agents: waiting first (what needs you), then working, then finished.
-    let mut agents: Vec<&AgentSession> = b.agents.iter().collect();
-    agents.sort_by_key(|a| (a.state.status().priority(), -(a.since * 1000.0) as i64));
-    let rows: Vec<Row> = agents
-        .iter()
-        .map(|a| {
-            let msg = AgentMsg { source: a.source, phase: match a.state {
-                AgentState::Working => Phase::Working,
-                AgentState::Waiting => Phase::Waiting,
-                AgentState::Done => Phase::Done,
-                AgentState::Failed => Phase::Error,
-            }, ..Default::default() };
-            let waiting = a.state == AgentState::Waiting;
-            // Mark (or the agent's glyph) while working / waiting; the
-            // status glyph once finished.
-            let glyph = match a.state {
-                AgentState::Working | AgentState::Waiting => crate::brand::Brand::of(a.source)
-                    .filter(|_| logos && !waiting)
-                    .map_or_else(|| crate::agent::icon(a.source).to_string(), |m| m.token().to_string()),
-                _ => crate::agent::glyph(&msg, logos).to_string(),
-            };
-            let well = match a.state {
-                AgentState::Waiting => Well::Accent,
-                AgentState::Working if glyph.starts_with("brand:") => Well::Logo,
-                AgentState::Working => Well::Plain,
-                s => Well::Status(s.status()),
-            };
-            let project = crate::agent::project_label(&a.project);
-            let title = if project.is_empty() { a.source.name().to_string() } else { project };
-            let state = match a.state {
-                AgentState::Waiting => t(crate::agent::WAITING_KEY),
-                s => t(s.status().key()),
-            };
-            let detail = join(&[a.source.name(), state]);
-            let (trail, speech_time) = match a.state {
-                AgentState::Working | AgentState::Waiting => (clock(now - a.since), clock(now - a.since)),
-                _ => (String::new(), ago(now - a.since, &t)),
-            };
-            let detail = if trail.is_empty() { join(&[&detail, &speech_time]) } else { detail };
-            let speech = join(&[&title, &detail, &trail]).replace(DOT, ", ");
-            Row { glyph, well, title, title_mono: false, detail, detail_mono: false, trail, open: None, progress: None, highlight: waiting, click: None, speech }
-        })
-        .collect();
-    if !rows.is_empty() {
-        out.push(Section { key: SECTION_KEYS[0], rows });
+    // (section, sort time: newest first within a section, row).
+    let mut rows: Vec<(usize, f64, Row)> = Vec::new();
+
+    for a in &b.agents {
+        let status = a.state.status();
+        let live = matches!(a.state, AgentState::Working | AgentState::Waiting);
+        let stale = live && now - a.heard >= STALE_SECS;
+        let mark = crate::brand::Brand::of(a.source).filter(|_| logos);
+        let glyph = if stale {
+            STALE_ICON.to_string()
+        } else {
+            mark.map_or_else(|| crate::agent::icon(a.source).to_string(), |m| m.token().to_string())
+        };
+        let well = if !stale && glyph.starts_with("brand:") { Well::Logo } else { Well::Plain };
+        let project = crate::agent::project_label(&a.project);
+        let title = if project.is_empty() { a.source.name().to_string() } else { project };
+        let state = match a.state {
+            _ if stale => t(STALE_KEY),
+            AgentState::Waiting => t(crate::agent::WAITING_KEY),
+            s => t(s.status().key()),
+        };
+        let detail = join(&[a.source.name(), state]);
+        let (trail, when) = if live { (clock(now - a.since), String::new()) } else { (String::new(), ago(now - a.since, &t)) };
+        let detail = join(&[&detail, &when]);
+        let speech = join(&[&title, &detail, &a.msg, &trail]).replace(DOT, ", ");
+        let click = (!a.rex_block.is_empty()).then(|| Click::Focus { session_id: String::new(), block_id: a.rex_block.clone() });
+        rows.push((
+            group_of(status),
+            a.since,
+            Row {
+                glyph,
+                well,
+                badge: (status != Status::Working).then_some(status),
+                capsule: if stale { String::new() } else { a.msg.clone() },
+                stale,
+                title,
+                title_mono: false,
+                detail,
+                detail_mono: false,
+                trail,
+                open: None,
+                progress: None,
+                highlight: a.state == AgentState::Waiting && !stale,
+                click,
+                speech,
+            },
+        ));
     }
 
-    let rows: Vec<Row> = b
-        .running
-        .iter()
-        .map(|r| {
-            let title = match r.command.trim() {
-                "" => t(crate::dev::COMMAND_KEY).to_string(),
-                c => dyn_core::dev::ellipsize(c, dyn_core::dev::NAME_MAX),
-            };
-            let logo = crate::logo::for_program(&r.command).filter(|_| logos);
-            let progress = r.progress.as_ref();
-            let detail = join(&[&r.label, progress.map_or("", |p| p.label.as_str())]);
-            let trail = clock(now - r.since);
-            let speech = join(&[&title, t(Status::Working.key()), &detail, &trail]).replace(DOT, ", ");
+    for r in &b.running {
+        let title = match r.command.trim() {
+            "" => t(crate::dev::COMMAND_KEY).to_string(),
+            c => dyn_core::dev::ellipsize(c, dyn_core::dev::NAME_MAX),
+        };
+        let logo = crate::logo::for_program(&r.command).filter(|_| logos && !r.stale);
+        let peek = r.progress.as_ref();
+        let status = if r.blocked { Status::Blocked } else { Status::Working };
+        let state = if r.stale {
+            t(HOST_WAITING_KEY)
+        } else if r.blocked {
+            t(Status::Blocked.key())
+        } else {
+            ""
+        };
+        let detail = join(&[state, &r.label, peek.map_or("", |p| p.label.as_str())]);
+        let trail = if r.stale { String::new() } else { clock(now - r.since) };
+        let fraction = peek.map(|p| p.fraction).or_else(|| r.reported.map(|p| f32::from(p) / 100.0));
+        let speech = join(&[&title, t(status.key()), &detail, &r.msg, &trail]).replace(DOT, ", ");
+        rows.push((
+            group_of(status),
+            r.since,
             Row {
-                glyph: logo.map_or_else(|| crate::dev::FINISHED_ICON.to_string(), |l| l.token()),
+                glyph: if r.stale {
+                    STALE_ICON.to_string()
+                } else {
+                    logo.map_or_else(|| crate::dev::FINISHED_ICON.to_string(), |l| l.token())
+                },
                 well: if logo.is_some() { Well::Logo } else { Well::Plain },
+                badge: r.blocked.then_some(Status::Blocked),
+                capsule: if r.stale { String::new() } else { r.msg.clone() },
+                stale: r.stale,
                 title,
-                title_mono: true,
+                title_mono: false,
                 detail: if detail.is_empty() { t(Status::Working.key()).to_string() } else { detail },
                 detail_mono: false,
                 trail,
                 open: None,
-                progress: progress.map(|p| p.fraction.clamp(0.0, 1.0)),
-                highlight: false,
+                progress: fraction.filter(|_| !r.stale).map(|f| f.clamp(0.0, 1.0)),
+                highlight: r.blocked && !r.stale,
                 click: Some(Click::Focus { session_id: r.session_id.clone(), block_id: r.block_id.clone() }),
                 speech,
-            }
-        })
-        .collect();
-    if !rows.is_empty() {
-        out.push(Section { key: SECTION_KEYS[1], rows });
+            },
+        ));
     }
 
-    let rows: Vec<Row> = b
-        .ports
-        .iter()
-        .map(|p| {
-            let c = &p.card;
-            let logo = crate::logo::for_program(&c.program).filter(|_| logos);
-            let title = c.title();
-            let detail = c.subtitle();
-            let open = c.openable().then_some(c.port);
-            let speech = join(&[&title, &detail]).replace(DOT, ", ");
+    for p in &b.ports {
+        let c = &p.card;
+        let logo = crate::logo::for_program(&c.program).filter(|_| logos);
+        let title = c.title();
+        let detail = c.subtitle();
+        let speech = join(&[&title, &detail]).replace(DOT, ", ");
+        rows.push((
+            3,
+            f64::NEG_INFINITY,
             Row {
                 glyph: logo.map_or_else(|| "globe".to_string(), |l| l.token()),
                 well: if logo.is_some() { Well::Logo } else { Well::Plain },
+                badge: None,
+                capsule: String::new(),
+                stale: false,
                 title,
-                title_mono: true,
+                title_mono: false,
                 detail,
                 detail_mono: false,
                 trail: String::new(),
-                open,
+                open: c.openable().then_some(c.port),
                 progress: None,
                 highlight: false,
                 click: (!c.session_id.is_empty() && !c.block_id.is_empty())
                     .then(|| Click::Focus { session_id: c.session_id.clone(), block_id: c.block_id.clone() }),
                 speech,
-            }
-        })
-        .collect();
-    if !rows.is_empty() {
-        out.push(Section { key: SECTION_KEYS[2], rows });
+            },
+        ));
     }
 
     let units = crate::dev::units(&t);
-    let rows: Vec<Row> = b
-        .recent
-        .iter()
-        .map(|r| {
-            let status = match r.exit {
-                Some(0) | None => Status::Done,
-                Some(_) => Status::Error,
-            };
-            let glyph = match r.exit {
-                Some(0) => "checkmark",
-                Some(_) => "xmark",
-                None => crate::dev::FINISHED_ICON,
-            };
-            let title = if r.command.is_empty() { t(crate::dev::COMMAND_KEY).to_string() } else { r.command.clone() };
-            let when = ago(now - r.at, &t);
-            let trail = r.duration_ms.map(|ms| format_duration(ms, units)).unwrap_or_default();
-            let (detail, mono) = match &r.error {
-                Some(e) => (e.clone(), true),
-                None => {
-                    let state = match r.exit {
-                        Some(0) | None => t(crate::dev::FINISHED_KEY).to_string(),
-                        Some(code) => t(crate::dev::FAILED_KEY).replace("{n}", &code.to_string()),
-                    };
-                    (join(&[&state, &when, r.place.as_deref().unwrap_or("")]), false)
-                }
-            };
-            let speech = join(&[&title, &detail, &trail, if mono { &when } else { "" }]).replace(DOT, ", ");
+    for r in &b.recent {
+        let status = if failed(r.exit) { Status::Error } else { Status::Done };
+        let logo = crate::logo::for_program(&r.command).filter(|_| logos);
+        let title = if r.command.is_empty() { t(crate::dev::COMMAND_KEY).to_string() } else { r.command.clone() };
+        let when = ago(now - r.at, &t);
+        let trail = r.duration_ms.map(|ms| format_duration(ms, units)).unwrap_or_default();
+        let (detail, mono) = match &r.error {
+            Some(e) => (e.clone(), true),
+            None => {
+                let state = match r.exit {
+                    Some(code) if failed(Some(code)) => t(crate::dev::FAILED_KEY).replace("{n}", &code.to_string()),
+                    _ => t(crate::dev::FINISHED_KEY).to_string(),
+                };
+                (join(&[&state, &when, r.place.as_deref().unwrap_or("")]), false)
+            }
+        };
+        let speech = join(&[&title, &detail, &trail, if mono { &when } else { "" }]).replace(DOT, ", ");
+        rows.push((
+            group_of(status),
+            r.at,
             Row {
-                glyph: glyph.to_string(),
-                well: if r.exit.is_some() { Well::Status(status) } else { Well::Plain },
+                glyph: logo.map_or_else(|| crate::dev::FINISHED_ICON.to_string(), |l| l.token()),
+                well: if logo.is_some() { Well::Logo } else { Well::Plain },
+                // A command with no exit code (Rex's own report) has no verdict.
+                badge: r.exit.is_some().then_some(status),
+                capsule: String::new(),
+                stale: false,
                 title,
-                title_mono: true,
+                title_mono: false,
                 detail,
                 detail_mono: mono,
                 trail,
@@ -574,13 +678,57 @@ pub fn sections<'a>(b: &Board, now: f64, logos: bool, t: impl Fn(&'static str) -
                 highlight: false,
                 click: r.click.clone().map(Click::Action),
                 speech,
-            }
-        })
-        .collect();
-    if !rows.is_empty() {
-        out.push(Section { key: SECTION_KEYS[3], rows });
+            },
+        ));
+    }
+
+    // Newest first within a section (ports keep their order, last).
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    let mut out: Vec<Section> = Vec::new();
+    for (s, _, row) in rows {
+        match out.last_mut() {
+            Some(sec) if sec.key == SECTION_KEYS[s] => sec.rows.push(row),
+            _ => out.push(Section { key: SECTION_KEYS[s], rows: vec![row] }),
+        }
     }
     out
+}
+
+/// Keyboard selection on the page (Rex's Activity: ↑ / ↓, ⌃P / ⌃N, ⌃K / ⌃J;
+/// Return opens the selected row).
+pub mod nav {
+    /// A selection key.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Step {
+        Up,
+        Down,
+    }
+
+    /// The flat row index after `step` among `rows` rows (first / last
+    /// when nothing was selected; stops at the ends, as Rex's list).
+    pub fn step(rows: usize, sel: Option<usize>, step: Step) -> Option<usize> {
+        if rows == 0 {
+            return None;
+        }
+        Some(match (sel.filter(|s| *s < rows), step) {
+            (None, Step::Down) => 0,
+            (None, Step::Up) => rows - 1,
+            (Some(s), Step::Down) => (s + 1).min(rows - 1),
+            (Some(s), Step::Up) => s.saturating_sub(1),
+        })
+    }
+
+    /// Flat index → (section, row) for `counts`.
+    pub fn locate(counts: &[usize], flat: usize) -> Option<(usize, usize)> {
+        let mut left = flat;
+        for (s, &n) in counts.iter().enumerate() {
+            if left < n {
+                return Some((s, left));
+            }
+            left -= n;
+        }
+        None
+    }
 }
 
 // ---------------------------------------------------------------- layout
@@ -602,8 +750,16 @@ pub mod layout {
     const ROW_X: f32 = CONTENT_INSET - ROW_PAD;
     /// Between sections.
     pub const SECTION_GAP: f32 = 4.0;
-    /// Under the last row.
-    pub const BOTTOM: f32 = 8.0;
+    /// Under the last row: the island's concentric corner margin, so the
+    /// last row (and its Open capsule) never sits in the bottom corner's
+    /// curve; a scrolling page also stops showing rows here ([`viewport`]).
+    pub const BOTTOM: f32 = 16.0;
+    /// The fade over the rows at the scroll edge while more rows lie below.
+    pub const FADE_H: f32 = 12.0;
+    /// The message capsule on a row's secondary line.
+    pub const CAPSULE_H: f32 = 15.0;
+    pub const CAPSULE_PAD: f32 = 6.0;
+    pub const CAPSULE_GAP: f32 = 6.0;
     /// Shortest page (the empty state; clear of the island's bottom corners).
     pub const MIN_H: f32 = crate::layout::page_heights::NOT_PLAYING;
     /// Tallest page; more rows scroll (the picker's tallest page).
@@ -680,6 +836,38 @@ pub mod layout {
         (offset + steps as f32 * ROW_H).clamp(0.0, max_scroll(counts))
     }
 
+    /// The height rows show in (page coordinates from 0): the whole page,
+    /// or, while it scrolls, the page less [`BOTTOM`] (rows clip above the
+    /// corner instead of running into it).
+    pub fn viewport(counts: &[usize]) -> f32 {
+        let h = content_height(counts);
+        if max_scroll(counts) > 0.0 {
+            h - BOTTOM
+        } else {
+            h
+        }
+    }
+
+    /// The bottom fade shows: more rows below the viewport.
+    pub fn fades(counts: &[usize], offset: f32) -> bool {
+        offset + 0.5 < max_scroll(counts)
+    }
+
+    /// The scroll that keeps row (`s`, `r`) in view (the keyboard selection).
+    pub fn reveal(counts: &[usize], offset: f32, s: usize, r: usize) -> f32 {
+        let Some(rect) = items(counts).into_iter().find_map(|i| match i {
+            Item::Row { s: si, r: ri, rect } if si == s && ri == r => Some(rect),
+            _ => None,
+        }) else {
+            return offset;
+        };
+        let view = viewport(counts);
+        // Its caption too, for the first row of a section.
+        let top = if r == 0 { (rect.y - CAPTION_H - SECTION_GAP).max(0.0) } else { rect.y };
+        let o = if top < offset { top } else if rect.bottom() > offset + view { rect.bottom() - view } else { offset };
+        o.clamp(0.0, max_scroll(counts))
+    }
+
     /// The parts of a row in `r`.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct RowParts {
@@ -724,7 +912,7 @@ pub mod layout {
     /// The item under a page point `p` (top-left page coordinates) with the
     /// content scrolled by `offset` in a page `page_h` tall.
     pub fn hit(counts: &[usize], offset: f32, page_h: f32, p: (f32, f32)) -> Option<(usize, usize)> {
-        if p.1 < 0.0 || p.1 >= page_h {
+        if p.1 < 0.0 || p.1 >= page_h.min(viewport(counts)) {
             return None;
         }
         let y = p.1 + offset;
@@ -739,6 +927,7 @@ pub mod layout {
 mod tests {
     use super::*;
     use dyn_core::dev::CommandSource;
+    use dyn_core::rex::RexState;
 
     fn t(k: &'static str) -> &'static str {
         dyn_settings::i18n::t_in(dyn_settings::Language::En, k)
@@ -803,7 +992,7 @@ mod tests {
     #[test]
     fn running_blocks_keep_their_start_and_progress() {
         let mut b = Board::default();
-        let blk = |cmd: &str| RunningBlock { session_id: "s".into(), block_id: "b".into(), label: "api".into(), command: cmd.into() };
+        let blk = |cmd: &str| RunningBlock { session_id: "s".into(), block_id: "b".into(), label: "api".into(), command: cmd.into(), ..Default::default() };
         assert!(b.set_running(&[blk("cargo")], 1.0));
         assert!(b.set_progress("b", Some(Progress { fraction: 0.5, label: "1/2".into() })));
         assert!(!b.set_running(&[blk("cargo")], 9.0));
@@ -861,20 +1050,72 @@ mod tests {
         b.on_agent(&AgentMsg { source: Source::Codex, ..msg("2", Phase::Waiting, "api") }, 30.0);
         b.command_done(&rex_done("cargo test", Some(101), 83_000), None, 40.0);
         let s = sections(&b, 100.0, true, t);
-        assert_eq!(s.iter().map(|s| s.key).collect::<Vec<_>>(), [SECTION_KEYS[0], SECTION_KEYS[3]]);
-        let a = &s[0].rows;
-        assert_eq!(a[0].title, "api");
-        assert!(a[0].highlight);
-        assert_eq!(a[0].well, Well::Accent);
-        assert_eq!(a[0].trail, "1:10");
-        assert_eq!(a[0].detail, "Codex · Waiting for you");
-        assert_eq!(a[1].well, Well::Logo, "Claude's mark fills the well");
+        assert_eq!(s.iter().map(|s| s.key).collect::<Vec<_>>(), [SECTION_KEYS[0], SECTION_KEYS[1], SECTION_KEYS[3]]);
+        assert_eq!(b.counts(), [1, 1, 0, 1], "counts follow the sections");
+        let a = &s[0].rows[0];
+        assert_eq!(a.title, "api");
+        assert!(a.highlight);
+        assert_eq!((a.well, a.badge), (Well::Logo, Some(Status::Blocked)), "one tile (the mark), the status as its badge");
+        assert_eq!(a.trail, "1:10");
+        assert_eq!(a.detail, "Codex · Waiting for you");
         let r = &s[1].rows[0];
-        assert_eq!(r.glyph, "xmark");
-        assert_eq!(r.well, Well::Status(Status::Error));
+        assert_eq!(r.badge, Some(Status::Error));
+        assert!(!r.title_mono, "program names in the UI font");
         assert_eq!(r.trail, "1m 23s");
         assert!(r.detail.contains("1m ago") && r.detail.contains("api"), "{}", r.detail);
         assert!(r.speech.contains("cargo test"));
+        let w = &s[2].rows[0];
+        assert_eq!((w.well, w.badge), (Well::Logo, None), "Claude's mark fills the tile while it works");
+    }
+
+    #[test]
+    fn rows_go_by_priority_newest_first_with_capsules() {
+        let mut b = Board::default();
+        b.command_done(&rex_done("npm test", Some(0), 5_000), None, 1.0);
+        b.command_done(&rex_done("cargo test", Some(0), 5_000), None, 2.0);
+        b.command_done(&rex_done("make", Some(130), 5_000), None, 3.0);
+        let blk = |id: &str, state, m: &str| RunningBlock { session_id: "s".into(), block_id: id.into(), label: "api".into(), command: "cargo".into(), state, msg: m.into(), ..Default::default() };
+        b.set_running(&[blk("b1", RexState::Working, "Compiling dyn-core"), blk("b2", RexState::Blocked, "Allow edit?")], 4.0);
+        b.on_agent(&AgentMsg { tool: "Bash".into(), detail: "cargo build\n--release".into(), ..msg("1", Phase::Working, "site") }, 5.0);
+        let s = sections(&b, 10.0, false, t);
+        assert_eq!(s.iter().map(|s| s.key).collect::<Vec<_>>(), [SECTION_KEYS[0], SECTION_KEYS[2], SECTION_KEYS[3]]);
+        assert_eq!(s[0].rows[0].capsule, "Allow edit?");
+        let done: Vec<&str> = s[1].rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(done, ["make", "cargo test", "npm test"], "a cancel is done, not failed; newest first");
+        assert_eq!(s[2].rows[0].capsule, "Bash · cargo build", "the agent's latest tool, one line");
+        assert_eq!(s[2].rows[1].capsule, "Compiling dyn-core");
+    }
+
+    #[test]
+    fn stale_rows_say_so() {
+        let mut b = Board::default();
+        b.on_agent(&msg("1", Phase::Working, "site"), 0.0);
+        let s = sections(&b, STALE_SECS + 1.0, true, t);
+        let r = &s[0].rows[0];
+        assert!(r.stale && r.glyph == STALE_ICON && r.detail.contains("No updates"), "{r:?}");
+        let blk = RunningBlock { session_id: "s".into(), block_id: "b".into(), label: "api · studio".into(), command: "cargo".into(), stale: true, ..Default::default() };
+        b.set_running(&[blk], 0.0);
+        let s = sections(&b, 1.0, true, t);
+        let r = s[0].rows.iter().find(|r| r.title == "cargo").unwrap();
+        assert!(r.stale && r.detail.starts_with("Waiting") && r.trail.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn keyboard_selection_moves_and_stops_at_the_ends() {
+        use nav::{locate, step, Step};
+        assert_eq!(step(0, None, Step::Down), None);
+        assert_eq!(step(3, None, Step::Down), Some(0));
+        assert_eq!(step(3, None, Step::Up), Some(2));
+        assert_eq!(step(3, Some(2), Step::Down), Some(2));
+        assert_eq!(step(3, Some(0), Step::Up), Some(0));
+        assert_eq!(step(3, Some(9), Step::Down), Some(0), "a stale selection starts over");
+        assert_eq!(locate(&[1, 0, 2, 1], 2), Some((2, 1)));
+        assert_eq!(locate(&[1, 0, 2, 1], 4), None);
+        // The selection is kept in view.
+        let many = [6, 6, 6, 5];
+        let o = layout::reveal(&many, 0.0, 3, 4);
+        assert!(o > 0.0 && o <= layout::max_scroll(&many));
+        assert_eq!(layout::reveal(&many, o, 0, 0), 0.0, "back up to the first caption");
     }
 
     #[test]
@@ -912,6 +1153,14 @@ mod tests {
         let p = (rect.x + 10.0, rect.y + 5.0 - 30.0);
         assert_eq!(layout::hit(&many, 30.0, layout::MAX_H, p), Some((1, 0)));
         assert_eq!(layout::hit(&many, 30.0, layout::MAX_H, (p.0, -1.0)), None);
+        // Rows never run into the bottom corner: a scrolling page shows them
+        // above the corner margin, and the last row ends there at full scroll.
+        assert_eq!(layout::viewport(&many), layout::MAX_H - layout::BOTTOM);
+        assert_eq!(layout::hit(&many, 0.0, layout::MAX_H, (p.0, layout::MAX_H - 4.0)), None);
+        let last = layout::items(&many).last().unwrap().rect();
+        assert_eq!(last.bottom() - max, layout::viewport(&many));
+        assert!(layout::fades(&many, 0.0) && !layout::fades(&many, max));
+        assert_eq!(layout::viewport(&some), layout::content_height(&some), "no scroll: the whole page");
     }
 
     #[test]

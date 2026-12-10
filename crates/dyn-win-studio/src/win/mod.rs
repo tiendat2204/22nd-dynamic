@@ -17,6 +17,7 @@
 //! description into controls and carries values both ways. Everything runs on
 //! the caller's UI thread; state lives in a `thread_local!`.
 
+mod controls;
 mod edit;
 mod gfx;
 mod keys;
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::HHOOK;
 use crate::spec::Section;
 use crate::StudioHost;
 
-pub use window::{hwnd, is_open, open, refresh};
+pub use window::{hwnd, is_open, open, rebuild_page, refresh};
 
 /// Everything the open window owns.
 pub(crate) struct Studio {
