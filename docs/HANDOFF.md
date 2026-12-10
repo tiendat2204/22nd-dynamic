@@ -1834,3 +1834,95 @@ picker's well / row drawing from `media_extras.rs`, a fifth `tabs` button (`TAB_
 feed a `Board` from `SystemState` (agent board events, `on_command`), `PageState::dev_rows`, and the Studio row
 (`dev.page.setting.desc.win`, `dev.page.hint.win` already exist). Rex rows stay empty until the Rex watcher runs on
 Windows.
+
+## Hot process alert + camera / mic naming — 2026-12-10, needs a hand check
+
+Two system-awareness features. Shared logic in `dyn_core::hot` / `dyn_core::privacy` (unit-tested),
+macOS samplers in `dyn-mac-system` (`procs.rs`, `capture.rs`), the app side in new modules
+`app/src/hot.rs` and `app/src/privacy_cue.rs`; island edits are additive (an `Activity::app_icon`
+field for the card's well, a `Display::privacy_text` for the dots).
+
+### A. Hot process alert (macOS; Windows TODO)
+
+- **Rule** (`dyn_core::hot::HotWatch`): one process over the CPU line (default 150 % of one core) for
+  the sustain window (default 2 min; 10 % hysteresis so jitter does not reset it), or its memory
+  (`phys_footprint`, what Activity Monitor shows as Memory) past the line (default 4 GB) → one card.
+  Debounce per process **name** (cargo spawns a new `rustc` per crate) and kind: once an hour, sooner
+  only at 1.5× the value shown. Nothing is ever killed or signalled.
+- **Ignored** (`hot::ignored`, tested): our own pid, kernel_task, launchd, WindowServer, mds / mdworker*,
+  backupd*, photoanalysisd, `com.apple.*` agents and other macOS daemons, plus Windows' System / svchost /
+  dwm / MsMpEng / SearchIndexer… Developer tools (`hot::is_dev_tool`: rustc, cargo, rust-analyzer,
+  node, tsserver, java, docker / qemu-system-*, Xcode, clang, …) are followed first.
+- **Sampling** (`procs::HotSampler`, on the existing `dyn-mac-system-worker` loop, only while
+  `hot_process.enabled`): a full scan every 30 s (`proc_listallpids` + one `proc_pid_rusage` each,
+  `proc_name` only for a process not seen before; ~2 ms for ~600 pids), and every 10 s only the top 6
+  candidates (~12 µs). Rusage times are Mach units on Apple silicon (converted with
+  `mach_timebase_info`). Other users' processes (root daemons, `_windowserver`) refuse
+  `proc_pid_rusage`, which keeps them out too. Off → `Msg::SetHot(None)`, the worker sleeps in `recv`.
+- **Card** (alert card, Rex's Blocked status): the app's icon in the well
+  (`NSRunningApplication` for the pid, or the app responsible for a helper), else a dev tool's logo
+  (`dyn_style::logo`: node, docker, xcodebuild…), else Phosphor `cpu` / `gauge`; the name in the
+  monospaced face; "312% CPU · 3 min" / "5.2 GB memory"; **Show** opens Activity Monitor by bundle id
+  (`NSWorkspace`, no shell, nothing process-derived passed anywhere; `DYN_OPEN_DRY_RUN` logs) and ×.
+  Dwell 8 s, hover holds.
+- **Studio** System › Hot processes: toggle (on), CPU above (%, 50–1600), For at least (min, 1–30),
+  Memory above (GB, 1–64). Config `hot_process.{enabled,cpu_percent,minutes,memory_gb}`.
+- **Idle cost** (release build, fake HOME, non-demo run, idle island, measured 2026-12-10):
+  `ps` CPU time over 60 s: alert **off 0.20 s**, **on 0.22 s** (≈ +0.03 % of one core; `top` 0.1–0.4 %).
+  The worker wakes every 10 s only while the alert is on.
+- Dev: `--demo-hot` (rustc 312 % · 3 min), `=memory` (node, 5.2 GB, Node logo), `=app` (Terminal's icon).
+  `cargo test -p dyn-mac-system live_scan -- --ignored --nocapture` prints one real scan (read-only).
+
+### B. Camera / microphone in use — who
+
+The dots (`island.privacy_dots`, orange mic / green camera, beside the compact island) already existed.
+New:
+- **macOS mic** (`capture::mic_state`): Core Audio process objects (`kAudioHardwarePropertyProcessObjectList`,
+  `kAudioProcessPropertyIsRunningInput`, `…PID`, `…BundleID`, macOS 14+) name the apps capturing, with
+  listeners on the process list and on each process's running-input (no polling). **Our own mixer taps
+  no longer light the mic dot**: they run a private aggregate whose input is the tap (and, for a headset
+  output, the headset's mic streams), which made `DeviceIsRunningSomewhere` true. Our pid is skipped,
+  our aggregates (UID prefix `mixer::tap::TAG`) are left out of the device fallback, and a device
+  running with only our process capturing counts as not in use. Below macOS 14: devices only, unnamed.
+- **macOS camera**: CoreMediaIO `kCMIODevicePropertyDeviceIsRunningSomewhere` (listener, as before);
+  no public API names the app → "Camera in use".
+- **Windows**: the ConsentStore scan now returns the app keys in use (`LastUsedTimeStop == 0`,
+  NonPackaged exe still running) → names (`privacy::app_from_consent_key`: `Zoom.exe` → Zoom,
+  `Microsoft.WindowsCamera_…` → WindowsCamera), watched with `RegNotifyChangeKeyValue` as before.
+- **App**: when a capture starts (or another app joins) a 3 s pill names it (orange mic + "Zoom", green
+  camera + "Camera"; `privacy::CueGate`: the state at launch is the baseline, a (device, app) cue
+  repeats at most once a minute). The dots carry "Zoom is using the microphone" as tooltip and
+  VoiceOver label, and pulse once as they appear — not under Reduce Motion / motion Off / Low Power.
+  Studio: the existing "Camera & mic indicators" toggle (on) now has a description and gates the pill too.
+- Dev: `--demo-mic` (Zoom), `--demo-cam` (unnamed), both together → two dots. Nothing is opened.
+- i18n: `hot.*`, `system.group.hot`, `unit.{min,gb}`, `privacy.*`, `island.privacy_dots.desc`
+  (+ `hot.enabled.desc.win`).
+
+### Hand check (macOS, owner)
+
+1. `cargo build` something big (or `yes > /dev/null & yes > /dev/null &`, then kill them): after ~2–2.5 min
+   over 150 % one card "rustc · NNN% CPU · N min" (or `yes`); Show opens Activity Monitor and closes the
+   card; × closes it; no second card for the same name within the hour unless 1.5× worse.
+2. Studio › System › Hot processes: lower "For at least" to 1 min → faster; toggle off → `top -pid` of the
+   app shows no 10 s wakeups.
+3. Join a call in Zoom / FaceTime: orange dot, a pill "Zoom" for 3 s; hover the dot → "Zoom is using the
+   microphone". Camera on → green dot, pill "Camera".
+4. Turn the per-app mixer on, turn an app down (a tap is built) with no call running: **no** orange dot.
+5. Reduce Motion on: the dots fade in without the pulse.
+6. VoiceOver on the dots reads the sentence.
+
+### Windows TODO
+
+- Hot process sampler (Toolhelp32 / `GetProcessTimes` + `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage`,
+  Show → `taskmgr`): not built; `Event::HotProcess` is ignored by app-win. The shared rules
+  (`dyn_core::hot`, Windows daemons in the ignore list) and the `.win` string are ready.
+- Camera / mic names arrive in `PrivacyState` but app-win shows no naming pill or tooltip yet (dots only).
+- Nothing here has run on Windows (`check-windows.sh` only).
+
+### Risks
+
+- `kAudioProcessPropertyIsRunningInput` may miss capture that bypasses the HAL; then the device
+  fallback shows the dot unnamed (only when someone other than us is a process object running input —
+  a device running with no process object at all also counts, unnamed).
+- `proc_name` gives the executable name (≤ 32 chars): "Google Chrome Helper (Renderer)" shows as its
+  app, Google Chrome, with Chrome's icon.
