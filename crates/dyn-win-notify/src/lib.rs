@@ -6,19 +6,24 @@
 //!   allow notification access (Settings > Privacy > Notifications); the first enable asks,
 //!   [`NotificationMonitor::access`] reports the answer, and a denied access is re-checked
 //!   quietly every 15 s while enabled. Changes arrive as events where Windows allows it,
-//!   else the Action Center is read every second.
+//!   else a write in the Action Center's database folder triggers a read, with a backed-off
+//!   fallback read (1 s -> 60 s).
 //! - **Social tabs**: browser windows and background tabs titled like `"(3) Instagram"`
 //!   (Threads, Instagram, Messenger, Facebook, Zalo, Discord, WhatsApp, Telegram), read
-//!   every 8 s through UI Automation. A banner fires when a count goes up, a tab appears,
-//!   or its title changes to more than the bare brand.
+//!   through UI Automation when a browser window's title changes, else every 60 s. A banner
+//!   fires when a count goes up, a tab appears, or its title changes to more than the bare
+//!   brand.
 //!
-//! Everything runs on one thread (`dyn-win-notify`) and only while enabled; disabled, it
-//! drops every listener and UIA handle and blocks in the kernel. Existing toasts and
-//! unread tabs are never announced: the first pass after enabling only seeds.
+//! Everything runs on one thread (`dyn-win-notify`, plus `dyn-win-notify-hints` for the
+//! wake-ups) and only while enabled and active ([`set_active`]: the island shown, the
+//! display on); otherwise it blocks in the kernel (disabled, it also drops every listener and
+//! UIA handle). Existing toasts and unread tabs are never announced: the first pass after
+//! enabling only seeds.
 
 mod activate;
 mod banners;
 mod clipboard;
+mod hints;
 mod otp;
 mod tabs;
 mod text;
@@ -42,9 +47,9 @@ pub fn foreground_exe() -> Option<String> {
 }
 
 use dyn_core::{Banner, EventSink};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use worker::Msg;
 
@@ -72,6 +77,26 @@ impl ToastAccess {
     }
 }
 
+static ACTIVE: AtomicBool = AtomicBool::new(true);
+/// The running monitor's worker, for [`set_active`].
+static WORKER: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
+
+/// The island is on screen and the display on (`true`, the default) or not: inactive, the
+/// monitor reads nothing (no toast reads, no tab scans, no hint thread) and Windows shows its
+/// own banners. Back to active, a toast that came meanwhile is announced only if it is
+/// younger than 2 minutes. May be called before or after [`NotificationMonitor::start`].
+pub fn set_active(active: bool) {
+    if ACTIVE.swap(active, Ordering::Relaxed) != active {
+        if let Some(tx) = WORKER.lock().ok().and_then(|g| g.clone()) {
+            let _ = tx.send(Msg::Active(active));
+        }
+    }
+}
+
+pub(crate) fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Owns the worker thread. Dropping it unsubscribes everything and joins the thread.
 pub struct NotificationMonitor {
     tx: Sender<Msg>,
@@ -88,6 +113,9 @@ impl NotificationMonitor {
         let (tx, rx) = mpsc::channel();
         let access = Arc::new(AtomicU8::new(ToastAccess::Unknown as u8));
         let (wake, a) = (tx.clone(), access.clone());
+        if let Ok(mut g) = WORKER.lock() {
+            *g = Some(tx.clone());
+        }
         let worker = std::thread::Builder::new()
             .name("dyn-win-notify".into())
             .spawn(move || worker::run(rx, wake, sink, enabled, a))
@@ -125,6 +153,9 @@ impl NotificationMonitor {
 
 impl Drop for NotificationMonitor {
     fn drop(&mut self) {
+        if let Ok(mut g) = WORKER.lock() {
+            *g = None;
+        }
         let _ = self.tx.send(Msg::Stop);
         if let Some(h) = self.worker.take() {
             let _ = h.join();
