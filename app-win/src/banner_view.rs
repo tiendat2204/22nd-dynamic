@@ -210,8 +210,10 @@ impl BannerView {
             self.badge_brush.SetColor(color(rgb_a(rgb, 0.92)))?;
             let ink = if banner::badge_text_dark(b.accent) { (0.06, 0.09, 0.16, 0.96) } else { (1.0, 1.0, 1.0, 0.98) };
             let size = if b.badge.chars().count() > 1 { BADGE_MORE } else { BADGE_ONE };
-            // A Segoe Fluent glyph (private use area: the calendar's badge) draws in the icon font.
-            let glyph = b.badge.chars().next().is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+            // The calendar's badge: a vector mark's token (`icons::glyph_str`,
+            // drawn as a path) or a Segoe Fluent glyph (private use area).
+            let glyph = dyn_style::mark::Mark::from_token(b.badge).is_some()
+                || b.badge.chars().next().is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
             let mut style =
                 if glyph { TextStyle::icon(BADGE_ONE, ink) } else { TextStyle::text(size, Weight::Semibold, 0.98).align(HAlign::Center) };
             style.color = ink;

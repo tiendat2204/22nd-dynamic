@@ -1,9 +1,14 @@
 //! SF Symbol names (as used by the shared controller / island code) → glyphs
 //! of the Windows icon font.
 //!
-//! The island draws icons as text in **Segoe Fluent Icons** (Windows 11),
-//! falling back to **Segoe MDL2 Assets**; every code point below exists in
-//! both fonts (checked by rendering them side by side on Windows 11 26300).
+//! The island draws its UI icons as Phosphor paths, as on macOS: a name
+//! `dyn_style::phosphor` maps becomes that icon's token ([`glyph_str`]),
+//! which the text surface draws as a path in the text's colour. The names
+//! Phosphor has no picture for (`dyn_style::phosphor::KEPT_SYSTEM`) stay
+//! glyphs of **Segoe Fluent Icons** (Windows 11), falling back to **Segoe
+//! MDL2 Assets**; every code point below exists in both fonts (checked by
+//! rendering them side by side on Windows 11 26300). The table also stays
+//! the fallback for any name without a mark.
 
 /// Private-use code point for `symbol`, or `None` for an unknown name.
 pub fn glyph(symbol: &str) -> Option<char> {
@@ -87,14 +92,16 @@ pub fn glyph(symbol: &str) -> Option<char> {
     char::from_u32(cp)
 }
 
-/// Glyph for `symbol` as a string; an unknown name falls back to the music
-/// note so the slot never renders as an empty box.
+/// Glyph for `symbol` as a string: the token of the vector mark it resolves
+/// to (`dyn_style::mark`: the Phosphor icon an SF Symbol name maps to, a
+/// brand mark, a logo), which the text surface draws as a path; else the
+/// icon font's glyph. An unknown name falls back to the music note so the
+/// slot never renders as an empty box.
 pub fn glyph_str(symbol: &str) -> String {
-    // A brand mark's token passes through: the text surface draws its path.
-    if dyn_style::brand::Brand::from_token(symbol).is_some() {
-        return symbol.to_string();
+    if let Some(mark) = dyn_style::mark::Mark::resolve(symbol) {
+        return mark.key();
     }
-    glyph(symbol).or_else(|| glyph("music.note")).map(String::from).unwrap_or_default()
+    glyph(symbol).map(String::from).unwrap_or_else(|| glyph_str("music.note"))
 }
 
 #[cfg(test)]
@@ -192,6 +199,19 @@ mod tests {
     #[test]
     fn unknown_falls_back_to_music_note() {
         assert_eq!(glyph("no.such.symbol"), None);
-        assert_eq!(glyph_str("no.such.symbol"), "\u{EC4F}");
+        assert_eq!(glyph_str("no.such.symbol"), glyph_str("music.note"));
+        assert_eq!(glyph_str("music.note"), "ph:music-note-fill");
+    }
+
+    #[test]
+    fn phosphor_tokens_and_kept_system_glyphs() {
+        // Mapped names draw the Phosphor path; kept names stay Segoe glyphs.
+        assert_eq!(glyph_str("play.fill"), "ph:play-fill");
+        assert_eq!(glyph_str("brand:claude"), "brand:claude");
+        for kept in dyn_style::phosphor::KEPT_SYSTEM {
+            if let Some(g) = glyph(kept) {
+                assert_eq!(glyph_str(kept), g.to_string(), "{kept}");
+            }
+        }
     }
 }

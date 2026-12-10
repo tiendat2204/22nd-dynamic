@@ -425,8 +425,10 @@ impl Renderer {
         first_err
     }
 
-    /// A brand mark's path in its 24 × 24 view box (nonzero fill, as SVG).
-    fn brand_geometry(&self, brand: dyn_style::brand::Brand) -> Result<ID2D1PathGeometry> {
+    /// A vector mark's path (`dyn_style::mark`: a Phosphor UI icon, an AI
+    /// tool's brand mark, a dev tool's logo) in its view box (nonzero fill,
+    /// as SVG; even-odd where the mark says).
+    fn mark_geometry(&self, mark: dyn_style::mark::Mark) -> Result<ID2D1PathGeometry> {
         use dyn_style::brand::Seg;
         use windows::Win32::Graphics::Direct2D::Common::{
             D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_FILL_MODE_WINDING,
@@ -436,9 +438,9 @@ impl Renderer {
         unsafe {
             let g = self.0.d2d_factory.CreatePathGeometry()?;
             let sink = g.Open()?;
-            sink.SetFillMode(if brand.even_odd() { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING });
+            sink.SetFillMode(if mark.even_odd() { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING });
             let mut open = false;
-            for seg in brand.segments() {
+            for seg in mark.segments() {
                 match seg {
                     Seg::Move(x, y) => {
                         if open {
@@ -742,15 +744,22 @@ impl Redraw for TextInner {
                 Look::Plain | Look::Fade => w,
             };
             fit_surface(&self.surface, &self.sprite, surface_w, h, scale, &self.pixels)?;
-            // An AI tool's brand mark (`dyn_style::brand` token): drawn as a path.
-            if let Some(brand) = dyn_style::brand::Brand::from_token(&state.text) {
+            // A vector mark's token (`dyn_style::mark`, `icons::glyph_str`):
+            // a UI icon in the text's colour, a brand mark / logo in its own
+            // (the text's colour under high contrast), drawn as a path.
+            if let Some(mark) = dyn_style::mark::Mark::from_token(&state.text) {
                 let hc = self.renderer.high_contrast();
-                let (r, g, b) = if hc { (state.style.color.0 as f64, state.style.color.1 as f64, state.style.color.2 as f64) } else { brand.tint(false) };
-                let geometry = self.renderer.brand_geometry(brand)?;
-                let side = state.style.size.min(w).min(h);
-                let k = side / dyn_style::brand::VIEW_BOX as f32;
+                let (sr, sg, sb, sa) = state.style.color;
+                let (r, g, b, a) = match mark.color(false) {
+                    Some((r, g, b)) if !hc => (r as f32, g as f32, b as f32, 1.0),
+                    Some(_) => (sr, sg, sb, 1.0),
+                    None => (sr, sg, sb, crate::contrast::alpha(sa, hc)),
+                };
+                let geometry = self.renderer.mark_geometry(mark)?;
+                let side = (mark.side(f64::from(state.style.size)) as f32).min(w).min(h);
+                let k = side / mark.view_box() as f32;
                 let (dx, dy) = ((w - side) / 2.0, (h - side) / 2.0);
-                let color = color_f((r as f32, g as f32, b as f32, 1.0));
+                let color = color_f((r, g, b, a));
                 self.renderer.draw(&self.interop, |ctx| unsafe {
                     let mut base = Matrix3x2::default();
                     ctx.GetTransform(&mut base);
