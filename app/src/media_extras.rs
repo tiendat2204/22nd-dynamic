@@ -68,9 +68,13 @@ pub(super) struct MediaExtras {
     content: Retained<NSView>,
     caption: Retained<NSTextField>,
     rows: Vec<Row>,
-    /// "APPS" right of "OUTPUT" while the mixer is on; both captions are
-    /// buttons that switch the view.
-    apps_caption: Retained<NSTextField>,
+    /// While the mixer is on, the caption's place holds a two-segment
+    /// control (as the tab row): the recessed track, the raised segment of
+    /// the shown view, and the "Output" / "Apps" labels; the hits above
+    /// them switch the view.
+    segments: Retained<NSView>,
+    segment: Retained<NSView>,
+    segment_labels: [Retained<NSTextField>; 2],
     view_hits: [Retained<NSButton>; 2],
     mix: Vec<MixRow>,
     /// "No app is playing sound" / the permission hint, on the first row.
@@ -148,10 +152,29 @@ impl MediaExtras {
             sheet.addSubview(&row);
             rows.push(Row { root: row, icon, name, check });
         }
-        let apps_caption = role_label(mtm, TextRole::Source);
-        apps_caption.setHidden(true);
-        sheet.addSubview(&apps_caption);
-        // Caption hits: 0 = Output, 1 = Apps (above the captions).
+        let segments = layer_view(mtm, NSRect::ZERO);
+        let segment = layer_view(mtm, NSRect::ZERO);
+        for (v, white, r) in [
+            (&segments, tok_layout::tab_track::FILL_WHITE, picker::SEG_RADIUS),
+            (&segment, tok_layout::tab_track::CAPSULE_WHITE, picker::segment_radius()),
+        ] {
+            let l = layer(v);
+            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, white).CGColor()));
+            l.setCornerRadius(CGFloat::from(r));
+            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            crate::accessibility::set_decorative(v);
+            v.setHidden(true);
+            sheet.addSubview(v);
+        }
+        let segment_labels = [0, 1].map(|_| {
+            let t = label(mtm, CGFloat::from(picker::SEG_LABEL_PT), unsafe { NSFontWeightMedium }, Label::Primary.alpha());
+            t.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+            crate::accessibility::set_decorative(&t);
+            t.setHidden(true);
+            sheet.addSubview(&t);
+            t
+        });
+        // Segment hits: 0 = Output, 1 = Apps (above the labels).
         let view_hits = [0isize, 1].map(|tag| {
             // SAFETY: `host` lives as long as the panel and implements `actionPickerView:`.
             let hit = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(host), Some(sel!(actionPickerView:)), mtm) };
@@ -201,7 +224,9 @@ impl MediaExtras {
             content: objc2::Message::retain(content),
             caption,
             rows,
-            apps_caption,
+            segments,
+            segment,
+            segment_labels,
             view_hits,
             mix,
             note,
@@ -317,11 +342,16 @@ impl MediaExtras {
             row.name.setFrame(inside(name, r));
             row.check.setFrame(inside(check, r));
         }
-        let tab = |v| picker::view_tab(v);
-        self.apps_caption.setFrame(inside(tab(PickerView::Apps), s));
-        for (hit, v) in self.view_hits.iter().zip([PickerView::Outputs, PickerView::Apps]) {
-            hit.setFrame(inside(picker::view_tab_hit(v), s));
+        self.segments.setFrame(inside(picker::segments(), s));
+        for (i, v) in [PickerView::Outputs, PickerView::Apps].into_iter().enumerate() {
+            self.view_hits[i].setFrame(inside(picker::view_tab_hit(v), s));
+            // The label's line box centred on its segment.
+            let t = picker::view_tab(v);
+            let h = 16.0;
+            self.segment_labels[i].setFrame(inside(TokRect::new(t.x, t.y + (t.h - h) / 2.0, t.w, h), s));
         }
+        let shown = picker::view_tab(self.view.get());
+        motion::no_actions(|| self.segment.setFrame(inside(shown, s)));
         for (slot, row) in self.mix.iter().enumerate() {
             let r = picker::row(slot);
             row.root.setFrame(inside(r, s));
@@ -366,24 +396,43 @@ impl MediaExtras {
 
         let view = self.view(d);
         let mixer_on = d.mixer.is_some();
-        self.apps_caption.setHidden(!mixer_on);
+        // Mixer off: the "OUTPUT" eyebrow. On: the Output / Apps segments.
+        self.caption.setHidden(mixer_on);
+        for v in [&*self.segments, &self.segment] {
+            v.setHidden(!mixer_on);
+        }
         for hit in &self.view_hits {
             hit.setHidden(!mixer_on);
         }
-        // With the mixer on the captions double as the view switch: the shown
-        // one is Primary, the other Tertiary. Off: the caption's own colour.
-        let caption_color = |on: bool| {
-            if mixer_on {
-                ramp(if on { Label::Primary } else { Label::Tertiary })
-            } else {
-                color(1.0, 1.0, 1.0, tokens::style(TextRole::Source).alpha)
-            }
-        };
-        self.caption.setTextColor(Some(&caption_color(view == PickerView::Outputs)));
-        set_role_text(&self.caption, TextRole::Source, crate::settings::t("island.output"));
         if mixer_on {
-            self.apps_caption.setTextColor(Some(&caption_color(view == PickerView::Apps)));
-            set_role_text(&self.apps_caption, TextRole::Source, crate::settings::t("island.apps"));
+            let views = [PickerView::Outputs, PickerView::Apps];
+            for ((t, v), key) in self.segment_labels.iter().zip(views).zip(["island.output", "island.apps"]) {
+                t.setHidden(false);
+                t.setStringValue(&NSString::from_str(crate::settings::t(key)));
+                t.setTextColor(Some(&ramp(if v == view { Label::Primary } else { Label::Secondary })));
+            }
+            // The raised segment springs to the shown view (as the tab capsule).
+            let to = inside(picker::view_tab(view), picker::sheet(page_h));
+            if self.segment.frame() != to {
+                let l = layer(&self.segment);
+                if self.sheet.isHidden() {
+                    motion::no_actions(|| self.segment.setFrame(to));
+                } else {
+                    motion::spring_change(&l, motion::springs().expand, || self.segment.setFrame(to));
+                }
+            }
+            let a11y = |v: &NSButton, key: &'static str, on: bool| {
+                crate::accessibility::set_label(v, crate::settings::t(key));
+                v.setAccessibilitySelected(on);
+            };
+            a11y(&self.view_hits[0], "island.output", view == PickerView::Outputs);
+            a11y(&self.view_hits[1], "island.apps", view == PickerView::Apps);
+        } else {
+            for t in &self.segment_labels {
+                t.setHidden(true);
+            }
+            self.caption.setTextColor(Some(&color(1.0, 1.0, 1.0, tokens::style(TextRole::Source).alpha)));
+            set_role_text(&self.caption, TextRole::Source, crate::settings::t("island.output"));
         }
         let shown = picker::visible(self.rows(d), self.first.get(), page_h);
         self.first.set(shown.start);

@@ -583,19 +583,38 @@ pub mod picker {
     const ROW_X: f32 = CONTENT_INSET - 8.0;
     /// Device glyph and checkmark size, points.
     pub const GLYPH_PT: f32 = 13.0;
-    /// The two captions of the title row while the mixer is on ("OUTPUT",
-    /// "APPS"): each switches the sheet's view.
-    pub const TAB_W: f32 = 96.0;
-    /// Room around a caption that still takes its click.
+    /// While the mixer is on the title row is a two-segment control ("Output",
+    /// "Apps", sentence case) drawn like the tab row: a recessed track with
+    /// the shown view's segment raised. Each segment's width…
+    pub const SEG_W: f32 = 76.0;
+    /// …the raised segment's inset inside the track…
+    pub const SEG_INSET: f32 = 2.0;
+    /// …and the track's height (in the caption's band, above the rows).
+    pub const SEG_H: f32 = 20.0;
+    pub const SEG_RADIUS: f32 = SEG_H / 2.0;
+    /// Segment label size, points.
+    pub const SEG_LABEL_PT: f32 = 12.0;
+    /// Room around a segment that still takes its click.
     const TAB_SLOP: f32 = 5.0;
 
-    /// The caption of `view` (the left one is [`TITLE`]'s place).
+    /// The segment control's track, under the tab row's track.
+    pub fn segments() -> Rect {
+        Rect::new(super::tab_track::left(), TAB_ROW + 2.0, 2.0 * SEG_W + 2.0 * SEG_INSET, SEG_H)
+    }
+
+    /// Raised segment radius: concentric with the track.
+    pub fn segment_radius() -> f32 {
+        super::concentric(SEG_RADIUS, SEG_INSET)
+    }
+
+    /// The segment of `view` (its label and the raised capsule while shown).
     pub fn view_tab(view: super::PickerView) -> Rect {
-        let x = match view {
-            super::PickerView::Outputs => TITLE.x,
-            super::PickerView::Apps => TITLE.x + TAB_W,
+        let i = match view {
+            super::PickerView::Outputs => 0.0,
+            super::PickerView::Apps => 1.0,
         };
-        Rect::new(x, TITLE.y, TAB_W - 8.0, TITLE.h)
+        let t = segments();
+        Rect::new(t.x + SEG_INSET + i * SEG_W, t.y + SEG_INSET, SEG_W, SEG_H - 2.0 * SEG_INSET)
     }
 
     /// Where a click picks `view`'s caption.
@@ -1272,6 +1291,14 @@ mod tests {
         assert!(p.track.w >= 120.0, "{:?}", p.track);
         const { assert!(mixer::ICON >= MIN_GLYPH_PT) };
         assert!(picker::view_tab(PickerView::Outputs).right() <= picker::view_tab(PickerView::Apps).x);
+        // The segment control sits in the caption band, inside its track, above the rows.
+        let seg = picker::segments();
+        for v in [PickerView::Outputs, PickerView::Apps] {
+            let t = picker::view_tab(v);
+            assert!(t.x >= seg.x && t.right() <= seg.right() && t.y >= seg.y && t.bottom() <= seg.bottom());
+        }
+        assert!(seg.y >= TAB_ROW && seg.bottom() < picker::row(0).y);
+        const { assert!(picker::SEG_LABEL_PT >= MIN_GLYPH_PT) };
         let hover = mixer::track(&p, true);
         assert_eq!((hover.h, hover.y + hover.h / 2.0), (TRACK_HOVER, p.track.y + p.track.h / 2.0));
     }
