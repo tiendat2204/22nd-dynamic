@@ -169,10 +169,12 @@ pub fn staged_path(bundle: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// `<bundle>.old`, where the old bundle waits during the swap.
+/// `<bundle>.old-<pid>`, where the old bundle waits during the swap: a
+/// name of this install's own, so nothing the user keeps beside the app
+/// (a `.app.old` backup) is ever removed.
 pub fn old_path(bundle: &Path) -> PathBuf {
     let mut s = bundle.as_os_str().to_owned();
-    s.push(".old");
+    s.push(format!(".old-{}", std::process::id()));
     PathBuf::from(s)
 }
 
@@ -210,7 +212,7 @@ while kill -0 "$pid" 2>/dev/null; do
   [ "$i" -gt 600 ] && exit 4
   sleep 0.1
 done
-rm -rf "$old"
+[ -e "$old" ] && exit 8
 mv "$app" "$old" || exit 5
 if ! mv "$new" "$app"; then
   mv "$old" "$app"
@@ -285,7 +287,7 @@ mod tests {
     fn staged_and_old_paths() {
         let b = Path::new("/Applications/22nd Dynamic.app");
         assert_eq!(staged_path(b), PathBuf::from("/Applications/22nd Dynamic.app.new"));
-        assert_eq!(old_path(b), PathBuf::from("/Applications/22nd Dynamic.app.old"));
+        assert_eq!(old_path(b), PathBuf::from(format!("/Applications/22nd Dynamic.app.old-{}", std::process::id())));
     }
 
     fn fake_app(dir: &Path, id: &str, version: &str) -> PathBuf {
