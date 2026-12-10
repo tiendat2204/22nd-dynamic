@@ -189,17 +189,36 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
     }
 }
 
+thread_local! {
+    /// The displays are asleep: the hot-process sampler pauses (nobody sees its alert).
+    static SCREENS_ASLEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The hot-process sampler runs only while its alert is on and the displays are awake.
+fn sync_hot_process(cfg: &crate::settings::Config) {
+    let on = cfg.hot_process.enabled && !SCREENS_ASLEEP.with(|a| a.get());
+    STATE.with(|s| {
+        if let Some(m) = s.borrow().system.as_ref() {
+            m.set_hot_process(on.then(|| cfg.hot_process.config()));
+        }
+    });
+}
+
+/// Displays slept / woke: pause / resume the hot-process sampler.
+fn set_hot_process_awake(awake: bool) {
+    if SCREENS_ASLEEP.with(|a| a.replace(!awake)) != !awake {
+        crate::settings::read(sync_hot_process);
+    }
+}
+
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
     crate::backends::apply(cfg);
     // The hot process sampler runs only while its alert is on.
-    STATE.with(|s| {
-        if let Some(m) = s.borrow().system.as_ref() {
-            m.set_hot_process(cfg.hot_process.enabled.then(|| cfg.hot_process.config()));
-        }
-    });
+    sync_hot_process(cfg);
     crate::dev::on_settings(cfg);
     crate::agents::apply(cfg);
+    crate::update::on_settings(cfg);
     if !cfg.system.downloads {
         clear_downloads();
     }
@@ -267,7 +286,10 @@ fn observe_fullscreen() -> Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2
     // The AI quota feeder pauses while the displays sleep.
     use objc2_app_kit::{NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification};
     for (name, awake) in unsafe { [(NSWorkspaceScreensDidSleepNotification, false), (NSWorkspaceScreensDidWakeNotification, true)] } {
-        let b = block2::RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| crate::backends::set_awake(awake));
+        let b = block2::RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+            crate::backends::set_awake(awake);
+            set_hot_process_awake(awake);
+        });
         out.push(unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &b) });
     }
     out

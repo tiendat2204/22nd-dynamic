@@ -461,6 +461,7 @@ impl ShelfView {
         if let Some(scroll) = self.ivars().scroll.get() {
             scroll.contentView().scrollToPoint(NSPoint::ZERO);
             scroll.reflectScrolledClipView(&scroll.contentView());
+            scroll.fade_edges();
         }
     }
 
@@ -514,6 +515,7 @@ impl ShelfView {
                 strip.addSubview(&tile);
             }
             scroll.setHidden(n == 0);
+            scroll.fade_edges();
         }
         self.layout_zone(n == 0);
         self.render_zone();
@@ -636,6 +638,7 @@ define_class!(
             let (dx, dy) = (e.scrollingDeltaX(), e.scrollingDeltaY());
             if e.hasPreciseScrollingDeltas() || dx.abs() >= dy.abs() {
                 let _: () = unsafe { msg_send![super(self), scrollWheel: e] };
+                self.fade_edges();
                 return;
             }
             let clip = self.contentView();
@@ -644,13 +647,54 @@ define_class!(
             let x = (clip.bounds().origin.x - dy * 12.0).clamp(0.0, max_x);
             clip.scrollToPoint(NSPoint::new(x, 0.0));
             self.reflectScrolledClipView(&clip);
+            self.fade_edges();
         }
     }
 );
 
+/// Width of the fade at a scrolled-off edge of the shelf row.
+const EDGE_FADE: CGFloat = 18.0;
+
 impl HScrollView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), initWithFrame: frame] }
+    }
+
+    /// Tiles past an edge fade out there instead of being cut hard by the
+    /// island's edge (Rex): the cue that the row scrolls. No mask when all
+    /// tiles fit. Per scroll / content change only.
+    fn fade_edges(&self) {
+        use objc2_quartz_core::CAGradientLayer;
+        self.setWantsLayer(true);
+        let Some(l) = self.layer() else { return };
+        let clip = self.contentView();
+        let w = clip.bounds().size.width.max(1.0);
+        let max_x = self.documentView().map_or(0.0, |d| (d.frame().size.width - w).max(0.0));
+        let x = clip.bounds().origin.x;
+        let (lead, trail) = (x > 0.5, x < max_x - 0.5);
+        crate::motion::no_actions(|| {
+            if !lead && !trail {
+                unsafe { l.setMask(None) };
+                return;
+            }
+            let share = (EDGE_FADE / w).min(0.3);
+            let c = |a: f64| unsafe { Retained::cast_unchecked::<AnyObject>(objc2_app_kit::NSColor::colorWithWhite_alpha(0.0, a).CGColor()) };
+            let m = CAGradientLayer::new();
+            m.setFrame(l.bounds());
+            m.setStartPoint(CGPoint::new(0.0, 0.5));
+            m.setEndPoint(CGPoint::new(1.0, 0.5));
+            unsafe {
+                m.setColors(Some(&objc2_foundation::NSArray::from_retained_slice(&[
+                    c(if lead { 0.0 } else { 1.0 }),
+                    c(1.0),
+                    c(1.0),
+                    c(if trail { 0.0 } else { 1.0 }),
+                ])))
+            };
+            let n = |v: f64| objc2_foundation::NSNumber::new_f64(v);
+            m.setLocations(Some(&objc2_foundation::NSArray::from_retained_slice(&[n(0.0), n(share), n(1.0 - share), n(1.0)])));
+            unsafe { l.setMask(Some(&m)) };
+        });
     }
 }
 
