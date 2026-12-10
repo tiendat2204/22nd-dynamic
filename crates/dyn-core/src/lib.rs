@@ -14,6 +14,7 @@ pub mod clock;
 pub mod dev;
 pub mod download;
 pub mod hold;
+pub mod hot;
 pub mod hotkey;
 pub mod input;
 pub mod karaoke;
@@ -22,6 +23,7 @@ pub mod meeting_link;
 pub mod notice;
 pub mod paths;
 pub mod peek;
+pub mod privacy;
 pub mod quota;
 pub mod rex;
 pub mod rex_hosts;
@@ -93,6 +95,9 @@ pub enum Event {
     Dev(dev::DevEvent),
     /// An AI-agent hook or a script posted to the local IPC listener (`agents.enabled`).
     Agent(agent::AgentEvent),
+    /// One process stayed over the CPU line or passed the memory line
+    /// (`hot_process.*`; [`hot::HotWatch`] already debounced it).
+    HotProcess(hot::HotAlert),
 }
 
 // ---------------------------------------------------------------- notifications
@@ -345,10 +350,14 @@ pub struct LoadSample {
     pub mem_total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PrivacyState {
     pub camera_in_use: bool,
     pub mic_in_use: bool,
+    /// Who is capturing, when the platform says ([`privacy::tidy`]): empty
+    /// = in use by someone unnamed (macOS never names the camera's user).
+    pub camera_apps: Vec<String>,
+    pub mic_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
