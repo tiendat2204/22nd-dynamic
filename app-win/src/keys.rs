@@ -27,6 +27,11 @@ pub enum NavKey {
     /// Tab; `back` = with Shift.
     Tab { back: bool },
     Escape,
+    /// ↑ / ↓ (and Rex's ⌃P / ⌃N, ⌃K / ⌃J): the Dev page's selection.
+    Up,
+    Down,
+    /// Return: open the selected Dev page row.
+    Enter,
 }
 
 /// What a key does on the open island.
@@ -39,6 +44,10 @@ pub enum KeyCommand {
     Page(i32),
     /// Close the island and give the keyboard back.
     Close,
+    /// Move the Dev page's selection (−1 up, +1 down).
+    Row(i32),
+    /// Open the selected Dev page row.
+    Open,
 }
 
 pub fn key_command(key: NavKey) -> KeyCommand {
@@ -48,6 +57,9 @@ pub fn key_command(key: NavKey) -> KeyCommand {
         NavKey::Space => KeyCommand::TogglePlay,
         NavKey::Tab { back } => KeyCommand::Page(if back { -1 } else { 1 }),
         NavKey::Escape => KeyCommand::Close,
+        NavKey::Up => KeyCommand::Row(-1),
+        NavKey::Down => KeyCommand::Row(1),
+        NavKey::Enter => KeyCommand::Open,
     }
 }
 
@@ -72,6 +84,9 @@ pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
 pub const VK_LEFT: u16 = 0x25;
 pub const VK_RIGHT: u16 = 0x27;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_UP: u16 = 0x26;
+pub const VK_DOWN: u16 = 0x28;
 
 /// A `WM_KEYDOWN` virtual key (with Shift held or not) as an island key.
 pub fn nav_key(vk: u16, shift: bool) -> Option<NavKey> {
@@ -81,8 +96,20 @@ pub fn nav_key(vk: u16, shift: bool) -> Option<NavKey> {
         VK_SPACE => NavKey::Space,
         VK_TAB => NavKey::Tab { back: shift },
         VK_ESCAPE => NavKey::Escape,
+        VK_UP => NavKey::Up,
+        VK_DOWN => NavKey::Down,
+        VK_RETURN => NavKey::Enter,
         _ => return None,
     })
+}
+
+/// Rex's list keys with Ctrl held: ⌃P / ⌃K up, ⌃N / ⌃J down.
+pub fn ctrl_nav_key(vk: u16) -> Option<NavKey> {
+    match vk {
+        0x50 | 0x4B => Some(NavKey::Up),
+        0x4E | 0x4A => Some(NavKey::Down),
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
@@ -94,7 +121,7 @@ mod win {
 
     use super::{key_command, KeyCommand};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, IsWindow, SetForegroundWindow, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN,
     };
@@ -216,7 +243,9 @@ mod win {
             WM_KEYDOWN if active() => {
                 // SAFETY: reads this thread's key state.
                 let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-                let key = nav_key(wparam.0 as u16, shift)?;
+                let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+                let vk = wparam.0 as u16;
+                let key = if ctrl { super::ctrl_nav_key(vk)? } else { nav_key(vk, shift)? };
                 emit(KeyEvent::Command(key_command(key)));
                 Some(LRESULT(0))
             }
@@ -243,10 +272,19 @@ mod tests {
         assert_eq!(nav_key(VK_TAB, false), Some(NavKey::Tab { back: false }));
         assert_eq!(nav_key(VK_TAB, true), Some(NavKey::Tab { back: true }));
         assert_eq!(nav_key(VK_ESCAPE, false), Some(NavKey::Escape));
-        // Letters, Enter, Up / Down are not taken.
-        for vk in [0x41, 0x0D, 0x26, 0x28] {
-            assert_eq!(nav_key(vk, false), None);
-        }
+        // Up / Down / Return move and open the Dev page's selection; letters are not taken.
+        assert_eq!(nav_key(VK_UP, false), Some(NavKey::Up));
+        assert_eq!(nav_key(VK_DOWN, false), Some(NavKey::Down));
+        assert_eq!(nav_key(VK_RETURN, false), Some(NavKey::Enter));
+        assert_eq!(nav_key(0x41, false), None);
+        // Rex's list keys with Ctrl: P / K up, N / J down.
+        assert_eq!(ctrl_nav_key(0x50), Some(NavKey::Up));
+        assert_eq!(ctrl_nav_key(0x4B), Some(NavKey::Up));
+        assert_eq!(ctrl_nav_key(0x4E), Some(NavKey::Down));
+        assert_eq!(ctrl_nav_key(0x4A), Some(NavKey::Down));
+        assert_eq!(ctrl_nav_key(0x41), None);
+        assert_eq!(key_command(NavKey::Up), KeyCommand::Row(-1));
+        assert_eq!(key_command(NavKey::Enter), KeyCommand::Open);
     }
 
     #[test]

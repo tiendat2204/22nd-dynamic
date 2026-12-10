@@ -349,7 +349,9 @@ pub fn session_key(source: Source, session: &str) -> u64 {
     h.max(1)
 }
 
-/// What the app shows for a session after a message.
+/// What the app shows for a session after a message (one per message,
+/// consumed at once: its size does not matter).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     /// Nothing changes on screen.

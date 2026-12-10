@@ -263,10 +263,19 @@ const GAP: f32 = 12.0;
 const RIGHT: f32 = 38.0;
 /// The press target around the × (bigger than its glyph).
 const CLOSE_HIT: f32 = 34.0;
-/// A one-time code adds a row with the "Copy code" button.
-pub const COPY_ROW: f32 = 30.0;
-/// The "Copy code" button's height.
-pub const COPY_H: f32 = 22.0;
+/// The action capsule's height (Copy code, Join, Open, Update).
+pub const COPY_H: f32 = 24.0;
+/// A card with an action: the alert card's height (`dyn_style::alert::SIZE`).
+pub const ACTION_H: f32 = dyn_style::alert::SIZE.1;
+/// The action capsule keeps this far from the trailing end (inside the cap).
+const ACTION_RIGHT: f32 = 18.0;
+/// Between the text column and the capsule.
+const ACTION_GAP: f32 = 10.0;
+
+/// The capsule's width for a label `button_w` wide.
+fn action_w(button_w: f32) -> f32 {
+    button_w.clamp(60.0, 132.0)
+}
 
 /// Body lines for a body `measured_w` wide in a `box_w` column: 1 or 2 (the
 /// second ends in an ellipsis when it still doesn't fit).
@@ -321,16 +330,34 @@ impl Layout {
         }
     }
 
-    /// The same banner with a "Copy code" button `button_w` wide under the
-    /// text (the banner grows by [`COPY_ROW`]; icon and × stay where they were).
-    pub fn with_copy(self, button_w: f32) -> Layout {
-        let (w, h) = self.size;
-        let bw = button_w.clamp(60.0, self.body.w);
+    /// A card with an action (Copy code, a meeting's Join, a port's Open,
+    /// Update) and `lines` of body: the action is a capsule `button_w` wide
+    /// trailing the text, where the × was (Apple / Rex); the × moves onto
+    /// the icon's corner and shows on hover only; the card is the alert
+    /// card's [`ACTION_H`] tall (no in-between height).
+    pub fn with_action(lines: u8, button_w: f32) -> Layout {
+        let base = Layout::new(lines);
+        let h = base.size.1.max(ACTION_H);
+        let dy = (h - base.size.1) / 2.0;
+        let bw = action_w(button_w);
+        let cx = WIDTH - ACTION_RIGHT - bw;
+        let tw = Layout::action_text_w(button_w);
+        let down = |r: Rect| Rect::new(r.x, r.y + dy, tw, r.h);
+        let icon = Rect::new(PAD, (h - ICON_SIDE) / 2.0, ICON_SIDE, ICON_SIDE);
         Layout {
-            size: (w, h + COPY_ROW),
-            copy: Some(Rect::new(self.body.x, h + (COPY_ROW - COPY_H) / 2.0 - 6.0, bw, COPY_H)),
-            ..self
+            size: (WIDTH, h),
+            icon,
+            header: down(base.header),
+            title: down(base.title),
+            body: down(base.body),
+            close: Rect::new(icon.x - 4.0, icon.y - 4.0, CLOSE_SIDE, CLOSE_SIDE),
+            copy: Some(Rect::new(cx, (h - COPY_H) / 2.0, bw, COPY_H)),
         }
+    }
+
+    /// The text column's width beside an action capsule `button_w` wide.
+    pub fn action_text_w(button_w: f32) -> f32 {
+        WIDTH - ACTION_RIGHT - action_w(button_w) - ACTION_GAP - (PAD + ICON_SIDE + GAP)
     }
 
     /// Width of the text column (title, body).
@@ -611,19 +638,40 @@ mod tests {
     }
 
     #[test]
-    fn a_one_time_code_adds_the_copy_button() {
+    fn an_action_is_a_trailing_capsule_on_an_alert_height_card() {
         let plain = Layout::new(1);
-        let l = Layout::new(1).with_copy(96.0);
-        assert_eq!(l.size, (WIDTH, HEIGHT + COPY_ROW));
-        assert_eq!((l.icon, l.close, l.title), (plain.icon, plain.close, plain.title), "the rest stays");
+        let l = Layout::with_action(1, 72.0);
+        assert_eq!(l.size, (WIDTH, ACTION_H), "the alert card's height, not taller");
         let c = l.copy.unwrap();
-        assert_eq!((c.x, c.w, c.h), (plain.body.x, 96.0, COPY_H));
-        assert!(c.y >= plain.body.y + BODY_LINE && c.y + c.h <= l.size.1, "{c:?}");
+        assert_eq!((c.w, c.h, c.right()), (72.0, COPY_H, WIDTH - ACTION_RIGHT));
+        assert_eq!(c.y + c.h / 2.0, l.size.1 / 2.0, "centred on the card");
+        assert!(l.title.right() + ACTION_GAP <= c.x + 0.01 && l.body.right() <= c.x, "text stops before it");
+        assert_eq!(l.title.w, Layout::action_text_w(72.0));
+        // The text block and icon stay centred.
+        assert_eq!(l.icon.y, (ACTION_H - ICON_SIDE) / 2.0);
+        assert_eq!(l.title.y - plain.title.y, (ACTION_H - HEIGHT) / 2.0);
+        // The × sits on the icon's corner (shown on hover).
+        assert!(l.close.x < l.icon.x && l.close.y < l.icon.y);
         assert_eq!(l.hit((c.x + 10.0, c.y + 10.0)), Some(Hit::Copy));
-        assert_eq!(l.hit((plain.close.x + 11.0, plain.close.y + 11.0)), Some(Hit::Close));
-        assert_eq!(l.hit((30.0, 20.0)), Some(Hit::Open));
+        assert_eq!(l.hit((l.close.x + 11.0, l.close.y + 11.0)), Some(Hit::Close));
+        assert_eq!(l.hit((200.0, 70.0)), Some(Hit::Open));
         assert_eq!(plain.copy, None);
-        // Never wider than the text column.
-        assert_eq!(Layout::new(2).with_copy(999.0).copy.unwrap().w, Layout::text_w());
+        // Two body lines grow it past 84 only as needed; a huge label is capped.
+        assert_eq!(Layout::with_action(2, 72.0).size.1, HEIGHT + BODY_LINE);
+        assert_eq!(Layout::with_action(1, 999.0).copy.unwrap().w, 132.0);
+        // Everything inside the capsule outline.
+        for lines in [1, 2] {
+            let l = Layout::with_action(lines, 120.0);
+            let r = l.size.1 / 2.0;
+            let inside = |x: f32, y: f32| {
+                let cx = x.clamp(r, l.size.0 - r);
+                ((x - cx).powi(2) + (y - r).powi(2)).sqrt() <= r
+            };
+            for rect in [l.icon, l.close, l.title, l.body, l.copy.unwrap()] {
+                for (x, y) in [(rect.x, rect.y), (rect.right(), rect.y), (rect.x, rect.bottom()), (rect.right(), rect.bottom())] {
+                    assert!(inside(x, y), "{lines} lines: ({x}, {y}) outside");
+                }
+            }
+        }
     }
 }

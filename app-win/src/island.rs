@@ -2515,6 +2515,8 @@ impl Island {
         let size = self.size_for(self.mode())?;
         let before = self.placement(self.mode(), size).tucked;
         self.hover_inside.set(inside);
+        // The banner's × shows on hover only.
+        self.views.activity.banner.set_hover(inside)?;
         if before != self.placement(self.mode(), size).tucked {
             self.apply(self.mode(), true)?;
         }
@@ -2677,19 +2679,7 @@ impl Island {
     fn banner_layout(&self) -> Result<Option<crate::banner::Layout>> {
         let Some(b) = self.banner_on() else { return Ok(None) };
         let lang = self.cfg.borrow().system.language;
-        let lines = banner_view::BannerView::lines_for(&self.renderer, &b, lang)?;
-        let l = crate::banner::Layout::new(lines);
-        if b.otp.is_some() || b.join.is_some() || b.update {
-            let key = match (&b.otp, b.update) {
-                (Some(_), _) => None,
-                (None, true) => Some("update.update"),
-                (None, false) if crate::dev::is_port_banner(&b) => Some("dev.ports.open"),
-                (None, false) => Some("calendar.join"),
-            };
-            let w = banner_view::BannerView::copy_width(&self.renderer, lang, key)?;
-            return Ok(Some(l.with_copy(w)));
-        }
-        Ok(Some(l))
+        banner_view::BannerView::layout_for(&self.renderer, &b, lang).map(Some)
     }
 
     /// What a press at `p` (island DIPs) hits on the banner, while it is on screen.
@@ -2980,7 +2970,7 @@ impl Island {
         let offset = self.dev_scroll.get().clamp(0.0, dyn_style::dev_page::layout::max_scroll(&counts));
         self.dev_scroll.set(offset);
         let sections = crate::dev_page::sections(lang, logos);
-        self.views.dev_page.render(sections, self.dev_page_h(), offset, lang, self.high_contrast.get(), ask_view::accent_fill())
+        self.views.dev_page.render(&self.renderer, sections, self.dev_page_h(), offset, lang, self.high_contrast.get(), ask_view::accent_fill())
     }
 
     /// The Dev page's model changed: redraw it (and refit the island while
