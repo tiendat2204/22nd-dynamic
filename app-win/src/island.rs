@@ -1380,11 +1380,11 @@ impl CrossText {
         let kids = self.root.Children()?;
         kids.Remove(&self.slots[back])?;
         kids.InsertAtTop(&self.slots[back])?;
-        run_leg(c, &self.slots[front], out, secs, true, 0.0)?;
+        run_leg(c, &self.slots[front], out, secs, true, 0.0, &self.root)?;
         if let Some(f) = self.follower.borrow().as_ref() {
-            run_leg(c, f, inn, secs, false, wait)?;
+            run_leg(c, f, inn, secs, false, wait, &self.root)?;
         }
-        run_leg(c, &self.slots[back], inn, secs, false, wait)
+        run_leg(c, &self.slots[back], inn, secs, false, wait, &self.root)
     }
 }
 
@@ -1394,8 +1394,15 @@ impl CrossText {
 /// and an opacity windowed to part of the time ([`OpacityCurve::Within`],
 /// Fade: out, then in),
 /// which shows the old text fully until the new one has moved in.
-/// `delay`: the leg starts that much later, at its first key frame meanwhile.
-fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool, delay: f64) -> Result<()> {
+/// `delay`: the leg starts that much later, at its first key frame meanwhile;
+/// an incoming one stays hidden meanwhile (the box widens for it) and a Wipe
+/// then moves in from the edge of `text_box` as it is by then.
+fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_current: bool, delay: f64, text_box: &ContainerVisual) -> Result<()> {
+    let waits = delay > 0.0 && !from_current;
+    if waits {
+        motion::stop(v, "Opacity")?;
+        v.SetOpacity(0.0)?;
+    }
     let ease = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.42, Y: 0.0 }, Vector2 { X: 0.58, Y: 1.0 })?;
     for (prop, from, to) in [
         ("Opacity", leg.opacity.0, leg.opacity.1),
@@ -1430,6 +1437,9 @@ fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_cu
         } else {
             if from_current {
                 a.InsertExpressionKeyFrame(0.0, &HSTRING::from("this.StartingValue"))?;
+            } else if waits && prop == "Offset.X" && from > 0.0 {
+                a.SetReferenceParameter(&HSTRING::from("box"), text_box)?;
+                a.InsertExpressionKeyFrame(0.0, &HSTRING::from("box.Size.X"))?;
             } else {
                 a.InsertKeyFrame(0.0, from)?;
             }
@@ -1437,8 +1447,10 @@ fn run_leg(c: &Compositor, v: &ContainerVisual, leg: Leg, duration: f64, from_cu
         }
         a.SetDuration(secs(duration))?;
         if delay > 0.0 {
+            use windows::UI::Composition::AnimationDelayBehavior as Delay;
             a.SetDelayTime(secs(delay))?;
-            a.SetDelayBehavior(windows::UI::Composition::AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
+            // Waiting (hidden), the first key frame is read when the leg starts.
+            a.SetDelayBehavior(if waits { Delay::SetInitialValueAfterDelay } else { Delay::SetInitialValueBeforeDelay })?;
         }
         v.StartAnimation(&HSTRING::from(prop), &a)?;
     }
@@ -1908,10 +1920,16 @@ enum FaceSwap {
     /// the shape allows (`Island::apply`, `morph::content_hold`) — a card
     /// ending into the resting pill, a banner over a pill (audit 2 #2, #3).
     Fade(Face),
+    /// Same face redrawn on screen for a taller card (a banner replacing a
+    /// banner): hidden, it comes in once the shape allows, as `Fade`.
+    Hold,
 }
 
-fn face_swap(prev: Option<Face>, now: Face, on_screen: bool) -> FaceSwap {
+/// `grows`: the face is redrawn for a taller card (a new banner's body
+/// wraps to more lines).
+fn face_swap(prev: Option<Face>, now: Face, on_screen: bool, grows: bool) -> FaceSwap {
     match prev {
+        Some(Face::Banner) if now == Face::Banner && on_screen && grows => FaceSwap::Hold,
         Some(p) if p == now => FaceSwap::Same,
         Some(p) if on_screen => FaceSwap::Fade(p),
         _ => FaceSwap::AtOnce,
@@ -3545,8 +3563,9 @@ impl Island {
                 self.apply(Mode::Activity, true)?;
             }
             Ok(())
-        } else if mode == Mode::Activity && activity_changed {
-            // Same mode, new activity: a small bounce re-asserts it.
+        } else if mode == Mode::Activity && (activity_changed || self.size_for(Mode::Activity)? != old_size) {
+            // Same mode, new activity: a small bounce re-asserts it. A new
+            // banner from the same sender keeps the activity: its card refits.
             self.apply(Mode::Activity, true)
         } else {
             Ok(())
@@ -3679,24 +3698,7 @@ impl Island {
         write(&mut self.display.borrow_mut());
         let comp = self.compositor();
         let v = &self.views;
-        // A longer line waits until the pill has widened for it (else it
-        // fades in cut by the pill's end, audit 2 #4).
-        let compact_how = self.text_transition(mode == Mode::Compact);
-        let wait = match compact_how {
-            Some((kind, secs)) if mode == Mode::Compact => {
-                let new_size = self.size_for(mode)?;
-                let springs = self.springs.get();
-                match springs.mode_motion(mode) {
-                    Motion::Spring(s) if new_size.0 > old_size.0 => {
-                        let p = polish::axis_plan(s, old_size, new_size, springs.elastic);
-                        transition::in_wait(kind, secs, morph::reach(p.w, p.w_delay, old_size.0, new_size.0, morph::WIDEN_SHARE))
-                    }
-                    _ => 0.0,
-                }
-            }
-            _ => 0.0,
-        };
-        v.morph.text.set_text_after(comp, &self.compact_text(), compact_how, wait)?;
+        self.set_compact_text(old_size)?;
         let lyric_on = mode == Mode::Expanded && self.page.get() == Page::Media;
         {
             let d = self.display.borrow();
@@ -3708,6 +3710,29 @@ impl Island {
             self.apply(mode, true)?;
         }
         Ok(true)
+    }
+
+    /// The compact title / lyric line. A longer line waits until the pill,
+    /// `old` (its size before the display changed), has widened for it (else
+    /// it fades in cut by the pill's end, audit 2 #4).
+    fn set_compact_text(&self, old: (f32, f32)) -> Result<()> {
+        let mode = self.mode();
+        let how = self.text_transition(mode == Mode::Compact);
+        let wait = match how {
+            Some((kind, secs)) if mode == Mode::Compact => {
+                let new = self.size_for(mode)?;
+                let springs = self.springs.get();
+                match springs.mode_motion(mode) {
+                    Motion::Spring(s) if new.0 > old.0 => {
+                        let p = polish::axis_plan(s, old, new, springs.elastic);
+                        transition::in_wait(kind, secs, morph::reach(p.w, p.w_delay, old.0, new.0, morph::WIDEN_SHARE))
+                    }
+                    _ => 0.0,
+                }
+            }
+            _ => 0.0,
+        };
+        self.views.morph.text.set_text_after(self.compositor(), &self.compact_text(), how, wait)
     }
 
     /// The elapsed / remaining labels (re-fitted only when their text changed).
@@ -5109,7 +5134,8 @@ impl Island {
         let how = digits::change_for(&v.idle.clock.text(), &clock, idle_on, &springs, None);
         v.idle.clock.set_text(comp, &clock, how)?;
         let compact_on = self.mode() == Mode::Compact;
-        v.morph.text.set_text(comp, &self.compact_text(), self.text_transition(compact_on))?;
+        // The pill's size as last applied: a longer line (a seek) waits for it to widen.
+        self.set_compact_text(self.shown_size.get())?;
 
         let d = self.display.borrow();
         // Timer-only compact: timer icon on the left, countdown on the right wing.
@@ -5544,6 +5570,7 @@ impl Island {
     fn swap_face(&self, face: Face) -> Result<bool> {
         let a = &self.views.activity;
         let on_screen = self.mode() == Mode::Activity && !self.suppressed.get();
+        let grows = on_screen && face == Face::Banner && self.size_for(Mode::Activity)?.1 > self.shown_size.get().1 + 0.5;
         let host = |f: Face| &a.hosts[f as usize];
         let rest = |f: Face, o: f32, sc: f32| -> Result<()> {
             let h = host(f);
@@ -5553,8 +5580,13 @@ impl Island {
             h.SetOpacity(o)?;
             h.SetScale(Vector3 { X: sc, Y: sc, Z: 1.0 })
         };
-        match face_swap(a.face.replace(Some(face)), face, on_screen) {
+        match face_swap(a.face.replace(Some(face)), face, on_screen, grows) {
             FaceSwap::Same => Ok(false),
+            FaceSwap::Hold => {
+                rest(face, 0.0, timing::CONTENT.scale as f32)?;
+                a.face_pending.set(true);
+                Ok(true)
+            }
             FaceSwap::AtOnce => {
                 a.fading.set(None);
                 a.face_pending.set(false);
@@ -5619,13 +5651,18 @@ mod tests {
 
     #[test]
     fn a_new_face_on_screen_fades_and_otherwise_jumps() {
-        assert_eq!(face_swap(Some(Face::Alert), Face::Alert, true), FaceSwap::Same);
+        assert_eq!(face_swap(Some(Face::Alert), Face::Alert, true, false), FaceSwap::Same);
         // A card ending into the resting pill; a banner over a pill.
-        assert_eq!(face_swap(Some(Face::Alert), Face::Pill, true), FaceSwap::Fade(Face::Alert));
-        assert_eq!(face_swap(Some(Face::Pill), Face::Banner, true), FaceSwap::Fade(Face::Pill));
+        assert_eq!(face_swap(Some(Face::Alert), Face::Pill, true, false), FaceSwap::Fade(Face::Alert));
+        assert_eq!(face_swap(Some(Face::Pill), Face::Banner, true, true), FaceSwap::Fade(Face::Pill));
         // Arriving afresh (the root materializes) or off screen: at once.
-        assert_eq!(face_swap(None, Face::Banner, true), FaceSwap::AtOnce);
-        assert_eq!(face_swap(Some(Face::Pill), Face::Alert, false), FaceSwap::AtOnce);
+        assert_eq!(face_swap(None, Face::Banner, true, true), FaceSwap::AtOnce);
+        assert_eq!(face_swap(Some(Face::Pill), Face::Alert, false, false), FaceSwap::AtOnce);
+        // A taller banner replacing one on screen waits for its card; the
+        // same height (or off screen) redraws in place.
+        assert_eq!(face_swap(Some(Face::Banner), Face::Banner, true, true), FaceSwap::Hold);
+        assert_eq!(face_swap(Some(Face::Banner), Face::Banner, true, false), FaceSwap::Same);
+        assert_eq!(face_swap(Some(Face::Banner), Face::Banner, false, true), FaceSwap::Same);
     }
 
     #[test]

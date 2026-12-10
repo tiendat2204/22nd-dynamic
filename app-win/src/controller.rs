@@ -2309,18 +2309,20 @@ fn dev_action(name: &str) -> bool {
         refresh();
         return true;
     }
-    if name == "otp-banner" {
+    // `banner:<body>`: a plain banner from the same sender.
+    let plain = name.strip_prefix("banner:");
+    if name == "otp-banner" || plain.is_some() {
         handle(Event::Notification(dyn_core::Banner {
-            id: 9_000_001,
+            id: 9_000_001 + u64::from(plain.is_some()) + plain.map_or(0, |b| b.len() as u64),
             app: "Messages".into(),
             title: "Bank".into(),
-            body: "Your verification code is 482913. Don't share it.".into(),
+            body: plain.unwrap_or("Your verification code is 482913. Don't share it.").into(),
             icon: None,
             accent: 0x34C759,
             badge: "M",
             unread: 0,
             target: dyn_core::BannerTarget { window: 0, hint: "dev.otp".into() },
-            otp: Some("482913".into()),
+            otp: plain.is_none().then(|| "482913".into()),
             join: None,
             update: false,
         }));
