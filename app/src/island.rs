@@ -120,6 +120,10 @@ pub struct Activity {
     /// The value it shows as a side of a pair (`dyn_core::pair`; the
     /// meeting's `5m`); `None`: its level, if any.
     pub slot_value: Option<String>,
+    /// Small capsules stacked in the alert card's trailing slot
+    /// (`dyn_style::alert::buttons`): (label, action), at most two — a Rex
+    /// card's Later / Mute once Rex takes client actions.
+    pub stacked: Vec<(String, String)>,
 }
 
 /// The compact command card's parts besides the glyph and the command.
@@ -205,6 +209,8 @@ const BUBBLE: CGFloat = tok_layout::BUBBLE as CGFloat;
 const NOTCH_EXPANDED_W: CGFloat = 440.0;
 const NOTCH_TOP_PAD: CGFloat = 8.0;
 const NOTCH_EXPANDED_PAD: CGFloat = NOTCH_TOP_PAD + 10.0;
+/// The command card's tile corner, × its side (Rex's tab tile, as the Dev rows).
+const CMD_TILE_RADIUS: f32 = 0.3;
 /// Karaoke: the current line's alpha before the fill reaches it.
 const KARAOKE_BASE_ALPHA: f64 = 0.45;
 
@@ -548,6 +554,8 @@ struct AlertView {
     /// capsule, the card's close action) and Update (the accent, primary).
     upd_later: Retained<NSButton>,
     upd_update: Retained<NSButton>,
+    /// `Activity::stacked`: Later over Mute in the trailing slot.
+    stacked: [Retained<NSButton>; 2],
 }
 
 /// The `--glass-merge` experiment's views (see `GlassMerge::build`).
@@ -818,6 +826,12 @@ define_class!(
             with(|i| i.close_card(None));
         }
 
+        /// A Rex card's Later / Mute (`Activity::stacked`).
+        #[unsafe(method(actionCardStack0:))]
+        fn action_card_stack0(&self, _s: Option<&AnyObject>) { self.stacked(0); }
+        #[unsafe(method(actionCardStack1:))]
+        fn action_card_stack1(&self, _s: Option<&AnyObject>) { self.stacked(1); }
+
         /// The ask card's buttons (`dyn_style::agent`): the card's session answers.
         #[unsafe(method(actionAgentAllow:))]
         fn action_agent_allow(&self, _s: Option<&AnyObject>) { self.answer_ask(dyn_style::agent::AskButton::Allow.action()); }
@@ -832,6 +846,16 @@ define_class!(
 );
 
 impl HostView {
+    /// The alert card's stacked button `n` (Later, Mute): its action, then
+    /// the card goes.
+    fn stacked(&self, n: usize) {
+        let action = with(|i| i.alert.borrow().as_ref().and_then(|c| c.act.stacked.get(n).map(|(_, a)| a.clone()))).flatten();
+        if let Some(a) = action {
+            self.fire(&a);
+        }
+        with(|i| i.close_card(None));
+    }
+
     /// Fire `<verb>:<session key>:<request>` for the ask card on screen —
     /// only for a press that began on this same request, after the card had
     /// been up `ARM_SECS` (a click aimed at a card that just changed counts
@@ -1822,8 +1846,8 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     }
     // The compact command card (`dyn_style::dev::layout`): Rex's monospaced
     // command, the duration in tabular figures, the jump hint.
+    // The program's name in the UI font, semibold (Rex: mono only for output).
     let cmd_title = label(mtm, CGFloat::from(dyn_style::dev::layout::TITLE_PT), unsafe { NSFontWeightSemibold }, 1.0);
-    cmd_title.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(CGFloat::from(dyn_style::dev::layout::TITLE_PT), unsafe { NSFontWeightSemibold })));
     cmd_title.setTextColor(Some(&ramp(Label::Primary)));
     // Keeps the program and the end of a long name.
     cmd_title.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
@@ -1871,6 +1895,15 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     badge.setHidden(true);
     crate::accessibility::set_decorative(&badge);
     root.addSubview(&badge);
+    // A Rex card's Later / Mute (hidden on other cards).
+    let stacked = [
+        ask_button(host, sel!(actionCardStack0:), dyn_style::agent::ButtonStyle::Secondary),
+        ask_button(host, sel!(actionCardStack1:), dyn_style::agent::ButtonStyle::Secondary),
+    ];
+    for b in &stacked {
+        b.setHidden(true);
+        root.addSubview(b);
+    }
     // The update card's pair (hidden on other cards).
     let upd_later = ask_button(host, sel!(actionCardClose:), dyn_style::agent::ButtonStyle::Secondary);
     let upd_update = ask_button(host, sel!(actionCardPrimary:), dyn_style::agent::ButtonStyle::Primary);
@@ -1908,6 +1941,7 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         badge,
         upd_later,
         upd_update,
+        stacked,
     }
 }
 
@@ -3909,7 +3943,13 @@ impl Island {
             (true, false) => dyn_style::dev::layout::GLYPH_PT,
             (false, _) => dyn_style::alert::GLYPH_PT,
         };
-        let glyph = logo.unwrap_or(&a.icon);
+        // The command card: one tile in every state, the tool's logo (or the
+        // terminal glyph) on it and the status as a badge on its corner.
+        let cmd_status = cmd
+            .and_then(|_| dyn_style::status::Status::ALL.into_iter().find(|s| s.symbol() == a.icon))
+            .filter(|s| *s != dyn_style::status::Status::Working);
+        let program = if cmd_status.is_some() { dyn_style::dev::FINISHED_ICON } else { a.icon.as_str() };
+        let glyph = logo.unwrap_or(if cmd.is_some() { program } else { &a.icon });
         let app_icon = a.app_icon.as_deref().filter(|_| cmd.is_none());
         let shown = match app_icon {
             Some(path) => format!("app:{path}"),
@@ -3926,20 +3966,22 @@ impl Island {
                 *v.shown_icon.borrow_mut() = shown;
             }
         }
-        v.icon.setContentTintColor(if app_icon.is_some() { None } else { Some(color(r, g, b, 1.0)) }.as_deref());
+        let neutral = cmd.is_some() && (cmd_status.is_some() || logo.is_some());
+        let icon_tint = if neutral { ramp(Label::Primary) } else { color(r, g, b, 1.0) };
+        v.icon.setContentTintColor(if app_icon.is_some() { None } else { Some(icon_tint) }.as_deref());
         v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
         let fill = if cmd.is_some() { dyn_style::dev::layout::DISC_ALPHA } else { 0.18 };
         // Behind a logo: the neutral tile (the brand colour carries it); an
         // app icon stands on its own.
         let tile_fill = if app_icon.is_some() {
             color(0.0, 0.0, 0.0, 0.0)
-        } else if logo.is_some() {
+        } else if logo.is_some() || neutral {
             ramp(Label::Quaternary)
         } else {
             color(r, g, b, fill)
         };
         layer(&v.tile).setBackgroundColor(Some(&tile_fill.CGColor()));
-        v.badge.setHidden(logo.is_none() || cmd.is_none());
+        v.badge.setHidden(cmd.is_none() || (logo.is_none() && cmd_status.is_none()));
         let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
         v.title.setStringValue(&NSString::from_str(&a.text));
         v.title.setFont(Some(&alert_title_font(a.mono)));
@@ -3952,7 +3994,10 @@ impl Island {
                 v.upd_update.setHidden(true);
             }
         }
+        self.layout_stacked(&a.stacked, c.wide.is_none() && a.buttons.is_none() && a.ask.is_none() && cmd.is_none());
         let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };
+        // The status badge's tint (the command card's).
+        let status_tint = color(r, g, b, 1.0);
         // The ask card: its own layout (`dyn_style::agent`) and the buttons.
         let ask = a.ask.clone();
         let h = self.card_size().height;
@@ -4062,13 +4107,13 @@ impl Island {
                 }
             }
             v.tile.setFrame(flip(r.disc, h));
-            layer(&v.tile).setCornerRadius(CGFloat::from(r.disc.w / 2.0));
+            layer(&v.tile).setCornerRadius(CGFloat::from(r.disc.w * CMD_TILE_RADIUS));
             v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
-            if logo.is_some() {
+            if logo.is_some() || cmd_status.is_some() {
                 if let Some(img) = symbol(&a.icon, CGFloat::from(dyn_style::logo::BADGE_PT)) {
                     v.badge.setImage(Some(&img));
                 }
-                v.badge.setContentTintColor(v.icon.contentTintColor().as_deref());
+                v.badge.setContentTintColor(Some(&status_tint));
                 v.badge.setFrame(flip(dyn_style::logo::badge_rect(r.disc), h));
             }
             v.cmd_title.setStringValue(&NSString::from_str(&a.text));
@@ -4112,6 +4157,36 @@ impl Island {
         v.close.setFrame(flip(r.close, h));
         v.close.setHidden(false);
         v.close.setAccessibilityLabel(Some(&NSString::from_str(&b.close_label)));
+    }
+
+    /// A Rex card's Later / Mute stacked in the trailing slot
+    /// (`dyn_style::alert::buttons`), the text column stopping before it;
+    /// hidden on every other card (`on`: the plain alert card).
+    fn layout_stacked(&self, stacked: &[(String, String)], on: bool) {
+        let v = &self.alert_view;
+        let on = on && !stacked.is_empty();
+        for (n, b) in v.stacked.iter().enumerate() {
+            b.setHidden(!on || n >= stacked.len());
+        }
+        if !on {
+            return;
+        }
+        let h = CGFloat::from(dyn_style::alert::SIZE.1);
+        let r = dyn_style::alert::rects_with(dyn_style::alert::BUTTON_W);
+        v.title.setFrame(flip(r.title, h));
+        v.subtitle.setFrame(flip(r.subtitle, h));
+        let rects = dyn_style::alert::buttons();
+        // One button: centred in the slot.
+        let one = stacked.len() == 1;
+        for (n, (b, (label, _))) in v.stacked.iter().zip(stacked).enumerate() {
+            let mut rect = rects[n];
+            if one {
+                let slot = dyn_style::alert::slot(dyn_style::alert::BUTTON_W);
+                rect.y = slot.y + (slot.h - rect.h) / 2.0;
+            }
+            b.setTitle(&NSString::from_str(label));
+            b.setFrame(flip(rect, h));
+        }
     }
 
     /// The update card's text column and its Later / Update pair
@@ -5166,6 +5241,13 @@ impl Island {
         use crate::pair_view::change;
         let new = self.display.borrow().pair.clone();
         let notch = self.geo.get().has_notch();
+        // Another arrangement (who leads, a side's width): lay it out again
+        // first, so a side comes in at its place.
+        let key = |p: Option<&crate::pair_view::Pair>| p.map(|p| (p.leading.member, p.leading.wide(), p.trailing.wide()));
+        if key(old) != key(new.as_ref()) && self.mode() == Mode::Compact {
+            let size = self.body.frame().size;
+            motion::no_actions(|| self.layout_content(Mode::Compact, size));
+        }
         let trail = change(old.map(|p| &p.trailing), new.as_ref().map(|p| &p.trailing));
         match trail {
             Change::In => {
@@ -5194,12 +5276,6 @@ impl Island {
             Change::In => self.pair.lead.present(true, false),
             Change::Out => self.pair.lead.present(false, false),
             Change::Same | Change::Replaced => {}
-        }
-        // Another arrangement (who leads, a side's width): lay it out again.
-        let key = |p: Option<&crate::pair_view::Pair>| p.map(|p| (p.leading.member, p.leading.wide(), p.trailing.wide()));
-        if key(old) != key(new.as_ref()) && self.mode() == Mode::Compact {
-            let size = self.body.frame().size;
-            motion::no_actions(|| self.layout_content(Mode::Compact, size));
         }
     }
 

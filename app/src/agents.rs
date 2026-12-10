@@ -110,6 +110,8 @@ pub fn on_event(ev: AgentEvent) {
         return;
     }
     crate::dev_page::on_agent(&ev.msg);
+    // A session in a Rex pane: one card per pane, the agent's.
+    crate::dev::on_agent(&ev.msg);
     let step = STATE.with(|s| s.borrow_mut().board.apply(ev, approvals, secs));
     show(step);
 }
@@ -131,7 +133,9 @@ fn activity(kind: Kind, key: u64, msg: &AgentMsg) -> Activity {
     let (r, g, b, _) = status.tint();
     let detail = tok::subtitle(msg).unwrap_or_else(|k| crate::settings::t(k).to_owned());
     let icon = tok::glyph(msg, logos).to_string();
-    match kind {
+    // Its card / pill opens the Rex pane the session works in (`$REX_BLOCK`).
+    let click = crate::dev::agent_click(key);
+    let a = match kind {
         // The pill: mark and "Claude · project" (no status: not a card).
         Kind::Agent => Activity { icon, text: tok::title(msg), tint: (r, g, b), effect: Some(status.effect()), ..Default::default() },
         Kind::AgentAsk => {
@@ -161,7 +165,8 @@ fn activity(kind: Kind, key: u64, msg: &AgentMsg) -> Activity {
             detail: Some(detail.lines().next().unwrap_or("").to_string()),
             ..Default::default()
         },
-    }
+    };
+    Activity { click, ..a }
 }
 
 /// An island action of ours (`agent-allow:<key>:<ask_id>`, …,

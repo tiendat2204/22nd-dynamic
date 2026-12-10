@@ -1803,6 +1803,10 @@ fn developer_card(p: &mut Page) {
     }))];
     rex_rows.extend(hosts_row(p));
     p.enable_when(|c| c.developer.rex, rex_rows);
+    // Rex refused a client action: Later / Mute need its Remote Control.
+    if dyn_rex::remote_control() == Some(false) {
+        p.row(t("dev.rex.remote"), Some(t("dev.rex.remote_hint")), None);
+    }
     let output = p.toggle(t("dev.output"), Some(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v);
     p.enable_when(|c| c.developer.rex, vec![Retained::into_super(output)]);
     let vscode = p.toggle(t("dev.vscode"), Some(t("dev.vscode.desc")), |c| c.developer.open_in_vscode, |c, v| c.developer.open_in_vscode = v);
