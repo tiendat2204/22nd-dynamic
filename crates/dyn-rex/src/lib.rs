@@ -38,6 +38,8 @@ use dyn_core::rex_hosts;
 use dyn_core::rex_ports::{self, PortBoard, PortNudges, PortOut};
 use dyn_core::{Event, EventSink};
 
+pub mod output;
+
 /// First pause before reconnecting after the stream ended; it doubles up to
 /// [`RECONNECT_MAX`] while connections keep failing.
 pub const RECONNECT: Duration = Duration::from_secs(3);

@@ -195,6 +195,7 @@ name = "dyn-rex"
 version = "0.2.0"
 dependencies = [
  "dyn-core",
+ "serde_json",
 ]
 
 [[package]]
