@@ -896,6 +896,10 @@ fn system(lang: Language) -> Vec<Group> {
                     },
                 )
                 .when(|c| c.developer.rex),
+                toggle(t("dev.output"), text(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v)
+                    .when(|c| c.developer.rex),
+                toggle(t("dev.vscode"), text(t("dev.vscode.desc")), |c| c.developer.open_in_vscode, |c, v| c.developer.open_in_vscode = v)
+                    .when(|c| c.developer.rex && c.developer.rex_output),
                 toggle(t("dev.long"), text(t("dev.long.desc")), |c| c.developer.long_commands, |c, v| c.developer.long_commands = v),
                 number(
                     t("dev.threshold"),
@@ -1095,9 +1099,9 @@ mod tests {
         assert_eq!(shape(Section::Media), [1, 1, 1]);
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
-        // provider rows; Developer (Rex, ports, remote hosts as a text field, long commands,
-        // threshold, always, ignore, snippet); then Keep Awake (switch, for an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 8, 2, 3]);
+        // provider rows; Developer (Rex, ports, remote hosts as a text field, live output, VS Code,
+        // long commands, threshold, always, ignore, snippet); then Keep Awake (switch, for an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 10, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices.
@@ -1220,10 +1224,10 @@ mod tests {
                 }
             }
         }
-        // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: Rex, ports, long
-        // commands, always show; + Agents: enabled, approvals, brand logos; + About: check for
-        // updates automatically.
-        assert_eq!(n, 50);
+        // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: Rex, ports, live
+        // output, VS Code, long commands, always show; + Agents: enabled, approvals, brand logos;
+        // + About: check for updates automatically.
+        assert_eq!(n, 52);
     }
 
     #[test]

@@ -18,6 +18,17 @@
 //! (`dyn_core::rex_hosts::known_only`); their cards carry the host's label
 //! and their ports show without Open.
 //!
+//! Running peek, progress and first error (`developer.rex_output`): the one
+//! Rex block running one command for 10 s gets a live running card (its
+//! last output line, progress counter and bar), which rests as a pill with a
+//! level bar; a failed command's card gets its first error line. Reads go
+//! through `Hub::read_output` on a worker thread (`dyn_core::peek` parses
+//! there). A click on an error opens its file only after
+//! `dyn_core::peek::resolve` (canonical, inside the block's directory, a
+//! regular file of an allowed kind), checked again on the click, with
+//! `ShellExecuteW` "open" on the path, or a `vscode://file/…` link with
+//! `developer.open_in_vscode`. Nothing from the output is run.
+//!
 //! Rex running: Windows has no app launch notification here, so the watcher
 //! is told Rex runs from the start and waits out its reconnect back-off
 //! (3 s → 60 s) while no Rex server answers; a Rex window coming to the
@@ -26,10 +37,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use dyn_core::activity::{Kind, DEV_DONE_SECS, DEV_RUNNING_SECS, DEV_WAITING_SECS};
 use dyn_core::dev::{key_of, terminal_is_frontmost, CommandEvent, CommandSource, DevEvent, DoneMerger};
+use dyn_core::peek::{self, FirstError, Progress};
 use dyn_core::rex::{RexState, RunningBlock, StatusChange};
 use dyn_core::rex_ports::{self, PortCard};
 use dyn_core::{Banner, BannerTarget};
@@ -82,7 +96,67 @@ struct Dev {
     hosts: Option<Vec<String>>,
     /// A hosts read is running.
     hosts_reading: bool,
+    /// `developer.rex_output`: the running peek and first errors.
+    output_on: bool,
+    /// `developer.open_in_vscode`.
+    vscode: bool,
+    /// The one Rex block whose running command is followed.
+    peek: Option<Peek>,
+    /// Bumped whenever the peek starts or ends: stale timers and reads drop.
+    peek_gen: u64,
+    /// Files first errors named, by click token (the newest few).
+    files: Vec<(u64, OpenFile)>,
+    next_token: u64,
+    /// Failure cards waiting for their first error (the read or the timeout shows it).
+    pending: Vec<u64>,
 }
+
+/// A command running in one Rex block, and what its output said last.
+struct Peek {
+    session: String,
+    block: String,
+    label: String,
+    command: String,
+    /// Its keyed slot (`key_of(block)`).
+    key: u64,
+    /// Its arbiter entry, once the running card was shown.
+    id: Option<u64>,
+    /// The card shows (else its pill).
+    card: bool,
+    line: Option<String>,
+    progress: Option<Progress>,
+    /// The whole output's size at the last read (bytes).
+    total: u64,
+    reading: bool,
+    /// Reads in a row that failed.
+    misses: u32,
+}
+
+/// A file a first error named: canonical, inside `dir` (re-checked on click).
+#[derive(Clone)]
+struct OpenFile {
+    dir: PathBuf,
+    path: PathBuf,
+    line: u32,
+    col: Option<u32>,
+}
+
+/// A command shows the running card after running this long in its block.
+const PEEK_AFTER: f64 = 10.0;
+/// The running card's dwell (hover holds it), then the pill.
+const PEEK_CARD_DWELL: f64 = 6.0;
+/// Reads while the running card shows ...
+const READ_CARD: f64 = 2.0;
+/// ... and while only the pill's level bar needs them (slower for a long
+/// output: each read formats it whole in Rex).
+const READ_RING: f64 = 3.0;
+const READ_RING_MAX: f64 = 15.0;
+/// Failed reads before the peek stops reading.
+const MAX_MISSES: u32 = 3;
+/// The failure card waits this long for its first error, then shows without.
+const ERROR_WAIT: f64 = 1.5;
+/// Files remembered for clicks.
+const MAX_FILES: usize = 16;
 
 thread_local! {
     static DEV: RefCell<Dev> = RefCell::new(Dev::default());
@@ -117,6 +191,8 @@ pub fn on_settings(cfg: &Config) {
         d.long_on = dv.long_commands;
         d.lang = cfg.system.language;
         d.ports_on = dv.ports;
+        d.output_on = dv.rex_output;
+        d.vscode = dv.open_in_vscode;
         d.hosts_wanted = dv.hosts.clone();
         let was = d.rex_on;
         d.rex_on = dv.rex;
@@ -143,6 +219,12 @@ pub fn on_settings(cfg: &Config) {
     }
     if start {
         refresh_hosts();
+    }
+    if !stopped && !dv.rex_output && DEV.with(|d| d.borrow().peek.is_some()) {
+        // Output off: the running card goes, the pill comes back.
+        end_peek();
+        let blocks = DEV.with(|d| d.borrow().last_running.clone());
+        on_running(&blocks);
     }
     sync_remotes();
     if !dv.ports {
@@ -374,6 +456,7 @@ fn live(id: u64) -> bool {
 
 /// Drop every Rex activity (Rex quit, turned off).
 fn clear_rex() {
+    end_peek();
     let (running, cards) = DEV.with(|d| {
         let mut d = d.borrow_mut();
         d.rex_blocks.clear();
@@ -546,8 +629,11 @@ fn on_running(blocks: &[RunningBlock]) {
     });
     let shown: Vec<&RunningBlock> =
         blocks.iter().filter(|b| b.command.is_empty() || !dyn_core::dev::is_ignored(&b.command, &ignore)).collect();
+    follow_peek(&shown);
     let prev = DEV.with(|d| d.borrow().running.clone());
-    if shown.is_empty() {
+    // The running card / its pill stands for the one command: no second pill.
+    let peeking = DEV.with(|d| d.borrow().peek.as_ref().is_some_and(|p| p.id.is_some()));
+    if shown.is_empty() || peeking {
         if let Some((id, _)) = prev {
             DEV.with(|d| d.borrow_mut().running = None);
             remove(id);
@@ -648,9 +734,343 @@ fn show_command(ev: &CommandEvent) {
         CommandSource::Rex { session_id, block_id, .. } => focus_click(session_id, block_id),
         CommandSource::Shell { .. } => None,
     };
+    // Its running card (if any) gives way: the finished card arrives afresh.
+    if let Some(block) = ev.rex_block() {
+        end_peek_of(block);
+    }
+    if read_first_error(ev, key, click.clone()) {
+        return;
+    }
     let hint = click.as_ref().is_some_and(DevAction::is_focus);
     let a = crate::glance::command_activity(ev, lang(), hint, logos());
     show(Kind::DevStatus, key, a, DEV_DONE_SECS, click);
+}
+
+// ---------------------------------------------------------------- running peek
+
+fn peek_allowed() -> bool {
+    DEV.with(|d| {
+        let d = d.borrow();
+        d.output_on && d.rex_on && d.hub.is_some()
+    })
+}
+
+/// The blocks running (ignored ones left out): exactly one with a command
+/// is followed; anything else ends the peek.
+fn follow_peek(shown: &[&RunningBlock]) {
+    let one = match shown {
+        [b] if !b.command.is_empty() && dyn_rex::valid_id(&b.session_id) && dyn_rex::valid_id(&b.block_id) => Some(*b),
+        _ => None,
+    }
+    .filter(|_| peek_allowed());
+    let current = DEV.with(|d| d.borrow().peek.as_ref().map(|p| p.block.clone()));
+    match (one, current) {
+        (Some(b), Some(c)) if b.block_id == c => {}
+        (Some(b), _) => {
+            end_peek();
+            start_peek(b);
+        }
+        (None, Some(_)) => end_peek(),
+        (None, None) => {}
+    }
+}
+
+fn start_peek(b: &RunningBlock) {
+    let gen = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        d.peek_gen += 1;
+        d.peek = Some(Peek {
+            session: b.session_id.clone(),
+            block: b.block_id.clone(),
+            label: b.label.clone(),
+            command: b.command.clone(),
+            key: key_of(&b.block_id),
+            id: None,
+            card: false,
+            line: None,
+            progress: None,
+            total: 0,
+            reading: false,
+            misses: 0,
+        });
+        d.peek_gen
+    });
+    // Nothing is read for a short command.
+    ui::dispatch_after(PEEK_AFTER, move || read_peek(gen));
+}
+
+/// Stop following: its running card / pill goes (the "running" pill comes
+/// back on the next `RexRunning`).
+fn end_peek() {
+    let id = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        d.peek_gen += 1;
+        d.peek.take().and_then(|p| p.id)
+    });
+    if let Some(id) = id {
+        remove(id);
+    }
+}
+
+fn end_peek_of(block: &str) {
+    if DEV.with(|d| d.borrow().peek.as_ref().is_some_and(|p| p.block == block)) {
+        end_peek();
+    }
+}
+
+/// Read the followed block's tail (off the UI thread), one read at a time.
+fn read_peek(gen: u64) {
+    let job = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.peek_gen != gen {
+            return None;
+        }
+        let p = d.peek.as_mut().filter(|p| !p.reading)?;
+        p.reading = true;
+        Some((p.session.clone(), p.block.clone()))
+    });
+    let Some((session, block)) = job else { return };
+    let started = DEV.with(|d| {
+        d.borrow().hub.as_ref().is_some_and(|h| {
+            h.read_output(&session, &block, peek::TAIL_BYTES, false, move |out| {
+                // Parsed on the worker; only short strings cross to the UI thread.
+                let read = out.map(|o| (peek::last_line(&o.tail, o.partial, peek::LINE_MAX), peek::progress(&o.tail, o.partial), o.total));
+                ui::post_from_any(move || on_peek_read(gen, read));
+            })
+        })
+    });
+    if !started {
+        on_peek_read(gen, None);
+    }
+}
+
+type PeekRead = Option<(Option<String>, Option<Progress>, u64)>;
+
+/// The followed command as its running card (`card`) or its pill (the
+/// command, the progress as a level bar).
+fn peek_activity(p: &Peek, card: bool) -> Activity {
+    if !card {
+        return Activity {
+            icon: dyn_style::dev::RUNNING_ICON.into(),
+            text: dyn_core::dev::ellipsize(&p.command, dyn_core::dev::NAME_MAX),
+            level: p.progress.as_ref().map(|g| g.fraction.clamp(0.0, 1.0)),
+            tint: dyn_style::dev::running_tint(),
+            command: None,
+            id: 0,
+        };
+    }
+    let lang = lang();
+    let c = dyn_style::dev::running_card(&p.command, &p.label, p.line.as_deref(), p.progress.as_ref(), t(lang));
+    let logo = dyn_style::logo::for_program(&p.command).filter(|_| logos()).map(|l| l.token());
+    let hints = crate::glance::CardHints { focus: DevAction::focus(&p.session, &p.block).is_some(), open: false };
+    crate::glance::card_activity(c, hints, true, logo)
+}
+
+fn on_peek_read(gen: u64, read: PeekRead) {
+    let Some((act, id, key, session, block)) = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.peek_gen != gen {
+            return None;
+        }
+        let p = d.peek.as_mut()?;
+        p.reading = false;
+        match read {
+            Some((line, progress, total)) => {
+                p.misses = 0;
+                p.line = line.or(p.line.take());
+                p.progress = progress;
+                p.total = total;
+            }
+            None => p.misses += 1,
+        }
+        let card = p.id.is_none() || p.card;
+        Some((peek_activity(p, card), p.id, p.key, p.session.clone(), p.block.clone()))
+    }) else {
+        return;
+    };
+    match id {
+        None if watching_block() => {
+            // The user is looking at that block in Rex: no card over it; look
+            // again a little later (the "running" pill stays meanwhile).
+            ui::dispatch_after(PEEK_AFTER / 2.0, move || read_peek(gen));
+            return;
+        }
+        None => {
+            // The running card arrives (then rests as the pill); the "running"
+            // pill stands down for it.
+            let id = show(Kind::DevStatus, key, act, DEV_RUNNING_SECS, DevAction::focus(&session, &block));
+            let pill = DEV.with(|d| {
+                let mut d = d.borrow_mut();
+                if let Some(p) = d.peek.as_mut() {
+                    p.id = Some(id);
+                    p.card = true;
+                }
+                d.running.take()
+            });
+            if let Some((pill, _)) = pill {
+                remove(pill);
+            }
+            ui::dispatch_after(PEEK_CARD_DWELL, move || rest_peek(gen));
+        }
+        Some(id) => {
+            with_system(|sys| (sys.update_activity(id, act), ()));
+        }
+    }
+    schedule_peek(gen);
+}
+
+/// The running card's dwell ended: it rests as the pill (not while hovered).
+fn rest_peek(gen: u64) {
+    if with_system(|sys| (Reaction::default(), sys.hovered())) {
+        ui::dispatch_after(1.0, move || rest_peek(gen));
+        return;
+    }
+    let Some((id, act)) = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.peek_gen != gen {
+            return None;
+        }
+        let p = d.peek.as_mut()?;
+        p.card = false;
+        Some((p.id?, peek_activity(p, false)))
+    }) else {
+        return;
+    };
+    with_system(|sys| (sys.update_activity(id, act), ()));
+}
+
+/// The followed block is on screen with a Rex window in front (and "always show" off).
+fn watching_block() -> bool {
+    let (always, on_screen, source) = DEV.with(|d| {
+        let d = d.borrow();
+        let source = d.peek.as_ref().map(|p| CommandSource::Rex { session_id: p.session.clone(), block_id: p.block.clone(), label: String::new() });
+        (d.rules.always_show, d.on_screen.clone(), source)
+    });
+    source.is_some_and(|s| !always && terminal_is_frontmost(&s, frontmost().as_deref(), on_screen.as_deref()))
+}
+
+/// The next read: often while the running card shows, slowly while only
+/// the pill's level bar needs it, else none (idle until the next command).
+fn schedule_peek(gen: u64) {
+    let Some((misses, card, progress, total)) =
+        DEV.with(|d| d.borrow().peek.as_ref().map(|p| (p.misses, p.card, p.progress.is_some(), p.total)))
+    else {
+        return;
+    };
+    if misses >= MAX_MISSES {
+        return;
+    }
+    let wait = if card {
+        READ_CARD
+    } else if progress {
+        (READ_RING * (1.0 + total as f64 / (1 << 20) as f64)).min(READ_RING_MAX)
+    } else {
+        return;
+    };
+    ui::dispatch_after(wait, move || read_peek(gen));
+}
+
+// ---------------------------------------------------------------- first error
+
+/// This PC's name (`file://<host>/…` working directories), once.
+fn local_host() -> &'static str {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| std::env::var("COMPUTERNAME").unwrap_or_default())
+}
+
+/// A failed command in a known Rex block: read its tail once (with the
+/// block's directory) and show the card with its first error; the card
+/// shows without it if the read takes longer than [`ERROR_WAIT`]. Returns
+/// whether the card is now pending here.
+fn read_first_error(ev: &CommandEvent, key: u64, click: Option<DevAction>) -> bool {
+    if !matches!(ev.exit, Some(code) if code != 0) || !peek_allowed() {
+        return false;
+    }
+    let CommandSource::Rex { session_id, block_id, .. } = &ev.source else { return false };
+    let token = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        d.next_token += 1;
+        d.next_token
+    });
+    let (ev2, click2) = (ev.clone(), click.clone());
+    let started = DEV.with(|d| {
+        d.borrow().hub.as_ref().is_some_and(|h| {
+            h.read_output(session_id, block_id, peek::TAIL_BYTES, true, move |out| {
+                // All parsing and file checks here, on the worker.
+                let found = out.and_then(|o| {
+                    let e = peek::first_error(&o.tail, o.partial)?;
+                    let file = e.location.as_ref().and_then(|l| {
+                        let dir = peek::pwd_dir(o.pwd.as_deref()?, local_host())?;
+                        let path = peek::resolve(&dir, &l.path)?;
+                        Some(OpenFile { dir, path, line: l.line, col: l.col })
+                    });
+                    Some((e, file))
+                });
+                ui::post_from_any(move || finish_failure(token, key, &ev2, click2, found));
+            })
+        })
+    });
+    if !started {
+        return false;
+    }
+    DEV.with(|d| d.borrow_mut().pending.push(token));
+    let ev = ev.clone();
+    ui::dispatch_after(ERROR_WAIT, move || finish_failure(token, key, &ev, click, None));
+    true
+}
+
+fn finish_failure(token: u64, key: u64, ev: &CommandEvent, click: Option<DevAction>, found: Option<(FirstError, Option<OpenFile>)>) {
+    let pending = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        let i = d.pending.iter().position(|t| *t == token);
+        i.map(|i| d.pending.remove(i)).is_some()
+    });
+    if !pending {
+        return;
+    }
+    let mut card = dyn_style::dev::command_card(ev, t(lang()));
+    let mut click = click;
+    if let Some((e, file)) = found {
+        card = dyn_style::dev::with_error(card, &e);
+        if let Some(f) = file {
+            let tok = DEV.with(|d| {
+                let mut d = d.borrow_mut();
+                d.next_token += 1;
+                let tok = d.next_token;
+                if d.files.len() >= MAX_FILES {
+                    d.files.remove(0);
+                }
+                d.files.push((tok, f));
+                tok
+            });
+            click = Some(DevAction::OpenFile(tok));
+        }
+    }
+    let hints = crate::glance::CardHints {
+        focus: click.as_ref().is_some_and(DevAction::is_focus),
+        open: matches!(click, Some(DevAction::OpenFile(_))),
+    };
+    let logo = dyn_style::logo::for_command(&ev.name).filter(|_| logos()).map(|l| l.token());
+    show(Kind::DevStatus, key, crate::glance::card_activity(card, hints, false, logo), DEV_DONE_SECS, click);
+}
+
+/// Open a first error's file: checked again (still a regular file of an
+/// openable kind inside its directory), then `ShellExecuteW` "open" on the
+/// path (its default app; nothing is executed: no script kinds are
+/// allowed), or VS Code at its line when the setting says so.
+fn open_file(f: &OpenFile) {
+    let Some(path) = f.path.to_str().and_then(|p| peek::resolve(&f.dir, p)).filter(|p| *p == f.path) else { return };
+    if DEV.with(|d| d.borrow().vscode) {
+        if let Some(url) = peek::vscode_url(&path, f.line, f.col) {
+            if shell_open(&url) {
+                return;
+            }
+        }
+    }
+    let plain = peek::plain_path(&path);
+    if let Some(p) = plain.to_str() {
+        shell_open(p);
+    }
 }
 
 // ---------------------------------------------------------------- clicks
@@ -680,7 +1100,13 @@ fn run(a: &DevAction) {
         }
         DevAction::PortDismiss(p) => dismiss_port(p),
         DevAction::PortVisit(p) => open_port(p),
-        DevAction::Focus { .. } | DevAction::OpenFile(_) => {}
+        DevAction::OpenFile(tok) => {
+            let file = DEV.with(|d| d.borrow().files.iter().find(|(t, _)| *t == tok).map(|(_, f)| f.clone()));
+            if let Some(f) = file {
+                open_file(&f);
+            }
+        }
+        DevAction::Focus { .. } => {}
     }
 }
 
@@ -718,10 +1144,41 @@ pub fn demo_port(remote: bool) {
     with_system(|sys| (sys.offer_card(b, PORT_SECS), ()));
 }
 
-/// `demo-command[:fail]` (debug action): a long build finished in a Rex block, or
-/// tests failed in Windows Terminal. No shell, no pipe, no Rex.
+/// `demo-command[:fail|:progress|:fail-error]` (debug action): a long build
+/// finished in a Rex block, tests failed in Windows Terminal, a build's
+/// running card (its output moves on once after 2 s), or a failed build with
+/// its first error. No shell, no pipe, no Rex.
 #[cfg(debug_assertions)]
 pub fn demo(kind: &str) {
+    let lang = settings::read(|c| c.system.language);
+    let rex = || CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() };
+    match kind {
+        "progress" => {
+            let at = move |line: &str, done: u64| {
+                let p = Progress { fraction: done as f32 / 432.0, label: format!("{done}/432") };
+                let card = dyn_style::dev::running_card("cargo", "api", Some(line), Some(&p), t(lang));
+                let logo = dyn_style::logo::for_program("cargo").filter(|_| logos()).map(|l| l.token());
+                crate::glance::card_activity(card, crate::glance::CardHints { focus: true, open: false }, true, logo)
+            };
+            let id = show(Kind::DevStatus, key_of("block:demo"), at("Compiling windows v0.62.2", 287), 600.0, None);
+            ui::dispatch_after(2.0, move || {
+                with_system(|sys| (sys.update_activity(id, at("Compiling twentysecond-dynamic-win v0.3.2 (C:\\src\\app-win)", 431)), ()));
+            });
+            return;
+        }
+        "fail-error" => {
+            let ev = CommandEvent { name: "cargo build --release".into(), exit: Some(101), duration_ms: Some(48_000), source: rex() };
+            let e = FirstError {
+                message: "error[E0308]: mismatched types".into(),
+                location: Some(peek::Location { path: "src\\main.rs".into(), line: 42, col: Some(5) }),
+            };
+            let card = dyn_style::dev::with_error(dyn_style::dev::command_card(&ev, t(lang)), &e);
+            let hints = crate::glance::CardHints { focus: false, open: true };
+            show(Kind::DevStatus, key_of(&ev.name), crate::glance::card_activity(card, hints, false, None), 600.0, None);
+            return;
+        }
+        _ => {}
+    }
     let ev = if kind == "fail" {
         CommandEvent {
             name: "cargo test --workspace".into(),
@@ -734,9 +1191,9 @@ pub fn demo(kind: &str) {
             name: "cargo build --release".into(),
             exit: Some(0),
             duration_ms: Some(214_000),
-            source: CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() },
+            source: rex(),
         }
     };
-    let a = crate::glance::command_activity(&ev, settings::read(|c| c.system.language), kind != "fail", logos());
+    let a = crate::glance::command_activity(&ev, lang, kind != "fail", logos());
     show(Kind::DevStatus, key_of(&ev.name), a, 600.0, None);
 }

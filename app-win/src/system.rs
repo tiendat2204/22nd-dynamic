@@ -581,6 +581,20 @@ impl SystemState {
         (Reaction { refresh: true, rearm: true, ..Default::default() }, p.id)
     }
 
+    /// Replace the payload of the live entry `id` in place (same recency:
+    /// it never takes the island from a newer activity, nothing re-arrives).
+    pub fn update_activity(&mut self, id: u64, a: Activity) -> Reaction {
+        if self.arbiter.get(id).is_some_and(|e| e.payload == a) || !self.arbiter.update_payload(id, a) {
+            return Reaction::default();
+        }
+        Reaction { refresh: true, ..Default::default() }
+    }
+
+    /// The pointer is over the island.
+    pub fn hovered(&self) -> bool {
+        self.hovered
+    }
+
     /// The entry `id` is still live.
     pub fn activity_live(&self, id: u64) -> bool {
         self.arbiter.get(id).is_some()
