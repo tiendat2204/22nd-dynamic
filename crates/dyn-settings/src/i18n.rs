@@ -502,9 +502,9 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("update.release_row", "New version", "Phiên bản mới", "新版本"),
     (
         "update.release_row.desc",
-        "Opens the release page to download it.",
-        "Mở trang phát hành để tải về.",
-        "打开发布页面以下载。",
+        "Downloads it, checks its signature and reopens the app.",
+        "Tải về, kiểm tra chữ ký rồi mở lại ứng dụng.",
+        "下载、校验签名并重新打开应用。",
     ),
     ("update.status.idle", "Not checked yet.", "Chưa kiểm tra.", "尚未检查。"),
     ("update.status.checking", "Checking…", "Đang kiểm tra…", "正在检查…"),
@@ -550,6 +550,14 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("update.error.mount", "Couldn’t open the disk image.", "Không mở được ảnh đĩa.", "无法打开磁盘映像。"),
     ("update.error.bundle", "The disk image doesn’t hold the expected app.", "Ảnh đĩa không chứa đúng ứng dụng.", "磁盘映像中不是预期的应用。"),
     ("update.error.install", "Couldn’t replace the app.", "Không thay thế được ứng dụng.", "无法替换应用。"),
+    ("update.error.package", "The download doesn’t hold the expected app.", "Tệp tải về không chứa đúng ứng dụng.", "下载的文件中不是预期的应用。"),
+    (
+        "update.status.folder",
+        "{n} is verified: unzip it over the 22nd Dynamic folder (the folder that opened holds it).",
+        "Bản {n} đã được xác minh: giải nén đè lên thư mục 22nd Dynamic (tệp nằm trong thư mục vừa mở).",
+        "{n} 已验证：将其解压覆盖 22nd Dynamic 文件夹（文件在已打开的文件夹中）。",
+    ),
+    ("update.card.folder", "Unzip the update over 22nd Dynamic", "Giải nén bản cập nhật đè lên 22nd Dynamic", "将更新解压覆盖 22nd Dynamic"),
     // ---- units
     ("unit.ms", "ms", "ms", "毫秒"),
     ("unit.s", "s", "giây", "秒"),

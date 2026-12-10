@@ -321,6 +321,11 @@ fn run() -> windows::core::Result<()> {
     use window::{Panel, PanelEvent};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The updater's helper (a copy of this exe in the updates folder): swap
+    // the install folders and exit, before anything else starts.
+    if args.first().map(String::as_str) == Some(dyn_update::win::APPLY_FLAG) {
+        std::process::exit(update::apply_main(&args));
+    }
     // The flyout guard (`system.replace_windows_osd`): before the single-instance check.
     if let Some(pid) = args.iter().position(|a| a == dyn_win_system::OSD_GUARD_FLAG).and_then(|i| args.get(i + 1)) {
         std::process::exit(dyn_win_system::osd_guard(pid));

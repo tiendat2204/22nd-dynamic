@@ -467,6 +467,20 @@ impl SystemState {
         }
     }
 
+    /// The updater's download (`crate::update`): the download pill with
+    /// its own words ("Updating to 0.3.0") and level, whatever
+    /// `system.downloads` says; ticks update it in place.
+    pub fn show_update_progress(&mut self, text: String, level: Option<f32>) -> Reaction {
+        let a = Activity { icon: crate::glance::DOWNLOAD_ICON.into(), text, level, tint: dyn_style::download::TINT, id: 0 };
+        self.push(Kind::Download, a)
+    }
+
+    /// The updater's download ended: the pill goes (or shows a browser
+    /// download still running).
+    pub fn end_update_progress(&mut self) -> Reaction {
+        self.show_download()
+    }
+
     /// The "Downloaded" card is attached: the file it names (to show in
     /// its folder on a click).
     pub fn download_done_shown(&self) -> Option<String> {

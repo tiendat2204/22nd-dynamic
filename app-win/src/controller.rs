@@ -1186,7 +1186,7 @@ impl InputSink for Pointer {
                         action("calendar-join")
                     }
                     crate::banner::Hit::Close if crate::meeting::card_shown() => action("calendar-dismiss"),
-                    // The update card: the body and Update open the release, the × is Later.
+                    // The update card: the body and Update install it, the × is Later.
                     crate::banner::Hit::Open | crate::banner::Hit::Copy if crate::update::card_shown() => action("update-install"),
                     crate::banner::Hit::Close if crate::update::card_shown() => action("update-later"),
                     crate::banner::Hit::Open => open_banner(),
