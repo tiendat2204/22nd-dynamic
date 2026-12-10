@@ -31,6 +31,9 @@ pub enum SysNotice {
     ChargingWatts(u32),
     /// The internet went away (`false`) or came back.
     Network { online: bool },
+    /// An AI usage window crossed a threshold or reset (`ai_quota.alerts`; gated where it is
+    /// made, so every [`NoticeKinds`] passes it).
+    Quota(crate::quota::QuotaNotice),
 }
 
 /// Which alert groups are on (`system.notify_*`).
@@ -52,6 +55,7 @@ impl NoticeKinds {
             SysNotice::MicMuted(_) => self.mic,
             SysNotice::BatteryLow { .. } | SysNotice::BatteryFull | SysNotice::ChargingWatts(_) => self.battery,
             SysNotice::Network { .. } => self.network,
+            SysNotice::Quota(_) => true,
         }
     }
 }

@@ -274,6 +274,11 @@ pub fn notice_card(n: &SysNotice) -> NoticeCard {
             title: Key("island.offline"),
             subtitle: Some(Key("island.offline.desc")),
         },
+        // Shared wording (`dyn_style::quota::card`), in the current language.
+        SysNotice::Quota(q) => {
+            let c = dyn_style::quota::card(q, crate::settings::language(), crate::controller::unix_now());
+            NoticeCard { icon: c.icon, status: c.status, title: Literal(c.title), subtitle: Some(Literal(c.subtitle)) }
+        }
     }
 }
 

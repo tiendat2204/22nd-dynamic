@@ -104,7 +104,14 @@ define_class!(
             // ("Not playing" page); with `=secs` the demo track arrives then.
             let no_media = args.iter().find_map(|a| a.strip_prefix("--demo-no-media").map(|r| r.strip_prefix('=').and_then(|s| s.parse::<f64>().ok())));
             if demo && no_media.is_some() {
-                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                // `--demo-quota`: the idle AI quota ring at 86 % (warning: orange, with its percent).
+                let quota = args.iter().any(|a| a == "--demo-quota").then(|| dyn_style::quota::IdleRing {
+                    fraction: 0.86,
+                    rgb: dyn_style::look::SYSTEM_ORANGE,
+                    label: Some("86%".into()),
+                });
+                let idle_glance = crate::glance::IdleGlance { quota, ..Default::default() };
+                island.set_display(Display { clock: clock_string(), idle_glance, ..Default::default() });
             }
             if let Some(secs) = demo_calendar {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });

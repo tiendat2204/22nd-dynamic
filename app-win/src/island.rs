@@ -157,6 +157,8 @@ pub struct Display {
     /// What the System Monitor page shows: the latest CPU / RAM sample (only
     /// while sampling runs) and the battery, if any.
     pub monitor: dyn_style::sysmon::Reading,
+    /// The System page's AI usage rows (`dyn_style::quota::rows`; empty while `ai_quota` is off).
+    pub quota_rows: Vec<dyn_style::sysmon::Row>,
     /// Shuffle / repeat of the player (`None`: unsupported, button hidden).
     pub shuffle: Option<bool>,
     pub repeat: Option<dyn_core::RepeatMode>,
@@ -2394,6 +2396,8 @@ impl Island {
         self.update_marquee()?;
         // Nothing to reveal while hidden: no Raw Input wake-up per mouse move.
         crate::input::set_suppressed(&self.panel, hide);
+        // The AI quota feeder pauses while the island is off screen.
+        crate::backends::set_visible(!hide);
         let root = self.glass.root();
         if hide {
             fade(self.compositor(), root, 0.0, timing::SUSPEND, 0.0, true)?;
@@ -2719,6 +2723,7 @@ impl Island {
             translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
             mixer: self.views.extras.mixer_rows(&d),
+            quota_rows: d.quota_rows.len(),
         }
     }
 
@@ -3766,7 +3771,7 @@ impl Island {
         let lyric_on = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
         self.render_lyrics(&d, lyric_on)?;
         e.progress.fill_brush.SetColor(color(fill_tint(d.accent, d.playing, self.high_contrast.get())))?;
-        v.pages.set_system(&d.monitor, d.accent)?;
+        v.pages.set_system(&d.monitor, &d.quota_rows, d.accent)?;
         e.translation.set_text(comp, d.translation.as_deref().unwrap_or(""), self.text_transition(lyric_on))?;
         e.nudge_value.label.set_text(&dyn_settings::Lyrics::offset_label(d.track_offset))?;
         // A set offset reads brighter than the resting 0.0s.
@@ -4039,7 +4044,7 @@ mod tests {
     #[test]
     fn pages_follow_the_content_height() {
         use layout::{page_heights, size_for, PageState};
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, mixer: None };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, mixer: None, quota_rows: 0 };
         let size = |page, s| size_for(Mode::Expanded, &SizeInput { page, page_state: Some(s), ..SizeInput::default() });
         for (page, s, h) in [
             (Page::Media, st(true, false, 0), page_heights::MEDIA),

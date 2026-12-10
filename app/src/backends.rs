@@ -1,5 +1,5 @@
 //! Backends whose events the island shows later (the UI wave): downloads, system alerts,
-//! Keep Awake, the global hotkey, the weather glance and the calendar.
+//! Keep Awake, the global hotkey, the weather glance, the calendar and the AI quota feeder.
 //! Started with the controller, configured from the settings, reported through the
 //! controller's sink as `dyn_core::Event`s. Everything here is off (no thread) while its
 //! setting is off.
@@ -17,6 +17,7 @@ use crate::settings::Config;
 use dyn_core::hotkey::HotkeyAction;
 use dyn_weather::{WeatherConfig, WeatherService};
 use dyn_core::mixer::MixerAction;
+use dyn_quota::{QuotaConfig, QuotaService};
 use dyn_mac_system::{AppVolumeMixer, CalendarWatch, DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
@@ -34,6 +35,11 @@ struct Backends {
     weather: Option<WeatherService>,
     /// `calendar.enabled`: the EventKit reader (started = access asked the first time).
     calendar: Option<CalendarWatch>,
+    /// `ai_quota.*`: started the first time it is turned on (idle while off).
+    quota: Option<QuotaService>,
+    /// The island is on screen and the displays awake (`set_visible`, `set_awake`): the
+    /// quota feeder pauses otherwise.
+    shown: (bool, bool),
     /// The Studio's shortcut recorder listens: the shortcut is unregistered meanwhile (it
     /// would toggle the island and never reach the recorder).
     hotkey_suspended: bool,
@@ -56,7 +62,7 @@ pub fn start(sink: EventSink) -> EventSink {
         eprintln!("22nd Dynamic: removed {orphans} leftover mixer taps");
     }
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None, calendar: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None, quota: None, shown: (true, true), calendar: None }));
     sink
 }
 
@@ -86,6 +92,22 @@ pub fn apply(cfg: &Config) {
         }
         if cfg.calendar.enabled != b.calendar.is_some() {
             b.calendar = if cfg.calendar.enabled { CalendarWatch::start(b.sink.clone()) } else { None };
+        }
+        let q = &cfg.ai_quota;
+        let want = q.enabled.then(|| QuotaConfig {
+            claude: q.claude,
+            codex: q.codex,
+            claude_account: q.claude_account,
+            thresholds: q.thresholds(),
+            alerts: q.alerts,
+        });
+        if want.is_some() && b.quota.is_none() {
+            let q = QuotaService::start(b.sink.clone(), dyn_quota::Sources::system());
+            q.set_active(b.shown.0 && b.shown.1);
+            b.quota = Some(q);
+        }
+        if let Some(q) = b.quota.as_ref() {
+            q.set(want);
         }
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
@@ -123,7 +145,7 @@ pub fn suspend_hotkey(on: bool) {
 
 /// `--action=` names the backends handle; `true` when `name` was one of them:
 /// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
-/// `weather-refresh`, `calendar-refresh`.
+/// `weather-refresh`, `calendar-refresh`, `quota-refresh`.
 pub fn action(name: &str) -> bool {
     if name == "calendar-refresh" {
         B.with(|b| {
@@ -140,6 +162,14 @@ pub fn action(name: &str) -> bool {
                     MixerAction::Level { key, level } => m.set_level(&key, level),
                     MixerAction::Mute { key, muted } => m.set_muted(&key, muted),
                 }
+            }
+        });
+        return true;
+    }
+    if name == "quota-refresh" {
+        B.with(|b| {
+            if let Some(q) = b.borrow().as_ref().and_then(|b| b.quota.as_ref()) {
+                q.refresh();
             }
         });
         return true;
@@ -166,4 +196,29 @@ pub fn action(name: &str) -> bool {
 /// Keep Awake as it is now (for a menu check mark / the System page).
 pub fn keep_awake() -> dyn_core::awake::KeepAwakeState {
     B.with(|b| b.borrow().as_ref().map(|b| b.awake.state()).unwrap_or_default())
+}
+
+/// The island went off screen (fullscreen app, "Hide island") or came back.
+pub fn set_visible(visible: bool) {
+    set_shown(|s| s.0 = visible);
+}
+
+/// The displays went to sleep or woke.
+pub fn set_awake(awake: bool) {
+    set_shown(|s| s.1 = awake);
+}
+
+/// The quota feeder polls only while the island is visible and the displays awake.
+fn set_shown(f: impl FnOnce(&mut (bool, bool))) {
+    B.with(|b| {
+        if let Some(b) = b.borrow_mut().as_mut() {
+            let was = b.shown;
+            f(&mut b.shown);
+            if b.shown != was {
+                if let Some(q) = b.quota.as_ref() {
+                    q.set_active(b.shown.0 && b.shown.1);
+                }
+            }
+        }
+    });
 }

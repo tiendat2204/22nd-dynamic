@@ -436,12 +436,12 @@ fn handle(ev: Event) {
             apply_system(r);
         }
         Event::Spectrum(bands) => on_spectrum(bands),
-        Event::Download(_) | Event::Notice(_) | Event::KeepAwake(_) | Event::Weather(_) => {
+        Event::Download(_) | Event::Notice(_) | Event::KeepAwake(_) | Event::Weather(_) | Event::Quota(_) => {
             // System notices don't wait for a hidden island.
             if matches!(ev, Event::Notice(_)) && island_hidden() {
                 return;
             }
-            let live = matches!(ev, Event::KeepAwake(_) | Event::Weather(_));
+            let live = matches!(ev, Event::KeepAwake(_) | Event::Weather(_) | Event::Quota(_));
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
             if live {
@@ -545,13 +545,18 @@ pub fn studio_opening() {
     publish_live();
 }
 
-/// Keep Awake and the weather reading, for the tray check mark and the
+/// Keep Awake, the weather and AI usage readings, for the tray check mark and the
 /// Studio's System page (re-read while open).
 pub(crate) fn publish_live() {
     let lang = settings::language();
-    let (awake, weather) = STATE.with(|s| {
+    let (awake, weather, quota) = STATE.with(|s| {
         let s = s.borrow();
-        (s.sys.keep_awake(), s.sys.weather().map(|w| crate::glance::weather_line(w, lang)))
+        let now = system::unix_now();
+        let mut quota: [Option<String>; 2] = [None, None];
+        for r in s.sys.quota_readings() {
+            quota[r.provider as usize] = Some(dyn_style::quota::status_line(&r, lang, now));
+        }
+        (s.sys.keep_awake(), s.sys.weather().map(|w| crate::glance::weather_line(w, lang)), quota)
     });
     let until = awake.until.map(local_hm);
     let live = dyn_win_studio::LiveStatus {
@@ -560,6 +565,7 @@ pub(crate) fn publish_live() {
         weather_line: weather,
         calendar_available: dyn_win_system::has_package_identity(),
         calendar_line: crate::meeting::status_line(lang),
+        quota_lines: quota,
     };
     if dyn_win_studio::live_status() != live {
         dyn_win_studio::set_live_status(live);

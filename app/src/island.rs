@@ -203,6 +203,8 @@ pub struct Display {
     /// What the System Monitor page shows: the latest CPU / RAM sample (only
     /// while sampling runs) and the battery, if any.
     pub monitor: dyn_style::sysmon::Reading,
+    /// The System page's AI usage rows (`dyn_style::quota::rows`; empty while `ai_quota` is off).
+    pub quota_rows: Vec<dyn_style::sysmon::Row>,
     /// Shuffle / repeat of the player (`None`: unsupported, button hidden).
     pub shuffle: Option<bool>,
     pub repeat: Option<dyn_core::RepeatMode>,
@@ -2405,6 +2407,7 @@ impl Island {
             translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
             mixer: self.extras.mixer_rows(&d),
+            quota_rows: d.quota_rows.len(),
         }
     }
 
@@ -4298,7 +4301,7 @@ impl Island {
         self.compact_timer.set(timer_only);
 
         // The System Monitor page (a no-op when nothing changed).
-        self.system.apply(&d.monitor, d.accent);
+        self.system.apply(&d.monitor, &d.quota_rows, d.accent);
         let e = &self.expanded;
         e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
         self.update_title();
@@ -4748,6 +4751,8 @@ impl Island {
         // A hidden System page is not sampled.
         if self.suppressed.replace(hide) != hide {
             self.host.fire("sampling");
+            // The AI quota feeder pauses while the island is off screen.
+            crate::backends::set_visible(!hide);
         }
         motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, timing::SUSPEND, 0.0);
         if hide {

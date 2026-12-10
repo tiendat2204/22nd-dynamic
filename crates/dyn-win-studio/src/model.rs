@@ -10,6 +10,7 @@ use dyn_settings::config::{
     VisualizerStyle,
 };
 use dyn_core::calendar::LEAD_CHOICES;
+use dyn_settings::config::AiQuota;
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
@@ -79,6 +80,9 @@ pub struct LiveStatus {
     pub calendar_available: bool,
     /// "Next: Standup · 10:00", "No access…"; `None` while waiting for access.
     pub calendar_line: Option<String>,
+    /// AI usage per provider (Claude, Codex): "5-hour 82% · resets in 1h 12m · Weekly 40%";
+    /// `None` while nothing was read.
+    pub quota_lines: [Option<String>; 2],
 }
 
 thread_local! {
@@ -214,6 +218,24 @@ impl Row {
     fn when(mut self, rule: GetB) -> Row {
         self.enabled = Some(rule);
         self
+    }
+}
+
+/// The warning choices' labels (`AiQuota::WARN_CHOICES`).
+const QUOTA_WARN_LABELS: [&str; 5] = ["60%", "70%", "75%", "80%", "90%"];
+/// The critical choices' labels (`AiQuota::CRITICAL_CHOICES`).
+const QUOTA_CRITICAL_LABELS: [&str; 4] = ["90%", "95%", "98%", "100%"];
+
+/// The offered choice nearest a stored percent (a hand-edited value still shows).
+fn nearest(choices: &[u8], v: u8) -> usize {
+    (0..choices.len()).min_by_key(|&i| choices[i].abs_diff(v)).unwrap_or(0)
+}
+
+/// A provider's AI usage row (0 Claude, 1 Codex): the host's line, or why there is none.
+fn quota_line(_c: &Config, lang: Language, provider: usize) -> String {
+    match live_status().quota_lines[provider].clone() {
+        Some(line) => line,
+        None => tr(lang, "quota.none").to_string(),
     }
 }
 
@@ -806,6 +828,43 @@ fn system(lang: Language) -> Vec<Group> {
                 Row::new(t("calendar.status"), Desc::Live(calendar_status), Control::None),
             ],
         ),
+        // AI usage (`ai_quota.*`): off by default, it reads Claude Code's login file.
+        group(
+            Some(t("system.group.ai_quota")),
+            vec![
+                toggle(t("quota.enabled"), text(t("quota.enabled.desc")), |c| c.ai_quota.enabled, |c, v| c.ai_quota.enabled = v),
+                toggle(t("quota.claude"), Desc::None, |c| c.ai_quota.claude, |c, v| c.ai_quota.claude = v).when(|c| c.ai_quota.enabled),
+                toggle(t("quota.claude_account"), text(t("quota.claude_account.desc")), |c| c.ai_quota.claude_account, |c, v| {
+                    c.ai_quota.claude_account = v
+                })
+                .when(|c| c.ai_quota.enabled && c.ai_quota.claude),
+                toggle(t("quota.codex"), text(t("quota.codex.desc")), |c| c.ai_quota.codex, |c, v| c.ai_quota.codex = v)
+                    .when(|c| c.ai_quota.enabled),
+                toggle(t("quota.alerts"), text(t("quota.alerts.desc")), |c| c.ai_quota.alerts, |c, v| c.ai_quota.alerts = v)
+                    .when(|c| c.ai_quota.enabled),
+                choice(
+                    t("quota.warn"),
+                    Desc::None,
+                    QUOTA_WARN_LABELS.to_vec(),
+                    |c| nearest(&AiQuota::WARN_CHOICES, c.ai_quota.warn_percent),
+                    |c, i| c.ai_quota.warn_percent = AiQuota::WARN_CHOICES[i.min(AiQuota::WARN_CHOICES.len() - 1)],
+                )
+                .when(|c| c.ai_quota.enabled),
+                choice(
+                    t("quota.critical"),
+                    Desc::None,
+                    QUOTA_CRITICAL_LABELS.to_vec(),
+                    |c| nearest(&AiQuota::CRITICAL_CHOICES, c.ai_quota.critical_percent),
+                    |c, i| {
+                        let v = AiQuota::CRITICAL_CHOICES[i.min(AiQuota::CRITICAL_CHOICES.len() - 1)];
+                        c.ai_quota.critical_percent = v.max(c.ai_quota.warn_percent);
+                    },
+                )
+                .when(|c| c.ai_quota.enabled),
+                Row::new(t("quota.claude"), Desc::Live(|c, lang| quota_line(c, lang, 0)), Control::None).when(|c| c.ai_quota.enabled && c.ai_quota.claude),
+                Row::new(t("quota.codex"), Desc::Live(|c, lang| quota_line(c, lang, 1)), Control::None).when(|c| c.ai_quota.enabled && c.ai_quota.codex),
+            ],
+        ),
         group(
             Some(t("keep_awake")),
             vec![
@@ -930,8 +989,9 @@ mod tests {
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1, 1, 1]);
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
-        // (macOS adds its calendars pull-down); then Keep Awake (switch, for an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 2, 3]);
+        // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
+        // provider rows; then Keep Awake (switch, for an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -1028,6 +1088,14 @@ mod tests {
     }
 
     #[test]
+    fn quota_choice_labels_match_the_choices() {
+        let label = |v: &u8| format!("{v}%");
+        assert_eq!(AiQuota::WARN_CHOICES.iter().map(label).collect::<Vec<_>>(), QUOTA_WARN_LABELS);
+        assert_eq!(AiQuota::CRITICAL_CHOICES.iter().map(label).collect::<Vec<_>>(), QUOTA_CRITICAL_LABELS);
+        assert_eq!(nearest(&AiQuota::WARN_CHOICES, 82), 3);
+    }
+
+    #[test]
     fn toggles_write_both_ways() {
         let mut n = 0;
         for p in all_pages(Language::En) {
@@ -1042,7 +1110,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 37);
+        // + AI usage: on, Claude, Claude sign-in, Codex, alerts.
+        assert_eq!(n, 42);
     }
 
     #[test]
@@ -1085,7 +1154,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 11);
+        // + AI usage: warning and critical thresholds.
+        assert_eq!(n, 13);
     }
 
     #[test]

@@ -615,6 +615,56 @@ impl Calendar {
     }
 }
 
+// ------------------------------------------------------------------ AI quota
+
+/// AI usage glance (Claude Code / Codex limits). Off by default: with `claude_account` it
+/// reads Claude Code's stored login (the macOS Keychain may ask) and calls Anthropic's usage
+/// endpoint; without it everything stays on this machine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiQuota {
+    pub enabled: bool,
+    pub claude: bool,
+    pub codex: bool,
+    /// Claude: use the signed-in account's exact limits (network); off = local estimate only.
+    pub claude_account: bool,
+    /// Warning at this used percent (orange).
+    pub warn_percent: u8,
+    /// Critical at this used percent (red).
+    pub critical_percent: u8,
+    /// An alert when a window crosses a threshold or resets.
+    pub alerts: bool,
+}
+
+impl Default for AiQuota {
+    fn default() -> Self {
+        AiQuota { enabled: false, claude: true, codex: true, claude_account: true, warn_percent: 80, critical_percent: 95, alerts: true }
+    }
+}
+
+impl AiQuota {
+    /// The warning choices offered (percent).
+    pub const WARN_CHOICES: [u8; 5] = [60, 70, 75, 80, 90];
+    /// The critical choices offered (percent).
+    pub const CRITICAL_CHOICES: [u8; 4] = [90, 95, 98, 100];
+
+    /// The thresholds as fractions (critical never below warning).
+    pub fn thresholds(&self) -> dyn_core::quota::Thresholds {
+        let warn = f32::from(self.warn_percent.clamp(1, 100)) / 100.0;
+        let critical = (f32::from(self.critical_percent.clamp(1, 100)) / 100.0).max(warn);
+        dyn_core::quota::Thresholds { warn, critical }
+    }
+
+    /// `provider` is on (and the feature).
+    pub fn wants(&self, provider: dyn_core::quota::Provider) -> bool {
+        self.enabled
+            && match provider {
+                dyn_core::quota::Provider::Claude => self.claude,
+                dyn_core::quota::Provider::Codex => self.codex,
+            }
+    }
+}
+
 // ------------------------------------------------------------------ notifications
 
 /// Notification banners in the island (Windows: toasts and social-tab messages).
@@ -776,6 +826,7 @@ pub struct Config {
     pub system: System,
     pub position: Position,
     pub weather: Weather,
+    pub ai_quota: AiQuota,
     pub notifications: Notifications,
     pub motion: MotionSettings,
     pub calendar: Calendar,
@@ -793,6 +844,7 @@ impl Default for Config {
             system: System::default(),
             position: Position::default(),
             weather: Weather::default(),
+            ai_quota: AiQuota::default(),
             notifications: Notifications::default(),
             motion: MotionSettings::default(),
             calendar: Calendar::default(),
@@ -860,6 +912,9 @@ impl Config {
         cal.calendars.retain(|c| !c.trim().is_empty());
         cal.calendars.dedup();
         cal.calendars.truncate(Calendar::CALENDARS_MAX);
+        let q = &mut self.ai_quota;
+        q.warn_percent = q.warn_percent.clamp(1, 100);
+        q.critical_percent = q.critical_percent.clamp(q.warn_percent, 100);
 
         let n = &mut self.notifications;
         let (lo, hi) = Notifications::DURATION_RANGE_MS;
@@ -1084,6 +1139,20 @@ mod tests {
         assert!(!c.uses("Family") && c.uses("Work"));
         c.toggle("Family", &all);
         assert!(c.calendars.is_empty(), "every one on again = all");
+    }
+
+    #[test]
+    fn ai_quota_is_opt_in_with_sane_thresholds() {
+        use dyn_core::quota::Provider;
+        let c = Config::default();
+        assert!(!c.ai_quota.enabled && !c.ai_quota.wants(Provider::Claude));
+        assert_eq!(c.ai_quota.thresholds(), dyn_core::quota::Thresholds { warn: 0.8, critical: 0.95 });
+        let c = Config::from_json(r#"{"ai_quota":{"enabled":true,"codex":false,"warn_percent":90,"critical_percent":50}}"#);
+        assert!(c.ai_quota.wants(Provider::Claude) && !c.ai_quota.wants(Provider::Codex));
+        assert_eq!((c.ai_quota.warn_percent, c.ai_quota.critical_percent), (90, 90), "critical never under warning");
+        let c = Config::from_json(r#"{"ai_quota":{"enabled":"yes","warn_percent":0}}"#);
+        assert!(!c.ai_quota.enabled);
+        assert_eq!(c.ai_quota.warn_percent, 1);
     }
 
     #[test]

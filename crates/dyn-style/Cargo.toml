@@ -6,5 +6,5 @@ license.workspace = true
 description = "Shared design tokens for the 22nd Dynamic apps: springs, timings, text, rim/glint/shadow and glass"
 
 [dependencies]
-dyn-settings.workspace = true
 dyn-core.workspace = true
+dyn-settings.workspace = true

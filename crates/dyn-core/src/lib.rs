@@ -19,6 +19,7 @@ pub mod mixer;
 pub mod meeting_link;
 pub mod notice;
 pub mod paths;
+pub mod quota;
 pub mod status;
 pub mod tint;
 pub mod visualizer;
@@ -78,6 +79,9 @@ pub enum Event {
     /// Calendar access and the events around now (`calendar.enabled`; on a
     /// store change and at least every [`calendar::REFETCH_SECS`]).
     Calendar(calendar::CalendarUpdate),
+    /// AI quota of one provider (`ai_quota.enabled`): Claude Code / Codex usage windows and
+    /// their resets; empty windows clear it.
+    Quota(quota::QuotaReading),
 }
 
 // ---------------------------------------------------------------- notifications

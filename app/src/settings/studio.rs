@@ -1410,6 +1410,43 @@ fn system_page(p: &mut Page) {
     }
 
     calendar_card(p);
+    // AI usage (`ai_quota.*`): off by default, it may read Claude Code's login.
+    p.card(Some(t("system.group.ai_quota")));
+    p.toggle(t("quota.enabled"), Some(t("quota.enabled.desc")), |c| c.ai_quota.enabled, |c, v| c.ai_quota.enabled = v);
+    let claude = p.toggle(t("quota.claude"), None, |c| c.ai_quota.claude, |c, v| c.ai_quota.claude = v);
+    let account = p.toggle(t("quota.claude_account"), Some(t("quota.claude_account.desc")), |c| c.ai_quota.claude_account, |c, v| {
+        c.ai_quota.claude_account = v
+    });
+    let codex = p.toggle(t("quota.codex"), Some(t("quota.codex.desc")), |c| c.ai_quota.codex, |c, v| c.ai_quota.codex = v);
+    let alerts = p.toggle(t("quota.alerts"), Some(t("quota.alerts.desc")), |c| c.ai_quota.alerts, |c, v| c.ai_quota.alerts = v);
+    p.enable_when(|c| c.ai_quota.enabled, [claude, codex, alerts].into_iter().map(Retained::into_super).collect());
+    p.enable_when(|c| c.ai_quota.enabled && c.ai_quota.claude, vec![Retained::into_super(account)]);
+    let percents = |v: &[u8]| v.iter().map(|p| format!("{p}%")).collect::<Vec<_>>();
+    let warn = percents(&super::config::AiQuota::WARN_CHOICES);
+    p.popup(
+        t("quota.warn"),
+        None,
+        &warn.iter().map(String::as_str).collect::<Vec<_>>(),
+        |c| choice_index(&super::config::AiQuota::WARN_CHOICES, c.ai_quota.warn_percent),
+        |c, i| c.ai_quota.warn_percent = super::config::AiQuota::WARN_CHOICES[i.min(super::config::AiQuota::WARN_CHOICES.len() - 1)],
+    );
+    let critical = percents(&super::config::AiQuota::CRITICAL_CHOICES);
+    p.popup(
+        t("quota.critical"),
+        None,
+        &critical.iter().map(String::as_str).collect::<Vec<_>>(),
+        |c| choice_index(&super::config::AiQuota::CRITICAL_CHOICES, c.ai_quota.critical_percent),
+        |c, i| {
+            let v = super::config::AiQuota::CRITICAL_CHOICES[i.min(super::config::AiQuota::CRITICAL_CHOICES.len() - 1)];
+            c.ai_quota.critical_percent = v.max(c.ai_quota.warn_percent);
+        },
+    );
+    if let Some(desc) = p.row(t("quota.claude"), Some(""), None) {
+        p.studio.bind(Binding::Text { get: |_| quota_status_text(dyn_core::quota::Provider::Claude), view: desc });
+    }
+    if let Some(desc) = p.row(t("quota.codex"), Some(""), None) {
+        p.studio.bind(Binding::Text { get: |_| quota_status_text(dyn_core::quota::Provider::Codex), view: desc });
+    }
 
     p.card(Some(t("system.group.general")));
     p.toggle_with(
@@ -1716,6 +1753,23 @@ fn weather_status_text() -> String {
     match crate::controller::weather_now() {
         Some(w) => crate::glance::weather_line(&w, t(w.condition.key())),
         None => t("weather.waiting").to_string(),
+    }
+}
+
+/// The nearest offered choice to a stored percent (a hand-edited value still shows).
+fn choice_index(choices: &[u8], v: u8) -> usize {
+    (0..choices.len()).min_by_key(|&i| choices[i].abs_diff(v)).unwrap_or(0)
+}
+
+/// A provider's AI usage row: its windows and resets, or why there is nothing.
+fn quota_status_text(provider: dyn_core::quota::Provider) -> String {
+    let wants = super::read(|c| c.ai_quota.wants(provider));
+    if !wants {
+        return t("quota.off").to_string();
+    }
+    match crate::controller::quota_now().into_iter().find(|r| r.provider == provider) {
+        Some(r) => dyn_style::quota::status_line(&r, super::language(), crate::controller::unix_now()),
+        None => t("quota.none").to_string(),
     }
 }
 

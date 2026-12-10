@@ -313,10 +313,13 @@ impl Pages {
     }
 
     /// What the System page shows: the latest CPU / RAM sample and battery
-    /// (`Display.monitor`), with the accent its bars take. Cheap when nothing
-    /// changed; drawn only while the page is on screen.
-    pub fn set_system(&self, reading: &dyn_style::sysmon::Reading, accent: Option<(f64, f64, f64)>) -> Result<()> {
-        *self.inner.monitor.borrow_mut() = (dyn_style::sysmon::rows(reading), accent);
+    /// (`Display.monitor`) and the AI usage rows (`Display.quota_rows`), with
+    /// the accent its bars take. Cheap when nothing changed; drawn only while
+    /// the page is on screen.
+    pub fn set_system(&self, reading: &dyn_style::sysmon::Reading, quota: &[dyn_style::sysmon::Row], accent: Option<(f64, f64, f64)>) -> Result<()> {
+        let mut rows = dyn_style::sysmon::rows(reading);
+        rows.extend(quota.iter().cloned());
+        *self.inner.monitor.borrow_mut() = (rows, accent);
         if self.inner.visible.get() == Some(Page::System) {
             self.inner.sync_system()?;
         }

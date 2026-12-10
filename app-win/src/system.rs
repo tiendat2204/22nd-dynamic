@@ -39,6 +39,11 @@ use crate::banner::{self, Change, Queue};
 use crate::island::{Activity, Display};
 use crate::split::{self, Split};
 
+/// Seconds since 1970 (the AI quota countdowns).
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// Volume steps of scroll-volume (1/16 of the range, like macOS).
 const VOLUME_STEP: f32 = 1.0 / 16.0;
 
@@ -69,9 +74,29 @@ pub struct Settings {
     pub downloads: bool,
     /// `weather.enabled`: the weather glance on the idle pill.
     pub weather: bool,
+    /// `ai_quota.*`: which providers show (each already off while the feature is off) and
+    /// the warning / critical percents.
+    pub quota_claude: bool,
+    pub quota_codex: bool,
+    pub quota_warn: u8,
+    pub quota_critical: u8,
 }
 
 impl Settings {
+    /// `provider`'s AI usage shows.
+    pub fn quota_wants(&self, provider: dyn_core::quota::Provider) -> bool {
+        match provider {
+            dyn_core::quota::Provider::Claude => self.quota_claude,
+            dyn_core::quota::Provider::Codex => self.quota_codex,
+        }
+    }
+
+    /// The warning / critical thresholds as fractions.
+    pub fn quota_thresholds(&self) -> dyn_core::quota::Thresholds {
+        dyn_settings::config::AiQuota { warn_percent: self.quota_warn, critical_percent: self.quota_critical, ..Default::default() }
+            .thresholds()
+    }
+
     /// A banner's life in seconds (clamped to the setting's range).
     pub fn banner_secs(&self) -> f64 {
         Notifications { enabled: self.notifications, duration_ms: self.notification_ms, ..Default::default() }.duration_secs()
@@ -93,6 +118,10 @@ impl Settings {
             notification_ms: c.notifications.duration_ms,
             downloads: c.system.downloads,
             weather: c.weather.enabled,
+            quota_claude: c.ai_quota.wants(dyn_core::quota::Provider::Claude),
+            quota_codex: c.ai_quota.wants(dyn_core::quota::Provider::Codex),
+            quota_warn: c.ai_quota.warn_percent,
+            quota_critical: c.ai_quota.critical_percent,
         }
     }
 }
@@ -164,6 +193,8 @@ pub struct SystemState {
     awake: dyn_core::awake::KeepAwakeState,
     /// The latest weather reading (`weather.enabled`).
     weather: Option<dyn_core::weather::WeatherNow>,
+    /// The latest AI quota reading per provider (Claude, Codex; `ai_quota.*`).
+    quota: [Option<dyn_core::quota::QuotaReading>; 2],
 }
 
 impl SystemState {
@@ -211,7 +242,9 @@ impl SystemState {
         let suppressed = self.suppressed();
         let mut r = Reaction {
             refresh: (old.show_battery, old.show_cpu_ram, old.privacy_dots, old.weather, old.language)
-                != (s.show_battery, s.show_cpu_ram, s.privacy_dots, s.weather, s.language),
+                != (s.show_battery, s.show_cpu_ram, s.privacy_dots, s.weather, s.language)
+                || (old.quota_claude, old.quota_codex, old.quota_warn, old.quota_critical)
+                    != (s.quota_claude, s.quota_codex, s.quota_warn, s.quota_critical),
             suppress: (suppressed != was_suppressed).then_some(suppressed),
             ..Default::default()
         };
@@ -220,6 +253,11 @@ impl SystemState {
         }
         if !s.weather {
             self.weather = None;
+        }
+        for q in &mut self.quota {
+            if q.as_ref().is_some_and(|r| !s.quota_wants(r.provider)) {
+                *q = None;
+            }
         }
         if !s.downloads && !self.downloads.is_empty() {
             self.downloads.clear();
@@ -287,6 +325,14 @@ impl SystemState {
                 Reaction { refresh: changed, ..Default::default() }
             }
             // The meeting pill / card go through `crate::meeting` (`push_meeting`, `offer_card`).
+            Event::Quota(r) => {
+                let slot = &mut self.quota[r.provider as usize];
+                let next = (self.settings.quota_wants(r.provider) && !r.windows.is_empty()).then(|| r.clone());
+                // Sent every poll so the countdowns follow; redraw each time it is shown.
+                let refresh = slot.is_some() || next.is_some();
+                *slot = next;
+                Reaction { refresh, ..Default::default() }
+            }
             Event::NowPlaying(_)
             | Event::Calendar(_)
             | Event::Lyrics(_)
@@ -579,6 +625,8 @@ impl SystemState {
     /// "CPU x% · RAM y%", per the settings (empty = none).
     pub fn status_text(&self) -> String {
         let mut parts = crate::glance::idle_glance(self.awake.on, self.weather.as_ref());
+        let th = self.settings.quota_thresholds();
+        parts.extend(dyn_style::quota::idle_ring(&self.quota_readings(), &th, false).as_ref().map(crate::glance::quota_glance));
         if self.settings.show_battery {
             parts.extend(self.power.as_ref().and_then(battery_label));
         }
@@ -608,6 +656,17 @@ impl SystemState {
         d.status = self.status_text();
         d.privacy = self.privacy_dots();
         d.monitor = self.monitor();
+        d.quota_rows = self.quota_rows(unix_now());
+    }
+
+    /// The AI quota readings shown (Claude first).
+    pub fn quota_readings(&self) -> Vec<dyn_core::quota::QuotaReading> {
+        self.quota.iter().flatten().cloned().collect()
+    }
+
+    /// The System page's AI usage rows at `now` (Unix seconds).
+    pub fn quota_rows(&self, now: i64) -> Vec<sysmon::Row> {
+        dyn_style::quota::rows(&self.quota_readings(), &self.settings.quota_thresholds(), self.settings.language, now)
     }
 
     /// What the System page shows: the latest CPU / RAM sample and the battery (if the PC has one).

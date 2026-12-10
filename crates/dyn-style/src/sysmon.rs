@@ -39,6 +39,20 @@ pub enum Metric {
     Cpu,
     Ram,
     Battery,
+    /// An AI usage window (`crate::quota::rows`).
+    Quota(dyn_core::quota::Provider, dyn_core::quota::WindowKind),
+}
+
+impl Metric {
+    /// i18n key of the row's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Metric::Cpu => "monitor.cpu",
+            Metric::Ram => "monitor.ram",
+            Metric::Battery => "monitor.battery",
+            Metric::Quota(p, k) => crate::quota::metric_key(p, k),
+        }
+    }
 }
 
 /// One row of the page: its bar fraction, its value text and whether it is in
@@ -50,6 +64,9 @@ pub struct Row {
     pub fraction: f32,
     pub value: String,
     pub warn: bool,
+    /// Bar and value colour that overrides the accent / warning red (the quota rows' orange
+    /// and red); `None` for the usual colours.
+    pub tint: Option<(f64, f64, f64)>,
 }
 
 /// Shown while there is no sample yet.
@@ -99,8 +116,9 @@ pub fn rows(r: &Reading) -> Vec<Row> {
             fraction: l.cpu.clamp(0.0, 1.0),
             value: percent_text(l.cpu),
             warn: l.cpu >= CPU_WARN,
+            tint: None,
         },
-        None => Row { metric: Metric::Cpu, fraction: 0.0, value: NO_VALUE.into(), warn: false },
+        None => Row { metric: Metric::Cpu, fraction: 0.0, value: NO_VALUE.into(), warn: false, tint: None },
     });
     rows.push(match r.load {
         Some(l) => Row {
@@ -108,8 +126,9 @@ pub fn rows(r: &Reading) -> Vec<Row> {
             fraction: ram_fraction(&l),
             value: ram_text(&l),
             warn: ram_fraction(&l) >= RAM_WARN,
+            tint: None,
         },
-        None => Row { metric: Metric::Ram, fraction: 0.0, value: NO_VALUE.into(), warn: false },
+        None => Row { metric: Metric::Ram, fraction: 0.0, value: NO_VALUE.into(), warn: false, tint: None },
     });
     if let Some(b) = r.battery {
         rows.push(Row {
@@ -117,6 +136,7 @@ pub fn rows(r: &Reading) -> Vec<Row> {
             fraction: f32::from(b.percent.min(100)) / 100.0,
             value: battery_text(&b),
             warn: !b.charging && b.percent <= BATTERY_WARN,
+            tint: None,
         });
     }
     rows
@@ -142,6 +162,23 @@ pub fn bar_color(accent: Option<(f64, f64, f64)>, warn: bool) -> (f64, f64, f64,
         (r, g, b, 1.0)
     } else {
         look::progress_fill(accent, true)
+    }
+}
+
+/// A row's bar fill colour: its own tint, else [`bar_color`].
+pub fn row_color(accent: Option<(f64, f64, f64)>, row: &Row) -> (f64, f64, f64, f64) {
+    match row.tint {
+        Some((r, g, b)) => (r, g, b, 1.0),
+        None => bar_color(accent, row.warn),
+    }
+}
+
+/// A row's value text colour when it is not the plain label colour: its tint, else the
+/// warning red while `warn`.
+pub fn value_color(row: &Row) -> Option<(f64, f64, f64, f64)> {
+    match row.tint {
+        Some((r, g, b)) => Some((r, g, b, 1.0)),
+        None => row.warn.then(|| bar_color(None, true)),
     }
 }
 

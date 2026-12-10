@@ -70,15 +70,7 @@ pub fn focus_done(lang: Language) -> &'static str {
 
 /// Row names of the System Monitor page: "CPU", "RAM", "Battery".
 pub fn metric_name(lang: Language, metric: dyn_style::sysmon::Metric) -> &'static str {
-    use dyn_style::sysmon::Metric;
-    t_in(
-        lang,
-        match metric {
-            Metric::Cpu => "monitor.cpu",
-            Metric::Ram => "monitor.ram",
-            Metric::Battery => "monitor.battery",
-        },
-    )
+    t_in(lang, metric.key())
 }
 
 #[cfg(test)]

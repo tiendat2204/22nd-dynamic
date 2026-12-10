@@ -1,0 +1,13 @@
+[package]
+name = "dyn-quota"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AI quota feeder for 22nd Dynamic: Claude Code / Codex usage windows as Event::Quota"
+
+[dependencies]
+dyn-core.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+
+[dev-dependencies]
+tempfile = "3"

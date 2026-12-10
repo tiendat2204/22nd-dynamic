@@ -24,6 +24,7 @@ dependencies = [
  "dyn-core",
  "dyn-lyrics",
  "dyn-media",
+ "dyn-quota",
  "dyn-settings",
  "dyn-style",
  "dyn-weather",
@@ -156,6 +157,15 @@ dependencies = [
  "base64",
  "dyn-core",
  "serde_json",
+]
+
+[[package]]
+name = "dyn-quota"
+version = "0.1.0"
+dependencies = [
+ "dyn-core",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -1007,6 +1017,7 @@ dependencies = [
  "dyn-mac-hud",
  "dyn-mac-system",
  "dyn-media",
+ "dyn-quota",
  "dyn-settings",
  "dyn-style",
  "dyn-weather",

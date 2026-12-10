@@ -65,6 +65,10 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "cup.and.saucer.fill" => 0xEC32, // Coffee
         "doc.on.doc" => 0xE8C8,         // Copy
         "folder" => 0xE838,             // FolderOpen
+        // AI quota alerts.
+        "gauge.high" => 0xEC4A,                    // Speedometer
+        "exclamationmark.triangle.fill" => 0xE7BA, // Warning
+        "arrow.counterclockwise" => 0xE72C,        // Refresh
         // Keep expanded (the pin): outline when off, filled when on.
         "pin" => 0xE718,      // Pin
         "pin.fill" => 0xE842, // PinnedFill
@@ -84,7 +88,7 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 52] = [
+    const USED: [&str; 55] = [
         "calendar",
         "video.fill",
         "arrow.down.circle",
@@ -137,6 +141,9 @@ mod tests {
         "pin",
         "pin.fill",
         "speaker.wave.2.fill",
+        "gauge.high",
+        "exclamationmark.triangle.fill",
+        "arrow.counterclockwise",
     ];
 
     #[test]

@@ -16,6 +16,7 @@ pub mod marquee;
 pub mod morph;
 pub mod pin;
 pub mod position;
+pub mod quota;
 pub mod roll;
 pub mod speech;
 pub mod split;

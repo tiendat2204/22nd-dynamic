@@ -1,5 +1,5 @@
 //! Backends whose events the island shows later (the UI wave): downloads, system alerts,
-//! Keep Awake, the global hotkey and the weather glance.
+//! Keep Awake, the global hotkey, the weather glance and the AI quota feeder.
 //! Started with the controller, configured from the settings, reported through the
 //! controller's sink as `dyn_core::Event`s. Everything here is off (no thread) while its
 //! setting is off.
@@ -17,6 +17,7 @@ use dyn_settings::Config;
 use dyn_core::hotkey::HotkeyAction;
 use dyn_weather::{WeatherConfig, WeatherService};
 use dyn_core::mixer::MixerAction;
+use dyn_quota::{QuotaConfig, QuotaService};
 use dyn_win_system::{AudioMixer, CalendarWatch, DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
@@ -36,6 +37,10 @@ struct Backends {
     mixer: Option<AudioMixer>,
     /// `calendar.enabled`: the appointment-store reader (reports `Unavailable` unpackaged).
     calendar: Option<CalendarWatch>,
+    /// `ai_quota.*`: started the first time it is turned on (idle while off).
+    quota: Option<QuotaService>,
+    /// The island is on screen: the quota feeder pauses otherwise.
+    visible: bool,
 }
 
 thread_local! {
@@ -47,7 +52,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, mixer: None, calendar: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, mixer: None, quota: None, visible: true, calendar: None }));
     sink
 }
 
@@ -76,6 +81,22 @@ pub fn apply(cfg: &Config) {
         if cfg.calendar.enabled != b.calendar.is_some() {
             b.calendar = if cfg.calendar.enabled { CalendarWatch::start(b.sink.clone()) } else { None };
         }
+        let q = &cfg.ai_quota;
+        let want = q.enabled.then(|| QuotaConfig {
+            claude: q.claude,
+            codex: q.codex,
+            claude_account: q.claude_account,
+            thresholds: q.thresholds(),
+            alerts: q.alerts,
+        });
+        if want.is_some() && b.quota.is_none() {
+            let svc = QuotaService::start(b.sink.clone(), dyn_quota::Sources::system());
+            svc.set_active(b.visible);
+            b.quota = Some(svc);
+        }
+        if let Some(svc) = b.quota.as_ref() {
+            svc.set(want);
+        }
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
         }
@@ -92,7 +113,7 @@ pub fn mixer_on() -> bool {
 
 /// `--action=` names the backends handle; `true` when `name` was one of them:
 /// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
-/// `weather-refresh`, `calendar-refresh`.
+/// `weather-refresh`, `calendar-refresh`, `quota-refresh`.
 pub fn action(name: &str) -> bool {
     if let Some(a) = MixerAction::parse(name) {
         B.with(|b| {
@@ -109,6 +130,14 @@ pub fn action(name: &str) -> bool {
         B.with(|b| {
             if let Some(c) = b.borrow().as_ref().and_then(|b| b.calendar.as_ref()) {
                 c.refresh();
+            }
+        });
+        return true;
+    }
+    if name == "quota-refresh" {
+        B.with(|b| {
+            if let Some(q) = b.borrow().as_ref().and_then(|b| b.quota.as_ref()) {
+                q.refresh();
             }
         });
         return true;
@@ -141,4 +170,18 @@ pub fn keep_awake() -> dyn_core::awake::KeepAwakeState {
 pub fn shutdown() {
     let old = B.with(|b| b.borrow_mut().take());
     drop(old);
+}
+
+/// The island went off screen (fullscreen app, hidden by the user) or came back: the AI
+/// quota feeder polls only while it is visible.
+pub fn set_visible(visible: bool) {
+    B.with(|b| {
+        if let Some(b) = b.borrow_mut().as_mut() {
+            if std::mem::replace(&mut b.visible, visible) != visible {
+                if let Some(q) = b.quota.as_ref() {
+                    q.set_active(visible);
+                }
+            }
+        }
+    });
 }

@@ -54,9 +54,13 @@ struct Shown {
     high_contrast: bool,
 }
 
+/// Most rows the page draws.
+const ROWS: usize = 3 + dyn_style::quota::MAX_ROWS;
+
 pub struct SystemPage {
     r: Renderer,
-    rows: [RowView; 3],
+    /// CPU, RAM, battery and up to `quota::MAX_ROWS` AI usage rows.
+    rows: [RowView; ROWS],
     shown: RefCell<Shown>,
 }
 
@@ -85,7 +89,10 @@ impl SystemPage {
         };
         Ok(SystemPage {
             r: r.clone(),
-            rows: [row(0)?, row(1)?, row(2)?],
+            rows: {
+                let built: Vec<RowView> = (0..ROWS).map(row).collect::<Result<_>>()?;
+                built.try_into().unwrap_or_else(|_| unreachable!("ROWS rows"))
+            },
             shown: RefCell::new(Shown { high_contrast: hc, ..Shown::default() }),
         })
     }
@@ -129,15 +136,15 @@ impl SystemPage {
             view.name.set_text(strings::metric_name(s.lang, row.metric))?;
             view.value.set_text(&row.value)?;
             let mut style = VALUE;
-            if row.warn {
-                style.color = rgba(dyn_style::sysmon::bar_color(None, true));
+            if let Some(c) = sysmon::value_color(row) {
+                style.color = rgba(c);
             }
             view.value.set_style(style)?;
             let bar = lay::bar(i);
             let w = sysmon::fill_width(bar.w, row.fraction);
             view.fill.set_frame(Rect::new(bar.x, bar.y, w, bar.h), bar.h / 2.0, k)?;
             view.fill.sprite.SetIsVisible(w > 0.0)?;
-            view.fill.set_fill(rgba(sysmon::bar_color(s.accent, row.warn)))?;
+            view.fill.set_fill(rgba(sysmon::row_color(s.accent, row)))?;
         }
         Ok(())
     }

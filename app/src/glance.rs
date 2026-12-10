@@ -216,6 +216,9 @@ pub struct IdleGlance {
     pub awake: bool,
     /// The weather glance: SF Symbol and temperature ("24°"), at the end.
     pub weather: Option<(String, String)>,
+    /// The AI quota ring (`dyn_style::quota::idle_ring`): after the weather on
+    /// the floating pill, after the cup in a notch's left wing.
+    pub quota: Option<dyn_style::quota::IdleRing>,
 }
 
 /// Where the idle pill's parts start (x from the pill's left edge).
@@ -225,52 +228,73 @@ pub struct IdleXs {
     pub text: f32,
     pub sky: f32,
     pub temp: f32,
+    /// The quota ring; its percent label starts at `ring + IDLE_GLYPH + TEMP_GAP`.
+    pub ring: f32,
 }
 
-/// The parts' widths in order (cup, text, weather glyph + temperature); 0 = absent.
-fn idle_parts(g: &IdleGlance, text_w: f32, temp_w: f32) -> [f32; 3] {
+/// Width of the quota part: the ring, and its percent label (`label_w` wide) when shown.
+pub fn ring_part_w(g: &IdleGlance, label_w: f32) -> f32 {
+    match &g.quota {
+        Some(r) if r.label.is_some() => IDLE_GLYPH + TEMP_GAP + label_w.max(0.0),
+        Some(_) => IDLE_GLYPH,
+        None => 0.0,
+    }
+}
+
+/// The parts' widths in order (cup, text, weather glyph + temperature, quota ring
+/// [+ label]); 0 = absent. `ring_w` is [`ring_part_w`].
+fn idle_parts(g: &IdleGlance, text_w: f32, temp_w: f32, ring_w: f32) -> [f32; 4] {
     [
         if g.awake { IDLE_GLYPH } else { 0.0 },
         text_w.max(0.0),
         if g.weather.is_some() { IDLE_GLYPH + TEMP_GAP + temp_w.max(0.0) } else { 0.0 },
+        if g.quota.is_some() { ring_w.max(0.0) } else { 0.0 },
     ]
 }
 
 /// The whole line's width: the parts present, a gap between each two.
-pub fn idle_line_w(g: &IdleGlance, text_w: f32, temp_w: f32) -> f32 {
-    let parts = idle_parts(g, text_w, temp_w);
+pub fn idle_line_w(g: &IdleGlance, text_w: f32, temp_w: f32, ring_w: f32) -> f32 {
+    let parts = idle_parts(g, text_w, temp_w, ring_w);
     let present = parts.iter().filter(|w| **w > 0.0).count();
     parts.iter().sum::<f32>() + IDLE_GAP * present.saturating_sub(1) as f32
 }
 
 /// The line centred in a pill `width` wide.
-pub fn idle_xs(width: f32, g: &IdleGlance, text_w: f32, temp_w: f32) -> IdleXs {
-    let parts = idle_parts(g, text_w, temp_w);
-    let mut x = (width - idle_line_w(g, text_w, temp_w)) / 2.0;
-    let mut at = [0.0; 3];
+pub fn idle_xs(width: f32, g: &IdleGlance, text_w: f32, temp_w: f32, ring_w: f32) -> IdleXs {
+    let parts = idle_parts(g, text_w, temp_w, ring_w);
+    let mut x = (width - idle_line_w(g, text_w, temp_w, ring_w)) / 2.0;
+    let mut at = [0.0; 4];
     for (i, w) in parts.iter().enumerate() {
         at[i] = x;
         if *w > 0.0 {
             x += w + IDLE_GAP;
         }
     }
-    IdleXs { cup: at[0], text: at[1], sky: at[2], temp: at[2] + IDLE_GLYPH + TEMP_GAP }
+    IdleXs { cup: at[0], text: at[1], sky: at[2], temp: at[2] + IDLE_GLYPH + TEMP_GAP, ring: at[3] }
 }
 
 /// Notch display: the resting island is the hardware notch (pure black, no
 /// pixels in the middle), so the glance sits in two wings beside it, as the
-/// compact island's leading / trailing content does: the cup leads, the
-/// weather trails. The wings are as wide as the compact island's (so idle →
-/// compact does not change width), wider only for a long temperature.
+/// compact island's leading / trailing content does: the cup (and the quota
+/// ring) lead, the weather trails. The wings are as wide as the compact
+/// island's (so idle → compact does not change width), wider only for a long
+/// temperature or a ring with its label.
 pub const NOTCH_WING: f32 = 46.0;
 /// Clearance kept from the island's outer edge and from the notch's edge.
 pub const NOTCH_WING_PAD: f32 = 8.0;
 
+/// The left wing's content width: the cup and the quota part, a gap between.
+fn notch_lead_w(g: &IdleGlance, ring_w: f32) -> f32 {
+    let cup = if g.awake { IDLE_GLYPH } else { 0.0 };
+    let ring = if g.quota.is_some() { ring_w.max(0.0) } else { 0.0 };
+    cup + ring + if cup > 0.0 && ring > 0.0 { IDLE_GAP } else { 0.0 }
+}
+
 /// Width of each wing beside the notch for `g` (0: nothing shows, the
 /// island is the bare notch). Both wings match so the island stays centred
 /// on the notch.
-pub fn notch_wing(g: &IdleGlance, temp_w: f32) -> f32 {
-    let lead = if g.awake { IDLE_GLYPH } else { 0.0 };
+pub fn notch_wing(g: &IdleGlance, temp_w: f32, ring_w: f32) -> f32 {
+    let lead = notch_lead_w(g, ring_w);
     let trail = if g.weather.is_some() { IDLE_GLYPH + TEMP_GAP + temp_w.max(0.0) } else { 0.0 };
     let need = lead.max(trail);
     if need <= 0.0 {
@@ -280,16 +304,19 @@ pub fn notch_wing(g: &IdleGlance, temp_w: f32) -> f32 {
 }
 
 /// Where the glance's parts start on a notch island `width` wide around a
-/// notch `notch_w` wide: the cup centred in the left wing, the weather
-/// (glyph + temperature) centred in the right one. Nothing is placed over
-/// the notch itself; `text` is the notch's left edge (the clock stays under
-/// the camera housing, unseen, as it does on the bare notch).
-pub fn notch_xs(width: f32, notch_w: f32, temp_w: f32) -> IdleXs {
+/// notch `notch_w` wide: the cup and the quota ring centred together in the
+/// left wing, the weather (glyph + temperature) centred in the right one.
+/// Nothing is placed over the notch itself; `text` is the notch's left edge
+/// (the clock stays under the camera housing, unseen, as it does on the bare
+/// notch).
+pub fn notch_xs(width: f32, notch_w: f32, g: &IdleGlance, temp_w: f32, ring_w: f32) -> IdleXs {
     let wing = ((width - notch_w) / 2.0).max(0.0);
     let trail_w = IDLE_GLYPH + TEMP_GAP + temp_w.max(0.0);
-    let cup = (wing - IDLE_GLYPH) / 2.0;
+    let lead_w = notch_lead_w(g, ring_w).max(IDLE_GLYPH);
+    let cup = (wing - lead_w) / 2.0;
+    let ring = if g.awake { cup + IDLE_GLYPH + IDLE_GAP } else { cup };
     let sky = width - wing + (wing - trail_w) / 2.0;
-    IdleXs { cup, text: wing, sky, temp: sky + IDLE_GLYPH + TEMP_GAP }
+    IdleXs { cup, text: wing, sky, temp: sky + IDLE_GLYPH + TEMP_GAP, ring }
 }
 
 /// The idle clock / status label's span (x, width) on a notch island
@@ -504,40 +531,40 @@ mod tests {
     #[test]
     fn idle_line_centres_cup_text_and_weather() {
         let none = IdleGlance::default();
-        assert_eq!(idle_line_w(&none, 40.0, 0.0), 40.0);
-        let xs = idle_xs(100.0, &none, 40.0, 0.0);
+        assert_eq!(idle_line_w(&none, 40.0, 0.0, 0.0), 40.0);
+        let xs = idle_xs(100.0, &none, 40.0, 0.0, 0.0);
         assert_eq!(xs.text, 30.0);
-        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())), quota: None };
         // 13 + 6 + 40 + 6 + (13 + 3 + 20)
-        assert_eq!(idle_line_w(&all, 40.0, 20.0), 101.0);
-        let xs = idle_xs(121.0, &all, 40.0, 20.0);
+        assert_eq!(idle_line_w(&all, 40.0, 20.0, 0.0), 101.0);
+        let xs = idle_xs(121.0, &all, 40.0, 20.0, 0.0);
         assert_eq!((xs.cup, xs.text, xs.sky, xs.temp), (10.0, 29.0, 75.0, 91.0));
         // No text (clock off): the glyphs alone, one gap.
-        let cup_only = IdleGlance { awake: true, weather: None };
-        assert_eq!(idle_line_w(&cup_only, 0.0, 0.0), IDLE_GLYPH);
-        let w = IdleGlance { awake: false, weather: Some(("x".into(), "1°".into())) };
-        assert_eq!(idle_line_w(&w, 30.0, 10.0), 30.0 + IDLE_GAP + IDLE_GLYPH + TEMP_GAP + 10.0);
+        let cup_only = IdleGlance { awake: true, weather: None, quota: None };
+        assert_eq!(idle_line_w(&cup_only, 0.0, 0.0, 0.0), IDLE_GLYPH);
+        let w = IdleGlance { awake: false, weather: Some(("x".into(), "1°".into())), quota: None };
+        assert_eq!(idle_line_w(&w, 30.0, 10.0, 0.0), 30.0 + IDLE_GAP + IDLE_GLYPH + TEMP_GAP + 10.0);
     }
 
     #[test]
     fn notch_wings_only_when_the_glance_shows() {
-        assert_eq!(notch_wing(&IdleGlance::default(), 20.0), 0.0, "bare notch");
-        let cup = IdleGlance { awake: true, weather: None };
-        assert_eq!(notch_wing(&cup, 0.0), NOTCH_WING, "the compact island's wing");
-        let sky = IdleGlance { awake: false, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        assert_eq!(notch_wing(&IdleGlance::default(), 20.0, 0.0), 0.0, "bare notch");
+        let cup = IdleGlance { awake: true, weather: None, quota: None };
+        assert_eq!(notch_wing(&cup, 0.0, 0.0), NOTCH_WING, "the compact island's wing");
+        let sky = IdleGlance { awake: false, weather: Some(("sun.max.fill".into(), "24°".into())), quota: None };
         // 13 + 3 + 20 + 2 × 8 = 52: wider than the compact wing.
-        assert_eq!(notch_wing(&sky, 20.0), 52.0);
-        assert_eq!(notch_wing(&sky, 5.0), NOTCH_WING);
-        assert_eq!(notch_wing(&sky, 20.4), 53.0, "whole points");
+        assert_eq!(notch_wing(&sky, 20.0, 0.0), 52.0);
+        assert_eq!(notch_wing(&sky, 5.0, 0.0), NOTCH_WING);
+        assert_eq!(notch_wing(&sky, 20.4, 0.0), 53.0, "whole points");
     }
 
     #[test]
     fn notch_glance_sits_in_the_wings_never_over_the_notch() {
-        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())), quota: None };
         let (notch_w, temp_w) = (180.0, 20.0);
-        let wing = notch_wing(&all, temp_w);
+        let wing = notch_wing(&all, temp_w, 0.0);
         let width = notch_w + 2.0 * wing;
-        let xs = notch_xs(width, notch_w, temp_w);
+        let xs = notch_xs(width, notch_w, &all, temp_w, 0.0);
         // Cup centred in the left wing, clear of the edge and the notch.
         assert_eq!(xs.cup, (wing - IDLE_GLYPH) / 2.0);
         assert!(xs.cup >= NOTCH_WING_PAD && xs.cup + IDLE_GLYPH <= wing - NOTCH_WING_PAD);
@@ -555,13 +582,35 @@ mod tests {
         // Bare notch: the label spans the island, as before the wings.
         assert_eq!(notch_label_span(180.0, 180.0), (0.0, 180.0));
         // With wings: still exactly the notch, clear of cup and weather.
-        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())) };
+        let all = IdleGlance { awake: true, weather: Some(("sun.max.fill".into(), "24°".into())), quota: None };
         let (notch_w, temp_w) = (180.0, 20.0);
-        let width = notch_w + 2.0 * notch_wing(&all, temp_w);
+        let width = notch_w + 2.0 * notch_wing(&all, temp_w, 0.0);
         let (x, w) = notch_label_span(width, notch_w);
         assert_eq!((x, w), ((width - notch_w) / 2.0, notch_w));
-        let xs = notch_xs(width, notch_w, temp_w);
+        let xs = notch_xs(width, notch_w, &all, temp_w, 0.0);
         assert!(xs.cup + IDLE_GLYPH <= x && x + w <= xs.sky, "{xs:?} {x} {w}");
+    }
+
+    #[test]
+    fn the_quota_ring_trails_the_pill_and_leads_the_notch() {
+        let ring = |label: Option<&str>| dyn_style::quota::IdleRing { fraction: 0.9, rgb: (1.0, 0.0, 0.0), label: label.map(Into::into) };
+        let g = IdleGlance { awake: false, weather: None, quota: Some(ring(Some("90%"))) };
+        let rw = ring_part_w(&g, 24.0);
+        assert_eq!(rw, IDLE_GLYPH + TEMP_GAP + 24.0);
+        assert_eq!(ring_part_w(&IdleGlance { quota: Some(ring(None)), ..g.clone() }, 24.0), IDLE_GLYPH, "no label below warning");
+        assert_eq!(ring_part_w(&IdleGlance::default(), 24.0), 0.0);
+        // Floating pill: text, then the ring.
+        assert_eq!(idle_line_w(&g, 40.0, 0.0, rw), 40.0 + IDLE_GAP + rw);
+        let xs = idle_xs(100.0, &g, 40.0, 0.0, rw);
+        assert_eq!(xs.ring, xs.text + 40.0 + IDLE_GAP);
+        // Notch: cup and ring share the left wing, centred, clear of the notch.
+        let all = IdleGlance { awake: true, ..g };
+        let (notch_w, temp_w) = (180.0, 20.0);
+        let wing = notch_wing(&all, temp_w, rw);
+        assert_eq!(wing, (IDLE_GLYPH + IDLE_GAP + rw + 2.0 * NOTCH_WING_PAD).ceil());
+        let xs = notch_xs(notch_w + 2.0 * wing, notch_w, &all, temp_w, rw);
+        assert_eq!(xs.ring, xs.cup + IDLE_GLYPH + IDLE_GAP);
+        assert!(xs.cup >= NOTCH_WING_PAD && xs.ring + rw <= wing - NOTCH_WING_PAD + 0.5, "{xs:?}");
     }
 
     #[test]

@@ -183,6 +183,9 @@ pub struct PageState {
     /// The output picker shows its Apps view with this many apps: the media
     /// page is at least as tall as the list ([`mixer::content_height`]).
     pub mixer: Option<usize>,
+    /// AI usage rows on the System page (`crate::quota::rows`, at most
+    /// [`crate::quota::MAX_ROWS`]).
+    pub quota_rows: usize,
 }
 
 /// Natural page heights, points, without the tab row (the macOS round-3
@@ -228,6 +231,9 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
         Page::Shelf if state.shelf_count == 0 => SHELF_EMPTY,
         Page::Shelf => SHELF,
         Page::Timer => TIMER,
+        Page::System if state.quota_rows > 0 => {
+            system::content_height(2 + usize::from(state.battery) + state.quota_rows.min(crate::quota::MAX_ROWS))
+        }
         Page::System if state.battery => SYSTEM_BATTERY,
         Page::System => SYSTEM,
     }
@@ -1307,7 +1313,7 @@ mod tests {
 
     #[test]
     fn page_heights_follow_content() {
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, mixer: None };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, mixer: None, quota_rows: 0 };
         // Media unchanged: 178, + the three-line lyric area.
         assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
         assert_eq!(page_height(Page::Media, st(true, true, 0)), 178.0 + LYRIC_AREA);
@@ -1333,7 +1339,7 @@ mod tests {
     #[test]
     fn size_for_uses_the_page_height_when_given() {
         let with = |page, s| SizeInput { page, page_state: Some(s), ..input() };
-        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false, mixer: None };
+        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false, mixer: None, quota_rows: 0 };
         let lyrics = PageState { lyrics: true, ..playing };
         // Media heights are today's.
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
@@ -1491,7 +1497,7 @@ mod tests {
 
     #[test]
     fn translation_row_adds_height_under_the_lyric() {
-        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false, mixer: None };
+        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false, mixer: None, quota_rows: 0 };
         assert_eq!(page_height(Page::Media, st), page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         assert_eq!(page_heights::MEDIA_TRANSLATION, page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         // Only with the lyric row, only on the media page.
@@ -1592,12 +1598,17 @@ mod tests {
 
     #[test]
     fn system_page_height_follows_its_rows() {
-        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery, mixer: None };
+        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery, mixer: None, quota_rows: 0 };
         assert_eq!(page_height(Page::System, st(false)), page_heights::SYSTEM);
         assert_eq!(page_height(Page::System, st(true)), page_heights::SYSTEM_BATTERY);
         const { assert!(page_heights::SYSTEM_BATTERY > page_heights::SYSTEM) };
         // Media, lyrics and shelf do not move it.
         assert_eq!(page_height(Page::System, PageState::default()), page_heights::SYSTEM);
+        // AI usage rows add one row pitch each, at most four.
+        let q = |battery, quota_rows| page_height(Page::System, PageState { battery, quota_rows, ..PageState::default() });
+        assert_eq!(q(false, 1), page_heights::SYSTEM_BATTERY);
+        assert_eq!(q(true, 2), system::content_height(5));
+        assert_eq!(q(true, 9), q(true, crate::quota::MAX_ROWS));
         let input = |battery| SizeInput { page: Page::System, page_state: Some(st(battery)), ..input() };
         assert_eq!(size_for(Mode::Expanded, &input(false)), (420.0, page_heights::SYSTEM + TAB_ROW));
         assert_eq!(size_for(Mode::Expanded, &input(true)), (420.0, page_heights::SYSTEM_BATTERY + TAB_ROW));

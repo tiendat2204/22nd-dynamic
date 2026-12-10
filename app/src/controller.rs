@@ -97,6 +97,8 @@ struct State {
     weather: Option<crate::glance::WeatherSeen>,
     /// The per-app mixer's latest apps (`Event::Mixer`).
     mixer: Option<dyn_core::mixer::MixerState>,
+    /// The latest AI quota reading per provider (`ai_quota.*`; Claude, Codex).
+    quota: [Option<dyn_core::quota::QuotaReading>; 2],
 }
 
 thread_local! {
@@ -245,10 +247,17 @@ fn observe_fullscreen() -> Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2
         island::dispatch_after(0.6, || handle(Event::Fullscreen(dyn_mac_system::is_fullscreen_app_active())));
     });
     let names = unsafe { [NSWorkspaceDidActivateApplicationNotification, NSWorkspaceActiveSpaceDidChangeNotification] };
-    names
+    let mut out: Vec<_> = names
         .iter()
         .map(|name| unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) })
-        .collect()
+        .collect();
+    // The AI quota feeder pauses while the displays sleep.
+    use objc2_app_kit::{NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification};
+    for (name, awake) in unsafe { [(NSWorkspaceScreensDidSleepNotification, false), (NSWorkspaceScreensDidWakeNotification, true)] } {
+        let b = block2::RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| crate::backends::set_awake(awake));
+        out.push(unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &b) });
+    }
+    out
 }
 
 fn cache_dir() -> PathBuf {
@@ -328,6 +337,13 @@ fn handle(ev: Event) {
         }
         // The next meeting's countdown and card (`crate::meeting`).
         Event::Calendar(u) => crate::meeting::on_update(u),
+        // The idle ring, the System page's rows and the Studio's status rows.
+        Event::Quota(r) => {
+            let i = r.provider as usize;
+            STATE.with(|s| s.borrow_mut().quota[i] = (!r.windows.is_empty()).then_some(r));
+            refresh();
+            crate::settings::refresh_studio();
+        }
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
         Event::Hotkey(h) => crate::input::hotkey(h),
     }
@@ -1000,10 +1016,14 @@ pub fn refresh() {
     });
     let (lyric_next, outputs) = lyric_next;
     let peek = STATE.with(|s| s.borrow().peek.clone());
+    let quota = quota_now();
+    let quota_th = crate::settings::read(|c| c.ai_quota.thresholds());
     let idle_glance = crate::glance::IdleGlance {
         awake: crate::backends::keep_awake().on,
         weather: weather_now().as_ref().map(crate::glance::idle_weather),
+        quota: dyn_style::quota::idle_ring(&quota, &quota_th, false),
     };
+    let quota_rows = dyn_style::quota::rows(&quota, &quota_th, crate::settings::language(), unix_now());
     island::with(|i| {
         let mut d: Display = i.display_snapshot();
         d.peek = peek;
@@ -1019,6 +1039,7 @@ pub fn refresh() {
         d.lyric = lyric;
         d.lyric_next = lyric_next;
         d.monitor = monitor;
+        d.quota_rows = quota_rows;
         d.outputs = outputs;
         d.mixer = crate::backends::mixer_on().then(|| STATE.with(|s| s.borrow().mixer.clone()).unwrap_or_default());
         (d.translation, d.has_translation) = translation;
@@ -1060,6 +1081,17 @@ pub fn refresh() {
 pub fn weather_now() -> Option<dyn_core::weather::WeatherNow> {
     let (enabled, city, unit) = crate::settings::read(|c| (c.weather.enabled, c.weather.city.clone(), c.weather.units));
     STATE.with(|s| crate::glance::weather_current(s.borrow().weather.as_ref(), enabled, &city, unit).cloned())
+}
+
+/// The AI quota readings the settings still want (`ai_quota.*`), Claude first.
+pub fn quota_now() -> Vec<dyn_core::quota::QuotaReading> {
+    let q = crate::settings::read(|c| c.ai_quota.clone());
+    STATE.with(|s| s.borrow().quota.iter().flatten().filter(|r| q.wants(r.provider)).cloned().collect())
+}
+
+/// Seconds since 1970 (the quota countdowns).
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// What the island draws for the arbiter's answer.

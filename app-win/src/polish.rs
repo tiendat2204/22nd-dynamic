@@ -222,6 +222,16 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
             };
             Some(card(title, sub, status, status.effect()))
         }
+        // AI quota alerts (`dyn_style::quota::card`): "title · subtitle".
+        "gauge.high" | "exclamationmark.triangle.fill" | "arrow.counterclockwise" => {
+            let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
+            let status = match icon {
+                "gauge.high" => Status::Blocked,
+                "exclamationmark.triangle.fill" => Status::Error,
+                _ => Status::Done,
+            };
+            Some(card(title, sub, status, status.effect()))
+        }
         "cable.connector" => Some(card(text, "", Status::Done, SymbolEffect::Bounce)),
         "cable.connector.slash" => Some(card(text, "", Status::Error, SymbolEffect::Wiggle)),
         "airpods" | "headphones" => {

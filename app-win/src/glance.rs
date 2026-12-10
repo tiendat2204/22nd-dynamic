@@ -185,6 +185,16 @@ pub fn notice_activity(n: &SysNotice, lang: Language) -> Activity {
         SysNotice::Network { online: true } => {
             ("network", format!("{}{SEP}{}", t("island.notice.online"), t("island.notice.online.desc")), SYSTEM_GREEN)
         }
+        // Shared wording (`dyn_style::quota::card`); tinted by its status.
+        SysNotice::Quota(q) => {
+            let c = dyn_style::quota::card(q, lang, crate::system::unix_now());
+            let tint = match c.status {
+                dyn_style::status::Status::Error => SYSTEM_RED,
+                dyn_style::status::Status::Blocked => SYSTEM_ORANGE,
+                _ => SYSTEM_GREEN,
+            };
+            (c.icon, format!("{}{SEP}{}", c.title, c.subtitle), tint)
+        }
     };
     Activity { icon: icon.into(), text, level: None, tint, id: 0 }
 }
@@ -211,6 +221,22 @@ pub fn idle_glance(awake: bool, weather: Option<&WeatherNow>) -> Vec<String> {
     parts
 }
 
+/// The idle status's AI quota part: a quarter-circle glyph for the ring's fill
+/// (text-only pill), then the percent when the ring has one ("◕ 82%").
+pub fn quota_glance(r: &dyn_style::quota::IdleRing) -> String {
+    let glyph = match r.fraction {
+        f if f >= 0.875 => '\u{25CF}', // ●
+        f if f >= 0.625 => '\u{25D5}', // ◕
+        f if f >= 0.375 => '\u{25D1}', // ◑
+        f if f >= 0.125 => '\u{25D4}', // ◔
+        _ => '\u{25CB}',               // ○
+    };
+    match &r.label {
+        Some(l) => format!("{glyph} {l}"),
+        None => glyph.to_string(),
+    }
+}
+
 /// The System page's weather line: "Hanoi · Cloudy · 24°C · H:26° L:18°".
 pub fn weather_line(w: &WeatherNow, lang: Language) -> String {
     format!(
@@ -235,6 +261,15 @@ pub fn keep_awake_line(on: bool, until: Option<&str>, lang: Language) -> String 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quota_glance_is_a_fill_glyph_and_percent() {
+        let ring = |fraction, label: Option<&str>| dyn_style::quota::IdleRing { fraction, rgb: SYSTEM_RED, label: label.map(Into::into) };
+        assert_eq!(quota_glance(&ring(0.96, Some("96%"))), "\u{25CF} 96%");
+        assert_eq!(quota_glance(&ring(0.6, None)), "\u{25D1}");
+        assert_eq!(quota_glance(&ring(0.05, None)), "\u{25CB}");
+    }
+
     use super::*;
     use dyn_core::weather::{TempUnit, WeatherCondition};
 
