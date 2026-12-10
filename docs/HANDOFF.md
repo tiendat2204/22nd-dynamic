@@ -16,6 +16,80 @@ Done and seen running:
 Built, not yet hand-tested: Studio window, shelf drag-drop + AirDrop,
 charging / AirPods activities, HUD key replacement, fullscreen auto-hide, seek bar.
 
+## In-app updater — 2026-12-10
+
+New crate `crates/dyn-update` (strict semver, release JSON, host allow-list, minisign verify with
+`minisign-verify`, state machine + jittered schedule, `ureq` check/download, macOS install steps); macOS
+`app/src/update.rs` (card, Studio › About › Software Update, install), Windows `app-win/src/update.rs`
+(check, banner card, Studio, Update opens the release page). Signing: `packaging/sign-update.sh`,
+`make-dmg.sh` signs when a key is found, `release.yml` signs the DMG and the zip in the publish job.
+
+Decisions:
+- Check: `GET https://api.github.com/repos/tiendat2204/22nd-dynamic/releases/latest`, no auth,
+  `User-Agent: 22nd-Dynamic/<version>`, `If-None-Match` (in memory for the session), 20 s timeout,
+  512 KB cap, no redirects. Drafts / pre-releases skipped. Launch + 20–60 s, then every 24 h ± 1 h on the
+  wall clock (a 30-min tick, so sleep is fine). One check / install in flight.
+- Assets by fixed name only: `22nd-Dynamic-<ver>.dmg`, `22nd-Dynamic-windows-x64-<ver>.zip`, each with
+  `<name>.minisig`; the URL must be `https` on `github.com`, `objects.githubusercontent.com` or
+  `release-assets.githubusercontent.com` (GitHub redirects release downloads there since 2025; checked
+  with `curl -I` on the v0.2.0 asset) and end in that name. Redirects are followed by hand and re-checked.
+- The signature's trusted comment must say `file:<asset name>` (minisign's default), so an older signed
+  DMG cannot be replayed under a newer name. Size must equal the API's; caps 200 MB (DMG) / 100 MB (zip).
+- macOS install: `~/Library/Caches/io.github.tiendat2204.22nd-dynamic/updates/<ver>/`, `hdiutil attach
+  -nobrowse -readonly -noautoopen -mountpoint`, `CFBundleIdentifier` + `CFBundleShortVersionString` read
+  with `plutil`, `ditto` to `<app>.new`, detach, then `/bin/sh -c <fixed script> sh <pid> <app> <new>
+  <old>` (in its own process group) waits for the pid, renames old → `.old`, new → app (rolled back on
+  failure), removes `.old`, clears quarantine on the new bundle only, `open`s it; the app quits.
+- Card: `Activity::secondary` (additive) turns the alert card into the update card (Later + Update,
+  wider: `dyn_style::update::card_rects`), Phosphor `arrow-circle-down` glyph, Kind::Notice slot.
+  Download progress is the download ring pill ("Updating to 0.3.0 · 46%"), not on the card itself.
+- Debug-assertion builds only: `DYN_UPDATE_API=http://127.0.0.1:<port>/…` (fake release),
+  `DYN_UPDATE_AUTO_INSTALL` (press Update), `DYN_OPEN_DRY_RUN` (swap without `open`). Release builds
+  ignore all three.
+
+Tested: unit tests (semver, asset selection, host allow-list, signatures good / tampered / other key /
+missing / garbage / wrong file / edited comment, release JSON from the real v0.2.0 response in
+`crates/dyn-update/testdata/`, state machine, schedule, ureq against a local server incl. ETag/304,
+redirects, caps; plist check, `ditto` staging and the relaunch script's swap on real folders).
+End to end once on macOS: `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true ARCH=native packaging/bundle.sh`,
+the bundle copied to a scratch folder, a fake 0.3.0 DMG (same build, plist bumped, ad-hoc re-signed)
+signed with the release key and served by `python3 -m http.server` → the app checked, downloaded the
+signature and the DMG, verified, mounted, checked, staged, quit; the helper swapped the bundle (plist
+0.3.0, `codesign --verify --deep --strict` ok, no `.new` / `.old` left). Not tested end to end: the
+read-only-folder fallback (unit-tested pieces only), real GitHub redirects for a signed release (there is
+none yet), Windows at all (type-checked with `scripts/check-windows.sh` only).
+
+Hand-check (action → expected):
+
+0. **Owner, once:** the signing key is at `~/.config/22nd-dynamic/update-signing/minisign.key` (0600,
+   folder 0700, never in the repo). Put it in GitHub as the secret `UPDATE_SIGNING_KEY_B64`:
+   ```sh
+   base64 -i ~/.config/22nd-dynamic/update-signing/minisign.key | pbcopy
+   ```
+   then Settings › Secrets and variables › Actions › New repository secret, name
+   `UPDATE_SIGNING_KEY_B64`, paste. Back the key file up somewhere safe: losing it means a new key and
+   one more manual install for everyone. Without the secret the publish job warns and ships no `.minisig`
+   (the updater then refuses that release and points to the release page).
+1. **v0.2.0 users cannot auto-update** (0.2.0 has no updater): they install 0.3.0 by hand once.
+2. `--demo-update` → card "22nd Dynamic 0.3.0 is available", notes line, Later / Update (vi / zh too);
+   `--demo-update=progress` → ring pill "Updating to 0.3.0 · 46%". Later → card goes. Update (demo) →
+   the ring fills, Studio says "Opened the release page for 0.3.0." (nothing downloaded).
+3. Studio › About › Software Update: "Version 0.2.0", status "Not checked yet." → Check Now →
+   "Checking…" → "You're up to date." (while 0.2.0 is latest). Toggle off → no launch / daily check.
+4. After tagging 0.3.0 with the secret set: the release lists `.dmg.minisig` and `.zip.minisig`;
+   `cargo run -q -p dyn-update --example update-sign -- verify <downloaded dmg>` → "verified".
+5. Install 0.3.0 by hand, then publish 0.3.1: within a minute of launch the card shows once; Update →
+   ring pill, the app quits and reopens as 0.3.1 from the same place. App in a root-owned folder → the
+   DMG opens in Finder and the card says to drag it. Run via `cargo run` → Update opens the release page.
+6. Skip This Version → no card for that version on later launches; Studio still offers it.
+7. Windows: card as a banner with Update; Update → the release page in the browser; Studio › About rows.
+
+TODO (Windows install in place): download the zip to `%LOCALAPPDATA%\22nd Dynamic\updates\<ver>`,
+verify the `.minisig` (`dyn_update::verify`), extract to a temp folder, check it holds `22nd
+Dynamic.exe` (one top-level `22nd Dynamic` folder, `build-windows.ps1`), copy our own exe to the temp
+folder and run it as `--apply-update <src> <dst> <pid>`: wait for the pid, rename the exe folder aside,
+move the new one in, relaunch, delete the old one; roll back on failure.
+
 ## Wave C (macOS) — UI for the Wave A backends, needs a Mac test
 
 Type-checked only (`bash scripts/check-macos.sh` clean; pure rules in `app/src/glance.rs` and

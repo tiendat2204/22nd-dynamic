@@ -134,6 +134,25 @@ Requires Windows 11 (build 22000 or later).
 
 Settings live in `%APPDATA%\22nd Dynamic\config.json`; the log is in `%LOCALAPPDATA%\22nd Dynamic\logs\`.
 
+### Updates
+
+From 0.3.0 the app checks GitHub for a newer release at launch and once a day (Studio › About › **Check for
+updates automatically**, on by default; **Check Now** any time). A new version shows a card on the island once:
+**Later** or **Update**. Studio › About can also **Skip This Version**.
+
+- **macOS:** Update downloads the DMG, checks its signature, swaps the app in place and reopens it. When the app's
+  folder is not writable (for example `/Applications` owned by an administrator account), the verified DMG opens
+  instead: drag the app to Applications.
+- **Windows:** Update opens the release page (installing in place is not done yet).
+
+Every download must carry a valid [minisign](https://jedisct1.github.io/minisign/) signature (`<file>.minisig`)
+made with the release key; its public half is built into the app
+([`crates/dyn-update/update-signing.pub`](crates/dyn-update/update-signing.pub)). An unsigned or tampered file is
+refused and deleted; there is no fallback to checksums. The check sends only a plain request with the
+`User-Agent` `22nd-Dynamic/<version>`; nothing from the release notes is ever run.
+
+Version 0.2.0 has no updater: install 0.3.0 by hand once, later versions update themselves.
+
 ## Permissions
 
 Now playing needs no permission. Every feature below is off until you turn it on, and asks only then.
