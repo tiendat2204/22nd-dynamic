@@ -57,9 +57,20 @@ pub fn on_state(p: &PrivacyState) {
     if !crate::settings::read(|c| c.island.privacy_dots) {
         return;
     }
-    for c in &cues {
-        crate::controller::push_activity(Kind::Notification, pill(c), CUE_SECS);
+    // One Notification slot: several cues in one event share one pill (the
+    // camera's look leads; each text and sentence is kept), so none is lost.
+    let mut pills = cues.iter().map(pill);
+    let Some(mut first) = pills.next() else { return };
+    for p in pills {
+        if p.text != first.text {
+            first.text = format!("{} · {}", first.text, p.text);
+        }
+        first.speech = match (first.speech.take(), p.speech) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.or(b),
+        };
     }
+    crate::controller::push_activity(Kind::Notification, first, CUE_SECS);
 }
 
 /// The dots were laid out: `text` as their tooltip / label; a single pulse

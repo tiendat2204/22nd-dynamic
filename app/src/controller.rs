@@ -1368,10 +1368,10 @@ pub fn action(name: &str) {
         return;
     }
     if name == "output-volume-done" {
-        // The drag let go: after a refused write, show the system's level.
-        if VOLUME_REFUSED.replace(false) {
-            refresh();
-        }
+        // The drag let go: show the level and mute the controller knows
+        // (each write updated them; a refused write left the system's).
+        VOLUME_REFUSED.set(false);
+        refresh();
         return;
     }
     if let Some(v) = name.strip_prefix("output-volume:").and_then(|v| v.parse::<f32>().ok()) {
