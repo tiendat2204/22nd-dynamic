@@ -9,6 +9,7 @@
 //!   (a bad value costs only that value, a missing one keeps the current
 //!   value), keeps the machine-only values, and lists what changes.
 //! * [`backup_path`]: where the app keeps the settings an import replaced.
+//! * [`is_same_file`]: an export must not overwrite the live `config.json`.
 
 use std::path::{Path, PathBuf};
 
@@ -107,6 +108,36 @@ pub fn import(current: &Config, text: &str) -> Result<Import, ImportError> {
 /// The previous settings an import replaced: `config.before-import.json` next to `config`.
 pub fn backup_path(config: &Path) -> PathBuf {
     config.with_file_name("config.before-import.json")
+}
+
+/// Whether `dest` names the file `config` (through `..`, a link, or another
+/// letter case where the file system ignores case), so an export there would
+/// overwrite the live settings. Files that do not exist yet are compared by
+/// their folder and name.
+pub fn is_same_file(dest: &Path, config: &Path) -> bool {
+    match (resolve(dest), resolve(config)) {
+        (Some(a), Some(b)) => fold(&a) == fold(&b),
+        _ => false,
+    }
+}
+
+/// The real path of `p`, or of its folder plus its name when `p` does not exist.
+fn resolve(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok().or_else(|| {
+        let name = p.file_name()?;
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(std::fs::canonicalize(parent).ok()?.join(name))
+    })
+}
+
+/// A path for comparison: Windows and macOS file systems ignore letter case.
+fn fold(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    }
 }
 
 /// The first `limit` changes, one per line, then `more` (with `{n}` = how
@@ -294,6 +325,84 @@ mod tests {
         let all = vec![ch("x"), ch("y"), ch("z")];
         assert_eq!(summary(&all, 5, "+{n}"), "x: a \u{2192} b\ny: a \u{2192} b\nz: a \u{2192} b");
         assert_eq!(summary(&all, 2, "…and {n} more"), "x: a \u{2192} b\ny: a \u{2192} b\n…and 1 more");
+    }
+
+    /// A fresh directory under the system temp dir, removed by the caller.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("22nd-dynamic-portable-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_export_may_not_land_on_the_live_config() {
+        let dir = scratch("same");
+        let config = dir.join("config.json");
+        std::fs::write(&config, "{}").unwrap();
+        assert!(is_same_file(&config, &config));
+        // Another spelling of the same path.
+        assert!(is_same_file(&dir.join("sub").join("..").join("config.json"), &config));
+        assert!(is_same_file(&dir.join(".").join("config.json"), &config));
+        // Other files are fine, existing or not.
+        assert!(!is_same_file(&dir.join("sub").join("config.json"), &config));
+        assert!(!is_same_file(&dir.join(EXPORT_FILE_NAME), &config));
+        // A config not written yet is still the config.
+        let unborn = dir.join("sub").join("config.json");
+        assert!(is_same_file(&dir.join("sub").join(".").join("config.json"), &unborn));
+        // A folder that does not exist: not the config.
+        assert!(!is_same_file(&dir.join("nope").join("config.json"), &config));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_case_variant_of_the_config_is_the_config() {
+        let dir = scratch("case");
+        let config = dir.join("config.json");
+        std::fs::write(&config, "{}").unwrap();
+        assert!(is_same_file(&dir.join("CONFIG.JSON"), &config));
+        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase()).join("Config.Json");
+        assert!(is_same_file(&upper, &config));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_link_to_the_config_is_the_config() {
+        let dir = scratch("link");
+        let config = dir.join("config.json");
+        std::fs::write(&config, "{}").unwrap();
+        let link = dir.join("sub").join("link.json");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&config, &link).is_ok();
+        // Symbolic links need Developer Mode or admin on Windows.
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&config, &link).is_ok();
+        if made {
+            assert!(is_same_file(&link, &config));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_import_confirmed_late_keeps_what_changed_meanwhile() {
+        let text = r#"{"glass": {"dim": 0.5}, "position": {"custom": [1.0, 2.0]}}"#;
+        let before = Config::default();
+        let shown = import(&before, text).unwrap().changes;
+        // While the question was open the island was dragged and a switch flipped.
+        let mut live = before.clone();
+        live.position.custom = Some([300.0, 40.0]);
+        live.position.monitor = Some([2560, 1440]);
+        live.accent = Accent::Red;
+        let again = import(&live, text).unwrap();
+        assert_eq!(again.changes, shown, "same question: no need to ask again");
+        assert_eq!(again.config.position.custom, Some([300.0, 40.0]));
+        assert_eq!(again.config.position.monitor, Some([2560, 1440]));
+        assert_eq!(again.config.accent, Accent::Red);
+        assert_eq!(again.config.glass.dim, 0.5);
+        // A setting the file changes moved meanwhile: the question differs.
+        live.glass.dim = 0.2;
+        assert_ne!(import(&live, text).unwrap().changes, shown);
     }
 
     #[test]
