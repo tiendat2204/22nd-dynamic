@@ -1713,3 +1713,59 @@ rows in `docs/research/copied-sources.md`).
   Not yet tried with real hooks installed in `~/.claude`.
 - **Command-done:** `22nd-notify command-done` sent (exit 0); card not confirmed by eye.
 - **Media card:** YT Music via browser shows artwork, source, marquee title, progress.
+
+## Output picker redesign (Apple Sound module + Rex) — 2026-12-10, needs a hand check
+
+The owner found the Output view plain: a cramped list, a generic grey selection bar, a checkmark, small bare
+glyphs, no volume, no device type, and segments that floated apart from the list. It now follows Control
+Center's Sound module (macOS 14–26) and the menu-bar Sound menu.
+
+- **Layout** (`dyn_style::layout::picker`, shared): header band (Output / Apps segments spanning the content
+  width in two equal halves, or the "OUTPUT" caption with the mixer off) → **volume row** (speaker glyph in
+  the well column, the Apps view's neutral slider, the level in monospaced digits as Rex's touch) → **device
+  rows** (34 pt pitch; a 26 pt round **icon well** on the content inset; name 13 pt over a type line 11 pt
+  Secondary) → a hairline → **Sound Settings…** (Secondary, `x-apple.systempreferences:com.apple.Sound-Settings.extension`,
+  falling back to `…com.apple.preference.sound`; Windows `ms-settings:sound`). The Apps view uses the same
+  row grid: the app icon fills the well, the name in the same column, the mute in the same trailing column
+  as the volume readout. Row hover rect = content + `ROW_PAD` 8, radius 10; bottom inset 8.
+- **State**: the current output's well is the system accent (darkened for a white glyph, `agent::on_accent`,
+  as the ask card's button) with a white glyph; the others a grey well (`look::picker_tones`). No checkmark,
+  no full-width bar, regular weight for every name.
+- **Glyphs** (`AudioDevice::symbol`): an Apple-made Bluetooth device (CoreAudio manufacturer "Apple…") is
+  AirPods whatever its name (renamed AirPods, e.g. "Tien Dat 👤"); a display is Phosphor `monitor-fill` (was
+  the TV); USB the connector; a Bluetooth name with headphone / speaker words picks those, otherwise the
+  Phosphor Bluetooth rune. `airpods` / `airplayaudio` stay SF Symbols.
+- **Type line** (`OutputRow::detail`): the port as Apple's Sound settings names it ("HDMI", "DisplayPort",
+  from the transport) or the kind ("Built-in", "Headphones", "Bluetooth", "Display", "USB", "AirPlay"),
+  then a Bluetooth battery ("Bluetooth · 82%"). The battery is what IOBluetooth reported at connect or at
+  launch (`BluetoothEvent::announce = false`: no activity for devices already connected), not live.
+- **Volume slider**: drags send `output-volume:<0.42>` (whole percent); the app sets the default output's
+  volume (`set_volume`, no HUD) only with the system monitor running (never in a demo;
+  `DYN_OUTPUT_DRY_RUN` logs instead). The picker follows external volume changes (`Event::Audio`).
+- **Height**: `picker::content_height(view, rows)`: at most 5 outputs (page 272, island 300) or 6 apps (244),
+  then the wheel scrolls; `PageState::picker` is now `(PickerView, rows)`.
+- **A11y**: each device row's button reads "AirPods Pro, Bluetooth · 82%, Current output" (selected);
+  the volume row "Output volume, 62%"; the footer its title. Hover changes are instant (no animation); the
+  segment springs (fades under Reduce Motion) as before.
+- i18n: `island.output.{volume,current,builtin,headphones,bluetooth,display,usb,airplay}`,
+  `island.sound_settings` (+ `.win` "Sound settings").
+- Dev: `--demo-output` (fake AirPods 82 %, Mac mini Speakers, two displays, an AirPlay speaker; volume 62 %),
+  `=hover` (second row hovered), `=plain` (mixer off). `--demo-mixer` lists the same outputs.
+
+### Windows (type-checked only)
+
+Same shared layout: wells (accent from `UISettings`), type line, volume slider with press / drag / release
+(`Control::OutputVolume`), footer (`Control::SoundSettings`). TODO: no hover highlight on the rows (Windows
+has no per-row hover yet), no track growth on hover, the Bluetooth battery is never known (WinRT battery not
+read), and nobody has looked at it on a Windows machine.
+
+### Hand check (macOS, owner)
+
+1. Play something, open the output picker: volume slider at the top with today's level; drag it → the
+   system volume follows (menu-bar Sound agrees), no volume HUD pops.
+2. The current output has the blue well; click another row → it becomes blue, audio moves; no checkmark.
+3. AirPods (even renamed) show the AirPods glyph and "Bluetooth · NN%" after they connect; the monitors read
+   "HDMI" / "DisplayPort" with the monitor glyph.
+4. Hover a row → soft highlight; "Sound Settings…" opens System Settings › Sound and closes the picker.
+5. Apps view: icons, names, sliders and mute line up with the Output view's columns.
+6. VoiceOver: rows read name, type, "Current output"; the slider reads "Output volume, NN%".
