@@ -2161,6 +2161,30 @@ Hand checks:
 5. **Windows, real Rex:** a real agent / command peek — the running card rests as the pill after 6 s; Later /
    Mute on a real Rex done card (Remote Control on).
 
+## Polish wave 2026-12-11 — portfix
+
+Settings export / import (About › Settings file), both apps.
+
+- **Export never overwrites the live `config.json`.** `dyn_settings::portable::is_same_file` resolves both
+  paths (canonical, or folder + name when the file does not exist yet; case-insensitive on Windows and
+  macOS) and the Studio refuses with `port.export.live` (en/vi/zh, end of the i18n table).
+- **Import re-reads the settings after the question.** Once confirmed, the file is read again over the
+  settings in use; if the change list differs from what was shown (e.g. a setting the file sets was changed
+  while the dialog was open) the question is asked again. Machine-only values (island position, monitor,
+  first-run state…) moved meanwhile are kept. The backup `config.before-import.json` is now the settings in
+  use at that moment (the file on disk may lag the debounced save), and the edit applies the file over the
+  live value inside `update`.
+- Verified live on Windows (temp `APPDATA`, `DYN_STUDIO_PORT_FILE`): export to `sub/../CONFIG.JSON` refused,
+  config untouched; island moved during the question → one question, move kept, backup has the move; accent
+  flipped during the question → asked again with `accent: red → blue`.
+
+Mac hand check (type-checked only):
+1. **Mac:** Export… → navigate to `~/Library/Application Support/22nd Dynamic/`, name it `Config.json` → the
+   alert "That is the settings file in use…", and `config.json` keeps `position` / `welcome`.
+2. **Mac:** Import… a file that changes `glass.dim` → Apply → applied, island position unchanged,
+   `config.before-import.json` written. If the island can be dragged while the alert is open (modal alerts
+   may block it): drag it, Apply → one alert only, the island stays where it was dragged.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

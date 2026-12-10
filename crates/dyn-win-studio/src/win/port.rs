@@ -2,9 +2,11 @@
 //!
 //! Export writes the settings (minus this PC's window positions and update
 //! memory) to a file the user picks. Import reads one back leniently, lists
-//! what would change and asks; on OK the current `config.json` is copied to
-//! `config.before-import.json` beside it, then the settings are replaced
-//! through the host (which saves them as usual).
+//! what would change and asks; on OK it reads the settings in use again
+//! (asking again if the list changed meanwhile), keeps them as
+//! `config.before-import.json` beside `config.json`, then applies the file's
+//! values over them through the host (which saves them as usual). Export
+//! never overwrites the live `config.json`.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -82,6 +84,11 @@ fn report(s: &Rc<Studio>, op: PortOp, line: Option<String>) {
 pub fn export(s: &Rc<Studio>) {
     let Some(path) = pick(s, true) else { return };
     let lang = s.lang.get();
+    // The copy leaves out this PC's state: never write it over the settings in use.
+    if dyn_settings::config::default_path().is_some_and(|config| portable::is_same_file(&path, &config)) {
+        message(s, t_in(lang, "port.export.live"), MB_OK | MB_ICONWARNING);
+        return;
+    }
     let host = s.host.borrow().clone();
     let text = portable::export_json(&(host.current)());
     let line = match std::fs::write(&path, text) {
@@ -99,39 +106,53 @@ pub fn import(s: &Rc<Studio>) {
         Err(e) => return report(s, PortOp::Import, Some(t_in(lang, "port.error").replace("{n}", &e.to_string()))),
     };
     let host = s.host.borrow().clone();
-    let current = (host.current)();
-    let got = match portable::import(&current, &text) {
-        Ok(got) => got,
-        Err(ImportError::NotJson | ImportError::NotSettings) => {
-            message(s, t_in(lang, "port.import.invalid"), MB_OK | MB_ICONWARNING);
+    // Ask about the settings as they are; once confirmed, read them again (the
+    // island may have moved or a switch flipped while the question was open)
+    // and ask again if the file would now change something else.
+    let mut asked: Option<Vec<portable::Change>> = None;
+    let (live, got) = loop {
+        let live = (host.current)();
+        let got = match portable::import(&live, &text) {
+            Ok(got) => got,
+            Err(ImportError::NotJson | ImportError::NotSettings) => {
+                message(s, t_in(lang, "port.import.invalid"), MB_OK | MB_ICONWARNING);
+                return;
+            }
+        };
+        if got.changes.is_empty() {
+            message(s, t_in(lang, "port.import.same"), MB_OK | MB_ICONINFORMATION);
             return;
         }
+        if asked.as_ref() == Some(&got.changes) {
+            break (live, got);
+        }
+        let question = format!(
+            "{}\n\n{}",
+            t_in(lang, "port.import.confirm").replace("{n}", &got.changes.len().to_string()),
+            portable::summary(&got.changes, LIST, t_in(lang, "port.import.more")),
+        );
+        if message(s, &question, MB_OKCANCEL | MB_ICONQUESTION) != IDOK {
+            return;
+        }
+        asked = Some(got.changes);
     };
-    if got.changes.is_empty() {
-        message(s, t_in(lang, "port.import.same"), MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    let question = format!(
-        "{}\n\n{}",
-        t_in(lang, "port.import.confirm").replace("{n}", &got.changes.len().to_string()),
-        portable::summary(&got.changes, LIST, t_in(lang, "port.import.more")),
-    );
-    if message(s, &question, MB_OKCANCEL | MB_ICONQUESTION) != IDOK {
-        return;
-    }
-    // Keep what is replaced: the file as it is on disk, else the settings in use.
+    // Keep what is replaced: the settings in use now (the file may lag a pending save).
     let backup = dyn_settings::config::default_path().map(|config| {
         let to = portable::backup_path(&config);
-        let saved = if config.exists() { std::fs::copy(&config, &to).map(drop) } else { current.save_to(&to) };
+        let saved = live.save_to(&to);
         (to, saved)
     });
     if let Some((_, Err(e))) = &backup {
         return report(s, PortOp::Import, Some(t_in(lang, "port.error").replace("{n}", &e.to_string())));
     }
-    let next = got.config;
     // The line in the language the import may have switched to.
-    let lang = next.system.language;
-    (host.update)(Box::new(move |c| *c = next));
+    let lang = got.config.system.language;
+    // Only the file's values, over the settings in use.
+    (host.update)(Box::new(move |c| {
+        if let Ok(got) = portable::import(c, &text) {
+            *c = got.config;
+        }
+    }));
     let line = match backup {
         Some((to, _)) => t_in(lang, "port.imported").replace("{n}", &file_name(&to)),
         None => t_in(lang, "port.imported").replace("{n}", "\u{2014}"),

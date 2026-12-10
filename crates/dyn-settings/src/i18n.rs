@@ -958,6 +958,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("whatsnew.card.see", "See", "Xem", "查看"),
     // ---- Scheduled cards (`22nd-notify schedule`): the card's title when none was given
     ("schedule.title", "Reminder", "Lời nhắc", "提醒"),
+    // ---- About › Settings file: an export aimed at the settings file in use
+    ("port.export.live", "That is the settings file in use. Choose another name or folder.", "Đó là tệp cài đặt đang dùng. Hãy chọn tên hoặc thư mục khác.", "这是正在使用的设置文件。请选择其他名称或文件夹。"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the
