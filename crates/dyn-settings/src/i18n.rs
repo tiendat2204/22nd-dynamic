@@ -204,7 +204,6 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Chỉnh âm lượng từng ứng dụng ở mục Ứng dụng trong bảng chọn đầu ra, như bộ trộn âm lượng của Windows.",
         "在输出选择器的“应用”中调节每个应用的音量，与 Windows 音量合成器相同。",
     ),
-    ("media.per_app_volume.unsupported", "Needs macOS 14.4 or later.", "Cần macOS 14.4 trở lên.", "需要 macOS 14.4 或更高版本。"),
     ("island.apps", "Apps", "Ứng dụng", "应用"),
     ("island.mixer.empty", "No app is playing sound", "Không có ứng dụng nào đang phát", "没有应用在播放声音"),
     (

@@ -179,6 +179,9 @@ pub struct Display {
     pub repeat: Option<dyn_core::RepeatMode>,
     /// Audio outputs for the picker (`AudioState::picker_rows`).
     pub outputs: Vec<dyn_core::OutputRow>,
+    /// The per-app mixer's apps (`Some` while `media.per_app_volume` is on
+    /// and supported: the picker gets its Apps view).
+    pub mixer: Option<dyn_core::mixer::MixerState>,
     // ---- Wave C (`crate::glance`)
     /// "Up Next" peek: "Title · Artist" for a moment after a track change —
     /// the compact pill widens to it (floating) or shows it in the row under
@@ -488,6 +491,9 @@ define_class!(
             if !with(|i| i.event_in_island(e)).unwrap_or(false) {
                 return;
             }
+            if with(|i| i.mixer_from_event(e, true)).unwrap_or(false) {
+                return;
+            }
             if with(|i| i.seek_from_event(e)).unwrap_or(false) {
                 return;
             }
@@ -519,6 +525,9 @@ define_class!(
             if with(|i| i.drag_move(e)).unwrap_or(false) {
                 return;
             }
+            if with(|i| i.mixer_from_event(e, false)).unwrap_or(false) {
+                return;
+            }
             with(|i| i.seek_from_event(e));
         }
 
@@ -537,6 +546,7 @@ define_class!(
                 }
             });
             with(|i| i.commit_seek());
+            with(|i| i.commit_mixer());
         }
 
         #[unsafe(method(actionPrev:))]
@@ -572,6 +582,21 @@ define_class!(
             let Some(slot) = s.and_then(|s| s.downcast_ref::<NSButton>()).map(|b| b.tag()) else { return };
             if let Some(id) = with(|i| i.picker_device(slot.max(0) as usize)).flatten() {
                 self.fire(&format!("output:{id}"));
+            }
+        }
+        /// A caption of the picker's title row (tag 0 = Output, 1 = Apps).
+        #[unsafe(method(actionPickerView:))]
+        fn action_picker_view(&self, s: Option<&AnyObject>) {
+            let Some(tag) = s.and_then(|s| s.downcast_ref::<NSButton>()).map(|b| b.tag()) else { return };
+            let view = if tag == 1 { tok_layout::PickerView::Apps } else { tok_layout::PickerView::Outputs };
+            with(|i| i.set_picker_view(view));
+        }
+        /// A mixer row's mute toggle (its tag is the visible slot).
+        #[unsafe(method(actionMixerMute:))]
+        fn action_mixer_mute(&self, s: Option<&AnyObject>) {
+            let Some(slot) = s.and_then(|s| s.downcast_ref::<NSButton>()).map(|b| b.tag()) else { return };
+            if let Some(name) = with(|i| i.mixer_mute(slot.max(0) as usize)).flatten() {
+                self.fire(&name);
             }
         }
         #[unsafe(method(actionLyricsEarlier:))]
@@ -2303,7 +2328,7 @@ impl Island {
             shelf_count: self.shelf.count(),
             translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
-            mixer: None,
+            mixer: self.extras.mixer_rows(&d),
         }
     }
 
@@ -2319,9 +2344,75 @@ impl Island {
         if open && self.page.get() != Page::Media {
             self.set_page(Page::Media);
         }
+        let before = self.size_for(Mode::Expanded);
         self.extras.set_open(open);
         self.render_content();
         self.style_secondary(0.0);
+        // The Apps list may be taller than the media page: follow it.
+        if self.mode() == Mode::Expanded && self.size_for(Mode::Expanded) != before {
+            self.apply(Mode::Expanded, true);
+        }
+    }
+
+    /// Show the picker's Outputs or Apps list (a caption was clicked); the
+    /// island follows the Apps list's height.
+    pub fn set_picker_view(&self, view: tok_layout::PickerView) {
+        if !self.extras.set_view(view) {
+            return;
+        }
+        let before = self.size_for(Mode::Expanded);
+        self.render_content();
+        if self.mode() == Mode::Expanded && self.size_for(Mode::Expanded) != before {
+            self.apply(Mode::Expanded, true);
+        }
+    }
+
+    /// Mute toggle of the mixer row in visible `slot`: flips the app at once
+    /// and returns the action to send.
+    pub fn mixer_mute(&self, slot: usize) -> Option<String> {
+        let (i, key, muted) = {
+            let d = self.display.borrow();
+            let (i, a) = self.extras.app_at(&d, slot)?;
+            (i, a.key.clone(), !a.muted)
+        };
+        self.update_mixer_app(i, |a| a.muted = muted);
+        Some(dyn_core::mixer::MixerAction::Mute { key, muted }.encode())
+    }
+
+    /// Press (`down`) or drag on a mixer slider: the row holds the level under
+    /// the pointer and the app follows at once. Whether the event was taken.
+    fn mixer_from_event(&self, e: &NSEvent, down: bool) -> bool {
+        let held = self.extras.drag().map(|(i, _)| i);
+        if !down && held.is_none() {
+            return false;
+        }
+        if self.mode() != Mode::Expanded || self.page.get() != Page::Media || !self.extras.is_open() {
+            return false;
+        }
+        let Some((i, f)) = self.extras.slider_at(e.locationInWindow(), self.media_page_h(), held) else { return false };
+        let level = dyn_core::mixer::level_from_fraction(f);
+        let Some(key) = self.display.borrow().mixer.as_ref().and_then(|m| m.apps.get(i)).map(|a| a.key.clone()) else { return false };
+        if self.extras.drag() != Some((i, level)) {
+            self.extras.set_drag(Some((i, level)));
+            self.render_content();
+            self.host.fire(&dyn_core::mixer::MixerAction::Level { key, level }.encode());
+        }
+        true
+    }
+
+    /// The slider was let go: the row keeps the level until the mixer
+    /// reports it.
+    fn commit_mixer(&self) {
+        let Some((i, level)) = self.extras.drag() else { return };
+        self.extras.set_drag(None);
+        self.update_mixer_app(i, |a| a.level = level);
+    }
+
+    fn update_mixer_app(&self, i: usize, f: impl Fn(&mut dyn_core::mixer::MixerApp)) {
+        if let Some(a) = self.display.borrow_mut().mixer.as_mut().and_then(|m| m.apps.get_mut(i)) {
+            f(a);
+        }
+        self.render_content();
     }
 
     /// Device id behind the picker's visible row `slot`.
@@ -2335,7 +2426,7 @@ impl Island {
         if !self.extras.is_open() {
             return false;
         }
-        let rows = self.display.borrow().outputs.len();
+        let rows = self.extras.rows(&self.display.borrow());
         if self.extras.scroll(steps, rows, self.media_page_h()) {
             self.render_content();
         }

@@ -92,7 +92,7 @@ fn settable(id: u32, addr: PropertyAddress) -> bool {
     has(id, addr) && unsafe { AudioObjectIsPropertySettable(id, &addr, &mut out) } == 0 && out != 0
 }
 
-fn data_size(id: u32, addr: PropertyAddress) -> u32 {
+pub(crate) fn data_size(id: u32, addr: PropertyAddress) -> u32 {
     let mut size = 0u32;
     // SAFETY: valid pointers.
     let st = unsafe { AudioObjectGetPropertyDataSize(id, &addr, 0, std::ptr::null(), &mut size) };
@@ -103,7 +103,7 @@ fn data_size(id: u32, addr: PropertyAddress) -> u32 {
     }
 }
 
-fn get_string(id: u32, addr: PropertyAddress) -> Option<String> {
+pub(crate) fn get_string(id: u32, addr: PropertyAddress) -> Option<String> {
     let mut s: CFStringRef = std::ptr::null();
     let mut size = std::mem::size_of::<CFStringRef>() as u32;
     // SAFETY: the HAL returns a +1 CFString into `s`.

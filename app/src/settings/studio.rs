@@ -1317,6 +1317,18 @@ fn media_page(p: &mut Page) {
         |c| VisualizerStyle::ALL.iter().position(|s| *s == c.media.visualizer_style).unwrap_or(0),
         |c, i| c.media.visualizer_style = VisualizerStyle::ALL[i.min(VisualizerStyle::ALL.len() - 1)],
     );
+
+    // Process taps: macOS 14.4+ only (hidden below). Off by default: turning
+    // it on asks for the audio-capture permission.
+    if dyn_mac_system::mixer::supported() {
+        p.card(Some(t("media.group.mixer")));
+        p.toggle(
+            t("media.per_app_volume"),
+            Some(t("media.per_app_volume.desc")),
+            |c| c.media.per_app_volume,
+            |c, v| c.media.per_app_volume = v,
+        );
+    }
 }
 
 fn system_page(p: &mut Page) {

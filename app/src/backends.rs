@@ -16,7 +16,8 @@ use dyn_core::EventSink;
 use crate::settings::Config;
 use dyn_core::hotkey::HotkeyAction;
 use dyn_weather::{WeatherConfig, WeatherService};
-use dyn_mac_system::{DownloadWatcher, GlobalHotkey, KeepAwake};
+use dyn_core::mixer::MixerAction;
+use dyn_mac_system::{AppVolumeMixer, DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
     sink: EventSink,
@@ -34,6 +35,9 @@ struct Backends {
     /// The Studio's shortcut recorder listens: the shortcut is unregistered meanwhile (it
     /// would toggle the island and never reach the recorder).
     hotkey_suspended: bool,
+    /// `media.per_app_volume` (macOS 14.4+): the process-tap mixer (actions
+    /// `mixer-level:…`, `mixer-mute:…`). Dropping it gives every app its own path back.
+    mixer: Option<AppVolumeMixer>,
 }
 
 thread_local! {
@@ -44,8 +48,13 @@ thread_local! {
 /// `Audio` / `Power`, groups filtered by the settings) and keep it for the backends; returns
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
+    // A crashed run's taps would keep apps muted: destroy them first.
+    let orphans = dyn_mac_system::mixer::destroy_orphans();
+    if orphans > 0 {
+        eprintln!("22nd Dynamic: removed {orphans} leftover mixer taps");
+    }
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None }));
     sink
 }
 
@@ -76,7 +85,26 @@ pub fn apply(cfg: &Config) {
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
         }
+        // Turned on: start (and ask for the audio-capture permission the first time).
+        if cfg.media.per_app_volume != b.mixer.is_some() {
+            b.mixer = if cfg.media.per_app_volume { AppVolumeMixer::start(b.sink.clone()) } else { None };
+        }
     });
+}
+
+/// The mixer runs (on, and macOS 14.4+): the picker gets its Apps view.
+pub fn mixer_on() -> bool {
+    B.with(|b| b.borrow().as_ref().is_some_and(|b| b.mixer.is_some()))
+}
+
+/// Quit: give every tapped app its own path back now.
+pub fn shutdown_mixer() {
+    B.with(|b| {
+        if let Some(b) = b.borrow_mut().as_mut() {
+            b.mixer = None;
+        }
+    });
+    dyn_mac_system::mixer::teardown_all();
 }
 
 /// The Studio's shortcut recorder starts (`true`) / stops listening: the global shortcut is
@@ -92,6 +120,17 @@ pub fn suspend_hotkey(on: bool) {
 /// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
 /// `weather-refresh`.
 pub fn action(name: &str) -> bool {
+    if let Some(a) = MixerAction::parse(name) {
+        B.with(|b| {
+            if let Some(m) = b.borrow().as_ref().and_then(|b| b.mixer.as_ref()) {
+                match a {
+                    MixerAction::Level { key, level } => m.set_level(&key, level),
+                    MixerAction::Mute { key, muted } => m.set_muted(&key, muted),
+                }
+            }
+        });
+        return true;
+    }
     if name == "weather-refresh" {
         B.with(|b| {
             if let Some(w) = b.borrow().as_ref().and_then(|b| b.weather.as_ref()) {

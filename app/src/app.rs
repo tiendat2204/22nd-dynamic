@@ -41,7 +41,10 @@ define_class!(
             let cfg = settings::load();
             let fake_notch = args.iter().any(|a| a == "--fake-notch") || cfg.island.fake_notch;
             let demo_split = args.iter().any(|a| a == "--demo-split");
-            let demo = demo_split || args.iter().any(|a| a == "--demo");
+            // `--demo-mixer`: the demo with an output and fake mixer apps; the
+            // picker opens on its Apps view (no audio is touched).
+            let demo_mixer = args.iter().any(|a| a == "--demo-mixer");
+            let demo = demo_split || demo_mixer || args.iter().any(|a| a == "--demo");
 
             // Dev: `--widget-preview=shelf|timer` shows one widget in a plain window.
             if let Some(kind) = widgets::Preview::from_args(&args) {
@@ -118,6 +121,8 @@ define_class!(
                     has_translation: settings::read(|c| c.lyrics.show_translation),
                     clock: clock_string(),
                     accent: Some((0.98, 0.45, 0.62)),
+                    outputs: if demo_mixer { dyn_core::mixer::demo_outputs() } else { Vec::new() },
+                    mixer: demo_mixer.then(dyn_core::mixer::demo),
                     ..Default::default()
                 }));
                 match no_media {
@@ -183,14 +188,24 @@ define_class!(
                     None => settings::open_studio(mtm),
                 }
             }
-            if args.iter().any(|a| a == "--expanded") {
+            if args.iter().any(|a| a == "--expanded") || demo_mixer {
                 let i = island.clone();
                 island::dispatch_after(0.6, move || i.apply(island::Mode::Expanded, true));
+            }
+            if demo_mixer {
+                island::dispatch_after(1.4, || {
+                    island::with(|i| {
+                        i.toggle_picker();
+                        i.set_picker_view(dyn_style::layout::PickerView::Apps);
+                    });
+                });
             }
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _n: &NSNotification) {
+            // Tapped apps get their own path back before the process ends.
+            crate::backends::shutdown_mixer();
             settings::flush();
         }
     }

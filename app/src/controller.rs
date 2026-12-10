@@ -95,6 +95,8 @@ struct State {
     last_download: Option<PathBuf>,
     /// The latest weather (`weather.*`) and the city it was asked for.
     weather: Option<crate::glance::WeatherSeen>,
+    /// The per-app mixer's latest apps (`Event::Mixer`).
+    mixer: Option<dyn_core::mixer::MixerState>,
 }
 
 thread_local! {
@@ -318,7 +320,11 @@ fn handle(ev: Event) {
             refresh();
             crate::settings::refresh_studio();
         }
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Mixer(_) => {}
+        Event::Mixer(m) => {
+            STATE.with(|s| s.borrow_mut().mixer = Some(m));
+            refresh();
+        }
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
         Event::Hotkey(h) => crate::input::hotkey(h),
     }
 }
@@ -988,6 +994,7 @@ pub fn refresh() {
         d.lyric_next = lyric_next;
         d.monitor = monitor;
         d.outputs = outputs;
+        d.mixer = crate::backends::mixer_on().then(|| STATE.with(|s| s.borrow().mixer.clone()).unwrap_or_default());
         (d.translation, d.has_translation) = translation;
         (d.lyric_prev, d.lyric_after, d.lyric_idx, d.karaoke) = area;
         d.track_offset = now.as_ref().map_or(0.0, |n| crate::settings::read(|c| c.lyrics.track_offset(&n.artist, &n.title)));

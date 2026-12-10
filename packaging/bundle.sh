@@ -55,9 +55,10 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSBluetoothAlwaysUsageDescription</key><string>Show your AirPods and Bluetooth headphones when they connect.</string>
   <key>NSAppleEventsUsageDescription</key><string>Control music apps and jump to the browser tab that is playing.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Set each app's volume from the island (Per-app volume). Audio is only scaled and played back, never recorded or saved.</string>
 </dict>
 </plist>
 PLIST
 
-codesign --force --deep --options runtime --sign "$IDENTITY" "$OUT"
+codesign --force --deep --options runtime --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$OUT"
 echo "built: $OUT"

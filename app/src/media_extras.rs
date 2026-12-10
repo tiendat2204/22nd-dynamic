@@ -2,16 +2,23 @@
 //! repeat beside the transport (shown only when the player supports them),
 //! the audio output button in the tab row and the output picker it opens — a
 //! sheet over the media page listing the output devices (glyph, name,
-//! checkmark on the default; a click sets the default output).
+//! checkmark on the default; a click sets the default output). With the
+//! per-app mixer on (`media.per_app_volume`, macOS 14.4+) the sheet's title
+//! row has two captions, Output and Apps; the Apps view lists one row per
+//! app (its icon, name, a level slider drawn like the progress bar, a mute
+//! toggle). The slider is dragged through the island's mouse events
+//! ([`MediaExtras::slider_at`]).
 //!
 //! A child of [`crate::island`], so it builds from the island's own view
 //! helpers. The island hooks it in at its build, layout, render, page / mode
 //! change and secondary-style points.
 
 use super::*;
+use dyn_core::mixer::{MixerApp, MixerState};
 use dyn_core::OutputRow;
-use dyn_style::layout::{output_rect, picker, Rect as TokRect, OUTPUT_GLYPH_PT};
+use dyn_style::layout::{mixer, output_rect, picker, PickerView, Rect as TokRect, OUTPUT_GLYPH_PT};
 use dyn_style::look;
+use std::collections::HashMap;
 
 /// Row slots built once: enough for the tallest media page.
 const SLOTS: usize = 8;
@@ -41,6 +48,16 @@ struct Row {
     check: Retained<NSImageView>,
 }
 
+/// One row of the Apps view.
+struct MixRow {
+    root: Retained<NSView>,
+    icon: Retained<NSImageView>,
+    name: Retained<NSTextField>,
+    track: Retained<NSView>,
+    fill: Retained<CALayer>,
+    mute: Retained<NSButton>,
+}
+
 pub(super) struct MediaExtras {
     shuffle: Retained<NSButton>,
     repeat: Retained<NSButton>,
@@ -49,11 +66,23 @@ pub(super) struct MediaExtras {
     sheet: Retained<NSView>,
     caption: Retained<NSTextField>,
     rows: Vec<Row>,
+    /// "APPS" right of "OUTPUT" while the mixer is on; both captions are
+    /// buttons that switch the view.
+    apps_caption: Retained<NSTextField>,
+    view_hits: [Retained<NSButton>; 2],
+    mix: Vec<MixRow>,
+    /// "No app is playing sound" / the permission hint, on the first row.
+    note: Retained<NSTextField>,
     open: Cell<bool>,
-    /// First device shown (the list scrolls with the wheel).
+    /// First row shown (the list scrolls with the wheel).
     first: Cell<usize>,
     /// Device ids of the shown slots (what a row click selects).
     slot_ids: RefCell<Vec<u32>>,
+    view: Cell<PickerView>,
+    /// A slider being dragged: (app index, level); the row holds it.
+    drag: Cell<Option<(usize, f32)>>,
+    /// App icons by key (`None`: none found, the row shows a glyph).
+    icons: RefCell<HashMap<String, Option<Retained<NSImage>>>>,
 }
 
 impl MediaExtras {
@@ -119,6 +148,50 @@ impl MediaExtras {
             sheet.addSubview(&row);
             rows.push(Row { root: row, icon, name, check });
         }
+        let apps_caption = role_label(mtm, TextRole::Source);
+        apps_caption.setHidden(true);
+        sheet.addSubview(&apps_caption);
+        // Caption hits: 0 = Output, 1 = Apps (above the captions).
+        let view_hits = [0isize, 1].map(|tag| {
+            // SAFETY: `host` lives as long as the panel and implements `actionPickerView:`.
+            let hit = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(""), Some(host), Some(sel!(actionPickerView:)), mtm) };
+            hit.setBordered(false);
+            hit.setTransparent(true);
+            hit.setTag(tag);
+            hit.setHidden(true);
+            sheet.addSubview(&hit);
+            hit
+        });
+        let mut mix = Vec::with_capacity(SLOTS);
+        for slot in 0..SLOTS {
+            let root = layer_view(mtm, NSRect::ZERO);
+            root.setHidden(true);
+            let icon = NSImageView::new(mtm);
+            icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            let name = label(mtm, 13.0, unsafe { NSFontWeightRegular }, Label::Primary.alpha());
+            let track = layer_view(mtm, NSRect::ZERO);
+            {
+                let l = layer(&track);
+                l.setCornerRadius(CGFloat::from(tok_layout::track_radius(false)));
+                l.setMasksToBounds(true);
+            }
+            let fill = CALayer::new();
+            fill.setAnchorPoint(CGPoint::ZERO);
+            fill.setPosition(CGPoint::ZERO);
+            layer(&track).addSublayer(&fill);
+            for v in [&*icon as &NSView, &name, &track] {
+                crate::accessibility::set_decorative(v);
+                root.addSubview(v);
+            }
+            let mute = symbol_button(mtm, "speaker.wave.2.fill", ROW_PT, host, sel!(actionMixerMute:));
+            mute.setTag(slot as isize);
+            root.addSubview(&mute);
+            sheet.addSubview(&root);
+            mix.push(MixRow { root, icon, name, track, fill, mute });
+        }
+        let note = label(mtm, 13.0, unsafe { NSFontWeightRegular }, Label::Secondary.alpha());
+        note.setHidden(true);
+        sheet.addSubview(&note);
         root.addSubview(&sheet);
         MediaExtras {
             shuffle,
@@ -127,10 +200,99 @@ impl MediaExtras {
             sheet,
             caption,
             rows,
+            apps_caption,
+            view_hits,
+            mix,
+            note,
             open: Cell::new(false),
             first: Cell::new(0),
             slot_ids: RefCell::new(Vec::new()),
+            view: Cell::new(PickerView::Outputs),
+            drag: Cell::new(None),
+            icons: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// What the sheet lists (Outputs whenever the mixer is off).
+    pub(super) fn view(&self, d: &Display) -> PickerView {
+        if d.mixer.is_some() {
+            self.view.get()
+        } else {
+            PickerView::Outputs
+        }
+    }
+
+    /// Show `view`'s list (from the top); whether it changed.
+    pub(super) fn set_view(&self, view: PickerView) -> bool {
+        if self.view.replace(view) == view {
+            return false;
+        }
+        self.first.set(0);
+        self.drag.set(None);
+        true
+    }
+
+    /// Apps listed while the open sheet shows them (`PageState::mixer`).
+    pub(super) fn mixer_rows(&self, d: &Display) -> Option<usize> {
+        let m = d.mixer.as_ref()?;
+        (self.open.get() && self.view(d) == PickerView::Apps).then_some(m.apps.len())
+    }
+
+    /// Rows listed in the current view.
+    pub(super) fn rows(&self, d: &Display) -> usize {
+        match self.view(d) {
+            PickerView::Outputs => d.outputs.len(),
+            PickerView::Apps => d.mixer.as_ref().map_or(0, |m| m.apps.len()),
+        }
+    }
+
+    pub(super) fn set_drag(&self, drag: Option<(usize, f32)>) {
+        self.drag.set(drag);
+    }
+
+    pub(super) fn drag(&self) -> Option<(usize, f32)> {
+        self.drag.get()
+    }
+
+    /// The slider under a mouse event at `window_point` (pages-rect
+    /// coordinates from the sheet): on a press, the row's grab rect must
+    /// contain it; while dragging (`row` = the held app) any height does.
+    /// Returns (app index, track fraction).
+    pub(super) fn slider_at(&self, window_point: NSPoint, page_h: f32, row: Option<usize>) -> Option<(usize, f32)> {
+        let s = picker::sheet(page_h);
+        let p = self.sheet.convertPoint_fromView(window_point, None);
+        let local = (p.x as f32 + s.x, s.y + s.h - p.y as f32);
+        let parts = |slot: usize| mixer::row_parts(picker::row(slot));
+        if let Some(i) = row {
+            return Some((i, mixer::fraction_at(&parts(0), local.0)));
+        }
+        let first = self.first.get();
+        (0..SLOTS).find_map(|slot| {
+            let g = mixer::grab(&parts(slot));
+            let hit = local.0 >= g.x && local.0 < g.right() && local.1 >= g.y && local.1 < g.bottom();
+            hit.then(|| (first + slot, mixer::fraction_at(&parts(slot), local.0)))
+        })
+    }
+
+    /// The icon of app `a`: its running process's, else the installed app's
+    /// (by bundle id), cached by key.
+    fn icon_for(&self, a: &MixerApp) -> Option<Retained<NSImage>> {
+        self.icons
+            .borrow_mut()
+            .entry(a.key.clone())
+            .or_insert_with(|| {
+                let running = (a.pid != 0)
+                    .then(|| objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(a.pid as i32))
+                    .flatten()
+                    .and_then(|r| r.icon());
+                running.or_else(|| {
+                    let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+                    let url = ws.URLForApplicationWithBundleIdentifier(&NSString::from_str(&a.key))?;
+                    let path = url.path()?;
+                    Some(ws.iconForFile(&path))
+                })
+            })
+            .clone()
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -150,6 +312,22 @@ impl MediaExtras {
             row.name.setFrame(inside(name, r));
             row.check.setFrame(inside(check, r));
         }
+        let tab = |v| picker::view_tab(v);
+        self.apps_caption.setFrame(inside(tab(PickerView::Apps), s));
+        for (hit, v) in self.view_hits.iter().zip([PickerView::Outputs, PickerView::Apps]) {
+            hit.setFrame(inside(picker::view_tab_hit(v), s));
+        }
+        for (slot, row) in self.mix.iter().enumerate() {
+            let r = picker::row(slot);
+            row.root.setFrame(inside(r, s));
+            let parts = mixer::row_parts(r);
+            row.icon.setFrame(inside(parts.icon, r));
+            row.name.setFrame(inside(parts.name, r));
+            row.track.setFrame(inside(parts.track, r));
+            row.mute.setFrame(inside(parts.mute, r));
+        }
+        let first = picker::row(0);
+        self.note.setFrame(inside(TokRect::new(first.x + 8.0, first.y + (first.h - 18.0) / 2.0, first.w - 16.0, 18.0), s));
     }
 
     /// Shuffle / repeat state and tint, the output button, the picker rows.
@@ -183,13 +361,34 @@ impl MediaExtras {
 
         let (r, g, b, a) = look::picker_sheet(crate::accessibility::increase_contrast());
         layer(&self.sheet).setBackgroundColor(Some(&color(r, g, b, a).CGColor()));
+        let view = self.view(d);
+        let mixer_on = d.mixer.is_some();
+        self.apps_caption.setHidden(!mixer_on);
+        for hit in &self.view_hits {
+            hit.setHidden(!mixer_on);
+        }
+        // With the mixer on the captions double as the view switch: the shown
+        // one is Primary, the other Tertiary. Off: the caption's own colour.
+        let caption_color = |on: bool| {
+            if mixer_on {
+                ramp(if on { Label::Primary } else { Label::Tertiary })
+            } else {
+                color(1.0, 1.0, 1.0, tokens::style(TextRole::Source).alpha)
+            }
+        };
+        self.caption.setTextColor(Some(&caption_color(view == PickerView::Outputs)));
         set_role_text(&self.caption, TextRole::Source, crate::settings::t("island.output"));
-        let shown = picker::visible(d.outputs.len(), self.first.get(), page_h);
+        if mixer_on {
+            self.apps_caption.setTextColor(Some(&caption_color(view == PickerView::Apps)));
+            set_role_text(&self.apps_caption, TextRole::Source, crate::settings::t("island.apps"));
+        }
+        let shown = picker::visible(self.rows(d), self.first.get(), page_h);
         self.first.set(shown.start);
+        let devices = view == PickerView::Outputs;
         let mut ids = Vec::new();
         for (slot, row) in self.rows.iter().enumerate() {
             let i = shown.start + slot;
-            let item: Option<&OutputRow> = d.outputs.get(i).filter(|_| i < shown.end);
+            let item: Option<&OutputRow> = d.outputs.get(i).filter(|_| devices && i < shown.end);
             row.root.setHidden(item.is_none());
             let Some(o) = item else { continue };
             ids.push(o.id);
@@ -206,6 +405,65 @@ impl MediaExtras {
             row.root.setAccessibilityLabel(Some(&NSString::from_str(&o.name)));
         }
         *self.slot_ids.borrow_mut() = ids;
+        let apps: &[MixerApp] = match (&d.mixer, view) {
+            (Some(m), PickerView::Apps) => &m.apps,
+            _ => &[],
+        };
+        for (slot, row) in self.mix.iter().enumerate() {
+            let i = shown.start + slot;
+            let app = apps.get(i).filter(|_| i < shown.end);
+            row.root.setHidden(app.is_none());
+            let Some(a) = app else { continue };
+            let level = match self.drag.get() {
+                Some((at, l)) if at == i => l,
+                _ => a.level,
+            };
+            self.render_mix_row(row, a, level, d.accent);
+        }
+        let note = match (&d.mixer, view) {
+            (Some(MixerState { blocked: true, .. }), PickerView::Apps) => Some("island.mixer.blocked"),
+            (Some(m), PickerView::Apps) if m.apps.is_empty() => Some("island.mixer.empty"),
+            _ => None,
+        };
+        self.note.setHidden(note.is_none());
+        if let Some(key) = note {
+            self.note.setStringValue(&NSString::from_str(crate::settings::t(key)));
+        }
+    }
+
+    fn render_mix_row(&self, row: &MixRow, a: &MixerApp, level: f32, accent: Option<(f64, f64, f64)>) {
+        let high = crate::accessibility::increase_contrast();
+        row.name.setStringValue(&NSString::from_str(&a.name));
+        match self.icon_for(a) {
+            Some(img) => {
+                row.icon.setImage(Some(&img));
+                row.icon.setContentTintColor(None);
+            }
+            None => {
+                row.icon.setImage(symbol("music.note", ROW_PT).as_deref());
+                row.icon.setContentTintColor(Some(&ramp(Label::Secondary)));
+            }
+        }
+        let t = row.track.frame().size;
+        // No implicit animation: the fill follows the pointer exactly.
+        objc2_quartz_core::CATransaction::begin();
+        objc2_quartz_core::CATransaction::setDisableActions(true);
+        layer(&row.track).setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
+        row.fill.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(t.width * CGFloat::from(dyn_core::mixer::clamp_level(level)), t.height)));
+        let fill = if a.muted { contrast_rgba((1.0, 1.0, 1.0, Label::Tertiary.alpha()), high) } else { contrast_rgba(look::progress_fill(accent, true), high) };
+        row.fill.setBackgroundColor(Some(&rgba(fill).CGColor()));
+        objc2_quartz_core::CATransaction::commit();
+        let symbol_name = if a.muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" };
+        if let Some(img) = symbol(symbol_name, ROW_PT) {
+            row.mute.setImage(Some(&img));
+        }
+        let mute_tint = if a.muted { tint(look::toggle_tint(accent, true)) } else { ramp(Label::Secondary) };
+        row.mute.setContentTintColor(Some(&mute_tint));
+        use crate::accessibility::set_label;
+        set_label(&row.mute, crate::settings::t(if a.muted { "island.mixer.unmute" } else { "island.mixer.mute" }));
+        row.root.setAccessibilityElement(true);
+        let title = crate::settings::t("island.mixer.volume").replace("{n}", &a.name);
+        row.root.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title}, {}%", dyn_core::mixer::percent(level)))));
     }
 
     /// The output glyph's tint while the picker is closed (the gear's).
@@ -220,6 +478,7 @@ impl MediaExtras {
         if self.open.replace(open) == open {
             return false;
         }
+        self.drag.set(None);
         if open {
             self.first.set(0);
             self.sheet.setHidden(false);
@@ -229,6 +488,12 @@ impl MediaExtras {
             self.sheet.setHidden(true);
         }
         true
+    }
+
+    /// App behind visible mixer row `slot` (`d`'s apps).
+    pub(super) fn app_at<'a>(&self, d: &'a Display, slot: usize) -> Option<(usize, &'a MixerApp)> {
+        let i = self.first.get() + slot;
+        d.mixer.as_ref()?.apps.get(i).map(|a| (i, a))
     }
 
     /// Device id behind visible row `slot`.
