@@ -3477,7 +3477,9 @@ impl Island {
         let body = &self.views.bubble.body;
         let springs = self.springs.get();
         let m = timing::Materialize::under(&springs);
-        let step = if springs.fade { timing::MaterializeStep::Rest } else { m.step(show, was_out, animate) };
+        // A grow / shrink still in flight (or in its delay): where it is.
+        let running = if motion::moving(body, &["Scale.X"])? { motion::state(body, "Scale.X")?.map(|(s, _)| s) } else { None };
+        let step = m.step(show, was_out, animate, running);
         let c = self.compositor();
         match step {
             timing::MaterializeStep::Keep => Ok(()),
@@ -3487,10 +3489,11 @@ impl Island {
                 }
                 body.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })
             }
-            timing::MaterializeStep::Grow { from } => {
+            timing::MaterializeStep::Grow { from, carry } => {
                 self.anchor_bubble_body(island)?;
                 for p in ["Scale.X", "Scale.Y"] {
-                    motion::spring_from(c, body, p, from as f32, 0.0, 1.0, springs.pop, delay)?;
+                    let v = if carry { motion::state(body, p)?.map_or(0.0, |(_, v)| v) } else { 0.0 };
+                    motion::spring_from(c, body, p, from as f32, v as f32, 1.0, springs.pop, delay)?;
                 }
                 Ok(())
             }

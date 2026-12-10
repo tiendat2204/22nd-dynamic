@@ -224,13 +224,19 @@ impl Materialize {
     /// back to `scale_from` when it goes (fading meanwhile), keeps whatever
     /// runs when nothing changed, and rests at 1 when the change doesn't
     /// animate (`animate` false) or the motion budget has no scale.
-    pub fn step(&self, show: bool, was: bool, animate: bool) -> MaterializeStep {
+    /// `running`: the scale a grow / shrink still in flight is at (held at
+    /// its start during its delay); a reversal grows on from there instead
+    /// of jumping back to `scale_from`.
+    pub fn step(&self, show: bool, was: bool, animate: bool, running: Option<f64>) -> MaterializeStep {
         if !animate || self.scale_from >= 1.0 || !self.scale_from.is_finite() {
             MaterializeStep::Rest
         } else if show == was {
             MaterializeStep::Keep
         } else if show {
-            MaterializeStep::Grow { from: self.scale_from }
+            match running.filter(|s| s.is_finite()) {
+                Some(s) => MaterializeStep::Grow { from: s.clamp(self.scale_from, 1.0), carry: true },
+                None => MaterializeStep::Grow { from: self.scale_from, carry: false },
+            }
         } else {
             MaterializeStep::Shrink { to: self.scale_from }
         }
@@ -257,8 +263,8 @@ pub enum MaterializeStep {
     Rest,
     /// Leave a running grow / shrink alone.
     Keep,
-    /// Spring from `from` to 1.
-    Grow { from: f64 },
+    /// Spring from `from` to 1 (`carry`: keeping the running velocity).
+    Grow { from: f64, carry: bool },
     /// Spring from where it is to `to`.
     Shrink { to: f64 },
 }
@@ -369,15 +375,22 @@ mod tests {
         assert_eq!(Materialize::anchor(Rect::new(55.0, 48.0, 380.0, 84.0), island), (0.5, 0.0));
         assert_eq!(Materialize::anchor(Rect::new(0.0, 0.0, 0.0, 0.0), island), (0.5, 0.5));
         // Both ways: grows in, shrinks back out, nothing while it stays.
-        assert_eq!(MATERIALIZE.step(true, false, true), MaterializeStep::Grow { from: 0.6 });
-        assert_eq!(MATERIALIZE.step(false, true, true), MaterializeStep::Shrink { to: 0.6 });
+        assert_eq!(MATERIALIZE.step(true, false, true, None), MaterializeStep::Grow { from: 0.6, carry: false });
+        assert_eq!(MATERIALIZE.step(false, true, true, None), MaterializeStep::Shrink { to: 0.6 });
         for was in [false, true] {
-            assert_eq!(MATERIALIZE.step(was, was, true), MaterializeStep::Keep);
+            assert_eq!(MATERIALIZE.step(was, was, true, None), MaterializeStep::Keep);
         }
+        // Re-split during a merge: grows on from where the shrink is (still
+        // 1 during its delay), never snapping an opaque bubble to 0.6.
+        assert_eq!(MATERIALIZE.step(true, false, true, Some(1.0)), MaterializeStep::Grow { from: 1.0, carry: true });
+        assert_eq!(MATERIALIZE.step(true, false, true, Some(0.8)), MaterializeStep::Grow { from: 0.8, carry: true });
+        // An overshoot below the token or a bad value stays in range.
+        assert_eq!(MATERIALIZE.step(true, false, true, Some(0.5)), MaterializeStep::Grow { from: 0.6, carry: true });
+        assert_eq!(MATERIALIZE.step(true, false, true, Some(f64::NAN)), MaterializeStep::Grow { from: 0.6, carry: false });
         // Not animated, or the fade path (reduce motion): round at rest.
-        assert_eq!(MATERIALIZE.step(true, false, false), MaterializeStep::Rest);
-        assert_eq!(faded.step(true, false, true), MaterializeStep::Rest);
-        assert_eq!(faded.step(false, true, true), MaterializeStep::Rest);
+        assert_eq!(MATERIALIZE.step(true, false, false, None), MaterializeStep::Rest);
+        assert_eq!(faded.step(true, false, true, Some(0.8)), MaterializeStep::Rest);
+        assert_eq!(faded.step(false, true, true, None), MaterializeStep::Rest);
     }
 
     #[test]

@@ -115,7 +115,9 @@ pub fn direction(old: &str, new: &str) -> RollDir {
 /// metrics give them), so a row of per-character surfaces spaces exactly
 /// like the text drawn in one piece (kerning, tracking, tabular figures).
 /// A cluster of several characters gives its width to its first one.
-/// `None` when the clusters don't cover `text` exactly.
+/// `None` when the clusters don't cover `text` exactly. The Windows
+/// `DigitRow` assumes one character per cluster (digits, ':', '%'): the
+/// later characters of a multi-character cluster would stack on its first.
 pub fn cluster_advances(text: &str, clusters: &[(u16, f32)]) -> Option<Vec<f32>> {
     let mut out = Vec::with_capacity(text.chars().count());
     let mut chars = text.chars();
