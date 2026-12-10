@@ -170,6 +170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyn-rex"
+version = "0.1.0"
+dependencies = [
+ "dyn-core",
+]
+
+[[package]]
 name = "dyn-settings"
 version = "0.1.0"
 dependencies = [
@@ -1019,6 +1026,7 @@ dependencies = [
  "dyn-mac-system",
  "dyn-media",
  "dyn-quota",
+ "dyn-rex",
  "dyn-settings",
  "dyn-style",
  "dyn-weather",

@@ -12,6 +12,8 @@ mod backends;
 #[cfg(target_os = "macos")]
 mod controller;
 #[cfg(target_os = "macos")]
+mod dev;
+#[cfg(target_os = "macos")]
 mod digits;
 #[cfg(target_os = "macos")]
 mod dock;

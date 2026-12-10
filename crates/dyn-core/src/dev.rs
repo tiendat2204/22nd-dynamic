@@ -1,0 +1,586 @@
+//! Developer activities: a long command finished (from a Rex block or the
+//! shell integration snippet), as the island sees it.
+//!
+//! Pure and platform-free: command-name shortening (arguments trimmed, so a
+//! token passed as a flag never reaches the island), duration text, the
+//! threshold / ignore list / "terminal is frontmost" rule, and
+//! [`DoneMerger`], which prefers the shell snippet's report (it has the exit
+//! code and the full command name) over the one Rex derives for the same
+//! block.
+//!
+//! The apps only adapt: they feed [`CommandEvent`]s in, ask
+//! [`DevRules::should_show`] with the frontmost app, and draw the card.
+
+use serde::{Deserialize, Serialize};
+
+/// Longest shortened command name (characters, ellipsis included).
+pub const NAME_MAX: usize = 28;
+/// Default threshold: a command that ran at least this long is reported.
+pub const DEFAULT_THRESHOLD_SECS: u32 = 10;
+/// Threshold range offered in Studio (seconds).
+pub const THRESHOLD_RANGE: (u32, u32) = (2, 3600);
+/// Seconds a Rex-derived report waits for the shell snippet's report of the
+/// same block (which carries the exit code) before it is shown on its own.
+pub const MERGE_GRACE_SECS: f64 = 1.5;
+
+/// Interactive or long-lived commands that never produce a "finished" card
+/// (editors, pagers, remote shells, monitors, watchers, dev servers, REPLs).
+/// An entry of several words matches when the command starts with its first
+/// word and contains the others (`tail -f` matches `tail -n 50 -f log`).
+pub const DEFAULT_IGNORE: &[&str] = &[
+    "vim", "nvim", "vi", "nano", "emacs", "hx", "micro", "less", "more", "most", "man", "ssh", "mosh", "et", "top", "htop",
+    "btop", "glances", "watch", "tail -f", "tail -F", "journalctl -f", "cargo watch", "bacon", "tmux", "screen", "zellij",
+    "fzf", "lazygit", "tig", "k9s", "psql", "mysql", "sqlite3", "redis-cli", "irb", "ghci", "claude", "codex",
+    "npm run dev", "npm start", "pnpm dev", "pnpm run dev", "yarn dev", "bun dev", "bun run dev", "vite", "next dev",
+    "rails server", "rails s", "flask run", "uvicorn", "hugo server", "jekyll serve", "python -m http.server",
+];
+
+/// Where a finished command ran.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSource {
+    /// A Rex block (from the Rex server's event stream).
+    Rex {
+        session_id: String,
+        block_id: String,
+        /// The session / block name shown on the card.
+        #[serde(default)]
+        label: String,
+    },
+    /// The shell integration snippet (any terminal).
+    Shell {
+        /// `$TERM_PROGRAM` (`Apple_Terminal`, `iTerm.app`, `vscode`, `rex`, …); may be empty.
+        #[serde(default)]
+        term: String,
+        /// macOS: `$__CFBundleIdentifier` of the terminal app; empty when unknown.
+        #[serde(default)]
+        bundle: String,
+        /// `$REX_BLOCK` when the shell runs inside Rex (merges with the Rex report).
+        #[serde(default)]
+        rex_block: String,
+    },
+}
+
+/// A command finished.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandEvent {
+    /// The command (any length; shortened with [`short_command`] for display).
+    pub name: String,
+    /// Exit code; `None` when the source cannot tell (a Rex block's command).
+    #[serde(default)]
+    pub exit: Option<i32>,
+    /// How long it ran, in milliseconds; `None` when unknown (it was already
+    /// running when we started watching).
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    pub source: CommandSource,
+}
+
+impl CommandEvent {
+    /// Success tick (`Some(true)`), error (`Some(false)`), or unknown exit.
+    pub fn succeeded(&self) -> Option<bool> {
+        self.exit.map(|c| c == 0)
+    }
+
+    /// The Rex block this ran in, if known (either source).
+    pub fn rex_block(&self) -> Option<&str> {
+        match &self.source {
+            CommandSource::Rex { block_id, .. } => Some(block_id),
+            CommandSource::Shell { rex_block, .. } if !rex_block.is_empty() => Some(rex_block),
+            CommandSource::Shell { .. } => None,
+        }
+    }
+
+    /// The card's display name ([`short_command`]).
+    pub fn short_name(&self) -> String {
+        short_command(&self.name)
+    }
+}
+
+/// What developer sources report to the app (`Event::Dev`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevEvent {
+    /// Rex blocks running a command or a working program, after every
+    /// change (empty: nothing runs).
+    RexRunning(Vec<crate::rex::RunningBlock>),
+    /// A Rex block waits for the user, finished or failed (or stopped waiting).
+    RexStatus(crate::rex::StatusChange),
+    /// A command finished (a Rex block or the shell snippet).
+    CommandDone(CommandEvent),
+    /// Rex quit, cannot be reached, or was turned off: drop every Rex activity.
+    RexGone,
+}
+
+// ---------------------------------------------------------------- names
+
+/// Wrappers skipped before the real program (`sudo cargo build` → `cargo build`).
+const WRAPPERS: &[&str] = &["sudo", "doas", "env", "time", "nohup", "nice", "command", "builtin", "exec", "noglob", "caffeinate", "rtk"];
+
+/// Wrapper flags followed by a value.
+const WRAPPER_VALUE_FLAGS: &[&str] = &["-n", "-u", "-g", "-C", "-D", "-p", "-h", "-S", "-T", "-U", "-r", "-t"];
+
+/// Tools whose first argument is a subcommand worth keeping (`cargo build`).
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "cargo", "git", "npm", "pnpm", "yarn", "bun", "deno", "go", "docker", "podman", "kubectl", "helm", "brew", "pip", "pip3",
+    "uv", "poetry", "swift", "terraform", "tofu", "gradle", "gradlew", "mvn", "dotnet", "rustup", "gh", "npx", "bunx", "pnpx",
+    "pod", "flutter", "dart", "just", "make", "mise", "nx", "turbo", "rails", "bundle", "mix", "composer", "xcrun", "zig",
+    "stack", "cabal", "sbt", "bazel", "pulumi", "aws", "gcloud", "az", "fly", "vercel", "wrangler", "rex",
+];
+
+/// Runners whose subcommand runs a named script (`npm run build`): keep both.
+const SCRIPT_RUNNERS: &[&str] = &["npm", "pnpm", "yarn", "bun"];
+
+fn is_env_assignment(tok: &str) -> bool {
+    match tok.split_once('=') {
+        Some((k, _)) => {
+            let mut c = k.chars();
+            c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        None => false,
+    }
+}
+
+fn basename(tok: &str) -> &str {
+    let t = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    let t = t.strip_suffix(".exe").unwrap_or(t);
+    t.trim_start_matches('-')
+}
+
+/// A word that can stand for a subcommand / script name (not a flag, path,
+/// assignment, URL or quoted text).
+fn is_word(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.starts_with('-')
+        && tok.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | '@'))
+        && !tok.contains("..")
+}
+
+/// The command's words after leading `NAME=value` assignments and wrappers
+/// (with a wrapper's own flags), the program as a basename. First line only.
+pub fn command_words(cmdline: &str) -> Vec<String> {
+    let line = cmdline.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut toks = line.split_whitespace().peekable();
+    // Assignments and wrappers, in any order.
+    loop {
+        match toks.peek() {
+            Some(t) if is_env_assignment(t) => {
+                toks.next();
+            }
+            Some(t) if WRAPPERS.contains(&basename(t)) => {
+                toks.next();
+                while let Some(t) = toks.next_if(|t| t.starts_with('-') || is_env_assignment(t)) {
+                    // A wrapper flag that takes a value (`nice -n 5`, `sudo -u bob`).
+                    if WRAPPER_VALUE_FLAGS.contains(&t) {
+                        toks.next();
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (i, t) in toks.enumerate() {
+        out.push(if i == 0 { basename(t).to_string() } else { t.to_string() });
+    }
+    out
+}
+
+/// Cap `s` at `max` characters with a trailing ellipsis.
+pub fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out = out.trim_end().to_string();
+    out.push('…');
+    out
+}
+
+/// The card's command name: the program, plus its subcommand for tools that
+/// have one (`cargo build`, `npm run build`, `git push`); arguments, flags,
+/// paths and assignments trimmed; at most [`NAME_MAX`] characters.
+/// Idempotent, so the notify CLI and the app may both apply it.
+pub fn short_command(cmdline: &str) -> String {
+    let w = command_words(cmdline);
+    let Some(prog) = w.first() else { return String::new() };
+    let mut parts = vec![prog.as_str()];
+    if SUBCOMMAND_TOOLS.contains(&prog.as_str()) {
+        if let Some(sub) = w.get(1).filter(|s| is_word(s)) {
+            parts.push(sub);
+            if SCRIPT_RUNNERS.contains(&prog.as_str()) && sub == "run" {
+                if let Some(script) = w.get(2).filter(|s| is_word(s)) {
+                    parts.push(script);
+                }
+            }
+        }
+    }
+    ellipsize(&parts.join(" "), NAME_MAX)
+}
+
+// ---------------------------------------------------------------- duration
+
+/// Unit labels for [`format_duration`] (from i18n: `dev.unit.*`).
+#[derive(Clone, Copy, Debug)]
+pub struct Units<'a> {
+    pub h: &'a str,
+    pub m: &'a str,
+    pub s: &'a str,
+    /// Between parts (`" "` in en / vi, `""` in zh).
+    pub sep: &'a str,
+}
+
+impl Units<'static> {
+    /// English: `1m 23s`.
+    pub const EN: Units<'static> = Units { h: "h", m: "m", s: "s", sep: " " };
+}
+
+/// `42s`, `1m 23s`, `5m`, `1h 5m`, `2h` (seconds dropped from an hour up).
+pub fn format_duration(ms: u64, u: Units<'_>) -> String {
+    let secs = (ms + 500) / 1000;
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let mut parts = Vec::new();
+    if h > 0 {
+        parts.push(format!("{h}{}", u.h));
+        if m > 0 {
+            parts.push(format!("{m}{}", u.m));
+        }
+    } else if m > 0 {
+        parts.push(format!("{m}{}", u.m));
+        if s > 0 {
+            parts.push(format!("{s}{}", u.s));
+        }
+    } else {
+        parts.push(format!("{s}{}", u.s));
+    }
+    parts.join(u.sep)
+}
+
+// ---------------------------------------------------------------- rules
+
+/// The user's "long command finished" rules (Studio › Developer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevRules {
+    pub threshold_secs: u32,
+    /// Ignore entries ([`DEFAULT_IGNORE`] format).
+    pub ignore: Vec<String>,
+    /// Show the card even when the terminal that ran the command is frontmost.
+    pub always_show: bool,
+}
+
+impl Default for DevRules {
+    fn default() -> Self {
+        DevRules { threshold_secs: DEFAULT_THRESHOLD_SECS, ignore: default_ignore(), always_show: false }
+    }
+}
+
+/// [`DEFAULT_IGNORE`] as owned strings.
+pub fn default_ignore() -> Vec<String> {
+    DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect()
+}
+
+/// Parse a comma / newline separated ignore list (Studio's text field).
+pub fn parse_ignore(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in text.split([',', '\n', ';']) {
+        let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !e.is_empty() && !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// The ignore list as Studio shows it.
+pub fn join_ignore(list: &[String]) -> String {
+    list.join(", ")
+}
+
+/// `cmdline` matches an ignore entry: same program (basename), and every
+/// further word of the entry appears among the command's words.
+pub fn is_ignored(cmdline: &str, ignore: &[String]) -> bool {
+    let w = command_words(cmdline);
+    let Some(prog) = w.first() else { return true };
+    ignore.iter().any(|entry| {
+        let mut e = entry.split_whitespace();
+        e.next().is_some_and(|p| basename(p).eq_ignore_ascii_case(prog)) && e.all(|t| w[1..].iter().any(|x| x == t))
+    })
+}
+
+impl DevRules {
+    /// Show the card for `ev`? It ran at least the threshold (an unknown
+    /// duration never counts), is not on the ignore list, and the terminal
+    /// that ran it is not the frontmost app (unless "always show").
+    pub fn should_show(&self, ev: &CommandEvent, terminal_frontmost: bool) -> bool {
+        let long = ev.duration_ms.is_some_and(|ms| ms >= u64::from(self.threshold_secs) * 1000);
+        long && !is_ignored(&ev.name, &self.ignore) && (self.always_show || !terminal_frontmost)
+    }
+}
+
+// ---------------------------------------------------------------- frontmost
+
+/// The Rex app (client) bundle id.
+pub const REX_BUNDLE: &str = "com.superlogical.rex";
+
+/// `$TERM_PROGRAM` → the terminal app (macOS bundle id / Windows exe name).
+const TERM_APPS: &[(&str, &str)] = &[
+    ("Apple_Terminal", "com.apple.Terminal"),
+    ("iTerm.app", "com.googlecode.iterm2"),
+    ("WezTerm", "com.github.wez.wezterm"),
+    ("ghostty", "com.mitchellh.ghostty"),
+    ("vscode", "com.microsoft.VSCode"),
+    ("WarpTerminal", "dev.warp.Warp-Stable"),
+    ("rex", REX_BUNDLE),
+    ("kitty", "net.kovidgoyal.kitty"),
+    ("Alacritty", "org.alacritty"),
+    ("Hyper", "co.zeit.hyper"),
+    ("zed", "dev.zed.Zed"),
+    ("tabby", "org.tabby"),
+];
+
+/// The terminal that ran `source` is the frontmost app. `frontmost` is the
+/// frontmost app's bundle id (macOS) or executable name (Windows). Unknown
+/// terminals are never frontmost (the card shows: better than missing it).
+pub fn terminal_is_frontmost(source: &CommandSource, frontmost: Option<&str>) -> bool {
+    let Some(front) = frontmost.filter(|f| !f.is_empty()) else { return false };
+    let same = |id: &str| !id.is_empty() && id.eq_ignore_ascii_case(front);
+    match source {
+        CommandSource::Rex { .. } => same(REX_BUNDLE),
+        CommandSource::Shell { term, bundle, rex_block } => {
+            if !rex_block.is_empty() && same(REX_BUNDLE) {
+                return true;
+            }
+            if same(bundle) {
+                return true;
+            }
+            TERM_APPS.iter().any(|(t, app)| t.eq_ignore_ascii_case(term) && same(app))
+                // Windows: `$TERM_PROGRAM` is rarely set; the snippet sends the host exe.
+                || same(term)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- merge
+
+/// Prefers the shell snippet's report over Rex's for the same block: a
+/// Rex-derived report waits [`MERGE_GRACE_SECS`]; a shell report naming that
+/// Rex block (`$REX_BLOCK`) in the meantime replaces it. Shell reports and
+/// Rex reports without a matching shell report pass through.
+#[derive(Clone, Debug, Default)]
+pub struct DoneMerger {
+    pending: Vec<(f64, CommandEvent)>,
+    /// Rex blocks whose shell report arrived first: (block, until).
+    recent_shell: Vec<(String, f64)>,
+}
+
+impl DoneMerger {
+    /// A report arrived at `now`. Returns what to show at once.
+    pub fn offer(&mut self, ev: CommandEvent, now: f64) -> Option<CommandEvent> {
+        self.recent_shell.retain(|(_, until)| *until > now);
+        match &ev.source {
+            CommandSource::Shell { rex_block, .. } => {
+                if !rex_block.is_empty() {
+                    self.pending.retain(|(_, p)| p.rex_block() != Some(rex_block.as_str()));
+                    self.recent_shell.push((rex_block.clone(), now + MERGE_GRACE_SECS));
+                }
+                Some(ev)
+            }
+            CommandSource::Rex { block_id, .. } => {
+                if self.recent_shell.iter().any(|(b, _)| b == block_id) {
+                    return None;
+                }
+                self.pending.push((now + MERGE_GRACE_SECS, ev));
+                None
+            }
+        }
+    }
+
+    /// Rex reports whose grace ran out by `now` (show them).
+    pub fn due(&mut self, now: f64) -> Vec<CommandEvent> {
+        let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|(t, _)| *t <= now);
+        self.pending = keep;
+        due.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// When the next pending report is due.
+    pub fn next_due(&self) -> Option<f64> {
+        self.pending.iter().map(|(t, _)| *t).min_by(f64::total_cmp)
+    }
+}
+
+/// A stable 64-bit key for a text id (FNV-1a): keyed arbiter slots per Rex
+/// block / command.
+pub fn key_of(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(name: &str, exit: i32, ms: u64) -> CommandEvent {
+        CommandEvent {
+            name: name.into(),
+            exit: Some(exit),
+            duration_ms: Some(ms),
+            source: CommandSource::Shell { term: "Apple_Terminal".into(), bundle: "com.apple.Terminal".into(), rex_block: String::new() },
+        }
+    }
+
+    fn rex(block: &str, name: &str, ms: u64) -> CommandEvent {
+        CommandEvent {
+            name: name.into(),
+            exit: None,
+            duration_ms: Some(ms),
+            source: CommandSource::Rex { session_id: "session:s".into(), block_id: block.into(), label: "build".into() },
+        }
+    }
+
+    #[test]
+    fn short_names_keep_the_subcommand_and_trim_arguments() {
+        let cases = [
+            ("cargo build --release -p dyn-core", "cargo build"),
+            ("RUST_LOG=debug cargo test --workspace", "cargo test"),
+            ("sudo -E make install", "make install"),
+            ("/usr/local/bin/rsync -av ./a host:/b", "rsync"),
+            ("npm run build -- --watch", "npm run build"),
+            ("pnpm install", "pnpm install"),
+            ("git push origin main", "git push"),
+            ("time ./scripts/check.sh --all", "check.sh"),
+            ("curl -H 'Authorization: Bearer abc' https://x", "curl"),
+            ("git -C repo status", "git"),
+            ("docker compose up -d", "docker compose"),
+            ("  \n  python3 train.py --epochs 3\nnext line", "python3"),
+            ("env FOO=1 nice -n 5 bun run test:unit", "bun run test:unit"),
+            ("sudo -u build make all", "make all"),
+            ("npx tsc --noEmit", "npx tsc"),
+            ("", ""),
+        ];
+        for (cmd, want) in cases {
+            assert_eq!(short_command(cmd), want, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn short_names_never_carry_secrets_or_paths() {
+        assert_eq!(short_command("TOKEN=hunter2 ./deploy.sh --key sk-123"), "deploy.sh");
+        assert_eq!(short_command("git clone https://user:pw@example.com/r.git"), "git clone");
+        assert_eq!(short_command("cargo /tmp/x"), "cargo");
+    }
+
+    #[test]
+    fn short_names_are_capped_and_idempotent() {
+        let long = "a-very-long-program-name-that-goes-on-and-on --flag";
+        let s = short_command(long);
+        assert_eq!(s.chars().count(), NAME_MAX);
+        assert!(s.ends_with('…'));
+        for cmd in ["cargo build --release", "npm run build", long, "sudo make", "x=1 y=2 ls -la"] {
+            let once = short_command(cmd);
+            assert_eq!(short_command(&once), once, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn durations_read_like_apple() {
+        let f = |ms| format_duration(ms, Units::EN);
+        assert_eq!(f(0), "0s");
+        assert_eq!(f(9_600), "10s");
+        assert_eq!(f(42_000), "42s");
+        assert_eq!(f(60_000), "1m");
+        assert_eq!(f(83_000), "1m 23s");
+        assert_eq!(f(3_599_000), "59m 59s");
+        assert_eq!(f(3_600_000), "1h");
+        assert_eq!(f(3_900_000), "1h 5m");
+        assert_eq!(f(3_929_000), "1h 5m", "seconds dropped from an hour up");
+        let zh = Units { h: "小时", m: "分", s: "秒", sep: "" };
+        assert_eq!(format_duration(83_000, zh), "1分23秒");
+    }
+
+    #[test]
+    fn threshold_ignore_and_frontmost() {
+        let r = DevRules::default();
+        assert!(r.should_show(&shell("cargo build", 0, 12_000), false));
+        assert!(!r.should_show(&shell("cargo build", 0, 9_000), false), "under the threshold");
+        assert!(!r.should_show(&shell("cargo build", 0, 12_000), true), "terminal frontmost");
+        assert!(!r.should_show(&shell("vim notes.md", 0, 600_000), false), "interactive");
+        assert!(!r.should_show(&shell("tail -n 50 -f app.log", 130, 60_000), false), "tail -f");
+        assert!(r.should_show(&shell("tail -n 50 app.log", 0, 60_000), false), "plain tail");
+        assert!(!r.should_show(&shell("cargo watch -x test", 0, 60_000), false));
+        assert!(r.should_show(&shell("cargo test", 101, 60_000), false));
+        assert!(!r.should_show(&shell("/usr/bin/ssh host", 255, 60_000), false), "path basename");
+        let mut unknown = shell("make", 0, 60_000);
+        unknown.duration_ms = None;
+        assert!(!r.should_show(&unknown, false), "an unknown duration never counts");
+        let always = DevRules { always_show: true, ..DevRules::default() };
+        assert!(always.should_show(&shell("cargo build", 0, 12_000), true));
+    }
+
+    #[test]
+    fn ignore_list_text_round_trips() {
+        let l = parse_ignore(" vim,  tail   -f ,\n\ncargo watch, vim ;less");
+        assert_eq!(l, ["vim", "tail -f", "cargo watch", "less"]);
+        assert_eq!(parse_ignore(&join_ignore(&l)), l);
+        assert!(is_ignored("", &l), "an empty command never shows");
+        assert!(!is_ignored("make", &[]));
+    }
+
+    #[test]
+    fn frontmost_terminal_detection() {
+        let s = |term: &str, bundle: &str, rex: &str| CommandSource::Shell { term: term.into(), bundle: bundle.into(), rex_block: rex.into() };
+        assert!(terminal_is_frontmost(&s("Apple_Terminal", "", ""), Some("com.apple.Terminal")));
+        assert!(terminal_is_frontmost(&s("", "com.googlecode.iterm2", ""), Some("com.googlecode.iterm2")));
+        assert!(!terminal_is_frontmost(&s("Apple_Terminal", "", ""), Some("com.apple.Safari")));
+        assert!(!terminal_is_frontmost(&s("", "", ""), Some("com.apple.Terminal")), "unknown terminal");
+        assert!(terminal_is_frontmost(&s("", "", "block:1"), Some(REX_BUNDLE)), "inside Rex");
+        assert!(terminal_is_frontmost(&s("WindowsTerminal.exe", "", ""), Some("windowsterminal.exe")), "Windows exe");
+        assert!(!terminal_is_frontmost(&s("Apple_Terminal", "", ""), None));
+        let r = rex("block:1", "cargo", 1);
+        assert!(terminal_is_frontmost(&r.source, Some(REX_BUNDLE)));
+        assert!(!terminal_is_frontmost(&r.source, Some("com.apple.Terminal")));
+    }
+
+    #[test]
+    fn merger_prefers_the_shell_report_for_a_rex_block() {
+        let mut m = DoneMerger::default();
+        // Rex reports first; the shell report for the same block replaces it.
+        assert_eq!(m.offer(rex("block:1", "cargo", 20_000), 0.0), None);
+        assert_eq!(m.next_due(), Some(MERGE_GRACE_SECS));
+        let mut sh = shell("cargo build --release", 0, 20_100);
+        sh.source = CommandSource::Shell { term: "rex".into(), bundle: String::new(), rex_block: "block:1".into() };
+        assert_eq!(m.offer(sh.clone(), 0.4), Some(sh.clone()));
+        assert!(m.due(10.0).is_empty());
+        // Shell first: the Rex report that follows is dropped.
+        assert_eq!(m.offer(sh.clone(), 20.0), Some(sh));
+        assert_eq!(m.offer(rex("block:1", "cargo", 20_000), 20.5), None);
+        assert!(m.due(30.0).is_empty());
+        // No shell report: the Rex one shows after the grace.
+        assert_eq!(m.offer(rex("block:2", "make", 15_000), 40.0), None);
+        assert!(m.due(40.0 + MERGE_GRACE_SECS - 0.1).is_empty());
+        assert_eq!(m.due(40.0 + MERGE_GRACE_SECS).len(), 1);
+        assert_eq!(m.next_due(), None);
+        // A plain shell report passes through.
+        assert!(m.offer(shell("make", 2, 30_000), 50.0).is_some());
+    }
+
+    #[test]
+    fn events_round_trip_as_json() {
+        let ev = shell("cargo build", 101, 83_000);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<CommandEvent>(&json).unwrap(), ev);
+        // The minimal message the notify CLI sends.
+        let min: CommandEvent = serde_json::from_str(r#"{"name":"make","exit":0,"duration_ms":12000,"source":{"shell":{}}}"#).unwrap();
+        assert_eq!(min.succeeded(), Some(true));
+        assert_eq!(min.rex_block(), None);
+    }
+
+    #[test]
+    fn keys_are_stable_and_never_zero() {
+        assert_eq!(key_of("block:1"), key_of("block:1"));
+        assert_ne!(key_of("block:1"), key_of("block:2"));
+        assert_ne!(key_of(""), 0);
+    }
+}

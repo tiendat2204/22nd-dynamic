@@ -676,6 +676,47 @@ impl AiQuota {
     }
 }
 
+// ------------------------------------------------------------------ developer
+
+/// Developer activities (Studio › System › Developer): the Rex terminal and
+/// "long command finished". Both on by default (no permission needed); the
+/// Rex part stays idle while Rex is not running.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Developer {
+    /// Rex: commands running, a block waiting for you / done / failed.
+    pub rex: bool,
+    /// A command that ran at least `threshold_secs` finished.
+    pub long_commands: bool,
+    pub threshold_secs: u32,
+    /// Commands that never show a card (interactive / long-lived).
+    pub ignore: Vec<String>,
+    /// Show the card even while the terminal that ran it is frontmost.
+    pub always_show: bool,
+}
+
+impl Default for Developer {
+    fn default() -> Self {
+        Developer {
+            rex: true,
+            long_commands: true,
+            threshold_secs: dyn_core::dev::DEFAULT_THRESHOLD_SECS,
+            ignore: dyn_core::dev::default_ignore(),
+            always_show: false,
+        }
+    }
+}
+
+impl Developer {
+    /// Longest ignore list kept (entries).
+    pub const IGNORE_MAX: usize = 200;
+
+    /// The rules the long-command card follows.
+    pub fn rules(&self) -> dyn_core::dev::DevRules {
+        dyn_core::dev::DevRules { threshold_secs: self.threshold_secs, ignore: self.ignore.clone(), always_show: self.always_show }
+    }
+}
+
 // ------------------------------------------------------------------ notifications
 
 /// Notification banners in the island (Windows: toasts and social-tab messages).
@@ -841,6 +882,7 @@ pub struct Config {
     pub notifications: Notifications,
     pub motion: MotionSettings,
     pub calendar: Calendar,
+    pub developer: Developer,
 }
 
 impl Default for Config {
@@ -859,6 +901,7 @@ impl Default for Config {
             notifications: Notifications::default(),
             motion: MotionSettings::default(),
             calendar: Calendar::default(),
+            developer: Developer::default(),
         }
     }
 }
@@ -928,6 +971,11 @@ impl Config {
         let q = &mut self.ai_quota;
         q.warn_percent = q.warn_percent.clamp(1, 100);
         q.critical_percent = q.critical_percent.clamp(q.warn_percent, 100);
+        let dv = &mut self.developer;
+        let (lo, hi) = dyn_core::dev::THRESHOLD_RANGE;
+        dv.threshold_secs = dv.threshold_secs.clamp(lo, hi);
+        dv.ignore = dyn_core::dev::parse_ignore(&dv.ignore.join("\n"));
+        dv.ignore.truncate(Developer::IGNORE_MAX);
 
         let n = &mut self.notifications;
         let (lo, hi) = Notifications::DURATION_RANGE_MS;
@@ -1608,5 +1656,19 @@ mod tests {
         assert!(Config::default().system.system_huds);
         let c = Config::from_json(r#"{"system": {"system_huds": false}}"#);
         assert!(!c.system.system_huds && c.system.charging_activity);
+    }
+
+    #[test]
+    fn developer_defaults_on_and_clamps() {
+        let d = Config::default().developer;
+        assert!(d.rex && d.long_commands && !d.always_show);
+        assert_eq!(d.threshold_secs, 10);
+        assert!(d.ignore.iter().any(|e| e == "vim"));
+        let c = Config::from_json(r#"{"developer": {"rex": false, "threshold_secs": 0, "ignore": [" tail  -f ", "", "vim", "vim"]}}"#);
+        assert!(!c.developer.rex && c.developer.long_commands);
+        assert_eq!(c.developer.threshold_secs, dyn_core::dev::THRESHOLD_RANGE.0);
+        assert_eq!(c.developer.ignore, ["tail -f", "vim"]);
+        assert_eq!(Config::from_json(&c.to_json()).developer, c.developer);
+        assert_eq!(c.developer.rules().threshold_secs, 2);
     }
 }

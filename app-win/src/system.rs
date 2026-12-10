@@ -80,6 +80,9 @@ pub struct Settings {
     pub quota_codex: bool,
     pub quota_warn: u8,
     pub quota_critical: u8,
+    /// `developer.long_commands`: the "long command finished" card (its rules:
+    /// [`SystemState::set_dev_rules`]).
+    pub long_commands: bool,
 }
 
 impl Settings {
@@ -122,6 +125,7 @@ impl Settings {
             quota_codex: c.ai_quota.wants(dyn_core::quota::Provider::Codex),
             quota_warn: c.ai_quota.warn_percent,
             quota_critical: c.ai_quota.critical_percent,
+            long_commands: c.developer.long_commands,
         }
     }
 }
@@ -163,6 +167,8 @@ impl Reaction {
 #[derive(Debug, Default)]
 pub struct SystemState {
     settings: Settings,
+    /// `developer.*`: threshold, ignore list, "terminal in front" rule.
+    dev_rules: dyn_core::dev::DevRules,
     power: Option<PowerState>,
     load: Option<LoadSample>,
     privacy: PrivacyState,
@@ -342,6 +348,7 @@ impl SystemState {
             | Event::Spectrum(_)
             | Event::Hotkey(_)
             | Event::Mixer(_)
+            | Event::Dev(_)
             | Event::Weather(_) => Reaction::default(),
         }
     }
@@ -491,6 +498,43 @@ impl SystemState {
         }
         let ch = self.banners.offer(b, self.now, secs);
         self.sync_banner(ch)
+    }
+
+    /// A command finished (the shell snippet through `22nd-notify`): the
+    /// card, unless it was short, ignored, or ran in the terminal that is in
+    /// front (`frontmost`: its exe name). One keyed slot per command name.
+    pub fn on_command(&mut self, ev: &dyn_core::dev::CommandEvent, frontmost: Option<&str>) -> Reaction {
+        let front = dyn_core::dev::terminal_is_frontmost(&ev.source, frontmost);
+        if !self.settings.long_commands || !self.dev_rules.should_show(ev, front) {
+            return Reaction::default();
+        }
+        let a = crate::glance::command_activity(ev, self.settings.language);
+        let key = dyn_core::dev::key_of(ev.rex_block().unwrap_or(&ev.name));
+        self.push_keyed(Kind::DevStatus, key, a)
+    }
+
+    /// The "long command finished" rules (Studio › Developer).
+    pub fn set_dev_rules(&mut self, rules: dyn_core::dev::DevRules) {
+        self.dev_rules = rules;
+    }
+
+    /// [`SystemState::push`] into a keyed slot (one live entry per key).
+    pub fn push_keyed(&mut self, kind: Kind, key: u64, a: Activity) -> Reaction {
+        let alert = crate::polish::alert_for(&a.icon, &a.text).is_some();
+        let secs = if alert { dyn_style::alert::DWELL } else { kind.secs() };
+        let p = self.arbiter.push_keyed_for(kind, key, a, self.now, secs);
+        if alert {
+            let mut dwell = dyn_style::alert::Dwell::start(self.now, dyn_style::alert::DWELL);
+            if self.hovered {
+                dwell.pause(self.now);
+                self.arbiter.set_deadline(p.id, f64::MAX);
+            }
+            self.alert = Some((p.id, dwell));
+        }
+        if p.arrival {
+            self.arrival = Some(p.id);
+        }
+        Reaction { refresh: true, rearm: true, ..Default::default() }
     }
 
     /// The one-shot fired: drop what is due at `now`. Returns whether anything went (refresh

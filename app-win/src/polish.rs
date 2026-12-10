@@ -242,7 +242,16 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
                 None => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
             }
         }
-        _ => status.map(|s| card(text, "", s, s.effect())),
+        // A status card "title · subtitle" (`glance::command_activity`), or a bare title;
+        // a Rex block's finished command without an exit code: the terminal glyph.
+        "terminal" => {
+            let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
+            Some(card(title, sub, Status::Done, Status::Done.effect()))
+        }
+        _ => status.map(|s| {
+            let (title, sub) = text.split_once(" · ").unwrap_or((text, ""));
+            card(title, sub, s, s.effect())
+        }),
     }
 }
 

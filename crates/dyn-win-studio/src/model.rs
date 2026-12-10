@@ -261,6 +261,11 @@ fn group(heading: Option<&'static str>, rows: Vec<Row>) -> Group {
 
 const PERCENT: NumSpec = NumSpec { min: 0.0, max: 1.0, decimals: 0, scale: 100.0, unit: Unit::Percent };
 /// Banner life in whole seconds (stored as milliseconds: `Notifications::DURATION_RANGE_MS`).
+/// Developer › Ran longer than (seconds; the trackbar's top is ten minutes).
+const DEV_THRESHOLD: NumSpec = NumSpec { min: 2.0, max: 600.0, decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") };
+/// The app action that copies the PowerShell snippet (`app-win` handles it).
+pub const DEV_SNIPPET_ACTION: &str = "dev-copy-snippet";
+
 const NOTIFICATION_SECS: NumSpec = NumSpec { min: 2.0, max: 15.0, decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") };
 
 // ------------------------------------------------------------------ pages
@@ -866,6 +871,34 @@ fn system(lang: Language) -> Vec<Group> {
             ],
         ),
         group(
+            Some(t("system.group.developer")),
+            vec![
+                // Rex: no Windows watcher yet (the macOS Studio has the row).
+                toggle(t("dev.long"), text(t("dev.long.desc")), |c| c.developer.long_commands, |c, v| c.developer.long_commands = v),
+                number(
+                    t("dev.threshold"),
+                    Desc::None,
+                    DEV_THRESHOLD,
+                    |c| f64::from(c.developer.threshold_secs),
+                    |c, v| c.developer.threshold_secs = v.round() as u32,
+                )
+                .when(|c| c.developer.long_commands),
+                toggle(t("dev.always"), text(t("dev.always.desc")), |c| c.developer.always_show, |c, v| c.developer.always_show = v)
+                    .when(|c| c.developer.long_commands),
+                Row::new(
+                    t("dev.ignore"),
+                    text(t("dev.ignore.desc")),
+                    Control::Text {
+                        get: |c| dyn_core::dev::join_ignore(&c.developer.ignore),
+                        set: |c, v| c.developer.ignore = dyn_core::dev::parse_ignore(v),
+                        button: None,
+                    },
+                )
+                .when(|c| c.developer.long_commands),
+                Row::new(t("dev.snippet"), text(t("dev.snippet.desc")), Control::Action { label: "PowerShell", action: DEV_SNIPPET_ACTION }),
+            ],
+        ),
+        group(
             Some(t("keep_awake")),
             vec![
                 Row::new(
@@ -990,8 +1023,9 @@ mod tests {
         assert_eq!(shape(Section::Media), [1, 1, 1]);
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
-        // provider rows; then Keep Awake (switch, for an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 2, 3]);
+        // provider rows; Developer (minus the macOS-only Rex row); then Keep Awake (switch,
+        // for an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 5, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -1110,8 +1144,8 @@ mod tests {
                 }
             }
         }
-        // + AI usage: on, Claude, Claude sign-in, Codex, alerts.
-        assert_eq!(n, 42);
+        // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: long commands, always show.
+        assert_eq!(n, 44);
     }
 
     #[test]
@@ -1136,7 +1170,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 11);
+        assert_eq!(n, 12);
     }
 
     #[test]

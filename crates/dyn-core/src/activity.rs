@@ -41,6 +41,12 @@
 //! detached; anything below stays alive (until it expires) but hidden, so a
 //! transient covered by a HUD comes back to the bubble when the HUD ends.
 //!
+//! **Developer** activities (`Kind::DevRunning`, `Kind::DevStatus`) are low
+//! priority: they rank as a running download, so playing media or the timer
+//! keeps the island and they sit in the bubble. `DevStatus` takes *keyed*
+//! slots ([`Arbiter::push_keyed_for`]): one live entry per Rex block or per
+//! finished command, so several coexist.
+//!
 //! Like today, each push gets a fresh id (a repeated identical HUD is re-shown)
 //! and a push of the same *slot* replaces the previous one (all HUD kinds share
 //! one slot; key repeat updates it in place). [`Push::arrival`] is true when
@@ -62,6 +68,14 @@ pub const DOWNLOAD_SECS: f64 = 30.0;
 /// A meeting countdown entry's default life; the apps re-push it at every
 /// change (`calendar::View::next_change`) with the time to that change.
 pub const MEETING_SECS: f64 = 60.0;
+
+/// The Rex "commands running" pill stays this long without news (re-pushed
+/// on every change, removed when nothing runs).
+pub const DEV_RUNNING_SECS: f64 = 3600.0;
+/// A Rex block waiting for the user ("waiting for you") stays this long.
+pub const DEV_WAITING_SECS: f64 = 45.0;
+/// A finished / failed command or Rex block ("done", "error") stays this long.
+pub const DEV_DONE_SECS: f64 = 6.0;
 
 /// A one-shot timer may fire this early (seconds) and still expire its entry.
 pub const EXPIRE_SLACK: f64 = 0.005;
@@ -90,6 +104,13 @@ pub enum Kind {
     /// The next meeting's countdown (`dyn_core::calendar`): ongoing and low,
     /// like a download — media wins the island, the meeting takes the bubble.
     Meeting,
+    /// Developer: commands running in Rex (one aggregated pill, a count).
+    /// Ranks as a running download.
+    DevRunning,
+    /// Developer: a Rex block waits for the user, finished or failed, or a
+    /// long command finished (keyed: one per block / command). Ranks as a
+    /// running download.
+    DevStatus,
 }
 
 /// Replacement slot: a push replaces the live entry of the same slot.
@@ -104,6 +125,9 @@ enum SlotKey {
     Notice,
     Download,
     Meeting,
+    DevRunning,
+    /// One per Rex block / finished command (its key).
+    Dev(u64),
 }
 
 impl Kind {
@@ -117,15 +141,23 @@ impl Kind {
             Kind::Notice => NOTICE_SECS,
             Kind::Download => DOWNLOAD_SECS,
             Kind::Meeting => MEETING_SECS,
+            Kind::DevRunning => DEV_RUNNING_SECS,
+            Kind::DevStatus => DEV_DONE_SECS,
         }
+    }
+
+    /// A keyed kind ([`Arbiter::push_keyed_for`]): one slot per key.
+    pub fn is_keyed(self) -> bool {
+        matches!(self, Kind::DevStatus)
     }
 
     /// An alert takes the attached spot over everything else.
     pub fn is_alert(self) -> bool {
         !matches!(self, Kind::Charging | Kind::Bluetooth | Kind::Device | Kind::Notification | Kind::Notice | Kind::Download | Kind::Meeting)
+            && !matches!(self, Kind::DevRunning | Kind::DevStatus)
     }
 
-    fn slot(self) -> SlotKey {
+    fn slot(self, key: u64) -> SlotKey {
         match self {
             Kind::Volume | Kind::Brightness | Kind::KeyboardBacklight | Kind::LockKey => SlotKey::Hud,
             Kind::Charging => SlotKey::Charging,
@@ -136,6 +168,8 @@ impl Kind {
             Kind::Notice => SlotKey::Notice,
             Kind::Download => SlotKey::Download,
             Kind::Meeting => SlotKey::Meeting,
+            Kind::DevRunning => SlotKey::DevRunning,
+            Kind::DevStatus => SlotKey::Dev(key),
         }
     }
 
@@ -144,7 +178,7 @@ impl Kind {
             _ if self.is_alert() => RANK_ALERT,
             Kind::Notice => RANK_NOTICE,
             Kind::Notification => RANK_BANNER,
-            Kind::Download => RANK_DOWNLOAD,
+            Kind::Download | Kind::DevRunning | Kind::DevStatus => RANK_DOWNLOAD,
             Kind::Meeting => RANK_MEETING,
             _ => RANK_TRANSIENT,
         }
@@ -179,6 +213,8 @@ pub struct Entry<T> {
     /// Fresh per push.
     pub id: u64,
     pub payload: T,
+    /// Slot key ([`Arbiter::push_keyed_for`]; 0 for unkeyed kinds).
+    pub key: u64,
     /// Clock time (seconds) the entry disappears.
     pub deadline: f64,
     /// Push order, for "newest wins" within a rank.
@@ -254,17 +290,26 @@ impl<T> Arbiter<T> {
 
     /// Push an activity at `now` that stays `secs` seconds.
     pub fn push_for(&mut self, kind: Kind, payload: T, now: f64, secs: f64) -> Push {
+        self.push_keyed_for(kind, 0, payload, now, secs)
+    }
+
+    /// [`Arbiter::push_for`] into the slot `key` of a keyed kind
+    /// ([`Kind::is_keyed`]): it replaces only that key's live entry, so
+    /// several coexist. Unkeyed kinds ignore `key`.
+    pub fn push_keyed_for(&mut self, kind: Kind, key: u64, payload: T, now: f64, secs: f64) -> Push {
+        let key = if kind.is_keyed() { key } else { 0 };
+        let slot = kind.slot(key);
         self.seq += 1;
         let id = self.seq;
-        let entry = Entry { kind, id, payload, deadline: now + secs.max(0.0), seq: self.seq };
-        let arrival = match self.entries.iter().position(|e| e.kind.slot() == kind.slot() && e.deadline > now) {
+        let entry = Entry { kind, id, payload, key, deadline: now + secs.max(0.0), seq: self.seq };
+        let arrival = match self.entries.iter().position(|e| e.kind.slot(e.key) == slot && e.deadline > now) {
             Some(i) => {
                 let same = self.entries[i].kind == kind;
                 self.entries[i] = entry;
                 !same
             }
             None => {
-                self.entries.retain(|e| e.kind.slot() != kind.slot());
+                self.entries.retain(|e| e.kind.slot(e.key) != slot);
                 self.entries.push(entry);
                 true
             }
@@ -689,5 +734,44 @@ mod tests {
         // A HUD covers it; a download keeps its own slot.
         let d = a.push(Kind::Download, "x.zip", 3.0);
         assert!(a.get(d.id).is_some() && a.get(tick.id).is_some());
+    }
+
+    #[test]
+    fn developer_kinds_are_low_priority_and_keyed() {
+        let mut a = A::new();
+        a.set_media(Media::Playing);
+        let run = a.push(Kind::DevRunning, "2", 0.0);
+        // Playing media keeps the island; the Rex pill is the bubble.
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(run.id))));
+        // Two blocks finish: two keyed entries live side by side.
+        let b1 = a.push_keyed_for(Kind::DevStatus, 11, "build done", 1.0, DEV_DONE_SECS);
+        let b2 = a.push_keyed_for(Kind::DevStatus, 22, "test failed", 1.5, DEV_DONE_SECS);
+        assert!(b1.arrival && b2.arrival);
+        assert!(a.get(b1.id).is_some() && a.get(b2.id).is_some());
+        assert_eq!(a.shown(), shown(Some(Slot::Media), Some(Slot::Activity(b2.id))));
+        // The same key replaces in place (no new arrival).
+        let b1b = a.push_keyed_for(Kind::DevStatus, 11, "build done again", 2.0, DEV_DONE_SECS);
+        assert!(!b1b.arrival);
+        assert!(a.get(b1.id).is_none());
+        assert_eq!(a.entries().iter().filter(|e| e.kind == Kind::DevStatus).count(), 2);
+        // Alone, it takes the island.
+        a.set_media(Media::None);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(b1b.id)));
+        // A HUD, a banner or the timer outrank it.
+        a.set_timer(true);
+        assert_eq!(a.shown().attached, Some(Slot::Timer));
+        let n = a.push(Kind::Notification, "msg", 3.0);
+        assert_eq!(a.shown().attached, Some(Slot::Activity(n.id)));
+        assert!(!Kind::DevRunning.is_alert() && !Kind::DevStatus.is_alert());
+        assert!(Kind::DevStatus.is_keyed() && !Kind::DevRunning.is_keyed() && !Kind::Notification.is_keyed());
+    }
+
+    #[test]
+    fn unkeyed_kinds_ignore_the_key() {
+        let mut a = A::new();
+        let x = a.push_keyed_for(Kind::Charging, 1, "a", 0.0, 2.0);
+        let y = a.push_keyed_for(Kind::Charging, 2, "b", 0.1, 2.0);
+        assert!(a.get(x.id).is_none() && a.get(y.id).is_some());
+        assert_eq!(a.get(y.id).unwrap().key, 0);
     }
 }

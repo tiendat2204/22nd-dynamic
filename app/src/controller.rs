@@ -161,6 +161,7 @@ pub fn start() {
         s.sink = Some(sink);
         s._observers = observers;
     });
+    crate::dev::start(main_sink());
     tick_progress();
 }
 
@@ -187,6 +188,7 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
     crate::backends::apply(cfg);
+    crate::dev::on_settings(cfg);
     if !cfg.system.downloads {
         clear_downloads();
     }
@@ -349,6 +351,7 @@ fn handle(ev: Event) {
         }
         Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
         Event::Hotkey(h) => crate::input::hotkey(h),
+        Event::Dev(d) => crate::dev::on_dev(d),
     }
 }
 
@@ -821,6 +824,22 @@ fn show_activity_for(kind: Kind, a: Activity, secs: f64) -> u64 {
     id
 }
 
+/// [`show_activity_for`] into a keyed slot (`dyn_core::activity::Kind::is_keyed`:
+/// one live entry per key, e.g. per Rex block). Developer activities.
+pub(crate) fn show_activity_keyed(kind: Kind, key: u64, a: Activity, secs: f64) -> u64 {
+    let id = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let push = s.arbiter.push_keyed_for(kind, key, a, clock(), secs);
+        if push.arrival {
+            s.fresh = Some(Fresh { id: push.id, slot: None });
+        }
+        push.id
+    });
+    arm_expiry();
+    refresh();
+    id
+}
+
 /// One one-shot timer at the arbiter's next deadline; after every expiry it
 /// re-arms (an entry pushed since, or a timer that fired early, must not be
 /// left without one). A newer arm cancels an older one.
@@ -1220,7 +1239,7 @@ fn tick_progress() {
 }
 
 pub fn action(name: &str) {
-    if crate::backends::action(name) {
+    if crate::backends::action(name) || crate::dev::action(name) {
         return;
     }
     match name {

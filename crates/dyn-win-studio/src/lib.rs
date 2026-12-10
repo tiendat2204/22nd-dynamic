@@ -49,7 +49,9 @@ mod win;
 #[cfg(windows)]
 use std::rc::Rc;
 
-pub use model::{live_status, notification_access, set_live_status, set_notification_access, LiveStatus, NotificationAccess};
+pub use model::{
+    live_status, notification_access, set_live_status, set_notification_access, LiveStatus, NotificationAccess, DEV_SNIPPET_ACTION,
+};
 
 /// A settings mutation handed to [`StudioHost::update`].
 #[cfg(windows)]

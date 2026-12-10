@@ -31,6 +31,16 @@ pub use banners::{banner_guard, restore_system_banners, GUARD_FLAG as BANNER_GUA
 pub use clipboard::copy_to_clipboard;
 pub use otp::find_otp;
 
+/// Lowercase exe name of the foreground window's process (`windowsterminal.exe`):
+/// "is the terminal that ran a command in front?".
+pub fn foreground_exe() -> Option<String> {
+    let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    tabs::window_exe_name(hwnd)
+}
+
 use dyn_core::{Banner, EventSink};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};

@@ -143,6 +143,11 @@ pub fn action(name: &str) -> bool {
         });
         return true;
     }
+    if name == dyn_win_studio::DEV_SNIPPET_ACTION {
+        // Studio › Developer › Shell integration: the PowerShell snippet on the clipboard.
+        dyn_win_notify::copy_to_clipboard(include_str!("../../assets/shell/22nd-notify.ps1"));
+        return true;
+    }
     if name == "weather-refresh" {
         B.with(|b| {
             if let Some(w) = b.borrow().as_ref().and_then(|b| b.weather.as_ref()) {

@@ -6,6 +6,7 @@
 
 pub mod alert;
 pub mod calendar;
+pub mod dev;
 pub mod download;
 pub mod gesture;
 pub mod glass;

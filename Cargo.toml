@@ -17,6 +17,7 @@ dyn-mac-system = { path = "crates/dyn-mac-system" }
 dyn-mac-hud = { path = "crates/dyn-mac-hud" }
 dyn-weather = { path = "crates/dyn-weather" }
 dyn-quota = { path = "crates/dyn-quota" }
+dyn-rex = { path = "crates/dyn-rex" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 objc2 = "0.6"

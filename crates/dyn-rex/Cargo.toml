@@ -1,0 +1,9 @@
+[package]
+name = "dyn-rex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only Rex terminal watcher for 22nd Dynamic: runs the rex CLI's event stream and feeds dyn_core::rex"
+
+[dependencies]
+dyn-core.workspace = true

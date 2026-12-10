@@ -10,6 +10,7 @@ pub mod activity;
 pub mod awake;
 pub mod calendar;
 pub mod clock;
+pub mod dev;
 pub mod download;
 pub mod hold;
 pub mod hotkey;
@@ -20,6 +21,7 @@ pub mod meeting_link;
 pub mod notice;
 pub mod paths;
 pub mod quota;
+pub mod rex;
 pub mod status;
 pub mod tint;
 pub mod visualizer;
@@ -82,6 +84,9 @@ pub enum Event {
     /// AI quota of one provider (`ai_quota.enabled`): Claude Code / Codex usage windows and
     /// their resets; empty windows clear it.
     Quota(quota::QuotaReading),
+    /// Developer: Rex blocks running / waiting / done, a long command finished
+    /// (`developer.*`).
+    Dev(dev::DevEvent),
 }
 
 // ---------------------------------------------------------------- notifications

@@ -312,6 +312,18 @@ define_class!(
             refresh_live();
         }
 
+        /// System › Developer › Shell integration: copy the snippet (tag = shell).
+        #[unsafe(method(copySnippet:))]
+        fn copy_snippet(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            if let Some(shell) = crate::dev::Shell::ALL.get(tag as usize) {
+                crate::dev::copy_snippet(*shell);
+                let title = NSString::from_str(t("dev.snippet.copied"));
+                let _: () = unsafe { msg_send![sender, setTitle: &*title] };
+            }
+        }
+
         /// Island › Keyboard shortcut: start (or stop) listening for a combination.
         #[unsafe(method(recordHotkey:))]
         fn record_hotkey(&self, _sender: Option<&AnyObject>) {
@@ -1491,6 +1503,7 @@ fn system_page(p: &mut Page) {
     if let Some(desc) = p.row(t("quota.codex"), Some(""), None) {
         p.studio.bind(Binding::Text { get: |_| quota_status_text(dyn_core::quota::Provider::Codex), view: desc });
     }
+    developer_card(p);
 
     p.card(Some(t("system.group.general")));
     p.toggle_with(
@@ -1623,6 +1636,77 @@ fn keep_awake_row(p: &mut Page) {
 }
 
 /// `weather.city` from the field: trimmed, at most `CITY_MAX` characters.
+/// System › Developer: Rex, long command finished, its rules, the shell snippet.
+fn developer_card(p: &mut Page) {
+    p.card(Some(t("system.group.developer")));
+    p.toggle(t("dev.rex"), Some(t("dev.rex.desc")), |c| c.developer.rex, |c, v| c.developer.rex = v);
+    p.toggle(t("dev.long"), Some(t("dev.long.desc")), |c| c.developer.long_commands, |c, v| c.developer.long_commands = v);
+    let (lo, hi) = dyn_core::dev::THRESHOLD_RANGE;
+    let mut rows = p.number(
+        t("dev.threshold"),
+        None,
+        NumSpec { min: lo as f64, max: hi as f64, decimals: 0, scale: 1.0, unit: Unit::Key("unit.s") },
+        |c| c.developer.threshold_secs as f64,
+        |c, v| c.developer.threshold_secs = v.round() as u32,
+    );
+    rows.push(Retained::into_super(p.toggle(t("dev.always"), Some(t("dev.always.desc")), |c| c.developer.always_show, |c, v| {
+        c.developer.always_show = v
+    })));
+    rows.push(ignore_row(p));
+    p.enable_when(|c| c.developer.long_commands, rows);
+    snippet_row(p);
+}
+
+fn set_ignore(c: &mut Config, text: String) {
+    c.developer.ignore = dyn_core::dev::parse_ignore(&text);
+}
+
+/// Developer › Ignore: a comma-separated text field (Return or leaving it saves).
+fn ignore_row(p: &mut Page) -> Retained<NSControl> {
+    let mtm = p.mtm;
+    let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+    field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    field.setControlSize(NSControlSize::Small);
+    field.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    if let Some(cell) = field.cell() {
+        cell.setSendsActionOnEndEditing(true);
+        cell.setScrollable(true);
+    }
+    let tag = p.studio.bind(Binding::Field { get: |c| dyn_core::dev::join_ignore(&c.developer.ignore), set: set_ignore, view: field.clone() });
+    p.wire(&field, tag);
+    field.setFrameSize(NSSize::new(240.0, 20.0));
+    p.row(t("dev.ignore"), Some(t("dev.ignore.desc")), Some(&field));
+    Retained::into_super(field)
+}
+
+/// Developer › Shell integration: one "copy" button per shell.
+fn snippet_row(p: &mut Page) {
+    let mtm = p.mtm;
+    let buttons: Vec<Retained<NSButton>> = crate::dev::Shell::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, sh)| {
+            let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(sh.name()), Some(p.target()), Some(sel!(copySnippet:)), mtm) };
+            b.setControlSize(NSControlSize::Small);
+            b.setBezelStyle(NSBezelStyle::Push);
+            b.setTag(i as isize);
+            b.setFrameSize(NSSize::new(b.fittingSize().width.max(60.0), b.fittingSize().height));
+            b
+        })
+        .collect();
+    let h = buttons.iter().map(|b| b.frame().size.height).fold(20.0, f64::max);
+    let w: f64 = buttons.iter().map(|b| b.frame().size.width).sum::<f64>() + 6.0 * (buttons.len() as f64 - 1.0);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(w, h)), Fill::Clear);
+    let mut x = 0.0;
+    for b in &buttons {
+        let s = b.frame().size;
+        b.setFrameOrigin(NSPoint::new(x, ((h - s.height) / 2.0).round()));
+        box_v.addSubview(b);
+        x += s.width + 6.0;
+    }
+    p.row(t("dev.snippet"), Some(t("dev.snippet.desc")), Some(&box_v));
+}
+
 fn set_city(c: &mut Config, text: String) {
     c.weather.city = text.trim().chars().take(super::config::Weather::CITY_MAX).collect();
 }

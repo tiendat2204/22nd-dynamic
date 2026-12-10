@@ -209,6 +209,7 @@ pub fn start() {
         s.notify = Some(notify);
         s.notify_on = cfg.notifications.enabled;
         s.sys = SystemState::new(system::Settings::from_config(&cfg));
+        s.sys.set_dev_rules(cfg.developer.rules());
         s.started = true;
     });
     apply_settings(&cfg);
@@ -276,6 +277,7 @@ fn apply_settings(cfg: &Config) {
 /// Apply Studio settings that live in the controller.
 fn on_settings(cfg: &Config) {
     crate::backends::apply(cfg);
+    STATE.with(|s| s.borrow_mut().sys.set_dev_rules(cfg.developer.rules()));
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
     crate::meeting::on_settings(cfg);
@@ -455,6 +457,14 @@ fn handle(ev: Event) {
         }
         // The next meeting's pill and card (`crate::meeting`).
         Event::Calendar(u) => crate::meeting::on_update(u),
+        // Developer: a long command finished (the shell snippet via `22nd-notify`). Rex
+        // has no Windows watcher yet: its events never arrive here.
+        Event::Dev(dyn_core::dev::DevEvent::CommandDone(cmd)) => {
+            let front = dyn_win_notify::foreground_exe();
+            let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).on_command(&cmd, front.as_deref()));
+            apply_system(r);
+        }
+        Event::Dev(_) => {}
     }
 }
 

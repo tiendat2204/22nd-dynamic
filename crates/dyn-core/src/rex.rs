@@ -1,0 +1,689 @@
+//! The Rex terminal, read-only: parse what the Rex server reports (the
+//! `rex events --json --all` stream and a few read-only `rex api call`
+//! results) and track which blocks run a command, wait for the user, or
+//! finished.
+//!
+//! Pure and platform-free; the worker that runs the `rex` CLI lives in the
+//! app crates. Nothing here ever writes to Rex: the only state is what the
+//! server reported.
+//!
+//! What Rex reports (API revision 31, Rex 1.0):
+//! - `process_changed` (block event): the terminal's foreground process. A
+//!   shell in the foreground = at its prompt; anything else = a command runs.
+//!   The foreground of a wrapper (`cargo`, `git`, `sudo`) is the command it
+//!   runs, so a command keeps the name and start time of its first process.
+//! - `program_status_changed` / `program_status_removed` (block events):
+//!   OSC 7501 records (`idle`, `working`, `blocked`, `done`, `error`), which
+//!   programs such as AI agents and build tools report.
+//! - `block_closed`, `session_destroyed`, `session_view_changed`,
+//!   `session_label_changed`: structure changes (labels are re-read).
+//!
+//! Rex does not report a typed command's exit code (only the block's own
+//! program's, `child_exited`); the shell snippet fills that in
+//! ([`crate::dev::DoneMerger`]).
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::dev::{CommandEvent, CommandSource};
+
+/// The block creator of Rex terminals.
+pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
+/// Longest text kept from a status record (characters).
+pub const TEXT_MAX: usize = 120;
+
+/// Foreground process names that mean "at the prompt".
+const SHELLS: &[&str] =
+    &["zsh", "bash", "fish", "sh", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "xonsh", "elvish", "pwsh", "powershell", "cmd", "login"];
+
+/// A foreground process name is a shell (the block is at its prompt).
+pub fn is_shell(name: &str) -> bool {
+    let n = name.trim_start_matches('-');
+    let n = n.strip_suffix(".exe").unwrap_or(n);
+    SHELLS.iter().any(|s| s.eq_ignore_ascii_case(n))
+}
+
+/// An OSC 7501 state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RexState {
+    #[default]
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
+impl RexState {
+    /// Rex: "Treat a value you don't know as 'idle'."
+    pub fn parse(s: &str) -> RexState {
+        match s {
+            "working" => RexState::Working,
+            "blocked" => RexState::Blocked,
+            "done" => RexState::Done,
+            "error" => RexState::Error,
+            _ => RexState::Idle,
+        }
+    }
+}
+
+/// One OSC 7501 record (`program_status`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusRecord {
+    /// `""` for the root record.
+    pub id: String,
+    pub state: RexState,
+    /// `effective_app` (or `app`): `claude-code`, `cargo`.
+    pub app: String,
+    pub title: String,
+    pub msg: String,
+    /// What a blocked program waits for: `permission`, `question`, `auth`.
+    pub kind: String,
+    pub progress: Option<u8>,
+}
+
+/// One block of a session (`session.list_blocks`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockInfo {
+    pub block_id: String,
+    pub label: String,
+    pub creator: String,
+}
+
+/// One line of the event stream, reduced to what the tracker uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RexMsg {
+    /// The foreground process changed (`None`: none / unreadable).
+    Process { session_id: String, block_id: String, foreground: Option<String> },
+    /// A status record was created or replaced.
+    Status { session_id: String, block_id: String, record: StatusRecord },
+    /// Status records were removed.
+    StatusRemoved { session_id: String, block_id: String, ids: Vec<String> },
+    /// The block's own program exited.
+    ChildExited { session_id: String, block_id: String, exit_code: i32 },
+    BlockClosed { session_id: String, block_id: String },
+    BlockCreated { session_id: String, block_id: String },
+    SessionGone { session_id: String },
+    /// Labels or structure may have changed: re-read the session's blocks.
+    ViewChanged { session_id: String },
+    /// The session list changed (created / relabelled / moved).
+    SessionsChanged,
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+/// Keep `t` to one line of at most `max` characters (program text, shown as plain text).
+pub fn clean(t: &str, max: usize) -> String {
+    let one: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    crate::dev::ellipsize(one.split_whitespace().collect::<Vec<_>>().join(" ").as_str(), max)
+}
+
+/// A record from its JSON (`program_status` result items, event `record`).
+pub fn parse_record(r: &Value) -> StatusRecord {
+    let app = match s(r, "effective_app") {
+        a if a.is_empty() => s(r, "app"),
+        a => a,
+    };
+    StatusRecord {
+        id: s(r, "id"),
+        state: RexState::parse(&s(r, "state")),
+        app: clean(&app, 40),
+        title: clean(&s(r, "title"), TEXT_MAX),
+        msg: clean(&s(r, "msg"), TEXT_MAX),
+        kind: s(r, "kind"),
+        progress: r.get("progress").and_then(Value::as_u64).map(|p| p.min(100) as u8),
+    }
+}
+
+/// Parse one line of `rex events --json --all`. Unknown events are `None`.
+pub fn parse_event_line(line: &str) -> Option<RexMsg> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let top = s(&v, "type");
+    let payload = v.get("payload").unwrap_or(&Value::Null);
+    match top.as_str() {
+        "session_event" => {}
+        "session_destroyed" => return Some(RexMsg::SessionGone { session_id: s(payload, "session_id") }),
+        "session_created" | "session_moved" | "session_label_changed" => return Some(RexMsg::SessionsChanged),
+        _ => return None,
+    }
+    let session_id = s(payload, "session_id");
+    let ev = payload.get("event")?;
+    let ep = ev.get("payload").unwrap_or(&Value::Null);
+    match s(ev, "type").as_str() {
+        "block_event" => {}
+        "block_closed" => return Some(RexMsg::BlockClosed { session_id, block_id: s(ep, "block_id") }),
+        "block_created" => return Some(RexMsg::BlockCreated { session_id, block_id: s(ep, "block_id") }),
+        "session_destroyed" => return Some(RexMsg::SessionGone { session_id }),
+        "session_view_changed" | "window_closed" => return Some(RexMsg::ViewChanged { session_id }),
+        "session_label_changed" => return Some(RexMsg::SessionsChanged),
+        _ => return None,
+    }
+    let block_id = s(ep, "block_id");
+    if block_id.is_empty() {
+        return None;
+    }
+    let bp = ep.get("payload").unwrap_or(&Value::Null);
+    match s(ep, "name").as_str() {
+        "process_changed" => {
+            let foreground = bp.get("foreground").and_then(|f| f.get("name")).and_then(Value::as_str).map(str::to_string);
+            Some(RexMsg::Process { session_id, block_id, foreground })
+        }
+        "program_status_changed" => {
+            let mut record = parse_record(bp.get("record").unwrap_or(&Value::Null));
+            // The event's `id` is always present ("" for the root record).
+            record.id = s(bp, "id");
+            Some(RexMsg::Status { session_id, block_id, record })
+        }
+        "program_status_removed" => {
+            let ids = bp
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            Some(RexMsg::StatusRemoved { session_id, block_id, ids })
+        }
+        "child_exited" => {
+            let exit_code = bp.get("exit_code").and_then(Value::as_i64).unwrap_or(-1) as i32;
+            Some(RexMsg::ChildExited { session_id, block_id, exit_code })
+        }
+        _ => None,
+    }
+}
+
+/// `rex ls --json` / `session.list`: (session id, label).
+pub fn parse_sessions(json: &str) -> Vec<(String, String)> {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    v.get("sessions")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(|x| (s(x, "session_id"), clean(&s(x, "label"), 60))).filter(|(id, _)| !id.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// `session.list_blocks`: the session's blocks.
+pub fn parse_blocks(json: &str) -> Vec<BlockInfo> {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    v.get("blocks")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|b| BlockInfo { block_id: s(b, "block_id"), label: clean(&s(b, "label"), 60), creator: s(b, "creator_name") })
+                .filter(|b| !b.block_id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `com.superlogical.terminal.process`: the foreground process name.
+pub fn parse_process(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    v.get("foreground")?.get("name")?.as_str().map(str::to_string)
+}
+
+/// `com.superlogical.terminal.program_status`: every record.
+pub fn parse_program_status(json: &str) -> Vec<StatusRecord> {
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    v.get("records").and_then(Value::as_array).map(|a| a.iter().map(parse_record).collect()).unwrap_or_default()
+}
+
+/// The name a card shows for a block: its label without a leading status
+/// glyph (`✓ build` → `build`), else the session's label.
+pub fn display_label(session_label: &str, block_label: &str) -> String {
+    let b = block_label.trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
+    // Rex's default block label is the block's id (`Block 89abcdef`) or its flavor.
+    let default = b.is_empty() || b.starts_with("Block ") || b.starts_with("com.superlogical");
+    let name = if default { session_label.trim() } else { b };
+    clean(name, 40)
+}
+
+// ---------------------------------------------------------------- tracker
+
+/// What a block runs now.
+#[derive(Clone, Debug, PartialEq)]
+struct Running {
+    /// The first process of the command.
+    name: String,
+    /// Tracker clock (seconds) when it started; `None` when it was already
+    /// running when watching began (its duration is unknown).
+    since: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Block {
+    session_id: String,
+    label: String,
+    running: Option<Running>,
+    records: BTreeMap<String, StatusRecord>,
+}
+
+impl Block {
+    /// The most urgent state among the records (blocked > error > done > working).
+    fn state(&self) -> RexState {
+        let rank = |s: RexState| match s {
+            RexState::Blocked => 4,
+            RexState::Error => 3,
+            RexState::Done => 2,
+            RexState::Working => 1,
+            RexState::Idle => 0,
+        };
+        self.records.values().map(|r| r.state).max_by_key(|s| rank(*s)).unwrap_or_default()
+    }
+
+    /// The record that carries [`Block::state`].
+    fn lead(&self) -> Option<&StatusRecord> {
+        let st = self.state();
+        self.records.values().rev().find(|r| r.state == st)
+    }
+}
+
+/// A block running a command or a working program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningBlock {
+    pub session_id: String,
+    pub block_id: String,
+    pub label: String,
+    /// The foreground command (empty when only a status record says working).
+    pub command: String,
+}
+
+/// A block's status changed to waiting for the user, done or error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusChange {
+    pub session_id: String,
+    pub block_id: String,
+    /// Session / block name ([`display_label`]).
+    pub label: String,
+    /// `Blocked`, `Done` or `Error`; `Idle` = the block's earlier change is over
+    /// (no longer waiting): take its card away.
+    pub state: RexState,
+    pub app: String,
+    pub title: String,
+    pub msg: String,
+}
+
+/// What a tracker update asks the app to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RexOut {
+    /// A block changed status ([`StatusChange`]).
+    Status(StatusChange),
+    /// A command finished in a block (no exit code; duration when known).
+    Done(CommandEvent),
+}
+
+/// Tracks every Rex block from the snapshot and the event stream.
+#[derive(Clone, Debug, Default)]
+pub struct RexBoard {
+    sessions: BTreeMap<String, String>,
+    blocks: BTreeMap<String, Block>,
+}
+
+impl RexBoard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The session list (`rex ls --json`): labels; sessions that went away are dropped.
+    pub fn set_sessions(&mut self, sessions: Vec<(String, String)>) {
+        self.sessions = sessions.into_iter().collect();
+        let live = &self.sessions;
+        self.blocks.retain(|_, b| live.contains_key(&b.session_id));
+    }
+
+    /// A session's blocks (`session.list_blocks`): labels; terminals only;
+    /// blocks that went away are dropped. Returns the new terminal blocks
+    /// (to read their process / status).
+    pub fn set_blocks(&mut self, session_id: &str, blocks: Vec<BlockInfo>) -> Vec<String> {
+        let terms: Vec<BlockInfo> = blocks.into_iter().filter(|b| b.creator == TERMINAL_CREATOR).collect();
+        self.blocks.retain(|id, b| b.session_id != session_id || terms.iter().any(|t| &t.block_id == id));
+        let mut fresh = Vec::new();
+        for t in terms {
+            let b = self.blocks.entry(t.block_id.clone()).or_insert_with(|| {
+                fresh.push(t.block_id.clone());
+                Block { session_id: session_id.to_string(), ..Default::default() }
+            });
+            b.label = t.label;
+        }
+        fresh
+    }
+
+    /// The snapshot of one block (already running when watching began:
+    /// duration unknown).
+    pub fn seed(&mut self, session_id: &str, block_id: &str, foreground: Option<String>, records: Vec<StatusRecord>) {
+        let b = self.block(session_id, block_id);
+        b.running = foreground.filter(|f| !is_shell(f)).map(|name| Running { name, since: None });
+        b.records = records.into_iter().map(|r| (r.id.clone(), r)).collect();
+    }
+
+    fn block(&mut self, session_id: &str, block_id: &str) -> &mut Block {
+        self.blocks
+            .entry(block_id.to_string())
+            .or_insert_with(|| Block { session_id: session_id.to_string(), ..Default::default() })
+    }
+
+    fn label_of(&self, block_id: &str) -> String {
+        let b = self.blocks.get(block_id);
+        let session = b.and_then(|b| self.sessions.get(&b.session_id)).map(String::as_str).unwrap_or("");
+        display_label(session, b.map(|b| b.label.as_str()).unwrap_or(""))
+    }
+
+    fn change(&self, block_id: &str) -> Option<StatusChange> {
+        let b = self.blocks.get(block_id)?;
+        let lead = b.lead().cloned().unwrap_or_default();
+        Some(StatusChange {
+            session_id: b.session_id.clone(),
+            block_id: block_id.to_string(),
+            label: self.label_of(block_id),
+            state: b.state(),
+            app: lead.app,
+            title: lead.title,
+            msg: lead.msg,
+        })
+    }
+
+    /// Apply one event at `now` (seconds, any monotonic clock).
+    pub fn apply(&mut self, msg: RexMsg, now: f64) -> Vec<RexOut> {
+        let mut out = Vec::new();
+        match msg {
+            RexMsg::Process { session_id, block_id, foreground } => {
+                // No foreground (unreadable for a moment): no news. The block's
+                // own program ending comes as `child_exited`.
+                let Some(fg) = foreground.filter(|f| !f.is_empty()) else { return out };
+                let b = self.block(&session_id, &block_id);
+                match (b.running.take(), is_shell(&fg)) {
+                    // A command runs on (its wrapper ran another process, or it changed directory).
+                    (Some(r), false) => b.running = Some(r),
+                    (None, false) => b.running = Some(Running { name: fg, since: Some(now) }),
+                    // Back at the prompt: the command finished.
+                    (Some(r), true) => {
+                        let label = self.label_of(&block_id);
+                        out.push(RexOut::Done(CommandEvent {
+                            name: r.name,
+                            exit: None,
+                            duration_ms: r.since.map(|t| ((now - t).max(0.0) * 1000.0).round() as u64),
+                            source: CommandSource::Rex { session_id, block_id, label },
+                        }));
+                    }
+                    (None, true) => {}
+                }
+            }
+            RexMsg::Status { session_id, block_id, record } => {
+                let before = self.blocks.get(&block_id).map(Block::state).unwrap_or_default();
+                self.block(&session_id, &block_id).records.insert(record.id.clone(), record);
+                self.status_out(&block_id, before, &mut out);
+            }
+            RexMsg::StatusRemoved { block_id, ids, .. } => {
+                let before = self.blocks.get(&block_id).map(Block::state).unwrap_or_default();
+                if let Some(b) = self.blocks.get_mut(&block_id) {
+                    for id in &ids {
+                        b.records.remove(id);
+                    }
+                }
+                self.status_out(&block_id, before, &mut out);
+            }
+            RexMsg::ChildExited { block_id, .. } => {
+                if let Some(b) = self.blocks.get_mut(&block_id) {
+                    b.running = None;
+                }
+            }
+            RexMsg::BlockClosed { block_id, .. } => {
+                if let Some(b) = self.blocks.remove(&block_id) {
+                    if b.state() == RexState::Blocked {
+                        out.push(RexOut::Status(StatusChange {
+                            session_id: b.session_id,
+                            block_id,
+                            label: String::new(),
+                            state: RexState::Idle,
+                            app: String::new(),
+                            title: String::new(),
+                            msg: String::new(),
+                        }));
+                    }
+                }
+            }
+            RexMsg::SessionGone { session_id } => {
+                self.sessions.remove(&session_id);
+                self.blocks.retain(|_, b| b.session_id != session_id);
+            }
+            RexMsg::BlockCreated { .. } | RexMsg::ViewChanged { .. } | RexMsg::SessionsChanged => {}
+        }
+        out
+    }
+
+    /// A status transition worth a card: into blocked / done / error, or out
+    /// of blocked (the card goes).
+    fn status_out(&self, block_id: &str, before: RexState, out: &mut Vec<RexOut>) {
+        let Some(mut ch) = self.change(block_id) else { return };
+        let after = ch.state;
+        let shows = matches!(after, RexState::Blocked | RexState::Done | RexState::Error);
+        if shows && after != before {
+            out.push(RexOut::Status(ch));
+        } else if before == RexState::Blocked && !shows {
+            ch.state = RexState::Idle;
+            out.push(RexOut::Status(ch));
+        }
+    }
+
+    /// Blocks running a command (or a working / blocked program), by session then block.
+    pub fn running(&self) -> Vec<RunningBlock> {
+        self.blocks
+            .iter()
+            .filter(|(_, b)| b.running.is_some() || matches!(b.state(), RexState::Working | RexState::Blocked))
+            .map(|(id, b)| RunningBlock {
+                session_id: b.session_id.clone(),
+                block_id: id.clone(),
+                label: self.label_of(id),
+                command: b.running.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Blocks waiting for the user.
+    pub fn waiting(&self) -> usize {
+        self.blocks.values().filter(|b| b.state() == RexState::Blocked).count()
+    }
+
+    /// Every tracked (session id, block id).
+    pub fn blocks(&self) -> Vec<(String, String)> {
+        self.blocks.iter().map(|(id, b)| (b.session_id.clone(), id.clone())).collect()
+    }
+
+    /// Known terminal blocks.
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Synthetic fixtures in the shape the Rex server sends (API revision 31);
+    // ids, labels and names are made up.
+    const S: &str = "session:00000000-0000-0000-0000-000000000001";
+    const B: &str = "block:00000000-0000-0000-0000-0000000000b1";
+
+    fn block_event(name: &str, payload: &str) -> String {
+        format!(
+            r#"{{"type":"session_event","payload":{{"session_id":"{S}","event":{{"type":"block_event","payload":{{"block_id":"{B}","creator_name":"com.superlogical.terminal","name":"{name}","payload":{payload}}}}}}}}}"#
+        )
+    }
+
+    fn process(fg: &str) -> String {
+        block_event("process_changed", &format!(r#"{{"generation":3,"foreground":{{"pid":4242,"user_id":501,"name":"{fg}","cwd":"/tmp/x"}}}}"#))
+    }
+
+    fn status(id: &str, state: &str) -> String {
+        block_event(
+            "program_status_changed",
+            &format!(
+                r#"{{"id":"{id}","reason":"report","record":{{"id":"{id}","state":"{state}","app":"cargo","title":"Build","msg":"compiling\u0007 crate","updated_at":"2026-12-10T10:00:00Z","owner":{{"pid":4242,"name":"cargo"}}}}}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn parses_block_events() {
+        assert_eq!(
+            parse_event_line(&process("cargo")),
+            Some(RexMsg::Process { session_id: S.into(), block_id: B.into(), foreground: Some("cargo".into()) })
+        );
+        let none = block_event("process_changed", r#"{"generation":9,"foreground":null}"#);
+        assert_eq!(parse_event_line(&none), Some(RexMsg::Process { session_id: S.into(), block_id: B.into(), foreground: None }));
+        let Some(RexMsg::Status { record, .. }) = parse_event_line(&status("build", "working")) else { panic!() };
+        assert_eq!((record.id.as_str(), record.state, record.app.as_str()), ("build", RexState::Working, "cargo"));
+        assert_eq!(record.msg, "compiling crate", "control characters cleaned");
+        let removed = block_event("program_status_removed", r#"{"ids":["","build"],"reason":"prompt"}"#);
+        assert_eq!(
+            parse_event_line(&removed),
+            Some(RexMsg::StatusRemoved { session_id: S.into(), block_id: B.into(), ids: vec!["".into(), "build".into()] })
+        );
+        let exited = block_event("child_exited", r#"{"exit_code":1,"error":"exit status 1"}"#);
+        assert_eq!(parse_event_line(&exited), Some(RexMsg::ChildExited { session_id: S.into(), block_id: B.into(), exit_code: 1 }));
+        // Events the tracker does not use.
+        assert_eq!(parse_event_line(&block_event("bell", "{}")), None);
+        assert_eq!(parse_event_line(r#"{"type":"client_joined","payload":{"client_id":"c"}}"#), None);
+        assert_eq!(parse_event_line("not json"), None);
+    }
+
+    #[test]
+    fn parses_structure_events() {
+        let closed = format!(r#"{{"type":"session_event","payload":{{"session_id":"{S}","event":{{"type":"block_closed","payload":{{"block_id":"{B}"}}}}}}}}"#);
+        assert_eq!(parse_event_line(&closed), Some(RexMsg::BlockClosed { session_id: S.into(), block_id: B.into() }));
+        let view = format!(r#"{{"type":"session_event","payload":{{"session_id":"{S}","event":{{"type":"session_view_changed","payload":{{"revision":42}}}}}}}}"#);
+        assert_eq!(parse_event_line(&view), Some(RexMsg::ViewChanged { session_id: S.into() }));
+        let gone = format!(r#"{{"type":"session_destroyed","payload":{{"session_id":"{S}"}}}}"#);
+        assert_eq!(parse_event_line(&gone), Some(RexMsg::SessionGone { session_id: S.into() }));
+        assert_eq!(parse_event_line(r#"{"type":"session_created","payload":{"session_id":"x","label":"y"}}"#), Some(RexMsg::SessionsChanged));
+    }
+
+    #[test]
+    fn parses_call_results() {
+        assert_eq!(
+            parse_sessions(r#"{"sessions":[{"session_id":"session:a","label":"work"},{"session_id":"","label":"bad"}]}"#),
+            [("session:a".to_string(), "work".to_string())]
+        );
+        let blocks = parse_blocks(
+            r#"{"blocks":[{"block_id":"block:1","label":"✓ build","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell","placement":"placed"},{"block_id":"block:2","label":"files","creator_name":"com.superlogical.fs"}]}"#,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].label, "✓ build");
+        let p = r#"{"child":{"pid":1,"user_id":501,"name":"login"},"foreground":{"pid":2,"user_id":501,"name":"zsh","argv0":"-zsh"},"home":"/Users/someone","last_exit":null}"#;
+        assert_eq!(parse_process(p).as_deref(), Some("zsh"));
+        assert_eq!(parse_process(r#"{"last_exit":{"exit_code":0}}"#), None);
+        let st = parse_program_status(
+            r#"{"records":[{"state":"working","app":"claude-code","updated_at":"2026-12-10T10:00:00Z"},{"id":"t1","state":"blocked","effective_app":"claude-code","kind":"permission","msg":"Allow edit?","progress":300,"updated_at":"2026-12-10T10:00:01Z"}]}"#,
+        );
+        assert_eq!(st.len(), 2);
+        assert_eq!((st[0].id.as_str(), st[0].state), ("", RexState::Working));
+        assert_eq!((st[1].state, st[1].kind.as_str(), st[1].progress), (RexState::Blocked, "permission", Some(100)));
+        assert_eq!(RexState::parse("someday"), RexState::Idle);
+    }
+
+    #[test]
+    fn labels_drop_status_glyphs_and_defaults() {
+        assert_eq!(display_label("work", "✓ XONG  api"), "XONG api");
+        assert_eq!(display_label("work", "Block 89abcdef"), "work");
+        assert_eq!(display_label("work", ""), "work");
+        assert_eq!(display_label("work", "com.superlogical.terminal.shell"), "work");
+        assert!(is_shell("-zsh") && is_shell("pwsh.exe") && is_shell("login") && !is_shell("cargo"));
+    }
+
+    fn board() -> RexBoard {
+        let mut b = RexBoard::new();
+        b.set_sessions(vec![(S.into(), "work".into())]);
+        let fresh = b.set_blocks(S, vec![BlockInfo { block_id: B.into(), label: "api".into(), creator: TERMINAL_CREATOR.into() }]);
+        assert_eq!(fresh, [B.to_string()]);
+        b.seed(S, B, Some("zsh".into()), vec![]);
+        b
+    }
+
+    fn apply(b: &mut RexBoard, line: &str, now: f64) -> Vec<RexOut> {
+        b.apply(parse_event_line(line).unwrap(), now)
+    }
+
+    #[test]
+    fn a_command_runs_and_finishes_with_its_duration() {
+        let mut b = board();
+        assert!(b.running().is_empty());
+        assert!(apply(&mut b, &process("cargo"), 10.0).is_empty());
+        // The wrapper runs rustc, then cd: still the same command.
+        assert!(apply(&mut b, &process("rustc"), 11.0).is_empty());
+        assert!(apply(&mut b, &process("cargo"), 40.0).is_empty());
+        let r = b.running();
+        assert_eq!((r.len(), r[0].command.as_str(), r[0].label.as_str()), (1, "cargo", "api"));
+        // An unreadable foreground is no news.
+        let none = block_event("process_changed", r#"{"generation":9,"foreground":null}"#);
+        assert!(apply(&mut b, &none, 50.0).is_empty());
+        assert_eq!(b.running().len(), 1);
+        let out = apply(&mut b, &process("zsh"), 93.0);
+        let [RexOut::Done(ev)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!((ev.name.as_str(), ev.exit, ev.duration_ms), ("cargo", None, Some(83_000)));
+        assert_eq!(ev.rex_block(), Some(B));
+        assert!(b.running().is_empty());
+        // Back at the prompt again: nothing more.
+        assert!(apply(&mut b, &process("zsh"), 94.0).is_empty());
+    }
+
+    #[test]
+    fn a_command_running_at_snapshot_has_no_duration() {
+        let mut b = board();
+        b.seed(S, B, Some("make".into()), vec![]);
+        assert_eq!(b.running().len(), 1);
+        let out = apply(&mut b, &process("zsh"), 5.0);
+        let [RexOut::Done(ev)] = out.as_slice() else { panic!() };
+        assert_eq!(ev.duration_ms, None);
+    }
+
+    #[test]
+    fn status_transitions_raise_cards_once() {
+        let mut b = board();
+        assert!(apply(&mut b, &status("build", "working"), 0.0).is_empty());
+        assert_eq!(b.running().len(), 1, "a working record counts as running");
+        let out = apply(&mut b, &status("build", "blocked"), 1.0);
+        let [RexOut::Status(ch)] = out.as_slice() else { panic!() };
+        assert_eq!((ch.state, ch.label.as_str(), ch.app.as_str()), (RexState::Blocked, "api", "cargo"));
+        assert_eq!(b.waiting(), 1);
+        // A repeated report of the same state: no second card.
+        assert!(apply(&mut b, &status("build", "blocked"), 2.0).is_empty());
+        // Answered: back to working, the waiting card goes.
+        let out = apply(&mut b, &status("build", "working"), 3.0);
+        assert!(matches!(out.as_slice(), [RexOut::Status(StatusChange { state: RexState::Idle, .. })]));
+        let out = apply(&mut b, &status("build", "error"), 4.0);
+        assert!(matches!(out.as_slice(), [RexOut::Status(StatusChange { state: RexState::Error, .. })]));
+        // The prompt clears the records.
+        let removed = block_event("program_status_removed", r#"{"ids":["build"],"reason":"prompt"}"#);
+        assert!(apply(&mut b, &removed, 5.0).is_empty());
+        assert!(b.running().is_empty());
+    }
+
+    #[test]
+    fn closing_a_waiting_block_takes_its_card_away() {
+        let mut b = board();
+        apply(&mut b, &status("", "blocked"), 0.0);
+        let closed = format!(r#"{{"type":"session_event","payload":{{"session_id":"{S}","event":{{"type":"block_closed","payload":{{"block_id":"{B}"}}}}}}}}"#);
+        let out = apply(&mut b, &closed, 1.0);
+        assert!(matches!(out.as_slice(), [RexOut::Status(StatusChange { state: RexState::Idle, .. })]));
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn structure_snapshots_drop_gone_blocks_and_sessions() {
+        let mut b = board();
+        apply(&mut b, &process("make"), 0.0);
+        assert_eq!(b.set_blocks(S, vec![]), Vec::<String>::new());
+        assert!(b.running().is_empty());
+        let mut b = board();
+        b.set_sessions(vec![]);
+        assert!(b.is_empty());
+        // Non-terminal blocks are not tracked.
+        let mut b = RexBoard::new();
+        assert!(b.set_blocks(S, vec![BlockInfo { block_id: "block:f".into(), label: String::new(), creator: "com.superlogical.fs".into() }]).is_empty());
+        assert_eq!(b.len(), 0);
+    }
+}

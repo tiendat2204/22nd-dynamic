@@ -42,6 +42,11 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "hifispeaker.fill" | "airplayaudio" => 0xE7F5, // Speakers
         "tv" => 0xE7F4,                                // TVMonitor
         "checkmark" => 0xE73E,                         // CheckMark
+        // Rex status vocabulary (`dyn_style::status`) and developer activities.
+        "xmark.circle.fill" => 0xEB90,           // StatusErrorFull
+        "exclamationmark.circle.fill" => 0xE783, // Error (circle with "!")
+        "ellipsis" => 0xE712,                    // More
+        "terminal" | "terminal.fill" => 0xE756,  // CommandPrompt
         // Tabs and settings.
         "timer" => 0xE916,                        // Stopwatch
         "tray.full.fill" => 0xE7B8,               // Archive box (Shelf tab)
@@ -88,7 +93,7 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 55] = [
+    const USED: [&str; 60] = [
         "calendar",
         "video.fill",
         "arrow.down.circle",
@@ -144,6 +149,11 @@ mod tests {
         "gauge.high",
         "exclamationmark.triangle.fill",
         "arrow.counterclockwise",
+        "xmark.circle.fill",
+        "exclamationmark.circle.fill",
+        "ellipsis",
+        "terminal",
+        "terminal.fill",
     ];
 
     #[test]
