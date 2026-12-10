@@ -139,6 +139,28 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # --- In-app updater signatures -------------------------------------------
+      # The app installs an update only with a valid minisign signature by the
+      # release key (public half compiled in: crates/dyn-update/update-signing.pub).
+      # Secret: UPDATE_SIGNING_KEY_B64 = base64 of the minisign secret key file.
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Sign update files (.minisig)
+        env:
+          UPDATE_SIGNING_KEY_B64: ${{ secrets.UPDATE_SIGNING_KEY_B64 }}
+        run: |
+          if [[ -z "$UPDATE_SIGNING_KEY_B64" ]]; then
+            echo "::warning::UPDATE_SIGNING_KEY_B64 is not set: no .minisig files, so the in-app updater will not install this release."
+            exit 0
+          fi
+          sudo apt-get install -y minisign >/dev/null 2>&1 || echo "minisign CLI unavailable; signing with the repo's tool"
+          shopt -s nullglob
+          files=("$GITHUB_WORKSPACE"/artifacts/*.dmg "$GITHUB_WORKSPACE"/artifacts/*.zip)
+          [[ ${#files[@]} -gt 0 ]] || { echo "::error::nothing to sign"; exit 1; }
+          src/packaging/sign-update.sh "${files[@]}"
+
       - name: List artifacts
         run: ls -la artifacts
 
@@ -158,4 +180,5 @@ jobs:
             Unzip anywhere and run `22nd Dynamic.exe`. Unsigned, so SmartScreen may warn:
             **More info → Run anyway**.
 
-            Each file has a matching `.sha256` checksum.
+            Each file has a matching `.sha256` checksum and a `.minisig` signature (used by the
+            in-app updater; key in `crates/dyn-update/update-signing.pub`).

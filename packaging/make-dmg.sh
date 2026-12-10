@@ -30,3 +30,15 @@ if [[ -n "${CODESIGN_IDENTITY:-}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
 fi
 
 echo "built: $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '))"
+
+# In-app updater signature (<dmg>.minisig) when a signing key is available
+# (packaging/sign-update.sh); skipped otherwise — CI signs in its publish job.
+set +e
+packaging/sign-update.sh "$DMG"
+status=$?
+set -e
+if [[ $status -eq 3 ]]; then
+  echo "note: no update signing key; $DMG.minisig not written (the updater will refuse this DMG)"
+elif [[ $status -ne 0 ]]; then
+  exit "$status"
+fi
