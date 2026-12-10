@@ -2991,6 +2991,7 @@ impl Island {
                 d.volume = Some((level, muted));
             }
             self.render_content();
+            self.host.fire("output-volume-done");
         }
         let Some((key, level)) = self.extras.drag() else { return };
         self.extras.set_drag(None);

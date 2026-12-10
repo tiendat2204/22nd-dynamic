@@ -1351,6 +1351,13 @@ pub fn action(name: &str) {
         set_default_output(id);
         return;
     }
+    if name == "output-volume-done" {
+        // The drag let go: after a refused write, show the system's level.
+        if VOLUME_REFUSED.replace(false) {
+            refresh();
+        }
+        return;
+    }
     if let Some(v) = name.strip_prefix("output-volume:").and_then(|v| v.parse::<f32>().ok()) {
         set_output_volume(v);
         return;
@@ -1438,6 +1445,11 @@ fn play_mode(shuffle: bool) {
     }
 }
 
+thread_local! {
+    /// The output slider's last write was refused by the device.
+    static VOLUME_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The output picker's volume slider: set the default output's volume (no
 /// HUD: the slider shows it). Only with the system monitor running (never in
 /// a demo); `DYN_OUTPUT_DRY_RUN` set: only log it.
@@ -1451,6 +1463,7 @@ fn set_output_volume(v: f32) {
         return;
     }
     let muted = STATE.with(|s| s.borrow().audio.as_ref().is_some_and(|a| a.muted));
+    VOLUME_REFUSED.set(false);
     match dyn_mac_system::set_volume(v) {
         Ok(()) => STATE.with(|s| {
             if let Some(a) = s.borrow_mut().audio.as_mut() {
@@ -1462,8 +1475,9 @@ fn set_output_volume(v: f32) {
         Err(e) => {
             eprintln!("22nd Dynamic: output volume: {e:?}");
             // The device refused (no software volume, e.g. HDMI passthrough):
-            // put the slider back to the real level once the drag has let go.
-            crate::island::dispatch_after(0.3, refresh);
+            // the slider goes back to the real level when the drag lets go
+            // (`output-volume-done`).
+            VOLUME_REFUSED.set(true);
         }
     }
 }
