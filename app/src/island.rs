@@ -1712,6 +1712,10 @@ impl Island {
 
             let prev = symbol_button(mtm, "backward.fill", 18.0, &host, sel!(actionPrev:));
             let toggle = symbol_button(mtm, "play.fill", 24.0, &host, sel!(actionToggle:));
+            // Its own layer from the start: the play/pause swap animates it
+            // (`motion::replace`), and with the island pinned open that can
+            // run before the first draw would have given it an implicit one.
+            toggle.setWantsLayer(true);
             let next = symbol_button(mtm, "forward.fill", 18.0, &host, sel!(actionNext:));
             {
                 use crate::accessibility::{label as ax, set_decorative, set_label};
