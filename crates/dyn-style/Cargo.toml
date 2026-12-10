@@ -7,3 +7,4 @@ description = "Shared design tokens for the 22nd Dynamic apps: springs, timings,
 
 [dependencies]
 dyn-settings.workspace = true
+dyn-core.workspace = true

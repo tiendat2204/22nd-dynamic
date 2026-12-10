@@ -565,6 +565,56 @@ impl Weather {
     }
 }
 
+// ------------------------------------------------------------------ calendar
+
+/// Next meeting from the system calendar (EventKit / Windows appointments; no accounts).
+/// Off by default: turning it on asks for calendar access.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Calendar {
+    pub enabled: bool,
+    /// Minutes before a meeting its countdown appears (`dyn_core::calendar::LEAD_CHOICES`).
+    pub lead_min: u32,
+    /// Calendar names to use; empty = all.
+    pub calendars: Vec<String>,
+}
+
+impl Default for Calendar {
+    fn default() -> Self {
+        Calendar { enabled: false, lead_min: dyn_core::calendar::DEFAULT_LEAD_MIN, calendars: Vec::new() }
+    }
+}
+
+impl Calendar {
+    /// Longest lead time kept (minutes).
+    pub const LEAD_MAX: u32 = 60;
+    /// Most calendar names kept.
+    pub const CALENDARS_MAX: usize = 64;
+
+    /// The view settings for `dyn_core::calendar::Board::view`.
+    pub fn prefs(&self) -> dyn_core::calendar::Prefs {
+        dyn_core::calendar::Prefs { lead_min: self.lead_min, calendars: self.calendars.clone() }
+    }
+
+    /// Whether calendar `name` is used.
+    pub fn uses(&self, name: &str) -> bool {
+        self.calendars.is_empty() || self.calendars.iter().any(|c| c == name)
+    }
+
+    /// Use / stop using calendar `name`, out of `all` the store has. Using
+    /// every one again goes back to "all" (empty), so new calendars show.
+    pub fn toggle(&mut self, name: &str, all: &[String]) {
+        let mut on: Vec<String> = if self.calendars.is_empty() { all.to_vec() } else { self.calendars.clone() };
+        match on.iter().position(|c| c == name) {
+            Some(i) => {
+                on.remove(i);
+            }
+            None => on.push(name.to_string()),
+        }
+        self.calendars = if all.iter().all(|a| on.contains(a)) { Vec::new() } else { on };
+    }
+}
+
 // ------------------------------------------------------------------ notifications
 
 /// Notification banners in the island (Windows: toasts and social-tab messages).
@@ -728,6 +778,7 @@ pub struct Config {
     pub weather: Weather,
     pub notifications: Notifications,
     pub motion: MotionSettings,
+    pub calendar: Calendar,
 }
 
 impl Default for Config {
@@ -744,6 +795,7 @@ impl Default for Config {
             weather: Weather::default(),
             notifications: Notifications::default(),
             motion: MotionSettings::default(),
+            calendar: Calendar::default(),
         }
     }
 }
@@ -802,6 +854,12 @@ impl Config {
 
         let w = &mut self.weather;
         w.city = w.city.trim().chars().take(Weather::CITY_MAX).collect();
+
+        let cal = &mut self.calendar;
+        cal.lead_min = cal.lead_min.clamp(1, Calendar::LEAD_MAX);
+        cal.calendars.retain(|c| !c.trim().is_empty());
+        cal.calendars.dedup();
+        cal.calendars.truncate(Calendar::CALENDARS_MAX);
 
         let n = &mut self.notifications;
         let (lo, hi) = Notifications::DURATION_RANGE_MS;
@@ -1001,6 +1059,31 @@ mod tests {
         let c = Config::from_json(r#"{"island":{"hotkey":"  ⌃⌥K "}}"#);
         assert_eq!(c.island.hotkey, "⌃⌥K");
         assert!(c.island.hotkey().is_some());
+    }
+
+    #[test]
+    fn calendar_is_opt_in_and_clamped() {
+        let c = Config::default();
+        assert!(!c.calendar.enabled, "asks for calendar access: off by default");
+        assert_eq!(c.calendar.lead_min, 10);
+        let c = Config::from_json(r#"{"calendar":{"enabled":true,"lead_min":900,"calendars":["Work","","Work"]}}"#);
+        assert!(c.calendar.enabled);
+        assert_eq!(c.calendar.lead_min, Calendar::LEAD_MAX);
+        assert_eq!(c.calendar.calendars, ["Work"]);
+        let c = Config::from_json(r#"{"calendar":{"lead_min":"soon"}}"#);
+        assert_eq!(c.calendar.lead_min, 10, "a bad value falls back");
+    }
+
+    #[test]
+    fn calendar_choice_toggles_back_to_all() {
+        let all = ["Work".to_string(), "Family".to_string()];
+        let mut c = Calendar::default();
+        assert!(c.uses("Family"));
+        c.toggle("Family", &all);
+        assert_eq!(c.calendars, ["Work"]);
+        assert!(!c.uses("Family") && c.uses("Work"));
+        c.toggle("Family", &all);
+        assert!(c.calendars.is_empty(), "every one on again = all");
     }
 
     #[test]
