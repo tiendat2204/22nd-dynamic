@@ -212,14 +212,21 @@ while kill -0 "$pid" 2>/dev/null; do
 done
 rm -rf "$old"
 mv "$app" "$old" || exit 5
-if mv "$new" "$app"; then
-  rm -rf "$old"
-else
+if ! mv "$new" "$app"; then
   mv "$old" "$app"
   exit 6
 fi
 /usr/bin/xattr -dr com.apple.quarantine "$app" 2>/dev/null
-/usr/bin/open "$app"
+# The old bundle stays until the new one launches; if it can't (wrong
+# architecture, newer macOS needed, …) the old one comes back and opens.
+if /usr/bin/open "$app"; then
+  rm -rf "$old"
+else
+  rm -rf "$app"
+  mv "$old" "$app"
+  /usr/bin/open "$app"
+  exit 7
+fi
 "#;
 
 /// Start the relaunch helper for `bundle` (detached, in its own process
@@ -356,6 +363,32 @@ mod tests {
         assert!(st.success());
         assert_eq!(plist_value(&bundle.join("Contents/Info.plist"), "CFBundleShortVersionString").as_deref(), Some("0.3.0"));
         assert!(!new.exists());
+        assert!(!old_path(&bundle).exists());
+    }
+
+    #[test]
+    fn relaunch_script_restores_the_old_bundle_when_the_new_one_fails_to_open() {
+        let d = scratch("rollback");
+        let old_app = fake_app(&d.join("cur"), crate::BUNDLE_ID, "0.2.0");
+        let bundle = d.join(crate::APP_NAME);
+        std::fs::rename(&old_app, &bundle).unwrap();
+        let new_app = fake_app(&d.join("next"), crate::BUNDLE_ID, "0.3.0");
+        let new = staged_path(&bundle);
+        std::fs::rename(&new_app, &new).unwrap();
+        // The new bundle's `open` fails; reopening the old one succeeds.
+        let script = RELAUNCH_SCRIPT.replacen("/usr/bin/open \"$app\"", "false", 1).replace("/usr/bin/open \"$app\"", "true");
+        let st = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .arg("sh")
+            .arg("999999")
+            .arg(&bundle)
+            .arg(&new)
+            .arg(old_path(&bundle))
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(7));
+        assert_eq!(plist_value(&bundle.join("Contents/Info.plist"), "CFBundleShortVersionString").as_deref(), Some("0.2.0"));
         assert!(!old_path(&bundle).exists());
     }
 

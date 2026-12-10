@@ -434,10 +434,13 @@ pub fn status_text() -> String {
 
 /// The version Studio's Update button offers, when one can be started.
 pub fn offered() -> Option<String> {
-    STATE.with(|s| {
+    let v = STATE.with(|s| {
         let s = s.borrow();
         (!s.updater.busy()).then(|| s.updater.release().map(|r| r.version.to_string())).flatten()
-    })
+    })?;
+    // A skipped version is not offered: Studio's main button goes back to
+    // Check Now, so a newer release can still be found this session.
+    (settings::read(|c| c.updates.skipped.clone()) != v).then_some(v)
 }
 
 /// A check or an install is in flight (Studio's buttons wait).
