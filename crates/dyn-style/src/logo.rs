@@ -57,7 +57,7 @@ pub fn for_word(word: &str) -> Option<Logo> {
         "remix" | "remix-serve" => Remix,
         "svelte" | "svelte-kit" | "sveltekit" | "sv" => Svelte,
         "hugo" => Hugo,
-        "django-admin" | "manage.py" => Django,
+        "django-admin" | "manage.py" | "manage" => Django, // `manage`: the Rex ports label drops `.py`
         "flask" => Flask,
         "fastapi" => FastApi,
         "rails" | "puma" => Rails,
@@ -387,6 +387,13 @@ mod tests {
             assert_eq!(Logo::from_token(&l.token()), Some(l));
             assert_eq!(l.hex().len(), 6, "{l:?}");
         }
+    }
+
+    #[test]
+    fn django_from_a_rex_ports_label() {
+        // Rex's ports card labels `python manage.py runserver` as `manage`.
+        assert_eq!(for_program("manage"), Some(Logo::Django));
+        assert_eq!(for_program("manage.py"), Some(Logo::Django));
     }
 
     #[test]

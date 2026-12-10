@@ -933,7 +933,8 @@ fn finish_failure(token: u64, key: u64, ev: &CommandEvent, click: Option<String>
             click = Some(format!("{OPEN_PREFIX}{tok}"));
         }
     }
-    controller::show_activity_keyed(Kind::DevStatus, key, card_activity(card, click, None), DEV_DONE_SECS);
+    let act = Activity { logo: tool_logo(dyn_style::logo::for_command(&ev.name)), ..card_activity(card, click, None) };
+    controller::show_activity_keyed(Kind::DevStatus, key, act, DEV_DONE_SECS);
 }
 
 /// Open a first error's file: checked again (still a regular file of an

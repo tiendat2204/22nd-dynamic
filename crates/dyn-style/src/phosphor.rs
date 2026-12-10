@@ -379,6 +379,12 @@ impl Icon {
                 _ => Icon::SpeakerHighFill,
             });
         }
+        // Brightness / keyboard backlight: SF Symbols fill the sun's rays up
+        // to the level; Phosphor's sun has no variable layers, so the level
+        // picks the dim sun below half and the full sun above.
+        if name == "sun.max.fill" || name == "light.max" {
+            return Some(if value < 0.5 { Icon::SunDimFill } else { Icon::SunFill });
+        }
         Icon::for_symbol(name)
     }
 
@@ -469,5 +475,7 @@ mod tests {
         assert_eq!(Icon::for_level("speaker.wave.3.fill", 0.2), Some(Icon::SpeakerLowFill));
         assert_eq!(Icon::for_level("speaker.wave.3.fill", 0.8), Some(Icon::SpeakerHighFill));
         assert_eq!(Icon::for_level("sun.max.fill", 0.5), Some(Icon::SunFill));
+        assert_eq!(Icon::for_level("sun.max.fill", 0.25), Some(Icon::SunDimFill));
+        assert_eq!(Icon::for_level("light.max", 0.75), Some(Icon::SunFill));
     }
 }
