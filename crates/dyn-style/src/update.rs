@@ -18,8 +18,8 @@ use crate::layout::Rect;
 use crate::status::Status;
 use crate::{alert, calendar};
 
-/// The card's glyph.
-pub const GLYPH: &str = "arrow.down.circle.fill";
+/// The card's glyph (Phosphor `arrow-circle-down-bold` via `crate::mark`).
+pub const GLYPH: &str = "arrow.down.circle";
 /// The card's status: news the user may act on.
 pub const CARD_STATUS: Status = Status::Blocked;
 /// Seconds the card stays (hover holds it); then it is gone (Studio › About
@@ -144,5 +144,10 @@ mod tests {
         let huge = card_rects(2000.0, 30.0, 40.0);
         assert_eq!(huge.size.0, MAX_W);
         assert!(huge.title.w > 0.0, "the title truncates, keeps a column");
+    }
+
+    #[test]
+    fn glyph_is_a_phosphor_mark() {
+        assert!(crate::mark::Mark::resolve(GLYPH).is_some());
     }
 }
