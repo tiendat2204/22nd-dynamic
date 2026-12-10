@@ -110,6 +110,31 @@ pub fn direction(old: &str, new: &str) -> RollDir {
     }
 }
 
+/// Pen advance of each character of `text` from a whole-string text layout's
+/// clusters (`(UTF-16 length, width)` each, as DirectWrite's cluster
+/// metrics give them), so a row of per-character surfaces spaces exactly
+/// like the text drawn in one piece (kerning, tracking, tabular figures).
+/// A cluster of several characters gives its width to its first one.
+/// `None` when the clusters don't cover `text` exactly.
+pub fn cluster_advances(text: &str, clusters: &[(u16, f32)]) -> Option<Vec<f32>> {
+    let mut out = Vec::with_capacity(text.chars().count());
+    let mut chars = text.chars();
+    for &(len, width) in clusters {
+        let mut left = len as usize;
+        let mut first = true;
+        while left > 0 {
+            let ch = chars.next()?;
+            left = left.checked_sub(ch.len_utf16())?;
+            out.push(if first { width } else { 0.0 });
+            first = false;
+        }
+        if first {
+            return None;
+        }
+    }
+    chars.next().is_none().then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +157,21 @@ mod tests {
         let s = slots("100%", "99%");
         assert_eq!((s[0].old, s[0].new), (Some('1'), None));
         assert_eq!(slots("", "").len(), 0);
+    }
+
+    #[test]
+    fn advances_come_from_the_whole_string_clusters() {
+        // One cluster per character: the kerned widths as laid out.
+        assert_eq!(cluster_advances("12:04", &[(1, 9.0), (1, 9.0), (1, 4.5), (1, 9.0), (1, 9.0)]), Some(vec![9.0, 9.0, 4.5, 9.0, 9.0]));
+        // A two-character cluster: its width on the first, 0 on the second.
+        assert_eq!(cluster_advances("e\u{301}1", &[(2, 7.0), (1, 9.0)]), Some(vec![7.0, 0.0, 9.0]));
+        // A surrogate pair is one character of UTF-16 length 2.
+        assert_eq!(cluster_advances("\u{1F600}", &[(2, 12.0)]), Some(vec![12.0]));
+        // Clusters that don't cover the text exactly: no answer.
+        assert_eq!(cluster_advances("12", &[(1, 9.0)]), None);
+        assert_eq!(cluster_advances("1", &[(1, 9.0), (1, 9.0)]), None);
+        assert_eq!(cluster_advances("\u{1F600}", &[(1, 6.0), (1, 6.0)]), None);
+        assert_eq!(cluster_advances("", &[]), Some(vec![]));
     }
 
     #[test]

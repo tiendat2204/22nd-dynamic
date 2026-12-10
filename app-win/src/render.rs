@@ -55,7 +55,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
     IDWriteTextLayout1,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_CLUSTER_METRICS, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -557,6 +557,12 @@ impl Renderer {
     /// Width of `text` in DIPs on one line per `\n`-separated line (the
     /// widest), as drawn with `style` — the macOS `fittingSize().width`.
     pub fn measure(&self, text: &str, style: &TextStyle) -> Result<f32> {
+        Ok(self.advance(text, style)?.ceil())
+    }
+
+    /// [`Renderer::measure`] unrounded: the pen advance of `text` drawn alone
+    /// (left-aligned, one glyph's surface starts its pen here).
+    pub fn advance(&self, text: &str, style: &TextStyle) -> Result<f32> {
         if text.is_empty() {
             return Ok(0.0);
         }
@@ -565,7 +571,32 @@ impl Renderer {
         let layout = self.layout(text, &one_line, 100_000.0, 10_000.0)?;
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { layout.GetMetrics(&mut m)? };
-        Ok(m.widthIncludingTrailingWhitespace.ceil())
+        Ok(m.widthIncludingTrailingWhitespace)
+    }
+
+    /// Pen advance of each character of `text` as laid out in one piece with
+    /// `style` (kerning, tracking, tabular figures included: the layout's
+    /// cluster widths, `dyn_style::roll::cluster_advances`), so glyphs
+    /// drawn one per surface at these steps space like the whole string.
+    /// `None` when the clusters don't map onto `text`'s characters (caps
+    /// changed the character count).
+    pub fn advances(&self, text: &str, style: &TextStyle) -> Result<Option<Vec<f32>>> {
+        let shown = display_text(text, style.caps);
+        if shown.chars().count() != text.chars().count() {
+            return Ok(None);
+        }
+        if text.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut one_line = *style;
+        one_line.lines = 1;
+        let layout = self.layout_with(text, &one_line, 100_000.0, 10_000.0, false)?;
+        // At most one cluster per UTF-16 unit.
+        let mut clusters = vec![DWRITE_CLUSTER_METRICS::default(); shown.encode_utf16().count()];
+        let mut count = 0u32;
+        unsafe { layout.GetClusterMetrics(Some(&mut clusters), &mut count)? };
+        let pairs: Vec<(u16, f32)> = clusters.iter().take(count as usize).map(|c| (c.length, c.width)).collect();
+        Ok(dyn_style::roll::cluster_advances(&shown, &pairs))
     }
 }
 

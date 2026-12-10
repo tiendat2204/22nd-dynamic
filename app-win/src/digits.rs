@@ -4,7 +4,10 @@
 //! rises) shrinking to `DIGIT_ROLL.scale` and fading, the new one comes in
 //! from the other side, staggered from the least significant digit. All of
 //! it is compositor springs / key frames started on the change: no CPU per
-//! frame, and a glyph is drawn only when its character changes.
+//! frame, and a glyph is drawn only when its character changes. Each glyph
+//! sits at its pen position in one DirectWrite layout of the whole string,
+//! so the row spaces (kerning, tabular figures) exactly like the text drawn
+//! in one piece.
 //!
 //! Used for the idle clock (and its battery / CPU text), the compact timer
 //! countdown and the activity's level value.
@@ -91,7 +94,7 @@ pub struct DigitRow {
     style: Cell<TextStyle>,
     text: RefCell<String>,
     frame: Cell<Rect>,
-    /// Advance of each character in the current style.
+    /// Advance of each character drawn alone in the current style (its box).
     widths: RefCell<HashMap<char, f32>>,
     rolled: Cell<Option<Instant>>,
 }
@@ -128,7 +131,7 @@ impl DigitRow {
         if let Some(w) = self.widths.borrow().get(&ch) {
             return Ok(*w);
         }
-        let w = self.renderer.measure(&ch.to_string(), &self.style.get())?;
+        let w = self.renderer.advance(&ch.to_string(), &self.style.get())?;
         self.widths.borrow_mut().insert(ch, w);
         Ok(w)
     }
@@ -163,12 +166,17 @@ impl DigitRow {
         Ok(())
     }
 
-    /// Box of each character of the current text, right-indexed like the slots.
+    /// Box of each character of the current text, right-indexed like the
+    /// slots: each starts at the character's pen position in one layout of
+    /// the whole string ([`Renderer::advances`]: kerning between digits and
+    /// ':' kept, tabular figures as styled), as wide as the glyph drawn alone.
     fn boxes(&self, text: &str) -> Result<Vec<Rect>> {
         let chars: Vec<char> = text.chars().collect();
         let widths = chars.iter().map(|&c| self.width(c)).collect::<Result<Vec<f32>>>()?;
+        let style = self.style.get();
+        let steps = self.renderer.advances(text, &style)?.filter(|a| a.len() == widths.len()).unwrap_or_else(|| widths.clone());
         let f = self.frame.get();
-        let xs = slot_xs(&widths, f.w, anchor_of(self.style.get().align));
+        let xs = slot_xs(&steps, f.w, anchor_of(style.align));
         // A little slack so pixel snapping never clips a glyph.
         Ok(xs.iter().zip(&widths).rev().map(|(&x, &w)| Rect::new(x, 0.0, w + 1.0, f.h)).collect())
     }
@@ -178,8 +186,9 @@ impl DigitRow {
         let text = self.text.borrow().clone();
         let boxes = self.boxes(&text)?;
         self.ensure(boxes.len())?;
+        // Each glyph's pen at its box's left edge (see `boxes`).
         let mut style = self.style.get();
-        style.align = HAlign::Center;
+        style.align = HAlign::Left;
         let chars: Vec<char> = text.chars().rev().collect();
         for (i, s) in self.slots.borrow().iter().enumerate() {
             let front = s.front.get();
@@ -220,8 +229,9 @@ impl DigitRow {
         let plan = roll::slots(&old, text);
         let boxes = self.boxes(text)?;
         self.ensure(plan.len().max(boxes.len()))?;
+        // Each glyph's pen at its box's left edge (see `boxes`).
         let mut style = self.style.get();
-        style.align = HAlign::Center;
+        style.align = HAlign::Left;
         let h = self.frame.get().h;
         let slots = self.slots.borrow();
         for (i, slot) in slots.iter().enumerate() {
