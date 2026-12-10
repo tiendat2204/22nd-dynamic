@@ -479,12 +479,36 @@ pub fn pwd_dir(pwd: &str, local_host: &str) -> Option<PathBuf> {
             if !(host.is_empty() || host.eq_ignore_ascii_case("localhost") || (!local_host.is_empty() && local(host))) {
                 return None;
             }
-            percent_decode(path)?
+            url_path(&percent_decode(path)?)
         }
         None => pwd.to_string(),
     };
     let p = PathBuf::from(path);
     (p.is_absolute() && !p.as_os_str().is_empty()).then_some(p)
+}
+
+/// `C:/…` or `C:\…`: a Windows path with its drive.
+fn has_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+/// A `file://` URL's path as a path: `/C:/Users/a` (Windows, OSC 7) is
+/// `C:/Users/a`; any other is kept.
+fn url_path(path: &str) -> String {
+    match path.strip_prefix('/') {
+        Some(rest) if has_drive(rest) => rest.to_string(),
+        _ => path.to_string(),
+    }
+}
+
+/// A canonical path without Windows' verbatim prefix (`\\?\C:\x` is
+/// `C:\x`, as Explorer and editors take it); any other is kept.
+pub fn plain_path(p: &Path) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if has_drive(rest) => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -537,9 +561,17 @@ pub fn resolve(dir: &Path, path: &str) -> Option<PathBuf> {
 }
 
 /// `vscode://file/<abs>:<line>[:<col>]` for an absolute path (percent-encoded).
+/// A Windows path (`C:\x\y.rs`, verbatim prefix dropped) reads
+/// `vscode://file/C:/x/y.rs:12`.
 pub fn vscode_url(abs: &Path, line: u32, col: Option<u32>) -> Option<String> {
-    let s = abs.to_str().filter(|_| abs.is_absolute())?;
-    let mut enc = String::with_capacity(s.len());
+    let plain = plain_path(abs);
+    let s = plain.to_str()?;
+    let (drive, s) = if has_drive(s) { (format!("/{}", &s[..2]), s[2..].replace('\\', "/")) } else { (String::new(), s.to_string()) };
+    if !s.starts_with('/') {
+        return None;
+    }
+    let mut enc = String::with_capacity(s.len() + 3);
+    enc.push_str(&drive);
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => enc.push(b as char),

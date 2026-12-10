@@ -374,6 +374,10 @@ fn pwd_from_osc7_and_plain_paths() {
     assert_eq!(pwd_dir("file:///a%2", ""), None);
     assert_eq!(pwd_dir("file:///a%0Ab", ""), None);
     assert_eq!(pwd_dir("", ""), None);
+    // Windows: OSC 7's `file:///C:/…` is the path with its drive.
+    assert_eq!(url_path("/C:/Users/a/my proj"), "C:/Users/a/my proj");
+    assert_eq!(url_path("/Users/a"), "/Users/a");
+    assert_eq!(url_path("/C:"), "/C:");
 }
 
 #[cfg(unix)]
@@ -420,4 +424,9 @@ fn vscode_urls_are_encoded() {
     assert_eq!(vscode_url(Path::new("/Users/a/my proj/src/x.rs"), 42, Some(5)).as_deref(), Some("vscode://file/Users/a/my%20proj/src/x.rs:42:5"));
     assert_eq!(vscode_url(Path::new("/a/b#c?.rs"), 1, None).as_deref(), Some("vscode://file/a/b%23c%3F.rs:1"));
     assert_eq!(vscode_url(Path::new("rel/x.rs"), 1, None), None);
+    // Windows: the drive stays readable, separators turn into slashes, the verbatim prefix goes.
+    assert_eq!(vscode_url(Path::new(r"\\?\C:\Users\a b\x.rs"), 3, Some(2)).as_deref(), Some("vscode://file/C:/Users/a%20b/x.rs:3:2"));
+    assert_eq!(vscode_url(Path::new(r"C:\p\x.rs"), 1, None).as_deref(), Some("vscode://file/C:/p/x.rs:1"));
+    assert_eq!(plain_path(Path::new(r"\\?\D:\x")), PathBuf::from(r"D:\x"));
+    assert_eq!(plain_path(Path::new(r"\\?\UNC\h\s")), PathBuf::from(r"\\?\UNC\h\s"));
 }
