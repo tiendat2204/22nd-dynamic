@@ -54,6 +54,12 @@ mod dev;
 #[cfg(debug_assertions)]
 pub use self::dev::dev_flags;
 
+/// The shell's icon for an app's executable `path`, `px` pixels square, as
+/// PNG bytes (the mixer's app rows).
+pub fn app_icon_png(path: &std::path::Path, px: u32) -> Option<std::rc::Rc<[u8]>> {
+    files::icon_png(path, px).map(std::rc::Rc::from)
+}
+
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};

@@ -1,0 +1,434 @@
+//! Per-app volume mixer: the audio sessions of the default output, grouped by
+//! process executable, each with its session volume and mute
+//! (`IAudioSessionManager2` + `IAudioSessionEnumerator` + `ISimpleAudioVolume`),
+//! reported as `Event::Mixer`.
+//!
+//! Event-driven on its own thread (`dyn-win-mixer`), which exists only while the
+//! mixer is on: `IAudioSessionNotification` (a session was created),
+//! `IAudioSessionEvents` (volume, mute, state, disconnect) and
+//! `IMMNotificationClient` (the default output changed: rebind) only post a
+//! message; the thread re-reads the sessions and emits when the list changed
+//! (`dyn_core::mixer::diff`). Written from Microsoft's Core Audio docs; the
+//! session-per-process grouping follows deej (omriharel/deej, MIT,
+//! `pkg/deej/session_finder_windows.go`).
+
+use crate::audio::{create_enumerator, ComGuard};
+use dyn_core::mixer::{self, MixerApp, MixerState, Recency};
+use dyn_core::{Event, EventSink};
+use std::collections::HashMap;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::Instant;
+use windows::core::{implement, Interface, GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
+use windows::Win32::Media::Audio::{
+    eMultimedia, eRender, AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
+    AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2,
+    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    ISimpleAudioVolume, DEVICE_STATE,
+};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+/// Event context on our own `SetMasterVolume` / `SetMute` calls.
+const MIXER_EVENT_CONTEXT: GUID = GUID::from_u128(0x2b6f_0f4e_88a1_4d6c_9e57_61c2_0b3d_a917);
+
+enum Cmd {
+    /// Something about the sessions changed: re-read them.
+    Refresh,
+    /// The default output changed: bind to the new one.
+    Rebind,
+    Level(String, f32),
+    Mute(String, bool),
+    Stop,
+}
+
+/// The mixer's thread; dropping it unregisters every callback and joins.
+pub struct AudioMixer {
+    tx: Sender<Cmd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioMixer {
+    /// Starts reading sessions; emits the first `Event::Mixer` right away.
+    pub fn start(sink: EventSink) -> Option<AudioMixer> {
+        let (tx, rx) = channel();
+        let ttx = tx.clone();
+        let thread = std::thread::Builder::new().name("dyn-win-mixer".into()).spawn(move || run(rx, ttx, sink)).ok()?;
+        Some(AudioMixer { tx, thread: Some(thread) })
+    }
+
+    /// Set every session of app `key` to `level` (0..=1).
+    pub fn set_level(&self, key: &str, level: f32) {
+        let _ = self.tx.send(Cmd::Level(key.to_owned(), mixer::clamp_level(level)));
+    }
+
+    pub fn set_muted(&self, key: &str, muted: bool) {
+        let _ = self.tx.send(Cmd::Mute(key.to_owned(), muted));
+    }
+}
+
+impl Drop for AudioMixer {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Stop);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ------------------------------------------------------------------ callbacks
+
+/// A session's volume / mute / state changed or it went away.
+#[implement(IAudioSessionEvents)]
+struct SessionEvents {
+    tx: Sender<Cmd>,
+}
+
+impl IAudioSessionEvents_Impl for SessionEvents_Impl {
+    fn OnDisplayNameChanged(&self, _name: &PCWSTR, _ctx: *const GUID) -> windows::core::Result<()> {
+        let _ = self.tx.send(Cmd::Refresh);
+        Ok(())
+    }
+
+    fn OnIconPathChanged(&self, _path: &PCWSTR, _ctx: *const GUID) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnSimpleVolumeChanged(&self, _volume: f32, _mute: windows::core::BOOL, _ctx: *const GUID) -> windows::core::Result<()> {
+        let _ = self.tx.send(Cmd::Refresh);
+        Ok(())
+    }
+
+    fn OnChannelVolumeChanged(&self, _n: u32, _v: *const f32, _changed: u32, _ctx: *const GUID) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnGroupingParamChanged(&self, _param: *const GUID, _ctx: *const GUID) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnStateChanged(&self, _state: AudioSessionState) -> windows::core::Result<()> {
+        let _ = self.tx.send(Cmd::Refresh);
+        Ok(())
+    }
+
+    fn OnSessionDisconnected(&self, _reason: AudioSessionDisconnectReason) -> windows::core::Result<()> {
+        let _ = self.tx.send(Cmd::Refresh);
+        Ok(())
+    }
+}
+
+/// A new session on the bound output (fires only after the first
+/// `GetSessionEnumerator`).
+#[implement(IAudioSessionNotification)]
+struct NewSessions {
+    tx: Sender<Cmd>,
+}
+
+impl IAudioSessionNotification_Impl for NewSessions_Impl {
+    fn OnSessionCreated(&self, _session: windows::core::Ref<IAudioSessionControl>) -> windows::core::Result<()> {
+        let _ = self.tx.send(Cmd::Refresh);
+        Ok(())
+    }
+}
+
+/// The default output changed.
+#[implement(IMMNotificationClient)]
+struct DefaultOutput {
+    tx: Sender<Cmd>,
+}
+
+impl IMMNotificationClient_Impl for DefaultOutput_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eMultimedia {
+            let _ = self.tx.send(Cmd::Rebind);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ thread
+
+/// One session we listen to.
+struct Tracked {
+    control: IAudioSessionControl2,
+    volume: ISimpleAudioVolume,
+    events: IAudioSessionEvents,
+    /// The app it belongs to (`MixerApp::key`); empty for sessions we skip
+    /// (system sounds, our own process).
+    key: String,
+    pid: u32,
+    path: Option<String>,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        // SAFETY: unregisters the sink registered when the session was tracked.
+        let _ = unsafe { self.control.UnregisterAudioSessionNotification(&self.events) };
+    }
+}
+
+/// The bound output's session manager.
+struct Bound {
+    manager: IAudioSessionManager2,
+    notify: IAudioSessionNotification,
+    /// By session instance id.
+    sessions: HashMap<String, Tracked>,
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        self.sessions.clear();
+        // SAFETY: unregisters the notification registered in `bind`.
+        let _ = unsafe { self.manager.UnregisterSessionNotification(&self.notify) };
+    }
+}
+
+fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
+    let _com = ComGuard::new();
+    let Some(enumerator) = create_enumerator() else { return };
+    let client: IMMNotificationClient = DefaultOutput { tx: tx.clone() }.into();
+    // SAFETY: the client stays alive until unregistered below.
+    let registered = unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.is_ok();
+    let start = Instant::now();
+    let mut recency = Recency::default();
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut last: Option<Vec<MixerApp>> = None;
+    let mut bound = bind(&enumerator, &tx);
+    let _ = tx.send(Cmd::Refresh);
+    'run: while let Ok(cmd) = rx.recv() {
+        let mut refresh = false;
+        let mut next = Some(cmd);
+        // Coalesce a burst (a slider drag, a browser opening five sessions).
+        while let Some(c) = next {
+            match c {
+                Cmd::Stop => break 'run,
+                Cmd::Refresh => refresh = true,
+                Cmd::Rebind => {
+                    drop(bound.take());
+                    bound = bind(&enumerator, &tx);
+                    refresh = true;
+                }
+                Cmd::Level(key, level) => for_app(&bound, &key, |v| {
+                    // SAFETY: a live session volume.
+                    let _ = unsafe { v.SetMasterVolume(level, &MIXER_EVENT_CONTEXT) };
+                }),
+                Cmd::Mute(key, muted) => for_app(&bound, &key, |v| {
+                    // SAFETY: a live session volume.
+                    let _ = unsafe { v.SetMute(muted, &MIXER_EVENT_CONTEXT) };
+                }),
+            }
+            next = rx.try_recv().ok();
+        }
+        if !refresh {
+            continue;
+        }
+        let mut apps = match bound.as_mut() {
+            Some(b) => scan(b, &tx, &mut names),
+            None => Vec::new(),
+        };
+        recency.order(&mut apps, start.elapsed().as_millis() as u64);
+        if last.as_ref() != Some(&apps) {
+            last = Some(apps.clone());
+            sink(Event::Mixer(MixerState { apps, blocked: false }));
+        }
+    }
+    drop(bound);
+    if registered {
+        // SAFETY: matches the registration above.
+        let _ = unsafe { enumerator.UnregisterEndpointNotificationCallback(&client) };
+    }
+}
+
+/// The default output's session manager, with the new-session notification.
+fn bind(enumerator: &IMMDeviceEnumerator, tx: &Sender<Cmd>) -> Option<Bound> {
+    // SAFETY: plain COM calls; the notification is kept alive in `Bound`.
+    unsafe {
+        let dev = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let manager: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let notify: IAudioSessionNotification = NewSessions { tx: tx.clone() }.into();
+        manager.RegisterSessionNotification(&notify).ok()?;
+        Some(Bound { manager, notify, sessions: HashMap::new() })
+    }
+}
+
+fn for_app(bound: &Option<Bound>, key: &str, mut f: impl FnMut(&ISimpleAudioVolume)) {
+    let Some(b) = bound else { return };
+    for t in b.sessions.values().filter(|t| t.key == key) {
+        f(&t.volume);
+    }
+}
+
+/// Re-read the sessions (tracking new ones, dropping gone ones) and group
+/// them into apps by executable.
+fn scan(b: &mut Bound, tx: &Sender<Cmd>, names: &mut HashMap<String, String>) -> Vec<MixerApp> {
+    let own = unsafe { GetCurrentProcessId() };
+    let mut seen: Vec<String> = Vec::new();
+    // SAFETY: enumerating live sessions of a bound manager.
+    unsafe {
+        let Ok(list) = b.manager.GetSessionEnumerator() else { return Vec::new() };
+        let count = list.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(control) = list.GetSession(i) else { continue };
+            let Ok(c2) = control.cast::<IAudioSessionControl2>() else { continue };
+            let Some(id) = take_string(c2.GetSessionInstanceIdentifier()) else { continue };
+            seen.push(id.clone());
+            if b.sessions.contains_key(&id) {
+                continue;
+            }
+            let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
+            let events: IAudioSessionEvents = SessionEvents { tx: tx.clone() }.into();
+            if control.RegisterAudioSessionNotification(&events).is_err() {
+                continue;
+            }
+            let pid = c2.GetProcessId().unwrap_or(0);
+            // S_OK: the system sounds session (not an app).
+            let system = c2.IsSystemSoundsSession().0 == 0;
+            let path = (!system && pid != 0 && pid != own).then(|| exe_path(pid)).flatten();
+            let key = path.as_deref().map(exe_key).unwrap_or_default();
+            if !key.is_empty() && !names.contains_key(&key) {
+                let display = take_string(c2.GetDisplayName()).filter(|n| !n.trim().is_empty() && !n.starts_with('@'));
+                let name = display
+                    .or_else(|| path.as_deref().and_then(file_description))
+                    .unwrap_or_else(|| mixer::fallback_name(&key));
+                names.insert(key.clone(), name);
+            }
+            b.sessions.insert(id, Tracked { control: c2, volume, events, key, pid, path });
+        }
+    }
+    b.sessions.retain(|id, _| seen.contains(id));
+    let mut apps: Vec<MixerApp> = Vec::new();
+    for t in b.sessions.values() {
+        if t.key.is_empty() {
+            continue;
+        }
+        // SAFETY: reads on a live session.
+        let (state, level, muted) = unsafe {
+            (
+                t.control.GetState().unwrap_or(AudioSessionStateExpired),
+                t.volume.GetMasterVolume().unwrap_or(1.0),
+                t.volume.GetMute().map(|m| m.as_bool()).unwrap_or(false),
+            )
+        };
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+        let playing = state == AudioSessionStateActive;
+        match apps.iter_mut().find(|a| a.key == t.key) {
+            // The playing session speaks for the app.
+            Some(a) => {
+                if playing && !a.playing {
+                    (a.level, a.muted, a.playing) = (level, muted, true);
+                }
+            }
+            None => apps.push(MixerApp {
+                key: t.key.clone(),
+                name: names.get(&t.key).cloned().unwrap_or_else(|| mixer::fallback_name(&t.key)),
+                pid: t.pid,
+                path: t.path.clone(),
+                level: mixer::clamp_level(level),
+                muted,
+                playing,
+            }),
+        }
+    }
+    apps
+}
+
+/// A CoTaskMem string from Core Audio, copied and freed.
+unsafe fn take_string(r: windows::core::Result<PWSTR>) -> Option<String> {
+    let p = r.ok()?;
+    if p.is_null() {
+        return None;
+    }
+    let s = p.to_string().ok();
+    CoTaskMemFree(Some(p.0.cast()));
+    s
+}
+
+/// The executable of process `pid`.
+fn exe_path(pid: u32) -> Option<String> {
+    // SAFETY: the handle is closed before returning.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// The app key of an executable path: its file name, lower-case.
+fn exe_key(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase()
+}
+
+/// The executable's `FileDescription` ("Spotify", "Google Chrome"), if any.
+fn file_description(path: &str) -> Option<String> {
+    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the version block is a buffer we own for the whole lookup.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        GetFileVersionInfoW(PCWSTR(wide.as_ptr()), None, size, block.as_mut_ptr().cast()).ok()?;
+        let query = |sub: &str| -> Option<(*mut std::ffi::c_void, u32)> {
+            let sub: Vec<u16> = sub.encode_utf16().chain(Some(0)).collect();
+            let mut out = std::ptr::null_mut();
+            let mut len = 0u32;
+            VerQueryValueW(block.as_ptr().cast(), PCWSTR(sub.as_ptr()), &mut out, &mut len).as_bool().then_some((out, len))
+        };
+        // First language / code page pair, else US English / Unicode.
+        let (lang, cp) = match query("\\VarFileInfo\\Translation") {
+            Some((p, len)) if len >= 4 && !p.is_null() => {
+                let pair = std::slice::from_raw_parts(p as *const u16, 2);
+                (pair[0], pair[1])
+            }
+            _ => (0x0409, 0x04b0),
+        };
+        let (p, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"))?;
+        if p.is_null() || len == 0 {
+            return None;
+        }
+        let text = std::slice::from_raw_parts(p as *const u16, len as usize);
+        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+        let s = String::from_utf16_lossy(&text[..end]).trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exe_keys_are_lowercase_file_names() {
+        assert_eq!(exe_key(r"C:\Program Files\Spotify\Spotify.exe"), "spotify.exe");
+        assert_eq!(exe_key("discord.exe"), "discord.exe");
+    }
+}

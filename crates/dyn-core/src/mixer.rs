@@ -261,6 +261,36 @@ impl MixerAction {
     }
 }
 
+/// Fake apps for the `--demo-mixer` screenshots (no audio is touched): the
+/// keys are real bundle ids so macOS finds their icons when installed.
+#[doc(hidden)]
+pub fn demo() -> MixerState {
+    let app = |key: &str, name: &str, level: f32, muted: bool, playing: bool| MixerApp {
+        key: key.into(),
+        name: name.into(),
+        pid: 0,
+        path: None,
+        level,
+        muted,
+        playing,
+    };
+    MixerState {
+        apps: vec![
+            app("com.spotify.client", "Spotify", 0.8, false, true),
+            app("com.apple.Safari", "Safari", 0.45, false, true),
+            app("com.hnc.Discord", "Discord", 1.0, true, false),
+            app("com.apple.Music", "Music", 1.0, false, false),
+        ],
+        blocked: false,
+    }
+}
+
+/// The output listed beside [`demo`] (the picker needs one to open).
+#[doc(hidden)]
+pub fn demo_outputs() -> Vec<crate::OutputRow> {
+    vec![crate::OutputRow { id: 1, name: "Speakers".into(), symbol: "hifispeaker.fill", selected: true }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,7 +16,8 @@ use dyn_core::EventSink;
 use dyn_settings::Config;
 use dyn_core::hotkey::HotkeyAction;
 use dyn_weather::{WeatherConfig, WeatherService};
-use dyn_win_system::{DownloadWatcher, GlobalHotkey, KeepAwake};
+use dyn_core::mixer::MixerAction;
+use dyn_win_system::{AudioMixer, DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
     sink: EventSink,
@@ -31,6 +32,8 @@ struct Backends {
     hotkey: Option<(String, GlobalHotkey)>,
     /// `weather.*`: started the first time the glance is turned on (idle while off).
     weather: Option<WeatherService>,
+    /// `media.per_app_volume`: the audio sessions (actions `mixer-level:…`, `mixer-mute:…`).
+    mixer: Option<AudioMixer>,
 }
 
 thread_local! {
@@ -42,7 +45,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, mixer: None }));
     sink
 }
 
@@ -71,6 +74,9 @@ pub fn apply(cfg: &Config) {
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };
         }
+        if cfg.media.per_app_volume != b.mixer.is_some() {
+            b.mixer = if cfg.media.per_app_volume { AudioMixer::start(b.sink.clone()) } else { None };
+        }
     });
 }
 
@@ -78,6 +84,17 @@ pub fn apply(cfg: &Config) {
 /// `keep-awake` (toggle), `keep-awake:<minutes>`, `keep-awake:on`, `keep-awake:off`,
 /// `weather-refresh`.
 pub fn action(name: &str) -> bool {
+    if let Some(a) = MixerAction::parse(name) {
+        B.with(|b| {
+            if let Some(m) = b.borrow().as_ref().and_then(|b| b.mixer.as_ref()) {
+                match a {
+                    MixerAction::Level { key, level } => m.set_level(&key, level),
+                    MixerAction::Mute { key, muted } => m.set_muted(&key, muted),
+                }
+            }
+        });
+        return true;
+    }
     if name == "weather-refresh" {
         B.with(|b| {
             if let Some(w) = b.borrow().as_ref().and_then(|b| b.weather.as_ref()) {

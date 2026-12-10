@@ -18,6 +18,8 @@
 //! rendering device after 3 s (device-lost recovery check).
 //! `--demo-alert=<focus|working|blocked|error|bt|usb>` shows the alert card;
 //! `--demo-roll` ticks a volume level every 0.9 s (digit roll).
+//! `--demo-mixer` (with a demo mode) gives the demo an output and fake apps
+//! for the picker's Apps view (`dyn_core::mixer::demo`; no audio touched).
 //! `--action=<name>` hands an action to the running instance and exits
 //! (`prev`, `next`, `toggle`, `seek:<secs>`, `activate-source`, `volume-up`,
 //! `volume-down`, `hotkey` (as if the global hotkey was pressed), `quit`; debug builds add `mode:<name>`, `page:<name>`,
@@ -185,8 +187,17 @@ fn demo_display(position: f64) -> island::Display {
         accent: Some((0.98, 0.45, 0.62)),
         shuffle: Some(true),
         repeat: Some(dyn_core::RepeatMode::One),
+        // `--demo-mixer`: an output to pick and fake apps in the mixer.
+        outputs: if demo_mixer() { dyn_core::mixer::demo_outputs() } else { Vec::new() },
+        mixer: demo_mixer().then(dyn_core::mixer::demo),
         ..Default::default()
     }
+}
+
+/// `--demo-mixer`: the demo content carries fake mixer apps.
+#[cfg(windows)]
+fn demo_mixer() -> bool {
+    std::env::args().any(|a| a == "--demo-mixer")
 }
 
 /// `--demo-lyrics`: placeholder word-timed lines (3.2 s each, four words

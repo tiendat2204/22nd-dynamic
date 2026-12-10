@@ -162,6 +162,9 @@ pub struct Display {
     pub repeat: Option<dyn_core::RepeatMode>,
     /// Audio outputs for the picker (`AudioState::picker_rows`).
     pub outputs: Vec<dyn_core::OutputRow>,
+    /// The per-app mixer's apps (`Some` while `media.per_app_volume` is on:
+    /// the picker gets its Apps view).
+    pub mixer: Option<dyn_core::mixer::MixerState>,
     /// The notification banner, drawn while the attached activity is its
     /// ([`crate::banner::ICON`]); under a HUD it waits in the bubble.
     pub banner: Option<dyn_core::Banner>,
@@ -2650,8 +2653,13 @@ impl Island {
         if open && self.page.get() != Page::Media {
             self.set_page(Page::Media)?;
         }
+        let before = self.size_for(Mode::Expanded)?;
         self.views.extras.set_open(self.compositor(), open, !self.reduce_motion.get())?;
         self.render_content()?;
+        // The Apps list may be taller than the media page: follow it.
+        if self.mode() == Mode::Expanded && self.size_for(Mode::Expanded)? != before {
+            self.apply(Mode::Expanded, true)?;
+        }
         Ok(open)
     }
 
@@ -2660,9 +2668,40 @@ impl Island {
         self.views.extras.is_open()
     }
 
+    /// Show the picker's Outputs or Apps list (a caption was clicked): the
+    /// island follows the Apps list's height.
+    pub fn set_picker_view(&self, view: layout::PickerView) -> Result<()> {
+        if self.views.extras.set_view(view) {
+            self.render_content()?;
+            if self.mode() == Mode::Expanded {
+                self.apply(Mode::Expanded, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The level under `p` (island DIPs) for a mixer slider drag (any row:
+    /// they share their x).
+    pub fn mixer_fraction(&self, p: (f32, f32)) -> f32 {
+        let pages = self.size_for(Mode::Expanded).map(pages_rect).unwrap_or_default();
+        let parts = layout::mixer::row_parts(layout::picker::row(0));
+        layout::mixer::fraction_at(&parts, p.0 - pages.x)
+    }
+
+    /// A mixer slider held at `level` for app `i` (`None`: let go).
+    pub fn set_mixer_drag(&self, drag: Option<(usize, f32)>) -> Result<()> {
+        self.views.extras.set_drag(drag);
+        self.render_content()
+    }
+
+    /// The held mixer slider: (app index, level).
+    pub fn mixer_drag(&self) -> Option<(usize, f32)> {
+        self.views.extras.drag()
+    }
+
     /// Wheel over the open picker: scroll its rows (`steps` + = down).
     pub fn scroll_picker(&self, steps: i32) -> Result<()> {
-        let rows = self.display.borrow().outputs.len();
+        let rows = self.views.extras.rows(&self.display.borrow());
         if self.views.extras.scroll(steps, rows, self.media_page_h()) {
             self.render_content()?;
         }
@@ -2678,7 +2717,7 @@ impl Island {
             shelf_count: self.views.pages.shelf_count(),
             translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
-            mixer: None,
+            mixer: self.views.extras.mixer_rows(&d),
         }
     }
 
@@ -2957,7 +2996,7 @@ impl Island {
         // media page's controls one tab row lower.
         let pages = pages_rect(self.shown_size.get());
         let origin = match control {
-            Control::Tab(_) | Control::Gear | Control::Pin | Control::Output => (pages.x, pages.y),
+            Control::Tab(_) | Control::Gear | Control::Pin | Control::Output | Control::Device(_) | Control::MixerMute(_) => (pages.x, pages.y),
             _ => (pages.x, pages.y + TAB_ROW),
         };
         let at = at.map(|(x, y)| (x - origin.0, y - origin.1));

@@ -609,6 +609,15 @@ fn media(lang: Language) -> Vec<Group> {
                 |c, i| c.media.visualizer_style = VisualizerStyle::ALL[i.min(VisualizerStyle::ALL.len() - 1)],
             )],
         ),
+        group(
+            Some(t("media.group.mixer")),
+            vec![toggle(
+                t("media.per_app_volume"),
+                text(t("media.per_app_volume.desc")),
+                |c| c.media.per_app_volume,
+                |c, v| c.media.per_app_volume = v,
+            )],
+        ),
     ]
 }
 
@@ -869,7 +878,7 @@ mod tests {
         // + Island › Behavior › Shortcut (the text field).
         assert_eq!(shape(Section::Island), [7, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
-        assert_eq!(shape(Section::Media), [1, 1]);
+        assert_eq!(shape(Section::Media), [1, 1, 1]);
         // Weather: switch, city, the reading, units; then Keep Awake (switch, for an hour).
         assert_eq!(shape(Section::System), [5, 4, 4, 4, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
@@ -942,7 +951,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 35);
+        assert_eq!(n, 36);
     }
 
     #[test]

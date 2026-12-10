@@ -40,6 +40,7 @@ mod hotkey;
 mod huds;
 mod load;
 mod lockkeys;
+mod mixer;
 mod network;
 #[doc(hidden)]
 pub mod osd;
@@ -56,6 +57,7 @@ pub use brightness::read_laptop_brightness;
 pub use downloads::{downloads_dir, DownloadWatcher};
 pub use fullscreen::is_fullscreen_app_active;
 pub use hotkey::GlobalHotkey;
+pub use mixer::AudioMixer;
 pub use osd::{osd_guard, restore_windows_osd, GUARD_FLAG as OSD_GUARD_FLAG};
 pub use power::read_power_state;
 pub use spectrum::SpectrumMonitor;
