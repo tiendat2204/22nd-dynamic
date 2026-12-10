@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use dyn_core::dev::{CommandSource, DevEvent};
 use dyn_core::rex::{self, RexBoard, RexMsg, RexOut, RexState, RunningBlock, StatusChange};
 use dyn_core::rex_hosts;
-use dyn_core::rex_ports::{self, PortBoard, PortOut};
+use dyn_core::rex_ports::{self, PortBoard, PortNudges, PortOut};
 use dyn_core::{Event, EventSink};
 
 /// First pause before reconnecting after the stream ended; it doubles up to
@@ -570,9 +570,17 @@ fn connect(sh: &Shared, sink: &EventSink, cli: &Cli) {
     let mut dirty: Vec<Dirty> = Vec::new();
     let mut dirty_since: Option<Instant> = None;
     let mut last_line = Instant::now();
+    let mut nudges = PortNudges::new();
+    let now = || t0.elapsed().as_secs_f64();
     loop {
-        // Block on the stream; wake early only to settle a burst of view changes.
-        let got = if dirty.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(VIEW_SETTLE) };
+        // Block on the stream; wake early only to settle a burst of view
+        // changes, or for a ports check after a program started.
+        let settle = (!dirty.is_empty()).then_some(VIEW_SETTLE);
+        let nudge = nudges.next_due().map(|t| Duration::from_secs_f64((t - now()).max(0.0)));
+        let got = match [settle, nudge].into_iter().flatten().min() {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(wait) => rx.recv_timeout(wait),
+        };
         let msg = match got {
             Ok(line) => {
                 last_line = Instant::now();
@@ -597,8 +605,20 @@ fn connect(sh: &Shared, sink: &EventSink, cli: &Cli) {
                 _ => None,
             };
             let closed = match &msg {
-                RexMsg::BlockClosed { block_id, .. } => boards.ports.forget(block_id),
+                RexMsg::BlockClosed { block_id, .. } => {
+                    nudges.forget(block_id);
+                    boards.ports.forget(block_id)
+                }
                 RexMsg::SessionGone { session_id } => boards.ports.forget_session(session_id),
+                // A program started (or the block is back at its prompt).
+                RexMsg::Process { session_id, block_id, foreground: Some(fg) } if !fg.is_empty() => {
+                    if rex::is_shell(fg) {
+                        nudges.forget(block_id);
+                    } else {
+                        nudges.started(session_id, block_id, now());
+                    }
+                    Vec::new()
+                }
                 _ => Vec::new(),
             };
             boards.rex.apply(msg, t0.elapsed().as_secs_f64()).into_iter().for_each(emit);
@@ -626,6 +646,12 @@ fn connect(sh: &Shared, sink: &EventSink, cli: &Cli) {
             boards.rex.drain().into_iter().for_each(emit);
             let Boards { rex: board, ports } = &mut boards;
             ports.retain(|b| board.has_block(b)).into_iter().for_each(|o| sink(port_event(o)));
+        }
+        for (session, block) in nudges.due(now()) {
+            if let Some(reply) = cli.call(&Call::Ports { session: session.clone(), block: block.clone() }).and_then(|j| rex_ports::parse_ports(&j)) {
+                let label = boards.rex.block_label(&block);
+                boards.ports.update(&session, &block, &reply, &label).into_iter().for_each(|o| sink(port_event(o)));
+            }
         }
         let now_on = boards.rex.on_screen();
         if now_on != on_screen {

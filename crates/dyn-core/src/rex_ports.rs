@@ -325,9 +325,77 @@ impl PortBoard {
     }
 }
 
+/// Seconds after a program starts in a block when its ports are asked for
+/// (asking makes Rex scan at once; on its own it scans every second only
+/// while a terminal has output, and at most every 5 minutes otherwise).
+pub const NUDGES: [f64; 3] = [3.0, 10.0, 30.0];
+
+/// A bounded back-off of ports checks after a program starts in a block:
+/// [`NUDGES`], then nothing until the next start. No checks while nothing
+/// starts (idle costs nothing); the pushed `ports_changed` stays the main path.
+#[derive(Clone, Debug, Default)]
+pub struct PortNudges {
+    /// Block → (session, next step in [`NUDGES`], start time).
+    pending: BTreeMap<String, (String, usize, f64)>,
+}
+
+impl PortNudges {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A program started in `block` at `now` (seconds, any monotonic clock):
+    /// schedule its checks, unless some are pending already.
+    pub fn started(&mut self, session_id: &str, block_id: &str, now: f64) {
+        self.pending.entry(block_id.to_string()).or_insert_with(|| (session_id.to_string(), 0, now));
+    }
+
+    /// The block is back at its prompt or went away: no more checks.
+    pub fn forget(&mut self, block_id: &str) {
+        self.pending.remove(block_id);
+    }
+
+    /// When the next check is due.
+    pub fn next_due(&self) -> Option<f64> {
+        self.pending.values().map(|(_, step, t0)| t0 + NUDGES[*step]).reduce(f64::min)
+    }
+
+    /// The checks due at `now`: (session, block); each moves to its next
+    /// step, or ends after the last.
+    pub fn due(&mut self, now: f64) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        self.pending.retain(|block, (session, step, t0)| {
+            if *t0 + NUDGES[*step] > now {
+                return true;
+            }
+            out.push((session.clone(), block.clone()));
+            *step += 1;
+            *step < NUDGES.len()
+        });
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nudges_back_off_and_stop() {
+        let mut n = PortNudges::new();
+        assert_eq!(n.next_due(), None, "idle: nothing scheduled");
+        n.started("s", "b", 100.0);
+        n.started("s", "b", 101.0); // A wrapper's child: no new schedule.
+        assert_eq!(n.next_due(), Some(103.0));
+        assert!(n.due(102.9).is_empty());
+        for t in [103.0, 110.0, 130.0] {
+            assert_eq!(n.due(t), [("s".to_string(), "b".to_string())]);
+        }
+        assert_eq!(n.next_due(), None, "three checks, then nothing");
+        n.started("s", "b", 200.0);
+        n.forget("b");
+        assert_eq!(n.next_due(), None);
+    }
 
     const REPLY: &str = include_str!("../testdata/rex/ports_reply.json");
     const IDLE: &str = include_str!("../testdata/rex/ports_idle.json");
