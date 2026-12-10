@@ -45,7 +45,8 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "repeat.1" => 0xE8ED,      // RepeatOne
         // Audio outputs (picker rows, the output button).
         "hifispeaker.fill" | "airplayaudio" => 0xE7F5, // Speakers
-        "tv" => 0xE7F4,                                // TVMonitor
+        "tv" | "display" => 0xE7F4,                    // TVMonitor (a monitor's speakers)
+        "bluetooth" => 0xE702,                         // Bluetooth
         "checkmark" => 0xE73E,                         // CheckMark
         // Rex status vocabulary (`dyn_style::status`) and developer activities.
         "xmark.circle.fill" => 0xEB90,           // StatusErrorFull
@@ -109,7 +110,9 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 61] = [
+    const USED: [&str; 63] = [
+        "display",
+        "bluetooth",
         "info.circle",
         "calendar",
         "video.fill",

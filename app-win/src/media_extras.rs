@@ -5,10 +5,13 @@
 //! the output volume slider, one row per device (a round icon well, filled
 //! with the system accent on the default output; the name over a type line)
 //! and a "Sound settings" row. With the per-app mixer on
-//! (`media.per_app_volume`) the sheet's title row has two captions, Output
-//! and Apps; the Apps view lists one row per app playing audio in the same
-//! grid (its icon in the well, name, a level slider drawn like the progress
-//! bar, a mute toggle).
+//! (`media.per_app_volume`) the sheet's header is a two-segment control
+//! (Output / Apps, drawn like the tab row: a recessed track, the shown
+//! view's segment raised); the Apps view lists one row per app playing
+//! audio in the same grid (its icon in the well, name, a level slider, a
+//! mute toggle). The row under the pointer gets a soft rounded highlight
+//! and a hovered (or dragged) slider's track grows, as on macOS
+//! (`picker::hover_at`).
 //!
 //! A child of [`crate::island`], so it builds from the island's own visual
 //! helpers. The island hooks it in at its build, layout, render, press,
@@ -18,13 +21,17 @@ use super::*;
 use crate::render::Weight;
 use dyn_core::mixer::{MixerApp, MixerState};
 use dyn_core::OutputRow;
-use dyn_style::layout::{mixer, output_rect, picker, MediaChrome, PickerState, PickerView, OUTPUT_GLYPH_PT};
+use dyn_style::layout::picker::Hover;
+use dyn_style::layout::{mixer, output_rect, picker, tab_track, MediaChrome, PickerState, PickerView, OUTPUT_GLYPH_PT};
 use std::collections::HashMap;
 
 /// Row slots built once: enough for the tallest media page.
 const SLOTS: usize = 8;
 
-/// Picker caption ("OUTPUT"): the media page's caps eyebrow.
+/// A segment label's line box, DIPs.
+const SEG_LINE: f32 = 16.0;
+
+/// Picker caption ("Output", mixer off): the media page's eyebrow.
 const CAPTION: TextStyle = token(TextRole::Source);
 
 fn row_name() -> TextStyle {
@@ -47,9 +54,9 @@ struct Row {
 
 /// A slider: the progress bar's track and fill (kept alive with its row).
 struct Slider {
-    _track: ContainerVisual,
+    track: ContainerVisual,
     track_brush: CompositionColorBrush,
-    _clip: CompositionRoundedRectangleGeometry,
+    clip: CompositionRoundedRectangleGeometry,
     fill: SpriteVisual,
     fill_brush: CompositionColorBrush,
 }
@@ -65,7 +72,15 @@ impl Slider {
         let (fill, fill_brush) = solid(c, &track, fill_tint(None, true, false))?;
         fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         fill.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
-        Ok(Slider { _track: track, track_brush, _clip: clip, fill, fill_brush })
+        Ok(Slider { track, track_brush, clip, fill, fill_brush })
+    }
+
+    /// The track at `t` (at rest, or grown while hovered / dragged);
+    /// instant, as macOS (hover changes do not animate).
+    fn place(&self, t: Rect) -> Result<()> {
+        self.track.SetOffset(Vector3 { X: t.x, Y: t.y, Z: 0.0 })?;
+        self.track.SetSize(Vector2 { X: t.w, Y: t.h })?;
+        set_round(&self.clip, (t.w, t.h), t.h / 2.0)
     }
 
     /// Control Center's slider: a neutral fill on the translucent track;
@@ -103,8 +118,15 @@ struct Sheet {
     clip: CompositionRoundedRectangleGeometry,
     back: SpriteVisual,
     caption: TextSurface,
-    /// "APPS", right of "OUTPUT" while the mixer is on.
-    apps_caption: TextSurface,
+    /// The soft rounded rect behind the hovered row or footer.
+    highlight: SpriteVisual,
+    highlight_brush: CompositionColorBrush,
+    highlight_clip: CompositionRoundedRectangleGeometry,
+    /// Mixer on: the segmented control's recessed track, the raised
+    /// segment of the shown view, and the two labels (Output, Apps).
+    segments: SpriteVisual,
+    segment: SpriteVisual,
+    segment_labels: [TextSurface; 2],
     rows: Vec<Row>,
     volume: Volume,
     /// The hairline over the footer, and the "Sound settings" row.
@@ -127,6 +149,10 @@ pub(super) struct MediaExtras {
     /// First row shown (the list scrolls with the wheel).
     first: Cell<usize>,
     view: Cell<PickerView>,
+    /// What the pointer is over (`picker::hover_at`).
+    hover: Cell<Option<Hover>>,
+    /// The view the raised segment sits on (`None`: not placed yet).
+    segment_at: Cell<Option<PickerView>>,
     /// A slider being dragged: (app key, level); the row holds it (by key:
     /// the list may reorder mid-drag).
     drag: RefCell<Option<(String, f32)>>,
@@ -162,6 +188,35 @@ impl MediaExtras {
         let caption = TextSurface::new(r, CAPTION)?;
         add(&root, caption.visual())?;
         caption.set_frame(picker::TITLE)?;
+        // Under the rows: the hover highlight.
+        let (highlight, highlight_brush) = solid(c, &root, (1.0, 1.0, 1.0, 0.0))?;
+        let highlight_clip = round_clip(c, &highlight, (1.0, 1.0), picker::ROW_RADIUS)?;
+        highlight.SetIsVisible(false)?;
+        // The segmented control (mixer on), drawn like the tab row.
+        let track = picker::segments();
+        let (segments, _) = solid(c, &root, (1.0, 1.0, 1.0, tab_track::FILL_WHITE as f32))?;
+        segments.SetOffset(Vector3 { X: track.x, Y: track.y, Z: 0.0 })?;
+        segments.SetSize(Vector2 { X: track.w, Y: track.h })?;
+        round_clip(c, &segments, (track.w, track.h), picker::SEG_RADIUS)?;
+        let first_seg = picker::view_tab(PickerView::Outputs);
+        let (segment, _) = solid(c, &root, (1.0, 1.0, 1.0, tab_track::CAPSULE_WHITE as f32))?;
+        segment.SetOffset(Vector3 { X: first_seg.x, Y: first_seg.y, Z: 0.0 })?;
+        segment.SetSize(Vector2 { X: first_seg.w, Y: first_seg.h })?;
+        round_clip(c, &segment, (first_seg.w, first_seg.h), picker::segment_radius())?;
+        let seg_label = |view: PickerView| -> Result<TextSurface> {
+            let style = TextStyle::text(picker::SEG_LABEL_PT, Weight::Medium, Label::Primary.alpha() as f32).align(HAlign::Center);
+            let t = TextSurface::new(r, style)?;
+            add(&root, t.visual())?;
+            let s = picker::view_tab(view);
+            // The label's line box centred on its segment.
+            t.set_frame(Rect::new(s.x, s.y + (s.h - SEG_LINE) / 2.0, s.w, SEG_LINE))?;
+            t.visual().SetIsVisible(false)?;
+            Ok(t)
+        };
+        let segment_labels = [seg_label(PickerView::Outputs)?, seg_label(PickerView::Apps)?];
+        for v in [&segments, &segment] {
+            v.SetIsVisible(false)?;
+        }
         let tones = look::picker_tones(false);
         let mut rows = Vec::with_capacity(SLOTS);
         for i in 0..SLOTS {
@@ -202,10 +257,6 @@ impl MediaExtras {
         divider.SetIsVisible(false)?;
         let footer = Button::new(c, &root, TextSurface::new(r, TextStyle::text(picker::NAME_PT, Weight::Regular, Label::Secondary.alpha() as f32))?)?;
         footer.root.SetIsVisible(false)?;
-        let apps_caption = TextSurface::new(r, CAPTION)?;
-        add(&root, apps_caption.visual())?;
-        apps_caption.set_frame(picker::view_tab(PickerView::Apps))?;
-        apps_caption.visual().SetIsVisible(false)?;
         let mut mix = Vec::with_capacity(SLOTS);
         for i in 0..SLOTS {
             mix.push(mix_row(r, &root, layout::mixer::row(i))?);
@@ -216,7 +267,26 @@ impl MediaExtras {
         let x = picker::text_x(first);
         note.set_frame(Rect::new(x, first.y + (first.h - 16.0) / 2.0, first.right() - picker::ROW_PAD - x, 16.0))?;
         note.visual().SetIsVisible(false)?;
-        let sheet = Sheet { root, brush, clip, back, caption, apps_caption, rows, volume, divider, divider_brush, footer, mix, note };
+        let sheet = Sheet {
+            root,
+            brush,
+            clip,
+            back,
+            caption,
+            highlight,
+            highlight_brush,
+            highlight_clip,
+            segments,
+            segment,
+            segment_labels,
+            rows,
+            volume,
+            divider,
+            divider_brush,
+            footer,
+            mix,
+            note,
+        };
         Ok(MediaExtras {
             shuffle,
             repeat,
@@ -226,6 +296,8 @@ impl MediaExtras {
             open: Cell::new(false),
             first: Cell::new(0),
             view: Cell::new(PickerView::Outputs),
+            hover: Cell::new(None),
+            segment_at: Cell::new(None),
             drag: RefCell::new(None),
             volume_drag: Cell::new(None),
             icons: RefCell::new(HashMap::new()),
@@ -247,8 +319,28 @@ impl MediaExtras {
             return false;
         }
         self.first.set(0);
+        self.hover.set(None);
         self.volume_drag.set(None);
         true
+    }
+
+    /// The raised segment onto `view`'s half (springing with `anim`, as the
+    /// tab capsule; `None` jumps).
+    pub(super) fn place_segment(&self, view: PickerView, anim: Option<&Natural>) -> Result<()> {
+        frame(&self.sheet.segment, picker::view_tab(view), 1.0, anim)?;
+        self.segment_at.set(Some(view));
+        Ok(())
+    }
+
+    /// The pointer moved to `p` (pages-rect DIPs; `None`: it left): the part
+    /// under it gets its hover look. Whether that changed.
+    pub(super) fn hover_at(&self, p: Option<(f32, f32)>, d: &Display, page_h: f32) -> bool {
+        let next = p.filter(|_| self.open.get()).and_then(|p| {
+            let view = self.view(d);
+            let shown = picker::visible(view, self.rows(d), self.first.get(), page_h);
+            picker::hover_at(view, shown.len(), p)
+        });
+        self.hover.replace(next) != next
     }
 
     /// The open sheet's view and rows (`PageState::picker`): the page fits it.
@@ -347,20 +439,40 @@ impl MediaExtras {
         sheet.brush.SetColor(color(rgba(look::picker_sheet(hc))))?;
         sheet.caption.set_text(dyn_settings::i18n::t_in(lang, "island.output"))?;
         let view = self.view(d);
-        // The captions double as the view switch: the shown one is Primary.
-        let caption_alpha = |on: bool| if on { Label::Primary.alpha() } else { Label::Tertiary.alpha() } as f32;
-        sheet.apps_caption.visual().SetIsVisible(d.mixer.is_some())?;
-        if d.mixer.is_some() {
-            sheet.apps_caption.set_text(dyn_settings::i18n::t_in(lang, "island.apps"))?;
-            sheet.caption.set_color(contrast_tint((1.0, 1.0, 1.0, caption_alpha(view == PickerView::Outputs)), hc))?;
-            sheet.apps_caption.set_color(contrast_tint((1.0, 1.0, 1.0, caption_alpha(view == PickerView::Apps)), hc))?;
-        } else {
-            sheet.caption.set_color(CAPTION.color)?;
+        // Mixer off: the "Output" eyebrow. On: the Output / Apps segments,
+        // sentence case, the shown one Primary on the raised segment.
+        let mixer_on = d.mixer.is_some();
+        sheet.caption.visual().SetIsVisible(!mixer_on)?;
+        sheet.caption.set_color(CAPTION.color)?;
+        for v in [&sheet.segments, &sheet.segment] {
+            v.SetIsVisible(mixer_on)?;
+        }
+        let segs = [(PickerView::Outputs, "island.output"), (PickerView::Apps, "island.apps")];
+        for (t, (v, key)) in sheet.segment_labels.iter().zip(segs) {
+            t.visual().SetIsVisible(mixer_on)?;
+            if mixer_on {
+                t.set_text(dyn_settings::i18n::t_in(lang, key))?;
+                t.set_color(contrast_tint(label(if v == view { Label::Primary } else { Label::Secondary }), hc))?;
+            }
+        }
+        if mixer_on && self.segment_at.get() != Some(view) {
+            self.place_segment(view, None)?;
         }
         let shown = picker::visible(view, self.rows(d), self.first.get(), page_h);
         self.first.set(shown.start);
         let devices = view == PickerView::Outputs;
         let tones = look::picker_tones(hc);
+        let hover = self.hover.get();
+
+        // The soft rounded rect behind the hovered row or footer.
+        let lit = hover.and_then(|h| picker::hover_rect(view, shown.len(), h)).filter(|_| devices);
+        sheet.highlight.SetIsVisible(lit.is_some())?;
+        if let Some(h) = lit {
+            sheet.highlight.SetOffset(Vector3 { X: h.x, Y: h.y, Z: 0.0 })?;
+            sheet.highlight.SetSize(Vector2 { X: h.w, Y: h.h })?;
+            set_round(&sheet.highlight_clip, (h.w, h.h), picker::ROW_RADIUS)?;
+            sheet.highlight_brush.SetColor(color((1.0, 1.0, 1.0, tones.hover as f32)))?;
+        }
 
         // The volume row: the level being dragged, else the system's.
         sheet.volume.root.SetIsVisible(devices)?;
@@ -371,6 +483,8 @@ impl MediaExtras {
                 (None, None) => (0.0, false),
             };
             let level = if muted { 0.0 } else { level };
+            let grow = hover == Some(Hover::Volume) || self.volume_drag.get().is_some();
+            sheet.volume.slider.place(picker::slider_track(picker::volume_parts().track, grow))?;
             sheet.volume.slider.show(level, muted, hc)?;
             let glyph = if level <= 0.0 { "speaker.slash.fill" } else if level < 0.5 { "speaker.wave.1.fill" } else { "speaker.wave.2.fill" };
             sheet.volume.glyph.set_text(&glyph_str(glyph))?;
@@ -411,7 +525,8 @@ impl MediaExtras {
             sheet.footer.set_frame(picker::footer_label(f))?;
             sheet.footer.root.SetCenterPoint(Vector3 { X: f.x + f.w / 2.0, Y: f.y + f.h / 2.0, Z: 0.0 })?;
             sheet.footer.label.set_text(dyn_settings::i18n::t_in(lang, "island.sound_settings"))?;
-            sheet.footer.label.set_color(contrast_tint(label(Label::Secondary), hc))?;
+            let on = hover == Some(Hover::Footer);
+            sheet.footer.label.set_color(contrast_tint(label(if on { Label::Primary } else { Label::Secondary }), hc))?;
         }
         let apps: &[MixerApp] = match (&d.mixer, view) {
             (Some(m), PickerView::Apps) => &m.apps,
@@ -422,10 +537,12 @@ impl MediaExtras {
             let app = apps.get(i).filter(|_| i < shown.end);
             row.root.SetIsVisible(app.is_some())?;
             let Some(a) = app else { continue };
-            let level = match &*self.drag.borrow() {
-                Some((key, l)) if *key == a.key => *l,
-                _ => a.level,
+            let (level, dragging) = match &*self.drag.borrow() {
+                Some((key, l)) if *key == a.key => (*l, true),
+                _ => (a.level, false),
             };
+            let grow = dragging || hover == Some(Hover::Mix(slot));
+            row.slider.place(mixer::track(&mixer::row_parts(mixer::row(slot)), grow))?;
             self.render_mix_row(row, a, level, hc)?;
         }
         let note = match (&d.mixer, view) {
@@ -469,6 +586,7 @@ impl MediaExtras {
         // The sheet and the media page cross-fade like two pages.
         *self.drag.borrow_mut() = None;
         self.volume_drag.set(None);
+        self.hover.set(None);
         if open {
             self.first.set(0);
             root.SetIsVisible(true)?;
@@ -486,7 +604,12 @@ impl MediaExtras {
     pub(super) fn scroll(&self, steps: i32, d: &Display, page_h: f32) -> bool {
         let want = (self.first.get() as i64 + i64::from(steps)).max(0) as usize;
         let next = picker::clamp_first(self.view(d), want, self.rows(d), page_h);
-        self.first.replace(next) != next
+        let moved = self.first.replace(next) != next;
+        if moved {
+            // Another row is under the pointer now; the next move says which.
+            self.hover.set(None);
+        }
+        moved
     }
 
     /// The button drawn pressed for `control`, if it is one of these.

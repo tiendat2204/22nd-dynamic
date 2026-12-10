@@ -2767,6 +2767,14 @@ impl Island {
     /// island follows the Apps list's height.
     pub fn set_picker_view(&self, view: layout::PickerView) -> Result<()> {
         if self.views.extras.set_view(view) {
+            // The raised segment springs to the shown half (as the tab
+            // capsule; instant under Reduce Motion).
+            let anim = if self.reduce_motion.get() {
+                None
+            } else {
+                Some(motion::natural_motion(self.compositor(), self.springs.get().expand)?)
+            };
+            self.views.extras.place_segment(view, anim.as_ref())?;
             self.render_content()?;
             if self.mode() == Mode::Expanded {
                 self.apply(Mode::Expanded, true)?;
@@ -3195,7 +3203,26 @@ impl Island {
     pub fn set_pointer(&self, p: Option<(f32, f32)>) -> Result<()> {
         self.pointer.set(p);
         self.update_specular(p)?;
+        self.hover_picker(p)?;
         self.refresh_reveal()
+    }
+
+    /// The open output picker's hover look follows the pointer `p` (island
+    /// DIPs): the row's highlight, the slider's grown track.
+    fn hover_picker(&self, p: Option<(f32, f32)>) -> Result<()> {
+        if !self.views.extras.is_open() && p.is_some() {
+            return Ok(());
+        }
+        let local = p.filter(|_| self.mode() == Mode::Expanded && self.page.get() == Page::Media).and_then(|p| {
+            let pages = pages_rect(self.size_for(Mode::Expanded).ok()?);
+            Some((p.0 - pages.x, p.1 - pages.y))
+        });
+        let changed = self.views.extras.hover_at(local, &self.display.borrow(), self.media_page_h());
+        if changed {
+            let lang = self.cfg.borrow().system.language;
+            self.views.extras.render(self.compositor(), &self.display.borrow(), lang, self.media_page_h(), self.high_contrast.get())?;
+        }
+        Ok(())
     }
 
     /// The press swell (`on`: the island is held, `ISLAND_PRESS`): the
