@@ -62,6 +62,8 @@ pub struct Fonts {
     /// Grayscale-antialiased fonts for the glass sidebar (ClearType is wrong on glass).
     pub nav: HFONT,
     pub nav_small: HFONT,
+    /// Glyphs (the setup's feature list): Segoe Fluent Icons, else Segoe MDL2 Assets.
+    pub icon: HFONT,
 }
 
 fn face_available(face: &str) -> bool {
@@ -84,6 +86,13 @@ pub fn text_face() -> &'static str {
     use std::sync::OnceLock;
     static FACE: OnceLock<&'static str> = OnceLock::new();
     FACE.get_or_init(|| if face_available("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" })
+}
+
+/// "Segoe Fluent Icons" on Windows 11, "Segoe MDL2 Assets" on Windows 10 (same code points).
+pub fn icon_face() -> &'static str {
+    use std::sync::OnceLock;
+    static FACE: OnceLock<&'static str> = OnceLock::new();
+    FACE.get_or_init(|| if face_available("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
 }
 
 /// "Segoe UI Variable Display" for big text.
@@ -128,6 +137,7 @@ impl Fonts {
             hero: make_font(display, 24, w(600), dpi, CLEARTYPE_QUALITY),
             nav: make_font(text, 14, w(400), dpi, ANTIALIASED_QUALITY),
             nav_small: make_font(text, 12, w(400), dpi, ANTIALIASED_QUALITY),
+            icon: make_font(icon_face(), 20, w(400), dpi, ANTIALIASED_QUALITY),
         }
     }
 
@@ -169,7 +179,7 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.body, self.semibold, self.small, self.header, self.hero, self.nav, self.nav_small] {
+        for f in [self.body, self.semibold, self.small, self.header, self.hero, self.nav, self.nav_small, self.icon] {
             unsafe {
                 let _ = DeleteObject(f.into());
             }

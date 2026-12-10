@@ -30,6 +30,10 @@ const TBM_GETPOS: u32 = 0x0400;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Button,
+    /// The accent button (the setup's Continue).
+    Primary,
+    /// A text button (the setup's Skip).
+    Subtle,
     Combo,
     Slider,
 }
@@ -47,6 +51,16 @@ struct State {
 /// Paint a push button as a Windows 11 button.
 pub fn button(hwnd: HWND) {
     attach(hwnd, Kind::Button);
+}
+
+/// Paint a push button as the Windows 11 accent button (the one primary action).
+pub fn primary_button(hwnd: HWND) {
+    attach(hwnd, Kind::Primary);
+}
+
+/// Paint a push button as a text button (no box until hovered).
+pub fn subtle_button(hwnd: HWND) {
+    attach(hwnd, Kind::Subtle);
 }
 
 /// Paint a drop-down list combo box as a Windows 11 drop-down box.
@@ -93,7 +107,7 @@ fn interaction(hwnd: HWND, st: &State) -> Interaction {
         return Interaction::Rest;
     }
     let pressed = match st.kind {
-        Kind::Button => unsafe { SendMessageW(hwnd, BM_GETSTATE, None, None) }.0 as u32 & BST_PUSHED != 0,
+        Kind::Button | Kind::Primary | Kind::Subtle => unsafe { SendMessageW(hwnd, BM_GETSTATE, None, None) }.0 as u32 & BST_PUSHED != 0,
         Kind::Combo => unsafe { SendMessageW(hwnd, CB_GETDROPPEDSTATE, None, None) }.0 != 0,
         Kind::Slider => (unsafe { GetCapture() }) == hwnd,
     };
@@ -150,7 +164,7 @@ fn paint(hwnd: HWND, st: &State, given: Option<HDC>) {
         FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, card);
         let _ = DeleteObject(card.into());
         match st.kind {
-            Kind::Button => draw_box(hwnd, st, mem, w, h, &window_text(hwnd), false),
+            Kind::Button | Kind::Primary | Kind::Subtle => draw_box(hwnd, st, mem, w, h, &window_text(hwnd), false),
             Kind::Combo => draw_box(hwnd, st, mem, w, h, &combo_text(hwnd), true),
             Kind::Slider => draw_slider(hwnd, st, mem),
         }
@@ -169,7 +183,12 @@ fn paint(hwnd: HWND, st: &State, given: Option<HDC>) {
 fn draw_box(hwnd: HWND, st: &State, hdc: HDC, w: i32, h: i32, text: &[u16], combo: bool) {
     let s = scale(hwnd);
     let on = enabled(hwnd);
-    let ButtonColors { fill, stroke, text: ink } = look::button_colors(on, interaction(hwnd, st));
+    let state = interaction(hwnd, st);
+    let ButtonColors { fill, stroke, text: ink } = match st.kind {
+        Kind::Primary => look::primary_colors(on, state, super::util::accent()),
+        Kind::Subtle => look::subtle_colors(on, state),
+        _ => look::button_colors(on, state),
+    };
     let r = look::CORNER * s;
     let (wf, hf) = (w as f32, h as f32);
     {

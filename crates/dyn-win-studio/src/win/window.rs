@@ -252,8 +252,9 @@ fn show(s: &Studio) {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = SetForegroundWindow(hwnd);
+        // The setup starts on its Continue; a settings page on the section list.
         let nav = s.nav.get();
-        if !nav.0.is_null() {
+        if !pane::focus_primary(s) && !nav.0.is_null() {
             let _ = SetFocus(Some(nav));
         }
     }
@@ -287,6 +288,10 @@ fn select(s: &Rc<Studio>, section: Section) {
     // While the list shows search results it keeps the picked result selected.
     if !find::active(s) {
         send(s.nav.get(), LB_SETCURSEL, section.index(), 0);
+    }
+    // A page without a sidebar row turns the list's focus outline off (and back on).
+    unsafe {
+        let _ = InvalidateRect(Some(s.nav.get()), None, false);
     }
     s.ui.borrow_mut().scroll = 0;
     arm_resources(s);
@@ -453,8 +458,12 @@ fn rebuild(s: &Rc<Studio>) {
     pane::build(s);
     pane::layout(s);
     pane::sync(s);
-    if let Some(key) = focus {
-        pane::focus_row(s, key);
+    match focus {
+        Some(key) => pane::focus_row(s, key),
+        // The setup moved a step: the keyboard stays on its Continue.
+        None => {
+            pane::focus_primary(s);
+        }
     }
 }
 
@@ -469,7 +478,10 @@ fn draw_nav_item(s: &Studio, dis: &DRAWITEMSTRUCT) {
     let hdc = dis.hDC;
     let rc = dis.rcItem;
     let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
-    let focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
+    // A page without a sidebar row (the setup, What's New) leaves the list neutral:
+    // no selection, and no focus outline on its first row.
+    let neutral = s.section.get().index() == usize::MAX && !find::active(s);
+    let focused = dis.itemState.0 & ODS_FOCUS.0 != 0 && !neutral;
     let searching = find::active(s);
     let section = Section::ALL.get(dis.itemID as usize).copied();
     if !searching && section.is_none() {

@@ -2022,11 +2022,37 @@ Hand checks (macOS):
    card arrives → the hint row appears without reopening Studio (the page stays where it was scrolled).
    Turn Remote Control on in Rex, wait 30 s, a new Rex card → the hint goes away and Later / Mute show.
 
+Second UI/UX audit (`docs/research/2026-12-11-uiux-audit-2.md` #6, #8, #11):
+- **#6 Studio rows grow to fit** (Windows): descriptions are no longer cut at three lines; What's New
+  lists every item; "Remote hosts" reads to the end. A live line that gains or loses a line re-lays
+  the page once, on the change.
+- **#8 Setup feels like a setup.** Windows: the sidebar stays neutral (no selection, no focus outline),
+  a bottom bar with Skip setup (text button), four step dots (an owner-drawn static named "Step n of 4"
+  for Narrator), Back and an accent **Continue / Done** that holds the keyboard on every step; the
+  Welcome features have Segoe Fluent glyphs in the accent. macOS (`app/src/onboarding.rs`): the
+  "Step n of 4" label became four step dots in the bottom bar (VoiceOver label "Step n of 4"), and the
+  Welcome features have accent SF Symbols (music.note, speaker.wave.2.fill, bell.badge.fill); Continue
+  was already the default (accent) button.
+- **#11 What's New card**: dwells 8 s (`dyn_onboard::CARD_SECS`, was 3.5; hover holds it on both apps),
+  its line is "What's new in this version" (no "Click to see"); Windows gives it a trailing **See**
+  capsule (sparkle, the card's blue) like Update / Join / Open (`app-win/src/banner_view.rs`), which
+  opens What's New. macOS already had its "See What's New" button.
+
+Hand checks (macOS, audit 2):
+9. **Setup.** Studio › About › Welcome tour: four dots centred in the bottom bar, the current one in the
+   accent, moving with Continue / Back; VoiceOver on the dots says "Step 2 of 4". The three feature lines
+   have accent symbols centred on their two text lines; nothing overlaps at Vietnamese text lengths.
+10. **What's New card.** Fake an update (`welcome.last_seen_version` older), relaunch: the card stays about
+   8 s, longer while the pointer is on it; its line reads "What's new in this version".
+
 Hand checks (Windows):
 1. Real typing: click the field, type `bluetooth` → rows from System; ↓ opens the first and moves into the
    list (↑ / ↓ there open the others); Esc empties the field, Esc again closes Studio. Ctrl+F from any page.
 2. Narrator reads a result as "Title, Page › Group".
 3. Export / Import through the real file dialogs on a OneDrive-redirected Documents folder.
+4. Setup from a real first run (double-click, not a hidden launcher): Studio opens on Welcome with the
+   keyboard on Continue; Enter / Space move on; Tab reaches Skip, Back and the dots in order.
+5. What's New card: hover holds it past 8 s; a real click on See opens What's New; × on hover dismisses.
 
 ## Next
 

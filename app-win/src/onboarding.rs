@@ -116,6 +116,11 @@ fn badge() -> &'static str {
     BADGE.get_or_init(|| Box::leak(crate::icons::glyph_str(dyn_onboard::CARD_GLYPH).into_boxed_str()))
 }
 
+/// `b` is the What's New card (the banner view gives it its See capsule).
+pub fn is_card(b: &Banner) -> bool {
+    b.target.hint.starts_with(HINT)
+}
+
 /// The island shows the What's New card (its clicks are ours).
 pub fn card_shown() -> bool {
     crate::controller::with_system(|sys| (crate::system::Reaction::default(), sys.banner().is_some_and(|b| b.target.hint.starts_with(HINT))))

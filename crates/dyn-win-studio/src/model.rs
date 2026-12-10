@@ -235,6 +235,8 @@ pub struct Row {
     pub control: Control,
     /// `enable_when`: the control is greyed out while this returns false.
     pub enabled: Option<GetB>,
+    /// A glyph before the title (a Segoe Fluent Icons code point): the setup's feature list.
+    pub icon: Option<char>,
 }
 
 pub struct Group {
@@ -256,6 +258,25 @@ pub struct Page {
     pub subtitle: &'static str,
     pub hero: Option<Hero>,
     pub groups: Vec<Group>,
+    /// The setup's bottom bar (step dots, Skip, Back, the accent Continue).
+    pub footer: Option<Footer>,
+}
+
+/// A button's label and the host action it sends.
+pub type Act = (&'static str, &'static str);
+
+/// The first-run setup's bottom bar: where the user is (dots) and the way on.
+pub struct Footer {
+    /// This step (0-based) of `steps`.
+    pub step: usize,
+    pub steps: usize,
+    /// "Step 2 of 4" (what a screen reader says for the dots).
+    pub progress: &'static str,
+    /// The primary action (Continue / Done), drawn in the accent.
+    pub next: Act,
+    pub back: Option<Act>,
+    /// A text button at the left.
+    pub skip: Option<Act>,
 }
 
 // ------------------------------------------------------------------ strings
@@ -269,7 +290,12 @@ fn tr(lang: Language, key: &'static str) -> &'static str {
 
 impl Row {
     fn new(title: &'static str, desc: Desc, control: Control) -> Row {
-        Row { title, desc, control, enabled: None }
+        Row { title, desc, control, enabled: None, icon: None }
+    }
+
+    fn icon(mut self, glyph: char) -> Row {
+        self.icon = Some(glyph);
+        self
     }
 
     fn when(mut self, rule: GetB) -> Row {
@@ -364,11 +390,11 @@ pub fn page(section: Section, lang: Language) -> Page {
         Section::About => about(lang),
         Section::WhatsNew => (None, onboard::whats_new(lang)),
         Section::Welcome => {
-            let (title, subtitle, groups) = onboard::welcome(lang);
-            return Page { section, title, subtitle, hero: None, groups };
+            let (title, subtitle, groups, footer) = onboard::welcome(lang);
+            return Page { section, title, subtitle, hero: None, groups, footer: Some(footer) };
         }
     };
-    Page { section, title, subtitle, hero, groups }
+    Page { section, title, subtitle, hero, groups, footer: None }
 }
 
 fn glass(lang: Language) -> Vec<Group> {

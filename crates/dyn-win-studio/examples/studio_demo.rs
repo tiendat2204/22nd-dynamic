@@ -18,6 +18,8 @@
 //! * `--keys` runs the keyboard / label-click / focus-hand-off checks on the Lyrics page;
 //! * `--slide-probe` flips the first switch and prints where its knob is over time;
 //! * `--off` / `--disable-switches` turn some switches off / disable them (look checks);
+//! * `--section welcome --step N` shows the setup's step N (0–3); `--whats-new` fills What's
+//!   New with five items;
 //! * `--search TEXT [--pick N]` types TEXT into the search field (the list shows the rows
 //!   found) and opens result N (its page, the row ringed for a moment).
 
@@ -87,6 +89,25 @@ mod demo {
             action: Box::new(|name| println!("action {name}")),
         });
 
+        if let Some(n) = arg("--step").and_then(|s| s.parse::<usize>().ok()) {
+            let all = dyn_onboard::Step::ALL;
+            dyn_win_studio::set_onboarding_step(all[n.min(all.len() - 1)]);
+        }
+        if flag("--whats-new") {
+            dyn_win_studio::set_whats_new_text(
+                [
+                    "Studio search: find any setting by name, in every language",
+                    "Export and import your settings from Studio \u{203A} About",
+                    "Two activities side by side in the island, or the bubble",
+                    "Rex cards with Later and Mute when Remote Control is on",
+                    "Faster lyrics matching for browser players and fewer wake-ups while idle",
+                ]
+                .iter()
+                .map(|i| format!("\u{2022} {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            );
+        }
         if let Some(n) = arg("--cycles").and_then(|s| s.parse::<usize>().ok()) {
             cycles(&host, n);
             return;

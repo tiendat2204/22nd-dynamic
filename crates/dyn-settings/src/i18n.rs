@@ -953,6 +953,9 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("port.exported", "Exported to {n}", "Đã xuất ra {n}", "已导出到 {n}"),
     ("port.imported", "Imported. The previous settings are in {n}", "Đã nhập. Cài đặt trước đó nằm trong {n}", "已导入。之前的设置保存在 {n}"),
     ("port.error", "Could not use the file: {n}", "Không dùng được tệp: {n}", "无法使用该文件：{n}"),
+    // ---- What's New island card: its line and trailing capsule
+    ("whatsnew.card.body", "What's new in this version", "Có gì mới trong phiên bản này", "此版本的新功能"),
+    ("whatsnew.card.see", "See", "Xem", "查看"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

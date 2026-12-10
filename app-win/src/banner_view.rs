@@ -133,12 +133,14 @@ impl BannerView {
     /// Join, a port's Open, Update) gets its trailing capsule (the body
     /// measured beside it); a notification the plain layout.
     pub(super) fn layout_for(r: &Renderer, b: &Banner, lang: Language) -> Result<Layout> {
-        if b.otp.is_none() && b.join.is_none() && !b.update {
+        let whats_new = crate::onboarding::is_card(b);
+        if b.otp.is_none() && b.join.is_none() && !b.update && !whats_new {
             return Ok(Layout::new(Self::lines_in(r, b, lang, Layout::text_w())?));
         }
         let key = match (&b.otp, b.update) {
             (Some(_), _) => None,
             (None, true) => Some("update.update"),
+            (None, false) if whats_new => Some("whatsnew.card.see"),
             (None, false) if crate::dev::is_port_banner(b) => Some("dev.ports.open"),
             (None, false) => Some("calendar.join"),
         };
@@ -221,6 +223,14 @@ impl BannerView {
             self.copy_label.set_text(dyn_settings::i18n::t_in(lang, "update.update"))?;
             self.copy_label.set_color(label(Label::Primary))?;
             let (r, g, b) = dyn_style::download::TINT;
+            self.copy_brush.SetColor(color(rgba((r, g, b, 0.9))))?;
+        } else if crate::onboarding::is_card(b) {
+            // What's New: its sparkle and See on the card's own blue.
+            self.copy_glyph.set_text(&glyph_str(dyn_onboard::CARD_GLYPH))?;
+            self.copy_glyph.set_color(label(Label::Primary))?;
+            self.copy_label.set_text(dyn_settings::i18n::t_in(lang, "whatsnew.card.see"))?;
+            self.copy_label.set_color(label(Label::Primary))?;
+            let (r, g, b, _) = dyn_style::update::CARD_STATUS.tint();
             self.copy_brush.SetColor(color(rgba((r, g, b, 0.9))))?;
         } else if b.join.is_some() && crate::dev::is_port_banner(b) {
             // A dev server's Open: the arrow and the word on the attention blue.
