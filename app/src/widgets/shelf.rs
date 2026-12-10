@@ -173,6 +173,11 @@ const ZONE_BOTTOM: CGFloat = 14.0;
 /// The empty-state glyph + hint block is laid out centred in a box this high,
 /// which is centred on the zone.
 const EMPTY_BOX: CGFloat = 112.0;
+/// The empty state's rows in its box (bottom-up, from..to): the glyph, the
+/// hint, its second line — centred on the box (20..92 about 56).
+const EMPTY_GLYPH: (CGFloat, CGFloat) = (58.0, 92.0);
+const EMPTY_HINT: (CGFloat, CGFloat) = (36.0, 54.0);
+const EMPTY_SUB: (CGFloat, CGFloat) = (20.0, 34.0);
 const ROW: NSRect = NSRect { origin: NSPoint { x: 12.0, y: 14.0 }, size: NSSize { width: 396.0, height: 112.0 } };
 const TILE: NSSize = NSSize { width: 80.0, height: 104.0 };
 const TILE_GAP: CGFloat = 4.0;
@@ -207,6 +212,8 @@ pub struct ShelfIvars {
     /// the island's height follows (`layout::page_height`).
     on_empty_change: RefCell<Option<Box<dyn Fn()>>>,
     count: OnceCell<Retained<NSTextField>>,
+    /// The empty hint's second line, re-set by [`ShelfView::localize`].
+    sub: OnceCell<Retained<NSTextField>>,
     /// Header title ("Shelf") and the empty hint, re-set by [`ShelfView::localize`].
     title: OnceCell<Retained<NSTextField>>,
     hint: OnceCell<Retained<NSTextField>>,
@@ -283,6 +290,7 @@ impl ShelfView {
             count: OnceCell::new(),
             title: OnceCell::new(),
             hint: OnceCell::new(),
+            sub: OnceCell::new(),
             airdrop: OnceCell::new(),
             clear: OnceCell::new(),
             highlighted: Cell::new(false),
@@ -342,15 +350,22 @@ impl ShelfView {
 
         // Empty state, centred in the drop zone.
         let empty = layer_view(mtm, empty_rect(zone_view.frame()));
+        // Glyph, "Drop files here" and what the shelf is for (muted), as a
+        // system empty state: EMPTY_GLYPH / EMPTY_HINT / EMPTY_SUB.
         let tray = NSImageView::imageViewWithImage(&symbol("tray.and.arrow.down", 26.0).expect("SF Symbol"), mtm);
         tray.setContentTintColor(Some(&label_white(Label::Tertiary)));
-        tray.setFrame(rect(0.0, 52.0, zb.size.width, 34.0));
+        tray.setFrame(rect(0.0, EMPTY_GLYPH.0, zb.size.width, EMPTY_GLYPH.1 - EMPTY_GLYPH.0));
         empty.addSubview(&tray);
-        let hint = label(mtm, 13.0, unsafe { NSFontWeightMedium }, Label::Secondary.alpha());
+        let hint = label(mtm, 13.0, unsafe { NSFontWeightMedium }, Label::Primary.alpha());
         hint.setStringValue(&NSString::from_str(strings::drop_hint(language())));
         hint.setAlignment(NSTextAlignment::Center);
-        hint.setFrame(rect(0.0, 26.0, zb.size.width, 18.0));
+        hint.setFrame(rect(0.0, EMPTY_HINT.0, zb.size.width, EMPTY_HINT.1 - EMPTY_HINT.0));
         empty.addSubview(&hint);
+        let sub = label(mtm, 11.0, unsafe { NSFontWeightMedium }, Label::Secondary.alpha());
+        sub.setStringValue(&NSString::from_str(strings::shelf_hint(language())));
+        sub.setAlignment(NSTextAlignment::Center);
+        sub.setFrame(rect(0.0, EMPTY_SUB.0, zb.size.width, EMPTY_SUB.1 - EMPTY_SUB.0));
+        empty.addSubview(&sub);
         self.addSubview(&empty);
 
         // Horizontal tile row.
@@ -372,6 +387,7 @@ impl ShelfView {
         let _ = iv.count.set(count);
         let _ = iv.title.set(title);
         let _ = iv.hint.set(hint);
+        let _ = iv.sub.set(sub);
         let _ = iv.airdrop.set(airdrop);
         let _ = iv.clear.set(clear);
     }
@@ -541,8 +557,8 @@ impl ShelfView {
         use crate::accessibility::{hide_images, label as ax, set_label};
         let iv = self.ivars();
         if let (Some(a), Some(c)) = (iv.airdrop.get(), iv.clear.get()) {
-            set_label(a, ax::AIRDROP);
-            set_label(c, ax::SHELF_CLEAR);
+            set_label(a, ax::t(ax::AIRDROP));
+            set_label(c, ax::t(ax::SHELF_CLEAR));
         }
         hide_images(self);
     }
@@ -557,6 +573,10 @@ impl ShelfView {
         if let Some(h) = iv.hint.get() {
             h.setStringValue(&NSString::from_str(strings::drop_hint(lang)));
         }
+        if let Some(s) = iv.sub.get() {
+            s.setStringValue(&NSString::from_str(strings::shelf_hint(lang)));
+        }
+        self.label_controls();
         for (b, text) in [(iv.airdrop.get(), strings::airdrop(lang)), (iv.clear.get(), strings::clear(lang))] {
             if let Some(b) = b {
                 let fg = b.contentTintColor().unwrap_or_else(|| label_white(Label::Primary));
@@ -1015,10 +1035,15 @@ mod tests {
             let top = page - z.origin.y - z.size.height;
             assert_eq!(top, ZONE_TOP, "zone starts under the header");
             assert_eq!(top + z.size.height + ZONE_BOTTOM, CGFloat::from(page_h), "zone ends ZONE_BOTTOM above the page bottom");
-            // The empty-state block (hint 26..44, glyph 52..86 of its box) is centred on the zone.
+            // The empty-state block (second line, hint, glyph) is centred on the zone.
             let e = empty_rect(z);
-            assert_eq!(e.origin.y + (26.0 + 86.0) / 2.0, z.origin.y + z.size.height / 2.0);
-            assert!(e.origin.y + 26.0 >= z.origin.y && e.origin.y + 86.0 <= z.origin.y + z.size.height);
+            let (lo, hi) = (EMPTY_SUB.0, EMPTY_GLYPH.1);
+            assert_eq!(e.origin.y + (lo + hi) / 2.0, z.origin.y + z.size.height / 2.0);
+            assert!(EMPTY_SUB.1 < EMPTY_HINT.0 && EMPTY_HINT.1 < EMPTY_GLYPH.0, "rows don't overlap");
+            if empty {
+                // 10 pt clear of the dashed edge.
+                assert!(e.origin.y + lo - z.origin.y >= 10.0 && z.origin.y + z.size.height - (e.origin.y + hi) >= 10.0);
+            }
         }
         // With items the zone is exactly the tile row (it highlights over it).
         assert_eq!((zone_rect(false).origin.y, zone_rect(false).size.height), (ROW.origin.y, ROW.size.height));

@@ -48,7 +48,8 @@ pub enum Status {
     Finished,
 }
 
-/// Upper-cased ("FOCUS · 25 MIN", "FOCUSING", "PAUSED", "DONE").
+/// Sentence case, as the rest of the island ("Focus · 25 min", "Focusing",
+/// "Paused", "Done").
 pub fn status_text(lang: Language, status: Status) -> String {
     match status {
         Status::Ready(m) => format!("{} · {m} {}", t_in(lang, "island.focus"), t_in(lang, "timer.min")),
@@ -56,7 +57,16 @@ pub fn status_text(lang: Language, status: Status) -> String {
         Status::Paused => t_in(lang, "timer.paused").to_string(),
         Status::Finished => t_in(lang, "timer.done").to_string(),
     }
-    .to_uppercase()
+}
+
+/// A preset chip's short length: "25m" ("25p", "25分").
+pub fn chip_label(lang: Language, m: u32) -> String {
+    t_in(lang, "timer.chip").replace("{n}", &m.to_string())
+}
+
+/// The empty shelf's second line: what the shelf is for.
+pub fn shelf_hint(lang: Language) -> &'static str {
+    t_in(lang, "island.shelf.hint")
 }
 
 /// A custom-length menu entry: "45 min".
@@ -78,10 +88,12 @@ mod tests {
         assert_eq!(count_label(en, 0), "");
         assert_eq!(count_label(en, 1), "1 item");
         assert_eq!(count_label(en, 3), "3 items");
-        assert_eq!(status_text(en, Status::Ready(25)), "FOCUS · 25 MIN");
-        assert_eq!(status_text(en, Status::Running), "FOCUSING");
-        assert_eq!(status_text(en, Status::Paused), "PAUSED");
-        assert_eq!(status_text(en, Status::Finished), "DONE");
+        assert_eq!(status_text(en, Status::Ready(25)), "Focus · 25 min");
+        assert_eq!(status_text(en, Status::Running), "Focusing");
+        assert_eq!(status_text(en, Status::Paused), "Paused");
+        assert_eq!(status_text(en, Status::Finished), "Done");
+        assert_eq!(chip_label(en, 25), "25m");
+        assert_eq!(shelf_hint(en), "Keep files here to drag out or AirDrop later");
         assert_eq!(minutes_item(en, 45), "45 min");
     }
 
@@ -92,8 +104,9 @@ mod tests {
         assert_eq!(drop_hint(vi), "Thả tệp vào đây");
         assert_eq!(clear(vi), "Xóa");
         assert_eq!(count_label(vi, 3), "3 mục");
-        assert_eq!(status_text(vi, Status::Ready(25)), "TẬP TRUNG · 25 PHÚT");
-        assert_eq!(status_text(vi, Status::Paused), "TẠM DỪNG");
+        assert_eq!(status_text(vi, Status::Ready(25)), "Tập trung · 25 phút");
+        assert_eq!(status_text(vi, Status::Paused), "Tạm dừng");
+        assert_eq!(chip_label(vi, 5), "5p");
         assert_eq!(minutes_item(vi, 45), "45 phút");
         assert_eq!(tile_menu(vi)[0], "Mở");
     }
@@ -103,6 +116,8 @@ mod tests {
         let zh = Language::Zh;
         assert_eq!(shelf_title(zh), "文件架");
         assert_eq!(status_text(zh, Status::Running), "专注中");
+        assert_eq!(chip_label(zh, 50), "50分");
+        assert!(!shelf_hint(zh).is_ascii());
         for s in tile_menu(zh) {
             assert!(!s.is_ascii(), "{s}");
         }

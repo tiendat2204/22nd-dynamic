@@ -144,6 +144,8 @@ pub struct ViewModel {
     pub preset_selected: Vec<bool>,
     pub custom_title: String,
     pub custom_selected: bool,
+    /// The run's length (the custom chip's "45m" in the page's language).
+    pub minutes: u32,
     pub ring: Ring,
 }
 
@@ -172,6 +174,7 @@ pub fn view_model(t: &FocusTimer, now: Instant) -> ViewModel {
         preset_selected,
         custom_title: if preset_hit { "···".to_string() } else { format!("{mins}m") },
         custom_selected: !preset_hit,
+        minutes: mins,
         ring: match phase {
             Phase::Running { .. } if !left.is_zero() => Ring::Run { from: frac, secs: left.as_secs_f64() },
             _ => Ring::Still(frac),
@@ -220,8 +223,8 @@ const DIGITS: TextStyle = {
     s.tracking = tokens::tracking(50.0, false) as f32;
     s
 };
-/// "FOCUS · 25 MIN": the shared caps style (Tertiary, tracked).
-const STATUS: TextStyle = TextStyle::from_token(tokens::CAPS);
+/// "Focus · 25 min": the shared sentence-case caption (Secondary).
+const STATUS: TextStyle = TextStyle::from_token(tokens::CAPTION);
 
 /// Start / pause disc fill: lightens on hover.
 fn toggle_fill(hover: bool, high_contrast: bool) -> Rgba {
@@ -239,17 +242,21 @@ fn reset_look(enabled: bool, hover: bool, high_contrast: bool) -> (Rgba, Rgba) {
     }
 }
 
-/// Preset / custom chip (fill, text): the selected one is a near-white pill
-/// with black text; the others a faint fill that lightens on hover.
+/// Preset / custom chip (fill, text): `dyn_style::focus::chip_look` (as
+/// macOS) — the selected one an orange-tinted capsule with orange text, the
+/// others a faint white fill with Secondary text; hover lifts the fill, High
+/// Contrast strengthens it.
 fn chip_look(selected: bool, hover: bool, high_contrast: bool) -> (Rgba, Rgba) {
-    if selected {
-        (fill(if hover { 1.0 } else { 0.92 }, high_contrast), (0.0, 0.0, 0.0, 0.9))
+    let ((r, g, b, a), (tr, tg, tb, ta)) = dyn_style::focus::chip_look(selected, hover);
+    let bg = if selected {
+        (r as f32, g as f32, b as f32, contrast::alpha(a as f32, high_contrast))
     } else {
-        (fill(if hover { 0.16 } else { 0.10 }, high_contrast), label(Label::Primary))
-    }
+        fill(a as f32, high_contrast)
+    };
+    (bg, (tr as f32, tg as f32, tb as f32, ta as f32))
 }
 
-/// Status line colour: orange while the timer is hot, else the caps Tertiary.
+/// Status line colour: orange while the timer is hot, else the caption's Secondary.
 fn status_color(hot: bool) -> Rgba {
     if hot {
         (ACCENT.0, ACCENT.1, ACCENT.2, 1.0)
@@ -323,7 +330,7 @@ impl TimerPage {
         let mut chips = Vec::new();
         for (i, m) in PRESETS.iter().enumerate() {
             let ch = chip(lay::chip(i))?;
-            ch.label.set_text(&format!("{m}m"))?;
+            ch.label.set_text(&strings::chip_label(Language::En, *m))?;
             chips.push(ch);
         }
         let custom = chip(lay::custom_chip(PRESETS.len()))?;
@@ -357,7 +364,12 @@ impl TimerPage {
         self.digits.set_text(&vm.digits)?;
         self.status.set_text(&strings::status_text(lang, vm.status))?;
         self.toggle_glyph.set_text(super::glyph::toggle(vm.toggle))?;
-        self.custom.label.set_text(&vm.custom_title)?;
+        // Chip lengths in the page's language ("25m", "25p", "25分").
+        for (chip, &m) in self.chips.iter().zip(PRESETS.iter()) {
+            chip.label.set_text(&strings::chip_label(lang, m))?;
+        }
+        let custom = if vm.custom_selected { strings::chip_label(lang, vm.minutes) } else { vm.custom_title.clone() };
+        self.custom.label.set_text(&custom)?;
         self.paint()?;
         self.set_ring(vm.ring)
     }
@@ -499,17 +511,18 @@ mod tests {
         for hc in [false, true] {
             assert!(chip_look(false, true, hc).0 .3 > chip_look(false, false, hc).0 .3);
             assert!(chip_look(true, false, hc).0 .3 > chip_look(false, true, hc).0 .3);
-            assert_eq!(chip_look(true, true, hc).0 .3, 1.0);
+            // The selected chip is the timer's orange.
+            assert_eq!(chip_look(true, false, hc).1, (ACCENT.0, ACCENT.1, ACCENT.2, 1.0));
             assert!(toggle_fill(true, hc).3 > toggle_fill(false, hc).3);
         }
     }
 
     #[test]
-    fn status_is_tracked_caps_and_orange_when_hot() {
-        const { assert!(STATUS.caps) };
-        assert_eq!(STATUS.tracking, 0.5);
+    fn status_is_a_sentence_case_caption_and_orange_when_hot() {
+        const { assert!(!STATUS.caps) };
+        assert_eq!(STATUS.tracking, 0.0);
         assert_eq!(status_color(true), (ACCENT.0, ACCENT.1, ACCENT.2, 1.0));
-        assert_eq!(status_color(false), label(Label::Tertiary));
+        assert_eq!(status_color(false), label(Label::Secondary));
         assert_eq!(ACCENT, (1.0, 0.624, 0.039));
     }
 

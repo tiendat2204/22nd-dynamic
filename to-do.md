@@ -40,7 +40,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 
 - [ ] macOS: hover-open (90 ms) expands the pill before a two-finger swipe starts — fix in (hover-open waits ≥ 300 ms where a swipe acts; any scroll / fingers landing cancels it, `gestures::hover_on_scroll`), hand check with a real trackpad pending
 - [x] macOS: Shelf and Timer pages are not localised (English under vi); Studio vi subtitles truncated — routed through i18n (`widgets::strings`), descriptions wrap fully (checked in vi)
-- [ ] macOS: Timer 5m / 15m / 25m / 50m chips and VoiceOver labels (`accessibility::label`) are still English
+- [x] macOS: Timer 5m / 15m / 25m / 50m chips and VoiceOver labels (`accessibility::label`) are still English — chips read `timer.chip` ("25m" / "25p" / "25分", both apps), VoiceOver labels are `a11y.*` keys in en/vi/zh and follow a language switch (island tabs, gear, pin, transport, shuffle / repeat / output, timer, shelf)
 - [x] macOS: System page showed "—" for 1–2 s after opening — first CPU / RAM sample after 0.25 s, last sample kept (checked: values at < 1 s)
 - [ ] macOS: one unexplained volume HUD at 0 during a swipe test (hand pass, not reproduced) — no swipe → volume path found; guard added (a 0 HUD re-reads the live volume, none if unknown). Watch for it in the next pass
 - [ ] macOS: expanded 3-line lyric area sits low (next line ~10 pt above the bottom edge; hand pass minor 7)

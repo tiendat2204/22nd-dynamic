@@ -172,6 +172,8 @@ pub struct ShelfPage {
     empty: ContainerVisual,
     _empty_glyph: TextSurface,
     empty_hint: TextSurface,
+    /// The empty state's second line: what the shelf is for.
+    empty_sub: TextSurface,
     row: ContainerVisual,
     strip: ContainerVisual,
     tiles: RefCell<Vec<Tile>>,
@@ -235,7 +237,8 @@ impl ShelfPage {
         let empty = container(c, &root)?;
         let empty_glyph = text(&empty, TextStyle::icon(26.0, label(Label::Tertiary)), lay::EMPTY_GLYPH)?;
         empty_glyph.set_text(glyph::DROP)?;
-        let empty_hint = text(&empty, TextStyle::text(13.0, Weight::Medium, alpha(Label::Secondary)).align(HAlign::Center), lay::EMPTY_HINT)?;
+        let empty_hint = text(&empty, TextStyle::text(13.0, Weight::Medium, alpha(Label::Primary)).align(HAlign::Center), lay::EMPTY_HINT)?;
+        let empty_sub = text(&empty, TextStyle::text(11.0, Weight::Medium, alpha(Label::Secondary)).align(HAlign::Center), lay::EMPTY_SUB)?;
 
         // Tile row: clipped to its frame; the strip inside scrolls.
         let row = container(c, &root)?;
@@ -261,6 +264,7 @@ impl ShelfPage {
             empty,
             _empty_glyph: empty_glyph,
             empty_hint,
+            empty_sub,
             row,
             strip,
             tiles: RefCell::new(Vec::new()),
@@ -338,7 +342,8 @@ impl ShelfPage {
         self.clear_glyph.set_color(clear_color(n > 0))?;
         self.clear_label.set_color(clear_color(n > 0))?;
         self.paint_reveal(n, false)?;
-        self.empty_hint.set_text(strings::drop_hint(lang))
+        self.empty_hint.set_text(strings::drop_hint(lang))?;
+        self.empty_sub.set_text(strings::shelf_hint(lang))
     }
 
     fn new_tile(&self) -> Result<Tile> {

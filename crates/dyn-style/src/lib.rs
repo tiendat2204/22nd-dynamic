@@ -11,6 +11,7 @@ pub mod dev;
 pub mod dev_page;
 pub mod brand;
 pub mod download;
+pub mod focus;
 pub mod gesture;
 pub mod glass;
 pub mod layout;

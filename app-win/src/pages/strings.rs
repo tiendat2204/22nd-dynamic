@@ -47,7 +47,8 @@ pub enum Status {
     Finished,
 }
 
-/// Upper-cased like the macOS label ("FOCUS · 25 MIN", "FOCUSING", …).
+/// Sentence case, as the rest of the island ("Focus · 25 min", "Focusing",
+/// "Paused", "Done").
 pub fn status_text(lang: Language, status: Status) -> String {
     match status {
         Status::Ready(m) => format!("{} · {m} {}", t_in(lang, "island.focus"), t_in(lang, "timer.min")),
@@ -55,7 +56,16 @@ pub fn status_text(lang: Language, status: Status) -> String {
         Status::Paused => t_in(lang, "timer.paused").to_string(),
         Status::Finished => t_in(lang, "timer.done").to_string(),
     }
-    .to_uppercase()
+}
+
+/// A preset chip's short length: "25m" ("25p", "25分").
+pub fn chip_label(lang: Language, m: u32) -> String {
+    t_in(lang, "timer.chip").replace("{n}", &m.to_string())
+}
+
+/// The empty shelf's second line: what the shelf is for.
+pub fn shelf_hint(lang: Language) -> &'static str {
+    t_in(lang, "island.shelf.hint")
 }
 
 /// A custom-length menu entry: "45 min".
@@ -96,15 +106,23 @@ mod tests {
     }
 
     #[test]
-    fn status_lines_are_upper_case() {
-        assert_eq!(status_text(Language::En, Status::Ready(25)), "FOCUS · 25 MIN");
-        assert_eq!(status_text(Language::En, Status::Running), "FOCUSING");
-        assert_eq!(status_text(Language::En, Status::Paused), "PAUSED");
-        assert_eq!(status_text(Language::En, Status::Finished), "DONE");
-        assert_eq!(status_text(Language::Vi, Status::Paused), "TẠM DỪNG");
-        // Chinese has no case; the text is unchanged.
+    fn status_lines_are_sentence_case() {
+        assert_eq!(status_text(Language::En, Status::Ready(25)), "Focus · 25 min");
+        assert_eq!(status_text(Language::En, Status::Running), "Focusing");
+        assert_eq!(status_text(Language::En, Status::Paused), "Paused");
+        assert_eq!(status_text(Language::En, Status::Finished), "Done");
+        assert_eq!(status_text(Language::Vi, Status::Paused), "Tạm dừng");
         assert_eq!(status_text(Language::Zh, Status::Paused), "已暂停");
         assert_eq!(status_text(Language::Zh, Status::Ready(5)), "专注 · 5 分钟");
+    }
+
+    #[test]
+    fn chips_and_the_shelf_hint_are_localised() {
+        assert_eq!(chip_label(Language::En, 25), "25m");
+        assert_eq!(chip_label(Language::Vi, 5), "5p");
+        assert_eq!(chip_label(Language::Zh, 50), "50分");
+        // Windows has no AirDrop: its own line.
+        assert_eq!(shelf_hint(Language::En), "Keep files here to drag out or share later");
     }
 
     #[test]

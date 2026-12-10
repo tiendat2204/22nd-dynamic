@@ -219,8 +219,9 @@ pub mod page_heights {
     pub const MEDIA_TRANSLATION: f32 = MEDIA_LYRICS + super::TRANSLATION_ROW;
     /// "Not playing": placeholder art + one line, no progress or transport.
     pub const NOT_PLAYING: f32 = 120.0;
-    /// Shelf header + the drop zone.
-    pub const SHELF_EMPTY: f32 = 150.0;
+    /// Shelf header + the drop zone (glyph, hint and its second line, 10 pt
+    /// clear of the dashed edge).
+    pub const SHELF_EMPTY: f32 = 158.0;
     /// Shelf header + the 112 pt tile row (today's 178).
     pub const SHELF: f32 = super::EXPANDED.1;
     /// Timer: the 128 pt ring with 14 pt above and below (≈ the recon's 150).
@@ -1647,7 +1648,7 @@ mod tests {
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, lyrics)), (420.0, 178.0 + LYRIC_AREA + TAB_ROW));
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, PageState::default())), (420.0, 120.0 + TAB_ROW));
-        assert_eq!(size_for(Mode::Expanded, &with(Page::Shelf, lyrics)), (420.0, 150.0 + TAB_ROW));
+        assert_eq!(size_for(Mode::Expanded, &with(Page::Shelf, lyrics)), (420.0, page_heights::SHELF_EMPTY + TAB_ROW));
         assert_eq!(size_for(Mode::Expanded, &with(Page::Timer, lyrics)), (420.0, page_heights::TIMER + TAB_ROW));
         // The page state wins over the legacy `has_lyrics`.
         let stale = SizeInput { has_lyrics: true, ..with(Page::Media, playing) };

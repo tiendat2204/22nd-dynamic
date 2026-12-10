@@ -207,10 +207,10 @@ impl MediaExtras {
         let output = symbol_button(mtm, "hifispeaker.fill", CGFloat::from(OUTPUT_GLYPH_PT), host, sel!(actionOutput:));
         output.setFrame(flip(output_rect(), TAB_ROW));
         {
-            use crate::accessibility::set_label;
-            set_label(&shuffle, "Shuffle");
-            set_label(&repeat, "Repeat");
-            set_label(&output, "Audio output");
+            use crate::accessibility::{label as ax, set_label};
+            set_label(&shuffle, ax::t(ax::SHUFFLE));
+            set_label(&repeat, ax::t(ax::REPEAT));
+            set_label(&output, ax::t(ax::OUTPUT));
         }
         for b in [&shuffle, &repeat] {
             b.setHidden(true);
@@ -492,6 +492,14 @@ impl MediaExtras {
                     .or_else(|| generic_app_icon(&ws))
             })
             .clone()
+    }
+
+    /// The language changed: the VoiceOver labels follow.
+    pub(super) fn localize(&self) {
+        use crate::accessibility::{label as ax, set_label};
+        set_label(&self.shuffle, ax::t(ax::SHUFFLE));
+        set_label(&self.repeat, ax::t(ax::REPEAT));
+        set_label(&self.output, ax::t(ax::OUTPUT));
     }
 
     pub(super) fn is_open(&self) -> bool {

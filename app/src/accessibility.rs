@@ -134,24 +134,70 @@ pub fn observe(on_change: impl Fn() + 'static) {
 // ---------------------------------------------------------------- VoiceOver
 
 /// VoiceOver labels for the icon-only controls (what they do, not the SF
-/// Symbol's name). English for now: moving them into the shared
-/// `dyn_settings::i18n` table (`a11y.*`, with Windows) is a follow-up.
+/// Symbol's name), as `dyn_settings::i18n` keys (`a11y.*`): read each with
+/// [`crate::settings::t`] when it is set, so it follows the language.
 pub mod label {
-    pub const PREVIOUS: &str = "Previous track";
-    pub const NEXT: &str = "Next track";
-    pub const PLAY: &str = "Play";
-    pub const PAUSE: &str = "Pause";
-    pub const TABS: [&str; 4] = ["Media", "Shelf", "Timer", "System"];
-    pub const SETTINGS: &str = "Settings";
-    pub const KEEP_EXPANDED: &str = "Keep expanded";
-    pub const POSITION: &str = "Playback position";
-    pub const TIMER_START: &str = "Start timer";
-    pub const TIMER_PAUSE: &str = "Pause timer";
-    pub const TIMER_RESTART: &str = "Restart timer";
-    pub const TIMER_RESET: &str = "Reset timer";
-    pub const TIMER_CUSTOM: &str = "Custom duration";
-    pub const AIRDROP: &str = "AirDrop";
-    pub const SHELF_CLEAR: &str = "Clear shelf";
+    pub const PREVIOUS: &str = "a11y.previous";
+    pub const NEXT: &str = "a11y.next";
+    pub const PLAY: &str = "a11y.play";
+    pub const PAUSE: &str = "a11y.pause";
+    pub const SHUFFLE: &str = "a11y.shuffle";
+    pub const REPEAT: &str = "a11y.repeat";
+    pub const OUTPUT: &str = "a11y.output";
+    pub const TABS: [&str; 4] = ["a11y.tab.media", "a11y.tab.shelf", "a11y.tab.timer", "a11y.tab.system"];
+    pub const SETTINGS: &str = "a11y.settings";
+    pub const KEEP_EXPANDED: &str = "a11y.keep_expanded";
+    pub const POSITION: &str = "a11y.position";
+    pub const TIMER_START: &str = "a11y.timer.start";
+    pub const TIMER_PAUSE: &str = "a11y.timer.pause";
+    pub const TIMER_RESTART: &str = "a11y.timer.restart";
+    pub const TIMER_RESET: &str = "a11y.timer.reset";
+    pub const TIMER_CUSTOM: &str = "a11y.timer.custom";
+    /// "{n} minutes" (a preset chip).
+    pub const TIMER_MINUTES: &str = "a11y.timer.minutes";
+    pub const AIRDROP: &str = "a11y.airdrop";
+    pub const SHELF_CLEAR: &str = "a11y.shelf.clear";
+
+    /// `key` in the current language.
+    pub fn t(key: &'static str) -> &'static str {
+        crate::settings::t(key)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use dyn_settings::i18n::{has_key, t_in};
+        use dyn_settings::Language;
+
+        #[test]
+        fn every_label_is_translated() {
+            let keys = [
+                super::PREVIOUS,
+                super::NEXT,
+                super::PLAY,
+                super::PAUSE,
+                super::SHUFFLE,
+                super::REPEAT,
+                super::OUTPUT,
+                super::SETTINGS,
+                super::KEEP_EXPANDED,
+                super::POSITION,
+                super::TIMER_START,
+                super::TIMER_PAUSE,
+                super::TIMER_RESTART,
+                super::TIMER_RESET,
+                super::TIMER_CUSTOM,
+                super::TIMER_MINUTES,
+                super::AIRDROP,
+                super::SHELF_CLEAR,
+            ];
+            for k in keys.into_iter().chain(super::TABS) {
+                assert!(has_key(k), "{k}");
+            }
+            assert_eq!(t_in(Language::En, super::PREVIOUS), "Previous track");
+            assert_eq!(t_in(Language::Vi, super::TIMER_START), "Bắt đầu hẹn giờ");
+            assert_eq!(t_in(Language::Zh, super::TABS[3]), "系统");
+        }
+    }
 }
 
 /// Label `v` for VoiceOver (a no-op when it already reads `text`).
@@ -204,7 +250,7 @@ pub fn hide_images(root: &NSView) {
 pub fn set_slider(v: &NSView, position: f64, duration: f64, description: &str) {
     v.setAccessibilityElement(true);
     v.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilitySliderRole }));
-    set_label(v, label::POSITION);
+    set_label(v, label::t(label::POSITION));
     unsafe {
         v.setAccessibilityMinValue(Some(&NSNumber::new_f64(0.0)));
         v.setAccessibilityMaxValue(Some(&NSNumber::new_f64(duration.max(0.0))));

@@ -2087,6 +2087,7 @@ impl Island {
         if self.page_language.replace(Some(lang)).is_some_and(|l| l != lang) {
             self.shelf.localize();
             self.timer.localize();
+            self.localize_labels();
         }
         // The Dev tab follows its setting and the features that feed it.
         self.set_dev_tab(cfg.dev_tab_shown() || crate::dev_page::demo_on());
@@ -2345,9 +2346,9 @@ impl Island {
             let next = symbol_button(mtm, "forward.fill", 18.0, &host, sel!(actionNext:));
             {
                 use crate::accessibility::{label as ax, set_decorative, set_label};
-                set_label(&prev, ax::PREVIOUS);
-                set_label(&toggle, ax::PLAY);
-                set_label(&next, ax::NEXT);
+                set_label(&prev, ax::t(ax::PREVIOUS));
+                set_label(&toggle, ax::t(ax::PLAY));
+                set_label(&next, ax::t(ax::NEXT));
                 set_decorative(&art);
                 set_label(&nudge[0], crate::settings::t("lyrics.nudge.earlier"));
                 set_label(&nudge[2], crate::settings::t("lyrics.nudge.later"));
@@ -2466,8 +2467,13 @@ impl Island {
         pin.setContentTintColor(Some(&ramp(Label::Tertiary)));
         pin.setFrame(flip(tok_layout::pin_rect(), TAB_ROW));
         tabbar.addSubview(&pin);
-        for (t, name) in tabs.iter().zip(crate::accessibility::label::TABS) {
-            crate::accessibility::set_label(t, name);
+        {
+            use crate::accessibility::{label as ax, set_label};
+            for (t, name) in tabs.iter().zip(ax::TABS) {
+                set_label(t, ax::t(name));
+            }
+            set_label(&gear, ax::t(ax::SETTINGS));
+            set_label(&pin, ax::t(ax::KEEP_EXPANDED));
         }
         crate::accessibility::set_label(&tabs[4], crate::settings::t(dyn_style::dev_page::TAB_KEY));
         // The Dev tab's dot (an agent waits): top right of its glyph.
@@ -2480,8 +2486,6 @@ impl Island {
         dev_badge.setHidden(true);
         crate::accessibility::set_decorative(&dev_badge);
         tabbar.addSubview(&dev_badge);
-        crate::accessibility::set_label(&gear, crate::accessibility::label::SETTINGS);
-        crate::accessibility::set_label(&pin, crate::accessibility::label::KEEP_EXPANDED);
         let extras = extras::MediaExtras::build(mtm, &host, &expanded.root, &expanded.content, &tabbar);
         pages.addSubview(&tabbar);
         clip.addSubview(&pages);
@@ -2983,6 +2987,26 @@ impl Island {
     pub fn demo_picker_hover(&self) {
         self.extras.demo_hover();
         self.render_content();
+    }
+
+    /// Studio switched the language: the VoiceOver labels set at build follow
+    /// (the play / pause one on the next render).
+    fn localize_labels(&self) {
+        use crate::accessibility::{label as ax, set_label};
+        for (t, name) in self.tabs.iter().zip(ax::TABS) {
+            set_label(t, ax::t(name));
+        }
+        self.dev_badge_restyle();
+        set_label(&self.gear, ax::t(ax::SETTINGS));
+        set_label(&self.pin, ax::t(ax::KEEP_EXPANDED));
+        let rows = &self.expanded.playback_rows;
+        set_label(&rows[3], ax::t(ax::PREVIOUS));
+        set_label(&rows[5], ax::t(ax::NEXT));
+        set_label(&self.expanded.nudge[0], crate::settings::t("lyrics.nudge.earlier"));
+        set_label(&self.expanded.nudge[2], crate::settings::t("lyrics.nudge.later"));
+        self.extras.localize();
+        self.shown_playing.set(None);
+        self.shown_slider.set(None);
     }
 
     /// `--demo-reveal`: the top band as under the pointer (tab glyphs, gear,
@@ -5390,7 +5414,7 @@ impl Island {
                 e.toggle.setImage(Some(&img));
             }
             use crate::accessibility::label as ax;
-            crate::accessibility::set_label(&e.toggle, if d.playing { ax::PAUSE } else { ax::PLAY });
+            crate::accessibility::set_label(&e.toggle, ax::t(if d.playing { ax::PAUSE } else { ax::PLAY }));
         }
         // Paused media's expanded artwork settles back a little (Apple Music;
         // `look::expanded_art_scale`, as on Windows). The compact tile and the

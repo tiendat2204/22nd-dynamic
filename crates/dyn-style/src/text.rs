@@ -60,6 +60,10 @@ const fn mono(size: f64, label: Label) -> TextStyle {
 pub const CAPS: TextStyle =
     TextStyle { caps: true, tracking: tracking(11.0, true), ..t(11.0, Weight::Semibold, Label::Tertiary) };
 
+/// Small sentence-case caption (the timer's status line, System row names):
+/// 12 pt Medium, Secondary — the muted grey under a primary value, no caps.
+pub const CAPTION: TextStyle = t(12.0, Weight::Medium, Label::Secondary);
+
 pub const fn style(role: TextRole) -> TextStyle {
     match role {
         TextRole::Clock => mono(12.0, Label::Primary),
@@ -155,6 +159,12 @@ mod tests {
         let s = style(TextRole::Source);
         assert_eq!((s.size, s.weight, s.caps, s.tracking), (11.0, Weight::Medium, false, 0.0));
         assert_eq!(s.alpha, Label::Tertiary.alpha());
+    }
+
+    #[test]
+    fn caption_is_sentence_case_secondary() {
+        assert_eq!((CAPTION.size, CAPTION.weight, CAPTION.caps, CAPTION.tracking), (12.0, Weight::Medium, false, 0.0));
+        assert_eq!(CAPTION.alpha, Label::Secondary.alpha());
     }
 
     #[test]

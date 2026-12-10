@@ -18,7 +18,7 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSButton, NSEvent, NSFontWeightLight, NSFontWeightMedium, NSFontWeightSemibold, NSMenu,
+    NSButton, NSEvent, NSFontWeightLight, NSFontWeightMedium, NSMenu,
     NSMenuItem, NSSound, NSTextAlignment, NSTextField, NSView,
 };
 use objc2_core_foundation::CGFloat;
@@ -29,7 +29,8 @@ use objc2_quartz_core::{
 };
 
 use dyn_style::look::{Label, SYSTEM_ORANGE};
-use dyn_style::text::{self as tokens, CAPS};
+use dyn_style::focus;
+use dyn_style::text::{self as tokens, CAPTION};
 
 use super::{color, label, label_white, layer, mono_label, rect, round, styled, symbol, top_rect, tracked, white};
 
@@ -406,16 +407,16 @@ const RING: NSRect = NSRect {
     origin: NSPoint { x: 26.0, y: super::EXPANDED.height - RING_TOP - RING_SIDE },
     size: objc2_foundation::NSSize { width: RING_SIDE, height: RING_SIDE },
 };
-/// Right column, from the page top: status caps, digits + reset, chips.
+/// Right column, from the page top: status line, digits + reset, chips.
 const STATUS_TOP: CGFloat = 10.0;
 const DIGITS_TOP: CGFloat = 29.0;
 const RESET_TOP: CGFloat = 43.0;
 const CHIPS_TOP: CGFloat = 107.0;
 const RING_WIDTH: CGFloat = 8.0;
-const CHIP_W: CGFloat = 40.0;
-const CHIP_H: CGFloat = 28.0;
-const CHIP_GAP: CGFloat = 6.0;
-const RIGHT_X: CGFloat = 176.0;
+/// Equal capsules on an 8 pt gap (`dyn_style::focus`, both apps).
+const CHIP_W: CGFloat = focus::CHIP_W as CGFloat;
+const CHIP_H: CGFloat = focus::CHIP_H as CGFloat;
+const RIGHT_X: CGFloat = focus::CHIPS_X as CGFloat;
 
 pub struct TimerIvars {
     progress: OnceCell<Retained<CAShapeLayer>>,
@@ -570,7 +571,7 @@ impl TimerView {
         self.addSubview(&toggle);
 
         // Right column: status, digits + reset, chips.
-        let status = label(mtm, CAPS.size, unsafe { NSFontWeightSemibold }, CAPS.alpha);
+        let status = label(mtm, CAPTION.size, unsafe { NSFontWeightMedium }, CAPTION.alpha);
         status.setFrame(top_rect(RIGHT_X + 2.0, STATUS_TOP, 200.0, 15.0));
         self.addSubview(&status);
 
@@ -585,15 +586,14 @@ impl TimerView {
 
         let mut chips = Vec::new();
         for (i, m) in PRESETS.iter().enumerate() {
-            let chip = chip_button(mtm, &format!("{m}m"), self, sel!(timerPreset:));
+            let chip = chip_button(mtm, "", self, sel!(timerPreset:));
             chip.setTag(*m as isize);
-            chip.setFrame(top_rect(RIGHT_X + i as CGFloat * (CHIP_W + CHIP_GAP), CHIPS_TOP, CHIP_W, CHIP_H));
+            chip.setFrame(top_rect(CGFloat::from(focus::chip_x(i)), CHIPS_TOP, CHIP_W, CHIP_H));
             self.addSubview(&chip);
             chips.push(chip);
         }
         let custom = chip_button(mtm, "", self, sel!(timerCustom:));
-        let cx = RIGHT_X + PRESETS.len() as CGFloat * (CHIP_W + CHIP_GAP);
-        custom.setFrame(top_rect(cx, CHIPS_TOP, 420.0 - 22.0 - cx, CHIP_H));
+        custom.setFrame(top_rect(CGFloat::from(focus::chip_x(PRESETS.len())), CHIPS_TOP, CHIP_W, CHIP_H));
         self.addSubview(&custom);
 
         let _ = iv.progress.set(progress);
@@ -633,9 +633,9 @@ impl TimerView {
         );
         if let Some(s) = iv.status.get() {
             let (r, g, b) = ACCENT;
-            let c = if matches!(phase, Phase::Running { .. } | Phase::Finished) { color(r, g, b, 1.0) } else { label_white(Label::Tertiary) };
+            let c = if matches!(phase, Phase::Running { .. } | Phase::Finished) { color(r, g, b, 1.0) } else { label_white(Label::Secondary) };
             s.setTextColor(Some(&c));
-            set_tracked(s, &status, CAPS.tracking, Some(&c));
+            set_tracked(s, &status, CAPTION.tracking, Some(&c));
         }
         if let Some(t) = iv.toggle.get() {
             let name = match phase {
@@ -652,10 +652,10 @@ impl TimerView {
                 Phase::Finished => ax::TIMER_RESTART,
                 _ => ax::TIMER_START,
             };
-            crate::accessibility::set_label(t, what);
+            crate::accessibility::set_label(t, ax::t(what));
         }
         if let Some(r) = iv.reset.get() {
-            crate::accessibility::set_label(r, crate::accessibility::label::TIMER_RESET);
+            crate::accessibility::set_label(r, crate::accessibility::label::t(crate::accessibility::label::TIMER_RESET));
             let on = phase != Phase::Ready;
             r.setEnabled(on);
             // Disabled: Tertiary glyph on a Quaternary fill (still legible).
@@ -663,17 +663,20 @@ impl TimerView {
             let fill = if on { white(0.12) } else { label_white(Label::Quaternary) };
             layer(r).setBackgroundColor(Some(&fill.CGColor()));
         }
+        let lang = crate::settings::language();
         let mut preset_hit = false;
         for chip in iv.chips.get().into_iter().flatten() {
-            let selected = chip.tag() as u32 == mins;
+            let m = chip.tag() as u32;
+            let selected = m == mins;
             preset_hit |= selected;
-            style_chip(chip, &format!("{}m", chip.tag()), selected);
-            crate::accessibility::set_label(chip, &format!("{} minutes", chip.tag()));
+            style_chip(chip, &super::strings::chip_label(lang, m), selected);
+            let ax = crate::accessibility::label::t(crate::accessibility::label::TIMER_MINUTES);
+            crate::accessibility::set_label(chip, &ax.replace("{n}", &m.to_string()));
         }
         if let Some(c) = iv.custom.get() {
-            let title = if preset_hit { "···".to_string() } else { format!("{mins}m") };
+            let title = if preset_hit { "···".to_string() } else { super::strings::chip_label(lang, mins) };
             style_chip(c, &title, !preset_hit);
-            crate::accessibility::set_label(c, crate::accessibility::label::TIMER_CUSTOM);
+            crate::accessibility::set_label(c, crate::accessibility::label::t(crate::accessibility::label::TIMER_CUSTOM));
         }
         self.sync_ring(phase, left, with_timer(|t| t.duration()));
     }
@@ -753,16 +756,20 @@ fn chip_button(mtm: MainThreadMarker, title: &str, target: &NSView, action: objc
     let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(target), Some(action), mtm) };
     b.setBordered(false);
     b.setAlignment(NSTextAlignment::Center);
-    round(&b, CHIP_H / 2.0, Some(&white(0.10)));
+    round(&b, CHIP_H / 2.0, Some(&white(0.08)));
     b
 }
 
+/// A chip in `dyn_style::focus::chip_look`: the selected one an orange-tinted
+/// capsule, the others neutral; monospaced digits so "5m" and "50m" align.
 fn style_chip(b: &NSButton, title: &str, selected: bool) {
-    let font = objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
-    let fg = if selected { color(0.0, 0.0, 0.0, 0.9) } else { label_white(Label::Primary) };
-    b.setAttributedTitle(&styled(title, &font, &fg));
-    let bg = if selected { white(0.92) } else { white(0.10) };
-    layer(b).setBackgroundColor(Some(&bg.CGColor()));
+    let font = objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(focus::CHIP_PT, unsafe { NSFontWeightMedium });
+    let ((fr, fg_, fb, fa), (tr, tg, tb, ta)) = focus::chip_look(selected, false);
+    let high = crate::accessibility::increase_contrast();
+    // Increase Contrast: the neutral text moves up the ramp.
+    let ta = if selected { ta } else { Label::Secondary.alpha_for(high) };
+    b.setAttributedTitle(&styled(title, &font, &color(tr, tg, tb, ta)));
+    layer(b).setBackgroundColor(Some(&color(fr, fg_, fb, if high && !selected { fa * 2.0 } else { fa }).CGColor()));
 }
 
 // ================================================================ tests

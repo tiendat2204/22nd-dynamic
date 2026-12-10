@@ -86,10 +86,12 @@ pub mod shelf {
     pub const ICON: Rect = Rect::new(16.0, 16.0, 48.0, 48.0);
     pub const NAME: Rect = Rect::new(4.0, 74.0, 72.0, 16.0);
     pub const REMOVE: Rect = Rect::new(58.0, 2.0, 20.0, 20.0);
-    /// Empty state: glyph, 8 gap, hint, centred in `ZONE_EMPTY`.
-    const EMPTY_BLOCK: f32 = 34.0 + 8.0 + 18.0;
+    /// Empty state: glyph, 4 gap, hint, 2 gap, its second line (muted),
+    /// centred in `ZONE_EMPTY` (macOS `EMPTY_GLYPH` / `EMPTY_HINT` / `EMPTY_SUB`).
+    const EMPTY_BLOCK: f32 = 34.0 + 4.0 + 18.0 + 2.0 + 14.0;
     pub const EMPTY_GLYPH: Rect = Rect::new(18.0, ZONE_EMPTY.y + (ZONE_EMPTY.h - EMPTY_BLOCK) / 2.0, 384.0, 34.0);
-    pub const EMPTY_HINT: Rect = Rect::new(18.0, EMPTY_GLYPH.y + 34.0 + 8.0, 384.0, 18.0);
+    pub const EMPTY_HINT: Rect = Rect::new(18.0, EMPTY_GLYPH.y + 34.0 + 4.0, 384.0, 18.0);
+    pub const EMPTY_SUB: Rect = Rect::new(18.0, EMPTY_HINT.y + 18.0 + 2.0, 384.0, 14.0);
 
     /// The drop zone for `n` items: the short one of the empty page, else
     /// over the tile row.
@@ -208,23 +210,22 @@ pub mod timer {
     pub const STATUS: Rect = Rect::new(178.0, RING_Y - 2.0, 200.0, 15.0);
     pub const DIGITS: Rect = Rect::new(174.0, RING_Y + 17.0, 186.0, 62.0);
     pub const RESET: Rect = Rect::new(366.0, RING_Y + 31.0, 32.0, 32.0);
-    pub const CHIP_W: f32 = 40.0;
-    pub const CHIP_H: f32 = 28.0;
-    pub const CHIP_GAP: f32 = 6.0;
-    pub const CHIPS_X: f32 = 176.0;
+    /// Equal capsules on an 8 DIP gap (`dyn_style::focus`, as macOS).
+    pub const CHIP_W: f32 = dyn_style::focus::CHIP_W;
+    pub const CHIP_H: f32 = dyn_style::focus::CHIP_H;
+    pub const CHIP_GAP: f32 = dyn_style::focus::CHIP_GAP;
+    pub const CHIPS_X: f32 = dyn_style::focus::CHIPS_X;
     pub const CHIPS_Y: f32 = RING_Y + 95.0;
-    /// Right margin shared with the reset button.
-    pub const RIGHT_MARGIN: f32 = 22.0;
 
     /// Preset chip `i` (0..4).
     pub fn chip(i: usize) -> Rect {
         Rect::new(CHIPS_X + i as f32 * (CHIP_W + CHIP_GAP), CHIPS_Y, CHIP_W, CHIP_H)
     }
 
-    /// The "custom length" chip after the presets, up to the right margin.
+    /// The "custom length" chip after the presets, as wide as they are,
+    /// ending at the right margin.
     pub fn custom_chip(presets: usize) -> Rect {
-        let x = CHIPS_X + presets as f32 * (CHIP_W + CHIP_GAP);
-        Rect::new(x, CHIPS_Y, crate::layout::EXPANDED.0 - RIGHT_MARGIN - x, CHIP_H)
+        Rect::new(dyn_style::focus::chip_x(presets), CHIPS_Y, CHIP_W, CHIP_H)
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,7 +290,7 @@ mod tests {
     fn pages_fit_their_content_heights() {
         let empty = page_heights::SHELF_EMPTY;
         let full = page_heights::SHELF;
-        for r in [shelf::ZONE_EMPTY, shelf::EMPTY_GLYPH, shelf::EMPTY_HINT, shelf::CLEAR, shelf::HEADER_GLYPH] {
+        for r in [shelf::ZONE_EMPTY, shelf::EMPTY_GLYPH, shelf::EMPTY_HINT, shelf::EMPTY_SUB, shelf::CLEAR, shelf::HEADER_GLYPH] {
             assert!(r.bottom() <= empty - shelf::BOTTOM, "{r:?} below the empty shelf");
         }
         assert_eq!(shelf::ZONE_EMPTY.bottom(), empty - shelf::BOTTOM);
@@ -300,7 +301,7 @@ mod tests {
         // The empty glyph + hint sit centred in the short zone.
         let z = shelf::ZONE_EMPTY;
         let above = shelf::EMPTY_GLYPH.y - z.y;
-        let below = z.bottom() - shelf::EMPTY_HINT.bottom();
+        let below = z.bottom() - shelf::EMPTY_SUB.bottom();
         assert!((above - below).abs() < 0.01, "{above} vs {below}");
         assert!(shelf::EMPTY_HINT.y >= shelf::EMPTY_GLYPH.bottom());
 
@@ -456,11 +457,13 @@ mod tests {
 
     #[test]
     fn chip_geometry() {
-        assert_eq!(timer::chip(0), Rect::new(176.0, timer::CHIPS_Y, 40.0, 28.0));
+        // Five equal 38 DIP capsules on an 8 DIP gap (`dyn_style::focus`).
+        assert_eq!(timer::chip(0), Rect::new(176.0, timer::CHIPS_Y, 38.0, 28.0));
         assert_eq!(timer::chip(3).x, 176.0 + 3.0 * 46.0);
-        // The custom chip runs from after the last preset to the 22 DIP margin.
+        // The custom chip is as wide as the presets, ending at the 22 DIP margin.
         let c = timer::custom_chip(4);
         assert_eq!(c.x, 360.0);
+        assert_eq!(c.w, timer::CHIP_W);
         assert_eq!(c.right(), 420.0 - 22.0);
         // It lines up under the reset button's right edge.
         assert_eq!(c.right(), timer::RESET.right());
