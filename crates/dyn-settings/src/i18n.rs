@@ -726,6 +726,31 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Codex 需要你信任新钩子一次：在 Codex 中运行 /hooks。",
     ),
     ("agents.cli", "From scripts: 22nd-notify send --title \"Build\" --body \"passed\"", "Từ script: 22nd-notify send --title \"Build\" --body \"passed\"", "在脚本中：22nd-notify send --title \"Build\" --body \"passed\""),
+    // ---- hot process alert (`dyn_core::hot`)
+    ("system.group.hot", "Hot processes", "Tiến trình nóng", "高负载进程"),
+    ("hot.enabled", "Hot process alert", "Cảnh báo tiến trình nóng", "高负载进程提醒"),
+    ("hot.enabled.desc", "A card when one process keeps the CPU busy for minutes or uses a lot of memory. Show opens Activity Monitor; nothing is ever quit.", "Hiện thẻ khi một tiến trình giữ CPU bận nhiều phút hoặc dùng nhiều bộ nhớ. Nút Xem mở Giám sát hoạt động; không bao giờ tự tắt tiến trình.", "某个进程持续数分钟占用 CPU 或占用大量内存时显示卡片。“显示”会打开活动监视器；绝不会结束任何进程。"),
+    ("hot.enabled.desc.win", "A card when one process keeps the CPU busy for minutes or uses a lot of memory. Show opens Task Manager; nothing is ever ended.", "Hiện thẻ khi một tiến trình giữ CPU bận nhiều phút hoặc dùng nhiều bộ nhớ. Nút Xem mở Trình quản lý tác vụ; không bao giờ tự tắt tiến trình.", "某个进程持续数分钟占用 CPU 或占用大量内存时显示卡片。“显示”会打开任务管理器；绝不会结束任何进程。"),
+    ("hot.cpu", "CPU above", "CPU trên", "CPU 高于"),
+    ("hot.cpu.desc", "Percent of one core: 150% is one and a half cores.", "Phần trăm của một nhân: 150% là một nhân rưỡi.", "单核百分比：150% 即一个半核心。"),
+    ("hot.minutes", "For at least", "Trong ít nhất", "持续至少"),
+    ("hot.memory", "Memory above", "Bộ nhớ trên", "内存高于"),
+    ("hot.card.cpu", "{n}% CPU · {m} min", "{n}% CPU · {m} phút", "{n}% CPU · {m} 分钟"),
+    ("hot.card.memory", "{n} GB memory", "{n} GB bộ nhớ", "{n} GB 内存"),
+    ("hot.show", "Show", "Xem", "显示"),
+    ("hot.dismiss", "Dismiss", "Bỏ qua", "忽略"),
+    ("unit.min", "min", "phút", "分钟"),
+    ("unit.gb", "GB", "GB", "GB"),
+    // ---- camera / microphone in use (`dyn_core::privacy`)
+    ("island.privacy_dots.desc", "Orange: microphone, green: camera. Names the app as it starts, and on hover.", "Cam: micro, xanh lá: camera. Cho biết ứng dụng khi bắt đầu dùng và khi di chuột.", "橙色：麦克风，绿色：摄像头。开始使用时及悬停时显示应用名称。"),
+    ("privacy.mic", "Microphone", "Micro", "麦克风"),
+    ("privacy.camera", "Camera", "Camera", "摄像头"),
+    ("privacy.mic.one", "{app} is using the microphone", "{app} đang dùng micro", "{app} 正在使用麦克风"),
+    ("privacy.mic.many", "{app} are using the microphone", "{app} đang dùng micro", "{app} 正在使用麦克风"),
+    ("privacy.mic.unnamed", "Microphone in use", "Micro đang được dùng", "麦克风正在使用"),
+    ("privacy.camera.one", "{app} is using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
+    ("privacy.camera.many", "{app} are using the camera", "{app} đang dùng camera", "{app} 正在使用摄像头"),
+    ("privacy.camera.unnamed", "Camera in use", "Camera đang được dùng", "摄像头正在使用"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

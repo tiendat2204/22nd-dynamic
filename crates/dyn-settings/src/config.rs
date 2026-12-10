@@ -829,6 +829,49 @@ impl Default for Updates {
     }
 }
 
+// ------------------------------------------------------------------ hot process
+
+/// Hot process alert (`dyn_core::hot`): a card when one process stays over
+/// the CPU line for a while, or passes the memory line. Never kills anything.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotProcess {
+    pub enabled: bool,
+    /// CPU line in percent of one core (150 = 1.5 cores).
+    pub cpu_percent: f64,
+    /// Minutes the CPU must stay over the line.
+    pub minutes: f64,
+    /// Memory line in GB.
+    pub memory_gb: f64,
+}
+
+impl HotProcess {
+    pub const CPU_RANGE: (f64, f64) = (50.0, 1600.0);
+    pub const MINUTES_RANGE: (f64, f64) = (1.0, 30.0);
+    pub const MEMORY_RANGE_GB: (f64, f64) = (1.0, 64.0);
+
+    /// The thresholds for [`dyn_core::hot::HotWatch`].
+    pub fn config(&self) -> dyn_core::hot::HotConfig {
+        dyn_core::hot::HotConfig {
+            cpu_cores: (self.cpu_percent / 100.0) as f32,
+            sustain_secs: (self.minutes * 60.0).round() as u64,
+            mem_bytes: (self.memory_gb * dyn_core::hot::GIB as f64).round() as u64,
+        }
+    }
+}
+
+impl Default for HotProcess {
+    fn default() -> Self {
+        let d = dyn_core::hot::HotConfig::default();
+        HotProcess {
+            enabled: true,
+            cpu_percent: f64::from(d.cpu_cores) * 100.0,
+            minutes: d.sustain_secs as f64 / 60.0,
+            memory_gb: (d.mem_bytes / dyn_core::hot::GIB) as f64,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ motion
 
 /// How the island moves (Rex's "Animation style"). Reduce Motion (macOS) /
@@ -966,6 +1009,7 @@ pub struct Config {
     pub developer: Developer,
     pub agents: Agents,
     pub updates: Updates,
+    pub hot_process: HotProcess,
 }
 
 impl Default for Config {
@@ -987,6 +1031,7 @@ impl Default for Config {
             developer: Developer::default(),
             agents: Agents::default(),
             updates: Updates::default(),
+            hot_process: HotProcess::default(),
         }
     }
 }
@@ -1084,6 +1129,12 @@ impl Config {
         let a = &mut self.agents;
         let (lo, hi) = Agents::TIMEOUT_RANGE_S;
         a.timeout_s = a.timeout_s.clamp(lo, hi);
+
+        let h = &mut self.hot_process;
+        let dh = &d.hot_process;
+        h.cpu_percent = clampf(h.cpu_percent, HotProcess::CPU_RANGE.0, HotProcess::CPU_RANGE.1, dh.cpu_percent);
+        h.minutes = clampf(h.minutes, HotProcess::MINUTES_RANGE.0, HotProcess::MINUTES_RANGE.1, dh.minutes);
+        h.memory_gb = clampf(h.memory_gb, HotProcess::MEMORY_RANGE_GB.0, HotProcess::MEMORY_RANGE_GB.1, dh.memory_gb);
 
         let p = &mut self.position;
         let (lo, hi) = Position::TOP_OFFSET_RANGE;
@@ -1237,6 +1288,24 @@ fn set_at(root: &mut Value, path: &[String], value: Option<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_process_defaults_and_clamp() {
+        let d = HotProcess::default();
+        assert!(d.enabled);
+        assert_eq!(d.config(), dyn_core::hot::HotConfig::default());
+        let mut c = Config {
+            hot_process: HotProcess { enabled: true, cpu_percent: f64::NAN, minutes: 0.0, memory_gb: 999.0 },
+            ..Default::default()
+        };
+        c.clamp();
+        assert_eq!(c.hot_process.cpu_percent, 150.0);
+        assert_eq!(c.hot_process.minutes, 1.0);
+        assert_eq!(c.hot_process.memory_gb, 64.0);
+        // Older configs without the section get the defaults.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.hot_process, HotProcess::default());
+    }
 
     #[test]
     fn defaults_are_sane() {
