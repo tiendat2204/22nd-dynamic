@@ -425,6 +425,13 @@ impl<T> Arbiter<T> {
     /// What the island shows now: the best-ranked candidate attached, the
     /// second detached (call [`Arbiter::expire`] first so due entries are gone).
     pub fn shown(&self) -> Shown {
+        let mut it = self.ranked().into_iter().map(|(_, s)| s);
+        Shown { attached: it.next(), detached: it.next() }
+    }
+
+    /// Every candidate with its rank, best first (rank, then newest):
+    /// [`Arbiter::shown`] is its first two; `crate::pair` reads the rest.
+    pub fn ranked(&self) -> Vec<(u8, Slot)> {
         // (rank, recency, slot); ongoing sources rank below every push of their rank.
         let mut c: Vec<(u8, u64, Slot)> = self.entries.iter().map(|e| (e.kind.rank(), e.seq, Slot::Activity(e.id))).collect();
         match self.media {
@@ -436,8 +443,7 @@ impl<T> Arbiter<T> {
             c.push((RANK_TIMER, 0, Slot::Timer));
         }
         c.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
-        let mut it = c.into_iter().map(|(_, _, s)| s);
-        Shown { attached: it.next(), detached: it.next() }
+        c.into_iter().map(|(r, _, s)| (r, s)).collect()
     }
 
     /// The attached slot holds a pushed activity (the island is in its
