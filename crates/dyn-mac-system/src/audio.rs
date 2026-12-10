@@ -201,11 +201,29 @@ fn device_info(id: u32) -> AudioDevice {
     } else {
         None
     };
+    let maker = get_string(id, PropertyAddress::new(kAudioObjectPropertyManufacturer, SCOPE_GLOBAL));
     AudioDevice {
         id,
         name,
         kind: kind_for_transport(transport, source),
+        port: port_for_transport(transport),
+        apple: maker.as_deref().is_some_and(is_apple),
     }
+}
+
+/// The connection as Apple's Sound settings names it, for the transports
+/// whose kind does not say it (a display's HDMI or DisplayPort).
+pub fn port_for_transport(transport: u32) -> Option<&'static str> {
+    match transport {
+        TRANSPORT_HDMI => Some("HDMI"),
+        TRANSPORT_DISPLAYPORT => Some("DisplayPort"),
+        _ => None,
+    }
+}
+
+/// CoreAudio's manufacturer string is Apple's ("Apple Inc.").
+fn is_apple(maker: &str) -> bool {
+    maker.trim().starts_with("Apple")
 }
 
 pub fn default_output() -> Option<u32> {
@@ -359,6 +377,14 @@ pub fn set_muted(m: bool) -> Result<(), AudioError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ports_and_makers() {
+        assert_eq!(port_for_transport(fourcc(b"hdmi")), Some("HDMI"));
+        assert_eq!(port_for_transport(fourcc(b"dprt")), Some("DisplayPort"));
+        assert_eq!(port_for_transport(fourcc(b"blue")), None);
+        assert!(is_apple("Apple Inc.") && !is_apple("MSI") && !is_apple(""));
+    }
 
     #[test]
     fn transport_mapping() {

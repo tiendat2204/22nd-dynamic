@@ -610,6 +610,7 @@ mod tests {
                 id: 1,
                 name: "Speakers".into(),
                 kind: AudioDeviceKind::BuiltInSpeaker,
+                ..Default::default()
             }],
             volume,
             muted,

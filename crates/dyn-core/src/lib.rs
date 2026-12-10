@@ -351,14 +351,20 @@ pub struct PrivacyState {
     pub mic_in_use: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct AudioDevice {
     pub id: u32,
     pub name: String,
     pub kind: AudioDeviceKind,
+    /// The connection as Apple's Sound settings names it ("HDMI",
+    /// "DisplayPort"), when the kind alone does not say it.
+    pub port: Option<&'static str>,
+    /// Made by Apple (CoreAudio's manufacturer): a Bluetooth one is AirPods
+    /// or Beats, whatever the user named it.
+    pub apple: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AudioDeviceKind {
     BuiltInSpeaker,
     Headphones,
@@ -366,6 +372,7 @@ pub enum AudioDeviceKind {
     Display,
     Usb,
     AirPlay,
+    #[default]
     Other,
 }
 
@@ -389,14 +396,23 @@ impl AudioState {
     /// Rows of the output picker: the default output first, then the others
     /// by name (case-insensitive), so the current one is always in view.
     pub fn picker_rows(&self) -> Vec<OutputRow> {
+        self.picker_rows_with(|_| None)
+    }
+
+    /// [`AudioState::picker_rows`] with each Bluetooth device's battery
+    /// (percent) looked up by its name.
+    pub fn picker_rows_with(&self, battery: impl Fn(&str) -> Option<u8>) -> Vec<OutputRow> {
         let mut rows: Vec<OutputRow> = self
             .outputs
             .iter()
             .map(|d| OutputRow {
                 id: d.id,
                 name: d.name.trim().to_owned(),
-                symbol: d.kind.symbol(&d.name),
+                symbol: d.symbol(),
                 selected: self.default_output == Some(d.id),
+                kind: d.kind,
+                port: d.port,
+                battery: if d.kind == AudioDeviceKind::Bluetooth { battery(d.name.trim()) } else { None },
             })
             .collect();
         rows.sort_by(|a, b| {
@@ -409,30 +425,88 @@ impl AudioState {
     }
 }
 
+impl AudioDevice {
+    /// SF Symbol for this device (picker rows, the output button): an
+    /// Apple-made Bluetooth device is AirPods (or Beats) whatever its name.
+    pub fn symbol(&self) -> &'static str {
+        if self.apple && self.kind == AudioDeviceKind::Bluetooth {
+            return "airpods";
+        }
+        self.kind.symbol(&self.name)
+    }
+}
+
+/// Words in a Bluetooth device's name that say what it is (lowercase; the
+/// name is matched with a trailing space).
+const BT_SPEAKER_WORDS: [&str; 8] = ["speaker", "soundlink", "flip", "charge", "boom", "pulse", "homepod", "loa "];
+const BT_HEADPHONE_WORDS: [&str; 12] =
+    ["headphone", "headset", "earphone", "buds", "beats", "bose", "wh-", "wf-", "jabra", "qc", "tai nghe", "耳机"];
+
 impl AudioDeviceKind {
     /// SF Symbol for a device of this kind called `name` (picker rows, the
-    /// output button).
+    /// output button). A Bluetooth device's name says whether it is
+    /// headphones or a speaker; one whose name does not is drawn as
+    /// Bluetooth.
     pub fn symbol(self, name: &str) -> &'static str {
+        let lower = format!("{} ", name.to_lowercase());
+        let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
         match self {
-            AudioDeviceKind::Bluetooth if name.to_lowercase().contains("airpods") => "airpods",
-            AudioDeviceKind::Headphones | AudioDeviceKind::Bluetooth => "headphones",
-            AudioDeviceKind::Display => "tv",
+            AudioDeviceKind::Bluetooth if lower.contains("airpods") => "airpods",
+            AudioDeviceKind::Bluetooth if says(&BT_HEADPHONE_WORDS) => "headphones",
+            AudioDeviceKind::Bluetooth if says(&BT_SPEAKER_WORDS) => "hifispeaker.fill",
+            AudioDeviceKind::Bluetooth => "bluetooth",
+            AudioDeviceKind::Headphones => "headphones",
+            AudioDeviceKind::Display => "display",
             AudioDeviceKind::AirPlay => "airplayaudio",
-            AudioDeviceKind::BuiltInSpeaker | AudioDeviceKind::Usb | AudioDeviceKind::Other => "hifispeaker.fill",
+            AudioDeviceKind::Usb => "cable.connector",
+            AudioDeviceKind::BuiltInSpeaker | AudioDeviceKind::Other => "hifispeaker.fill",
         }
+    }
+
+    /// The i18n key of the picker row's type line ("Built-in", "Bluetooth"…),
+    /// `None` for a device of no known kind (an aggregate, a virtual one).
+    pub fn label_key(self) -> Option<&'static str> {
+        Some(match self {
+            AudioDeviceKind::BuiltInSpeaker => "island.output.builtin",
+            AudioDeviceKind::Headphones => "island.output.headphones",
+            AudioDeviceKind::Bluetooth => "island.output.bluetooth",
+            AudioDeviceKind::Display => "island.output.display",
+            AudioDeviceKind::Usb => "island.output.usb",
+            AudioDeviceKind::AirPlay => "island.output.airplay",
+            AudioDeviceKind::Other => return None,
+        })
     }
 }
 
 /// One row of the output picker ([`AudioState::picker_rows`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct OutputRow {
     /// [`AudioDevice::id`]: what selecting the row sets as the default output.
     pub id: u32,
     pub name: String,
-    /// SF Symbol for the device kind ([`AudioDeviceKind::symbol`]).
+    /// SF Symbol for the device ([`AudioDevice::symbol`]).
     pub symbol: &'static str,
-    /// The current default output (checkmark).
+    /// The current default output (its icon well is filled).
     pub selected: bool,
+    pub kind: AudioDeviceKind,
+    /// [`AudioDevice::port`].
+    pub port: Option<&'static str>,
+    /// A Bluetooth device's battery, percent, when it reports one.
+    pub battery: Option<u8>,
+}
+
+impl OutputRow {
+    /// The row's type line: the port or the kind's label (through `t`, the
+    /// app's i18n lookup), then the battery: "HDMI", "Bluetooth · 82%".
+    /// `None` when nothing is known.
+    pub fn detail(&self, t: impl Fn(&'static str) -> String) -> Option<String> {
+        let kind = self.port.map(str::to_owned).or_else(|| self.kind.label_key().map(&t));
+        let battery = self.battery.map(|b| format!("{b}%"));
+        match (kind, battery) {
+            (Some(k), Some(b)) => Some(format!("{k} \u{00B7} {b}")),
+            (k, b) => k.or(b),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -441,6 +515,9 @@ pub struct BluetoothEvent {
     pub connected: bool,
     /// Battery percent if exposed (AirPods often expose left/right/case; we take the minimum).
     pub battery: Option<u8>,
+    /// A live connect / disconnect to show. `false`: a device already
+    /// connected at launch, reported only for its battery (no activity).
+    pub announce: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,7 +583,7 @@ mod tests {
     }
 
     fn dev(id: u32, name: &str, kind: AudioDeviceKind) -> AudioDevice {
-        AudioDevice { id, name: name.into(), kind }
+        AudioDevice { id, name: name.into(), kind, ..Default::default() }
     }
 
     #[test]
@@ -527,7 +604,7 @@ mod tests {
         assert_eq!(names, ["LG Monitor", "AirPods Pro", "Headphones (USB)", "speakers (Realtek)"]);
         assert_eq!(rows.iter().filter(|r| r.selected).map(|r| r.id).collect::<Vec<_>>(), [3]);
         let symbols: Vec<&str> = rows.iter().map(|r| r.symbol).collect();
-        assert_eq!(symbols, ["tv", "airpods", "headphones", "hifispeaker.fill"]);
+        assert_eq!(symbols, ["display", "airpods", "headphones", "hifispeaker.fill"]);
     }
 
     #[test]
@@ -544,8 +621,44 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_speakers_read_as_headphones_like_dynamicrust() {
-        assert_eq!(AudioDeviceKind::Bluetooth.symbol("JBL Flip"), "headphones");
-        assert_eq!(AudioDeviceKind::AirPlay.symbol("Living room"), "airplayaudio");
+    fn bluetooth_names_say_headphones_or_speaker() {
+        use AudioDeviceKind::*;
+        assert_eq!(Bluetooth.symbol("JBL Flip 6"), "hifispeaker.fill");
+        assert_eq!(Bluetooth.symbol("WH-1000XM5"), "headphones");
+        assert_eq!(Bluetooth.symbol("Galaxy Buds2"), "headphones");
+        assert_eq!(Bluetooth.symbol("Tien's AirPods Pro"), "airpods");
+        assert_eq!(Bluetooth.symbol("Kitchen"), "bluetooth");
+        assert_eq!(AirPlay.symbol("Living room"), "airplayaudio");
+        assert_eq!(Display.symbol("LG HDR 4K"), "display");
+        assert_eq!(Usb.symbol("Scarlett 2i2"), "cable.connector");
+        // Renamed AirPods: Apple made them.
+        let renamed = AudioDevice { name: "Tien Dat".into(), kind: Bluetooth, apple: true, ..Default::default() };
+        assert_eq!(renamed.symbol(), "airpods");
+        let mac = AudioDevice { name: "Speakers".into(), kind: BuiltInSpeaker, apple: true, ..Default::default() };
+        assert_eq!(mac.symbol(), "hifispeaker.fill");
+    }
+
+    #[test]
+    fn output_rows_carry_type_line_and_battery() {
+        let a = AudioState {
+            default_output: Some(1),
+            outputs: vec![
+                AudioDevice { id: 1, name: "AirPods".into(), kind: AudioDeviceKind::Bluetooth, apple: true, ..Default::default() },
+                AudioDevice { id: 2, name: "Mi".into(), kind: AudioDeviceKind::Display, port: Some("HDMI"), ..Default::default() },
+                dev(3, "Speakers", AudioDeviceKind::BuiltInSpeaker),
+                dev(4, "Multi-Output Device", AudioDeviceKind::Other),
+            ],
+            volume: 0.5,
+            muted: false,
+        };
+        // Only Bluetooth devices look their battery up.
+        let rows = a.picker_rows_with(|n| Some(if n == "AirPods" { 82 } else { 50 }));
+        let t = |k: &str| k.rsplit('.').next().unwrap().to_owned();
+        let details: Vec<Option<String>> = rows.iter().map(|r| r.detail(t)).collect();
+        assert_eq!(details[0].as_deref(), Some("bluetooth \u{00B7} 82%"));
+        assert_eq!(details[1].as_deref(), Some("HDMI"));
+        assert_eq!(details[2], None, "{:?}", rows[2]);
+        assert_eq!(details[3].as_deref(), Some("builtin"));
+        assert_eq!((rows[0].battery, rows[1].battery), (Some(82), None));
     }
 }

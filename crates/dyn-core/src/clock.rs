@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn default_bluetooth_detection() {
-        let dev = |id, kind| AudioDevice { id, name: String::new(), kind };
+        let dev = |id, kind| AudioDevice { id, kind, ..Default::default() };
         let mut a = AudioState {
             default_output: Some(2),
             outputs: vec![dev(1, AudioDeviceKind::BuiltInSpeaker), dev(2, AudioDeviceKind::Bluetooth)],

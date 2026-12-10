@@ -213,6 +213,7 @@ pub const kAudioHardwarePropertyDefaultInputDevice: u32 = fourcc(b"dIn ");
 pub const kAudioObjectPropertyName: u32 = fourcc(b"lnam");
 pub const kAudioDevicePropertyStreams: u32 = fourcc(b"stm#");
 pub const kAudioDevicePropertyTransportType: u32 = fourcc(b"tran");
+pub const kAudioObjectPropertyManufacturer: u32 = fourcc(b"lmak");
 pub const kAudioDevicePropertyDataSource: u32 = fourcc(b"ssrc");
 pub const kAudioDevicePropertyIsHidden: u32 = fourcc(b"hidn");
 pub const kAudioDevicePropertyDeviceIsRunningSomewhere: u32 = fourcc(b"gone");

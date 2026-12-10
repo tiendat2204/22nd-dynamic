@@ -14,11 +14,13 @@ pub(crate) fn diff_connections(
         name: n.clone(),
         connected: false,
         battery: None,
+        announce: true,
     });
     let new = cur.difference(prev).map(|n| BluetoothEvent {
         name: n.clone(),
         connected: true,
         battery: None,
+        announce: true,
     });
     gone.chain(new).collect()
 }
@@ -32,7 +34,7 @@ mod tests {
     }
 
     fn ev(name: &str, connected: bool) -> BluetoothEvent {
-        BluetoothEvent { name: name.into(), connected, battery: None }
+        BluetoothEvent { name: name.into(), connected, battery: None, announce: true }
     }
 
     #[test]

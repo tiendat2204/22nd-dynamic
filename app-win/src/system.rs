@@ -412,7 +412,8 @@ impl SystemState {
     }
 
     fn on_bluetooth(&mut self, b: &BluetoothEvent) -> Reaction {
-        if !self.settings.bluetooth_activity {
+        // A device already connected at launch is reported for its battery only.
+        if !b.announce || !self.settings.bluetooth_activity {
             return Reaction::default();
         }
         self.push(Kind::Bluetooth, bluetooth_activity(b))
@@ -1148,7 +1149,7 @@ mod tests {
     }
 
     fn bt(name: &str, connected: bool, battery: Option<u8>) -> BluetoothEvent {
-        BluetoothEvent { name: name.into(), connected, battery }
+        BluetoothEvent { name: name.into(), connected, battery, announce: true }
     }
 
     fn state() -> SystemState {
@@ -1164,7 +1165,7 @@ mod tests {
     fn audio(default: Option<u32>, kind: AudioDeviceKind, volume: f32) -> AudioState {
         AudioState {
             default_output: default,
-            outputs: vec![AudioDevice { id: 1, name: "Out".into(), kind }],
+            outputs: vec![AudioDevice { id: 1, name: "Out".into(), kind, ..Default::default() }],
             volume,
             muted: false,
         }
@@ -1681,6 +1682,11 @@ mod tests {
         let mut s = with(|c| c.bluetooth_activity = false);
         let r = s.handle(&Event::Bluetooth(bt("AirPods", true, None)));
         assert_eq!(r, Reaction::default());
+        assert!(s.activity().is_none());
+        // Already connected at launch: its battery only, no activity.
+        let mut s = state();
+        let quiet = BluetoothEvent { announce: false, ..bt("AirPods", true, Some(90)) };
+        assert_eq!(s.handle(&Event::Bluetooth(quiet)), Reaction::default());
         assert!(s.activity().is_none());
     }
 

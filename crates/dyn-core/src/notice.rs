@@ -259,7 +259,7 @@ mod tests {
     }
 
     fn audio(default: Option<u32>) -> AudioState {
-        let dev = |id, name: &str| AudioDevice { id, name: name.into(), kind: AudioDeviceKind::Other };
+        let dev = |id, name: &str| AudioDevice { id, name: name.into(), kind: AudioDeviceKind::Other, ..Default::default() };
         AudioState { default_output: default, outputs: vec![dev(1, "Speakers"), dev(2, " AirPods Pro ")], volume: 0.5, muted: false }
     }
 

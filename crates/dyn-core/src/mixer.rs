@@ -413,21 +413,25 @@ pub fn demo() -> MixerState {
 #[doc(hidden)]
 pub fn demo_outputs() -> Vec<crate::OutputRow> {
     use crate::{AudioDevice, AudioDeviceKind as K, AudioState};
-    let dev = |id, name: &str, kind| AudioDevice { id, name: name.into(), kind };
+    let dev = |id, name: &str, kind, port| AudioDevice { id, name: name.into(), kind, port, apple: id < 3 };
     AudioState {
         default_output: Some(1),
         outputs: vec![
-            dev(1, "AirPods Pro", K::Bluetooth),
-            dev(2, "Mac mini Speakers", K::BuiltInSpeaker),
-            dev(3, "LG HDR 4K", K::Display),
-            dev(4, "DELL U2723QE", K::Display),
-            dev(5, "Living Room", K::AirPlay),
+            dev(1, "AirPods Pro", K::Bluetooth, None),
+            dev(2, "Mac mini Speakers", K::BuiltInSpeaker, None),
+            dev(3, "LG HDR 4K", K::Display, Some("HDMI")),
+            dev(4, "DELL U2723QE", K::Display, Some("DisplayPort")),
+            dev(5, "Living Room", K::AirPlay, None),
         ],
-        volume: 0.62,
+        volume: DEMO_VOLUME,
         muted: false,
     }
-    .picker_rows()
+    .picker_rows_with(|_| Some(82))
 }
+
+/// The output volume beside [`demo_outputs`].
+#[doc(hidden)]
+pub const DEMO_VOLUME: f32 = 0.62;
 
 #[cfg(test)]
 mod tests {

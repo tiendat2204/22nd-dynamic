@@ -101,11 +101,13 @@ pub enum Icon {
     CloudLightningFill,
     CloudSnowFill,
     CloudFogFill,
+    MonitorFill,
+    BluetoothFill,
 }
 
 impl Icon {
     /// Every vendored icon.
-    pub const ALL: [Icon; 73] = [Icon::MusicNoteFill, Icon::PlayFill, Icon::PauseFill, Icon::FastForwardFill, Icon::RewindFill, Icon::ShuffleBold, Icon::RepeatBold, Icon::RepeatOnceBold, Icon::SpeakerHifiFill, Icon::TelevisionSimpleBold, Icon::CheckBold, Icon::HeadphonesFill, Icon::SpeakerSlashFill, Icon::SpeakerSlashBold, Icon::SpeakerNoneFill, Icon::SpeakerLowFill, Icon::SpeakerHighFill, Icon::SunFill, Icon::SunDimFill, Icon::ArrowFatLineUpFill, Icon::ArrowFatLineUpBold, Icon::UsbBold, Icon::PlugsBold, Icon::BatteryChargingBold, Icon::BatteryLowBold, Icon::BatteryFullBold, Icon::BatteryEmptyBold, Icon::LightningFill, Icon::CheckCircleFill, Icon::XCircleFill, Icon::WarningCircleFill, Icon::WarningFill, Icon::DotsThreeBold, Icon::TerminalWindowBold, Icon::TerminalWindowFill, Icon::FileTextBold, Icon::TimerBold, Icon::TrayBold, Icon::CpuBold, Icon::GearSixFill, Icon::PushPinBold, Icon::PushPinFill, Icon::BellFill, Icon::CalendarBlankBold, Icon::VideoCameraFill, Icon::SparkleFill, Icon::CodeBold, Icon::HammerFill, Icon::InfoBold, Icon::XBold, Icon::ArrowCircleDownBold, Icon::MicrophoneFill, Icon::MicrophoneSlashFill, Icon::GlobeBold, Icon::WifiSlashBold, Icon::CoffeeFill, Icon::CopyBold, Icon::FolderBold, Icon::GaugeBold, Icon::ArrowCounterClockwiseBold, Icon::ArrowClockwiseBold, Icon::ArrowUpRightBold, Icon::ArrowDownBold, Icon::DownloadSimpleBold, Icon::ExportBold, Icon::MoonStarsFill, Icon::CloudFill, Icon::CloudSunFill, Icon::CloudMoonFill, Icon::CloudRainFill, Icon::CloudLightningFill, Icon::CloudSnowFill, Icon::CloudFogFill];
+    pub const ALL: [Icon; 75] = [Icon::MusicNoteFill, Icon::PlayFill, Icon::PauseFill, Icon::FastForwardFill, Icon::RewindFill, Icon::ShuffleBold, Icon::RepeatBold, Icon::RepeatOnceBold, Icon::SpeakerHifiFill, Icon::TelevisionSimpleBold, Icon::CheckBold, Icon::HeadphonesFill, Icon::SpeakerSlashFill, Icon::SpeakerSlashBold, Icon::SpeakerNoneFill, Icon::SpeakerLowFill, Icon::SpeakerHighFill, Icon::SunFill, Icon::SunDimFill, Icon::ArrowFatLineUpFill, Icon::ArrowFatLineUpBold, Icon::UsbBold, Icon::PlugsBold, Icon::BatteryChargingBold, Icon::BatteryLowBold, Icon::BatteryFullBold, Icon::BatteryEmptyBold, Icon::LightningFill, Icon::CheckCircleFill, Icon::XCircleFill, Icon::WarningCircleFill, Icon::WarningFill, Icon::DotsThreeBold, Icon::TerminalWindowBold, Icon::TerminalWindowFill, Icon::FileTextBold, Icon::TimerBold, Icon::TrayBold, Icon::CpuBold, Icon::GearSixFill, Icon::PushPinBold, Icon::PushPinFill, Icon::BellFill, Icon::CalendarBlankBold, Icon::VideoCameraFill, Icon::SparkleFill, Icon::CodeBold, Icon::HammerFill, Icon::InfoBold, Icon::XBold, Icon::ArrowCircleDownBold, Icon::MicrophoneFill, Icon::MicrophoneSlashFill, Icon::GlobeBold, Icon::WifiSlashBold, Icon::CoffeeFill, Icon::CopyBold, Icon::FolderBold, Icon::GaugeBold, Icon::ArrowCounterClockwiseBold, Icon::ArrowClockwiseBold, Icon::ArrowUpRightBold, Icon::ArrowDownBold, Icon::DownloadSimpleBold, Icon::ExportBold, Icon::MoonStarsFill, Icon::CloudFill, Icon::CloudSunFill, Icon::CloudMoonFill, Icon::CloudRainFill, Icon::CloudLightningFill, Icon::CloudSnowFill, Icon::CloudFogFill, Icon::MonitorFill, Icon::BluetoothFill];
 
     /// The upstream file name (`assets/<weight>/<name>.svg`).
     pub const fn name(self) -> &'static str {
@@ -120,6 +122,8 @@ impl Icon {
             Icon::RepeatOnceBold => "repeat-once-bold",
             Icon::SpeakerHifiFill => "speaker-hifi-fill",
             Icon::TelevisionSimpleBold => "television-simple-bold",
+            Icon::MonitorFill => "monitor-fill",
+            Icon::BluetoothFill => "bluetooth-fill",
             Icon::CheckBold => "check-bold",
             Icon::HeadphonesFill => "headphones-fill",
             Icon::SpeakerSlashFill => "speaker-slash-fill",
@@ -198,6 +202,8 @@ impl Icon {
             Icon::RepeatBold => "M20,128A76.08,76.08,0,0,1,96,52h99l-3.52-3.51a12,12,0,1,1,17-17l24,24a12,12,0,0,1,0,17l-24,24a12,12,0,0,1-17-17L195,76H96a52.06,52.06,0,0,0-52,52,12,12,0,0,1-24,0Zm204-12a12,12,0,0,0-12,12,52.06,52.06,0,0,1-52,52H61l3.52-3.51a12,12,0,1,0-17-17l-24,24a12,12,0,0,0,0,17l24,24a12,12,0,1,0,17-17L61,204h99a76.08,76.08,0,0,0,76-76A12,12,0,0,0,224,116Z",
             Icon::RepeatOnceBold => "M20,128A76.08,76.08,0,0,1,96,52h99l-3.52-3.51a12,12,0,1,1,17-17l24,24a12,12,0,0,1,0,17l-24,24a12,12,0,0,1-17-17L195,76H96a52.06,52.06,0,0,0-52,52,12,12,0,0,1-24,0Zm204-12a12,12,0,0,0-12,12,52.06,52.06,0,0,1-52,52H61l3.52-3.51a12,12,0,1,0-17-17l-24,24a12,12,0,0,0,0,17l24,24a12,12,0,1,0,17-17L61,204h99a76.08,76.08,0,0,0,76-76A12,12,0,0,0,224,116Zm-88,48a12,12,0,0,0,12-12V104a12,12,0,0,0-17.36-10.74l-16,8a12,12,0,0,0,9.36,22V152A12,12,0,0,0,136,164Z",
             Icon::SpeakerHifiFill => "M152,160a24,24,0,1,1-24-24A24,24,0,0,1,152,160ZM208,40V216a16,16,0,0,1-16,16H64a16,16,0,0,1-16-16V40A16,16,0,0,1,64,24H192A16,16,0,0,1,208,40ZM116,68a12,12,0,1,0,12-12A12,12,0,0,0,116,68Zm52,92a40,40,0,1,0-40,40A40,40,0,0,0,168,160Z",
+            Icon::MonitorFill => "M48,40H208a24,24,0,0,1,24,24V176a24,24,0,0,1-24,24H48a24,24,0,0,1-24-24V64A24,24,0,0,1,48,40ZM160,216H96a8,8,0,0,0,0,16h64a8,8,0,0,0,0-16Z",
+            Icon::BluetoothFill => "M192,176a8,8,0,0,1-3.2,6.4l-64,48A8,8,0,0,1,120,232a8,8,0,0,1-8-8V144L60.8,182.4a8,8,0,0,1-9.6-12.8L106.67,128,51.2,86.4a8,8,0,0,1,9.6-12.8L112,112V32a8,8,0,0,1,12.8-6.4l64,48a8,8,0,0,1,0,12.8L133.33,128l55.47,41.6A8,8,0,0,1,192,176Z",
             Icon::TelevisionSimpleBold => "M216,60H157l27.52-27.52a12,12,0,0,0-17-17L128,55,88.49,15.51a12,12,0,0,0-17,17L99,60H40A20,20,0,0,0,20,80V200a20,20,0,0,0,20,20H216a20,20,0,0,0,20-20V80A20,20,0,0,0,216,60Zm-4,136H44V84H212Z",
             Icon::CheckBold => "M232.49,80.49l-128,128a12,12,0,0,1-17,0l-56-56a12,12,0,1,1,17-17L96,183,215.51,63.51a12,12,0,0,1,17,17Z",
             Icon::HeadphonesFill => "M232,136v56a24,24,0,0,1-24,24H192a24,24,0,0,1-24-24V152a24,24,0,0,1,24-24h23.65a87.71,87.71,0,0,0-87-80H128a88,88,0,0,0-87.64,80H64a24,24,0,0,1,24,24v40a24,24,0,0,1-24,24H48a24,24,0,0,1-24-24V136A104.11,104.11,0,0,1,201.89,62.66,103.41,103.41,0,0,1,232,136Z",
@@ -293,6 +299,10 @@ impl Icon {
             // Audio outputs, the picker's check, Bluetooth headphones.
             "hifispeaker.fill" => SpeakerHifiFill,
             "tv" => TelevisionSimpleBold,
+            // Output picker: a display's speakers, a Bluetooth device of no
+            // known kind (`AudioDeviceKind::symbol`).
+            "display" => MonitorFill,
+            "bluetooth" => BluetoothFill,
             "checkmark" => CheckBold,
             "headphones" => HeadphonesFill,
             // Volume / brightness HUD (`for_level` picks the volume's waves).

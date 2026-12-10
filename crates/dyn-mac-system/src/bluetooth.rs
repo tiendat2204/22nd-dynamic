@@ -165,13 +165,14 @@ fn on_connected(dev: &AnyObject) {
             }
         });
     }
-    if !replay {
-        sink(Event::Bluetooth(BluetoothEvent {
-            name: device_name(dev),
-            connected: true,
-            battery: device_battery(dev),
-        }));
-    }
+    // A replayed (already connected) device is reported for its battery
+    // only: the output picker shows it, no activity announces it.
+    sink(Event::Bluetooth(BluetoothEvent {
+        name: device_name(dev),
+        connected: true,
+        battery: device_battery(dev),
+        announce: !replay,
+    }));
 }
 
 fn on_disconnected(note: Option<&AnyObject>, dev: Option<&AnyObject>) {
@@ -192,6 +193,7 @@ fn on_disconnected(note: Option<&AnyObject>, dev: Option<&AnyObject>) {
             name: device_name(d),
             connected: false,
             battery: None,
+            announce: true,
         }));
     }
 }

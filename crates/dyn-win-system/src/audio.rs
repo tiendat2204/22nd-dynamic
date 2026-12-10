@@ -230,6 +230,7 @@ pub(crate) fn audio_state_from(enumerator: &IMMDeviceEnumerator, scan: &Scan) ->
             id: endpoint_id_hash(&e.id),
             name: e.name.clone(),
             kind: e.kind,
+            ..Default::default()
         })
         .collect();
     AudioState { default_output, outputs, volume, muted }
