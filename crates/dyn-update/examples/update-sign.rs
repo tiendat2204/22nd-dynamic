@@ -38,8 +38,8 @@ fn main() -> ExitCode {
 }
 
 fn keygen(secret: &Path, public: &Path) -> Result<(), String> {
-    if secret.exists() {
-        return Err(format!("{} exists; not overwriting", secret.display()));
+    if secret.exists() || public.exists() {
+        return Err(format!("{} or {} exists; not overwriting", secret.display(), public.display()));
     }
     let kp = minisign::KeyPair::generate_unencrypted_keypair().map_err(|e| e.to_string())?;
     let sk_box = kp.sk.to_box(Some("22nd Dynamic update signing key")).map_err(|e| e.to_string())?;
@@ -49,7 +49,8 @@ fn keygen(secret: &Path, public: &Path) -> Result<(), String> {
         set_mode(dir, 0o700)?;
     }
     write_private(secret, sk_box.to_string().as_bytes())?;
-    fs::write(public, pk_box.to_string()).map_err(|e| e.to_string())?;
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(public).map_err(|e| e.to_string())?;
+    f.write_all(pk_box.to_string().as_bytes()).map_err(|e| e.to_string())?;
     println!("public key: {}", kp.pk.to_base64());
     Ok(())
 }

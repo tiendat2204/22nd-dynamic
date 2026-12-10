@@ -187,6 +187,19 @@ impl Board {
         }
     }
 
+    /// Session `key`'s request was answered on the island (and none of its
+    /// requests still waits): it is working again.
+    pub fn answered(&mut self, key: u64, now: f64) -> bool {
+        match self.agents.iter_mut().find(|a| a.key == key && a.state == AgentState::Waiting) {
+            Some(a) => {
+                a.state = AgentState::Working;
+                a.since = now;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Agents turned off: every session goes.
     pub fn clear_agents(&mut self) -> bool {
         let had = !self.agents.is_empty();
@@ -762,6 +775,18 @@ mod tests {
         assert!(b.agents.is_empty());
         let script = AgentMsg { source: Source::Script, session: "x".into(), phase: Phase::Info, ..Default::default() };
         assert!(!b.on_agent(&script, 0.0));
+    }
+
+    #[test]
+    fn an_answer_on_the_island_ends_waiting() {
+        let mut b = Board::default();
+        b.on_agent(&msg("1", Phase::Ask, "web"), 0.0);
+        assert!(b.waiting());
+        let key = b.agents[0].key;
+        assert!(b.answered(key, 3.0));
+        assert_eq!(b.agents[0].state, AgentState::Working);
+        assert!(!b.waiting());
+        assert!(!b.answered(key, 4.0), "not waiting: no change");
     }
 
     #[test]

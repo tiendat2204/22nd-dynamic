@@ -66,6 +66,11 @@ pub fn on_agent(msg: &AgentMsg) {
     update(|b, now| b.on_agent(&msg, now));
 }
 
+/// Session `key`'s last waiting request was answered on the island.
+pub fn on_answered(key: u64) {
+    update(|b, now| b.answered(key, now));
+}
+
 /// Agents turned off.
 pub fn clear_agents() {
     update(|b, _| b.clear_agents());

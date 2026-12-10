@@ -183,6 +183,11 @@ pub fn answer(key: u64, ask_id: u64, d: Decision) {
     let Some(step) = step else { return };
     // The hotkey may have lent the island the keyboard for this card.
     crate::input::give_back_keyboard();
+    if matches!(step, Step::Remove { .. }) {
+        // No request of the session waits any more: the Dev tab stops
+        // showing it as waiting (and its badge goes).
+        crate::dev_page::on_answered(key);
+    }
     match step {
         // The card goes; the agent's next event shows the session again.
         Step::Remove { key } if crate::controller::agent_ask_live(key, ask_id) => crate::controller::remove_agent(key),
