@@ -458,7 +458,7 @@ pub fn tab_capsule_rect(n: usize) -> Rect {
 /// the card: it starts where its cap clears [`EXPANDED_RADIUS`] with the same
 /// margin the row keeps from the top edge.
 pub mod tab_track {
-    use super::{concentric, corner_clear_x, Rect, CONTENT_INSET, EXPANDED_RADIUS, TAB_CAPSULE, TAB_PITCH, TAB_ROW};
+    use super::{concentric, corner_clear_x, Rect, CONTENT_INSET, EXPANDED, EXPANDED_RADIUS, TAB_CAPSULE, TAB_PITCH, TAB_ROW};
     use crate::look::ShadowSpec;
 
     /// Capsule inset inside the track.
@@ -496,6 +496,21 @@ pub mod tab_track {
         Rect::new(left(), TOP, (n - 1.0) * TAB_PITCH + TAB_CAPSULE.0 + 2.0 * INSET, H)
     }
 
+    /// Right edge of the trailing track: mirrors [`left`] (its cap clears
+    /// the card's corner the same way).
+    pub fn right() -> f32 {
+        EXPANDED.0 - left()
+    }
+
+    /// The trailing track around the `n` header buttons (pin, output,
+    /// gear), packed from [`right`] on the tab pitch: the chrome sits in
+    /// the same recessed pill as the tabs (Rex: one quiet style).
+    pub fn trailing(n: usize) -> Rect {
+        let n = n.max(1) as f32;
+        let w = (n - 1.0) * TAB_PITCH + TAB_CAPSULE.0 + 2.0 * INSET;
+        Rect::new(right() - w, TOP, w, H)
+    }
+
     /// The raised capsule on tab `i` (where it springs to).
     pub fn capsule(i: usize) -> Rect {
         Rect::new(left() + INSET + i as f32 * TAB_PITCH, TOP + INSET, TAB_CAPSULE.0, TAB_CAPSULE.1)
@@ -508,9 +523,11 @@ pub mod tab_track {
     }
 }
 
-/// Settings (gear) button at the right of the tab row, on the content inset.
+/// Settings (gear) button at the right of the tab row: the last slot of the
+/// trailing track ([`tab_track::trailing`]), mirroring the first tab.
 pub fn gear_rect() -> Rect {
-    Rect::new(EXPANDED.0 - CONTENT_INSET - TAB_TARGET, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
+    let capsule_x = tab_track::right() - tab_track::INSET - TAB_CAPSULE.0;
+    Rect::new(capsule_x + (TAB_CAPSULE.0 - TAB_TARGET) / 2.0, (TAB_ROW - TAB_TARGET) / 2.0, TAB_TARGET, TAB_TARGET)
 }
 
 /// The System Monitor page: one row per metric (label left, value right, a bar
@@ -1010,6 +1027,16 @@ pub mod media {
     pub const ART_RADIUS: f32 = 14.0;
     /// Title + artist block, centred on the art.
     pub const TITLE: Rect = Rect::new(100.0, 34.0, 290.0, 20.0);
+    /// The equalizer trailing the title (the compact pill's trailing
+    /// element carried into the expanded view), on the content inset.
+    pub const EQ: Rect = Rect::new(378.0, 37.0, 20.0, 14.0);
+    /// Gap between the title and the trailing equalizer.
+    pub const EQ_GAP: f32 = 8.0;
+
+    /// The title's rect when the equalizer trails it.
+    pub fn title_with_eq() -> Rect {
+        Rect::new(TITLE.x, TITLE.y, EQ.x - EQ_GAP - TITLE.x, TITLE.h)
+    }
     pub const ARTIST: Rect = Rect::new(100.0, 56.0, 290.0, 18.0);
     /// Source line above the title: the player's name in sentence case
     /// (`TextRole::Source`), after its app icon when one is known
@@ -1293,18 +1320,21 @@ pub struct ActivityRects {
 /// 27–28 pt with the label insets) plus slack.
 pub const ACTIVITY_VALUE_W: f32 = 30.0;
 
+/// Gap between the activity icon and a leading label.
+pub const ACTIVITY_TEXT_GAP: f32 = 10.0;
+
 /// Activity content (macOS `layout_content`, `Mode::Activity`, floating).
 pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
     let (w, h) = size;
-    let wing = w / 2.0;
-    let right_x = w - wing + 6.0;
     // The same leading / trailing slots as the compact media pill: the glyph
     // centred in the artwork's square (concentric with the cap), the text's
     // glyphs ending where the equalizer ends (the label's 2 pt inset).
     let art = compact_art(h);
     let icon = Rect::new((h - art) / 2.0, (h - 18.0) / 2.0, art, 18.0);
     let end = w - EQ_INSET + 2.0;
-    let right_w = end - right_x;
+    // A text-only pill ("Caps Lock on") leads its label right after the
+    // icon (Apple), no gap; it ends where the trailing slot ends.
+    let text_x = icon.right() + ACTIVITY_TEXT_GAP;
     // The bar runs from just after the icon to the value label, which ends
     // on the text's right edge and fits "100".
     let value_x = end - ACTIVITY_VALUE_W;
@@ -1312,7 +1342,7 @@ pub fn activity_rects(size: (f32, f32)) -> ActivityRects {
     let track_end = value_x - 8.0;
     ActivityRects {
         icon,
-        text: Rect::new(right_x - 20.0, (h - 16.0) / 2.0, right_w + 20.0, 16.0),
+        text: Rect::new(text_x, (h - 16.0) / 2.0, end - text_x, 16.0),
         track: Rect::new(track_x, (h - 5.0) / 2.0, track_end - track_x, 5.0),
         value: Rect::new(value_x, (h - 16.0) / 2.0, ACTIVITY_VALUE_W, 16.0),
     }
@@ -1935,7 +1965,7 @@ mod tests {
         let p = pages_rect((420.0, 234.0), true);
         assert_eq!(p.h, 234.0);
         assert_eq!(tab_rect(2), Rect::new(86.0, 0.0, 28.0, 28.0));
-        assert_eq!(gear_rect().right(), 398.0);
+        assert_eq!(gear_rect().right(), 390.0);
         // Flipped macOS frames: art (22, 92, 64, 64) in a 178-high root.
         assert_eq!(media::ART.y, 178.0 - 92.0 - 64.0);
         assert_eq!(media::TRACK.y, 178.0 - 67.0 - 4.0);
@@ -1987,6 +2017,8 @@ mod tests {
         assert!(a.value.w >= 3.0 * 9.5);
         assert_eq!(a.value.x - a.track.right(), 8.0);
         assert_eq!(a.value.right(), a.text.right());
+        // A text-only pill leads its label after the icon.
+        assert_eq!(a.text.x, a.icon.right() + ACTIVITY_TEXT_GAP);
     }
 
     #[test]
@@ -2071,8 +2103,8 @@ mod tests {
             assert_eq!(t.x, 22.0 + 32.0 * n as f32);
             assert!(t.bottom() <= TAB_ROW);
         }
-        // Gear on the right content inset, 28 × 28.
-        assert_eq!(gear_rect(), Rect::new(370.0, 0.0, 28.0, 28.0));
+        // Gear in the trailing track's last slot (mirroring the first tab), 28 × 28.
+        assert_eq!(gear_rect(), Rect::new(362.0, 0.0, 28.0, 28.0));
         // Capsule 28 × 24, centred on its tab.
         for n in 0..4 {
             let (t, c) = (tab_rect(n), tab_capsule_rect(n));
@@ -2113,6 +2145,29 @@ mod tests {
         assert_eq!(tt::capsule(3).right() + tt::INSET, track.right());
         assert!(track.right() < pin_rect(true).x);
         assert_eq!(tt::rect(0), tt::rect(1));
+        // The trailing track mirrors the tabs' and holds pin, output, gear.
+        assert_eq!(tt::right(), EXPANDED.0 - tt::left());
+        for n in [2, 3] {
+            let t = tt::trailing(n);
+            assert_eq!(t.right(), tt::right());
+            assert_eq!((t.y, t.h), (tt::TOP, tt::H));
+            let first = if n == 3 { pin_rect(true) } else { pin_rect(false) };
+            for b in [first, gear_rect()] {
+                assert!(b.x >= t.x + tt::INSET - 1e-4 && b.right() <= t.right() - tt::INSET + 1e-4, "{n}: {b:?} in {t:?}");
+            }
+            assert!(t.x > track.right() + 4.0);
+        }
+        assert_eq!(gear_rect().right() + tt::INSET, tt::right());
+    }
+
+    #[test]
+    fn expanded_equalizer_trails_the_title() {
+        let t = media::title_with_eq();
+        assert_eq!(t.right() + media::EQ_GAP, media::EQ.x);
+        assert_eq!(media::EQ.right(), EXPANDED.0 - CONTENT_INSET);
+        // Centred on the title line.
+        assert_eq!(media::EQ.y + media::EQ.h / 2.0, media::TITLE.y + media::TITLE.h / 2.0);
+        assert_eq!((media::EQ.w, media::EQ.h), EQ_BOX);
     }
 
     #[test]

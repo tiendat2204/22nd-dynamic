@@ -811,6 +811,17 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("system.hud_style.segments", "Segments", "Vạch", "分段"),
     ("glass.follow_system", "Follow system transparency", "Theo độ trong suốt của hệ thống", "跟随系统透明度"),
     ("glass.follow_system.desc", "System Settings › Appearance › Liquid Glass sets how clear the island is.", "Cài đặt hệ thống › Giao diện › Liquid Glass quyết định độ trong của đảo.", "由“系统设置 › 外观 › Liquid Glass”决定岛的透明程度。"),
+    // ---- two activities at once (`dyn_core::pair`, `island.multi_activity`)
+    ("island.multi_activity", "Second activity", "Hoạt động thứ hai", "第二个活动"),
+    (
+        "island.multi_activity.desc",
+        "Side by side shows both in the island, each with its value. Bubble shows the second as an icon beside it.",
+        "Song song hiện cả hai trong đảo, mỗi bên kèm giá trị. Bong bóng hiện hoạt động thứ hai thành biểu tượng bên cạnh.",
+        "并排：两个活动都显示在灵动岛内，各带数值。气泡：第二个活动以图标显示在旁边。",
+    ),
+    ("island.multi_activity.pair", "Side by side", "Song song", "并排"),
+    ("island.multi_activity.bubble", "Bubble (iPhone 14–17 style)", "Bong bóng (kiểu iPhone 14–17)", "气泡（iPhone 14–17 样式）"),
+    ("island.pair.agents", "{n} agents working", "{n} tác tử đang làm việc", "{n} 个智能体正在工作"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the
