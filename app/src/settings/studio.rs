@@ -297,6 +297,22 @@ define_class!(
             }
         }
 
+        /// About › Software Update: Update to <version> when one was found,
+        /// else Check Now.
+        #[unsafe(method(updateMain:))]
+        fn update_main(&self, _sender: Option<&AnyObject>) {
+            let name = if crate::update::offered().is_some() { "update-install" } else { "update-check" };
+            crate::controller::action(name);
+            refresh_live();
+        }
+
+        /// About › Software Update › Skip This Version.
+        #[unsafe(method(updateSkip:))]
+        fn update_skip(&self, _sender: Option<&AnyObject>) {
+            crate::controller::action("update-skip");
+            refresh_live();
+        }
+
         /// System › Weather › Look up: take the typed city and fetch now.
         #[unsafe(method(weatherLookup:))]
         fn weather_lookup(&self, _sender: Option<&AnyObject>) {
@@ -2240,12 +2256,57 @@ fn about_page(p: &mut Page) {
     p.y = 28.0;
     p.block(&hero, 236.0);
 
+    update_card(p);
+
     p.card(Some(t("about.group.credits")));
     p.row(t("about.mediaremote"), Some(t("about.mediaremote.desc")), None);
     p.row(t("about.lyrics_credit"), Some("lrclib.net · music.163.com"), None);
     p.row(t("about.license"), Some(t("about.license.desc")), None);
     p.row(t("about.copyright"), Some("tiendat.work"), None);
     p.row(t("about.notices"), Some(t("about.notices.desc")), None);
+}
+
+/// About › Software Update: the version and the updater's status, Skip This
+/// Version and Check Now / Update to <version>, and the automatic check.
+fn update_card(p: &mut Page) {
+    let mtm = p.mtm;
+    p.card(Some(t("update.group")));
+    let button = |title: &str, action: objc2::runtime::Sel| {
+        let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(p.target()), Some(action), mtm) };
+        b.setControlSize(NSControlSize::Small);
+        b.setBezelStyle(NSBezelStyle::Push);
+        b
+    };
+    let skip = button(t("update.skip"), sel!(updateSkip:));
+    skip.setFrameSize(skip.fittingSize());
+    // Sized for the longer of its two titles (it is re-titled live).
+    let main = button(&t("update.update_to").replace("{n}", "00.00.00"), sel!(updateMain:));
+    let wide = main.fittingSize();
+    main.setTitle(&NSString::from_str(t("update.check_now")));
+    let main_w = wide.width.max(main.fittingSize().width);
+    let h = wide.height.max(20.0);
+    let box_v = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(skip.frame().size.width + 8.0 + main_w, h)), Fill::Clear);
+    skip.setFrameOrigin(NSPoint::new(0.0, ((h - skip.frame().size.height) / 2.0).round()));
+    main.setFrame(NSRect::new(NSPoint::new(skip.frame().size.width + 8.0, ((h - wide.height) / 2.0).round()), NSSize::new(main_w, wide.height)));
+    box_v.addSubview(&skip);
+    box_v.addSubview(&main);
+    let current = t("update.current").replace("{n}", env!("CARGO_PKG_VERSION"));
+    if let Some(desc) = p.row(&current, Some(""), Some(&box_v)) {
+        p.studio.bind(Binding::Text { get: |_| crate::update::status_text(), view: desc });
+    }
+    p.studio.bind(Binding::Title {
+        get: |_| match crate::update::offered() {
+            Some(v) => t("update.update_to").replace("{n}", &v),
+            None => t("update.check_now").to_string(),
+        },
+        view: main.clone(),
+    });
+    p.enable_when(|_| !crate::update::busy(), vec![Retained::into_super(main)]);
+    p.enable_when(
+        |c| crate::update::offered().is_some_and(|v| v != c.updates.skipped),
+        vec![Retained::into_super(skip)],
+    );
+    p.toggle(t("update.auto"), Some(t("update.auto.desc")), |c| c.updates.auto_check, |c, v| c.updates.auto_check = v);
 }
 
 // ================================================================== preview

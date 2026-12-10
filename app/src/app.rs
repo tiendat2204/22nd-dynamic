@@ -60,7 +60,13 @@ define_class!(
                 (a == "--demo-command").then(String::new).or_else(|| a.strip_prefix("--demo-command=").map(str::to_string))
             });
             let demo_command = demo_command_kind.is_some();
-            let demo = demo_split
+            // `--demo-update[=progress]`: the update card for a made-up 0.3.0
+            // (or its download ring), no network.
+            let demo_update: Option<String> = args.iter().find_map(|a| {
+                (a == "--demo-update").then(String::new).or_else(|| a.strip_prefix("--demo-update=").map(str::to_string))
+            });
+            let demo = demo_update.is_some()
+                || demo_split
                 || demo_mixer
                 || demo_calendar.is_some()
                 || demo_agent
@@ -100,6 +106,7 @@ define_class!(
             tick_clock();
             if !demo {
                 controller::start();
+                crate::update::start();
             }
             // Studio settings: apply now and on every change.
             island.apply_settings(&cfg);
@@ -134,7 +141,10 @@ define_class!(
                 let idle_glance = crate::glance::IdleGlance { quota, ..Default::default() };
                 island.set_display(Display { clock: clock_string(), idle_glance, ..Default::default() });
             }
-            if let Some(remote) = demo_port.filter(|_| !demo_agent && !demo_command) {
+            if let Some(kind) = demo_update {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                island::dispatch_after(0.5, move || crate::update::demo(&kind));
+            } else if let Some(remote) = demo_port.filter(|_| !demo_agent && !demo_command) {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
                 island::dispatch_after(0.5, move || crate::dev::demo_port(remote));
             } else if demo_remote && !demo_agent && !demo_command {

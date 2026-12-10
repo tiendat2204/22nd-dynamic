@@ -22,6 +22,7 @@ dyn-mac-hud.workspace = true
 dyn-weather.workspace = true
 dyn-quota.workspace = true
 dyn-rex.workspace = true
+dyn-update.workspace = true
 dyn-ipc = { path = "../crates/dyn-ipc" }
 serde_json.workspace = true
 objc2.workspace = true

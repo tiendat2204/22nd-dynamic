@@ -133,6 +133,12 @@ fn valid_page(url: &str) -> bool {
 }
 
 impl Release {
+    /// A made-up release for `--demo-update` (no assets: never installable).
+    pub fn demo(version: Version, note: &str) -> Release {
+        let page = format!("{}/tag/v{version}", crate::releases_page());
+        Release { version, page, note: first_line(note), assets: Vec::new() }
+    }
+
     /// The asset named exactly `name`, from an allowed host and whose URL
     /// ends in that name.
     fn find(&self, name: &str, allow: Allow) -> Option<&Asset> {

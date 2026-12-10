@@ -1259,6 +1259,7 @@ dependencies = [
  "dyn-rex",
  "dyn-settings",
  "dyn-style",
+ "dyn-update",
  "dyn-weather",
  "objc2",
  "objc2-app-kit",
