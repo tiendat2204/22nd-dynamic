@@ -1885,6 +1885,73 @@ action cards with the trailing capsule at 84 pt and × on hover only (meeting Jo
 the empty shelf without a header and its full-page drop zone; a "+N" shelf pill. VoiceOver reads each
 side but has no per-side press action.
 
+## Polish wave 2026-12-11 — studio
+
+Studio on both apps. Windows checked live (temp `APPDATA`, `DYN_INSTANCE=studio`, and `studio_demo`);
+macOS type-checked only (`scripts/check-macos.sh`), nothing ran on a Mac. Research:
+`docs/research/2026-12-11-rex-apple-next.md` U3 (search), U5 (export / import).
+
+What landed:
+- **Search** (`dyn_settings::search`, shared): a field at the top of the sidebar. Matches row titles,
+  their descriptions, card headings and page names in the UI language, ignoring case and Vietnamese
+  tones ("do toi" finds "Độ tối"); every word must appear; title hits rank first. The list under the
+  field shows "Title" over "Page › Group"; picking one opens the page, scrolls the row into view and
+  marks it for about 1.4 s (Windows: an accent ring that steps out; macOS: an accent tint that fades
+  on Core Animation). Empty field → the sections again. The index is built on the first keystroke
+  (macOS builds each page off screen once per language and throws the controls away).
+  Windows keys: Ctrl+F focuses the field, Enter / ↓ open the first result (↓ moves into the list),
+  Esc empties the field (a second Esc closes the window). macOS: ⌘F focuses it, Return opens the
+  first (or the picked) result, the field's own ✕ / Esc empties it.
+- **About › Settings file › Export… / Import…** (`dyn_settings::portable`, shared): export writes the
+  settings without this machine's state (window / monitor position, saved per-app volume levels,
+  update and first-run memory) plus an `exported_by` stamp; the config holds no tokens or passwords.
+  Import reads leniently over the current settings (a bad value costs only itself, a missing one keeps
+  the current value, values are clamped), lists the changes ("glass.dim: 0.4 → 0.25") and asks; on
+  Apply the current `config.json` is copied to `config.before-import.json` next to it, then the new
+  settings apply (language included; macOS also re-registers the login item if that setting changed).
+  The row's grey line shows the last outcome.
+- **Windows: Island › Show in the island › Second activity** (Side by side / Bubble), as on macOS.
+- **macOS: the Developer card's Rex Remote Control hint follows Rex live.** The probe's answer now
+  refreshes the Studio (`app/src/dev.rs`), and the System page rebuilds in place (scroll kept) when
+  the hint has to come or go. The Mac probe no longer stops after the first answer: like Windows, a
+  refused Rex is asked again on a later card once `dyn_rex::reprobe_due` allows (30 s, doubling to 10 min).
+- **Windows fix**: the About page crashed `studio_demo` (and could crash the app) while the update line
+  was still empty: `DrawTextW` got an empty `Vec`'s dangling pointer. Measuring and button text now
+  never pass an empty buffer.
+
+Hand checks (macOS):
+1. **Search look.** Studio: the field sits under the brand line, the section list below it is unchanged.
+   Type `dim`: the list shows "Dim" over "Glass › Material" first, then rows whose description says dim.
+   Type `xyz`: "No results". Clear (✕ or Esc): the sections come back, the current one selected.
+2. **Jump and tint.** Search `second activity`, click it: Island opens, the Second activity row is in view
+   and tinted in the accent for about a second, then fades (no jump, no flicker); the popup under the
+   tint still takes clicks while it shows. Same page: search `shadow` while on Glass → no page change,
+   just the tint. A row low on System (`remote hosts`): the page scrolls so the row is a third down.
+3. **Keys.** ⌘F puts the caret in the field; typing does not steal ⌘W / ⌘C; Return after typing opens
+   the first result; pick the second result, then Return again → reopens that one.
+4. **Vietnamese / Chinese.** Language Tiếng Việt: search `hoat dong` finds "Hoạt động thứ hai"; 中文: `导出`
+   finds Export. Switching the language while the field holds text re-runs it in the new language.
+5. **Off-screen index.** After the first search, every page still works: Glass preview moves with Dim,
+   Weather's Look up reads the typed city, Developer › Remote hosts check boxes toggle the right host
+   (the index build must have put those back).
+6. **Export.** About › Settings file › Export… → save panel named "22nd Dynamic settings.json"; the file
+   has no `welcome`, `position.custom` / `monitor`, `updates.skipped` / `announced`, `media.app_levels`, and
+   ends with `"exported_by": "22nd Dynamic <version>"`. The row line reads "Exported to …".
+7. **Import.** Edit a copy (dim 0.25, accent green, language vi), Import… → an alert lists the changes;
+   Cancel changes nothing; Apply: the island and Studio follow (Studio in Vietnamese), and
+   `~/Library/Application Support/22nd Dynamic/config.before-import.json` holds the previous file.
+   Import a non-JSON file → "not a 22nd Dynamic settings file"; the same file twice → "same settings".
+   Import a file with `launch_at_login` flipped → the login item follows (System Settings › Login Items).
+8. **Remote Control hint, live.** Rex with Remote Control off, Studio open on System › Developer: a Rex
+   card arrives → the hint row appears without reopening Studio (the page stays where it was scrolled).
+   Turn Remote Control on in Rex, wait 30 s, a new Rex card → the hint goes away and Later / Mute show.
+
+Hand checks (Windows):
+1. Real typing: click the field, type `bluetooth` → rows from System; ↓ opens the first and moves into the
+   list (↑ / ↓ there open the others); Esc empties the field, Esc again closes Studio. Ctrl+F from any page.
+2. Narrator reads a result as "Title, Page › Group".
+3. Export / Import through the real file dialogs on a OneDrive-redirected Documents folder.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

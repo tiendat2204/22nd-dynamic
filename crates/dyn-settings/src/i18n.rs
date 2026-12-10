@@ -934,6 +934,25 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("onboard.skip.desc", "You can open this tour again from Studio › About.", "Bạn có thể mở lại hướng dẫn này trong Studio › Giới thiệu.", "可在工作室 › 关于中再次打开本导览。"),
     // ---- Studio › About: what the app itself uses (sampled only while the page shows)
     ("about.resources", "This app uses", "Ứng dụng đang dùng", "本应用占用"),
+    // ---- Studio search (`dyn_settings::search`)
+    ("studio.search", "Search", "Tìm kiếm", "搜索"),
+    ("studio.search.none", "No results", "Không có kết quả", "无结果"),
+    // ---- Studio › About › Settings file (`dyn_settings::portable`)
+    ("port.group", "Settings file", "Tệp cài đặt", "设置文件"),
+    ("port.export", "Export settings", "Xuất cài đặt", "导出设置"),
+    ("port.export.desc", "Save your settings to a file, without this computer's window positions.", "Lưu cài đặt ra tệp, không kèm vị trí cửa sổ của máy này.", "将设置保存为文件，不含本机的窗口位置。"),
+    ("port.export.button", "Export…", "Xuất…", "导出…"),
+    ("port.import", "Import settings", "Nhập cài đặt", "导入设置"),
+    ("port.import.desc", "Apply settings from a file. The current ones are kept as config.before-import.json.", "Áp dụng cài đặt từ tệp. Cài đặt hiện tại được giữ lại thành config.before-import.json.", "应用文件中的设置。当前设置会保存为 config.before-import.json。"),
+    ("port.import.button", "Import…", "Nhập…", "导入…"),
+    ("port.import.confirm", "Apply {n} changes from this file?", "Áp dụng {n} thay đổi từ tệp này?", "应用此文件中的 {n} 项更改？"),
+    ("port.import.apply", "Apply", "Áp dụng", "应用"),
+    ("port.import.more", "…and {n} more", "…và {n} mục khác", "……以及另外 {n} 项"),
+    ("port.import.same", "This file has the same settings as now.", "Tệp này có cài đặt giống hiện tại.", "此文件中的设置与当前相同。"),
+    ("port.import.invalid", "This file is not a 22nd Dynamic settings file.", "Tệp này không phải tệp cài đặt 22nd Dynamic.", "此文件不是 22nd Dynamic 设置文件。"),
+    ("port.exported", "Exported to {n}", "Đã xuất ra {n}", "已导出到 {n}"),
+    ("port.imported", "Imported. The previous settings are in {n}", "Đã nhập. Cài đặt trước đó nằm trong {n}", "已导入。之前的设置保存在 {n}"),
+    ("port.error", "Could not use the file: {n}", "Không dùng được tệp: {n}", "无法使用该文件：{n}"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the

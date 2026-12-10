@@ -45,6 +45,9 @@ pub mod pal {
     pub const NAV_SELECTED: COLORREF = rgb(0x26, 0x26, 0x26);
     pub const NAV_TEXT: COLORREF = rgb(0xFF, 0xFF, 0xFF);
     pub const NAV_TEXT_DIM: COLORREF = rgb(0xB8, 0xB8, 0xB8);
+    /// The search field's box on the glass strip, and its edge.
+    pub const SEARCH_BG: COLORREF = rgb(0x2D, 0x2D, 0x2D);
+    pub const SEARCH_EDGE: COLORREF = rgb(0x45, 0x45, 0x45);
 }
 
 // ------------------------------------------------------------------ fonts
@@ -146,13 +149,17 @@ impl Fonts {
         unsafe {
             let hdc = CreateCompatibleDC(None);
             let old = SelectObject(hdc, font.into());
-            let mut buf: Vec<u16> = text.encode_utf16().collect();
+            // NUL-terminated, then passed without it: an empty text must still hand
+            // DrawTextW a real buffer (an empty Vec's pointer is dangling, and user32
+            // reads it: the About page crashed while the update line was still "").
+            let mut buf: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let n = buf.len() - 1;
             let mut rc = RECT { left: 0, top: 0, right: wrap_w.unwrap_or(0), bottom: 0 };
             let flags = match wrap_w {
                 Some(_) => DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT,
                 None => DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_LEFT,
             };
-            DrawTextW(hdc, &mut buf, &mut rc, flags);
+            DrawTextW(hdc, &mut buf[..n], &mut rc, flags);
             SelectObject(hdc, old);
             let _ = DeleteDC(hdc);
             (rc.right - rc.left, rc.bottom - rc.top)

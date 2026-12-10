@@ -3,7 +3,8 @@
 //! ```text
 //! StudioWindow (titled, transparent full-size titlebar, fixed size)
 //! └─ root FillView
-//!    ├─ sidebar  NSVisualEffectView(.sidebar) → section rows (icon tile + label)
+//!    ├─ sidebar  NSVisualEffectView(.sidebar) → search field, then section rows (icon tile +
+//!    │           label) or, while the field holds text, the rows it found
 //!    └─ pane     NSScrollView → document FillView: header, preview, grouped cards of rows
 //! ```
 //!
@@ -12,6 +13,10 @@
 //! pushes the new config back into every control (so a slider and its text
 //! field, or a preset and its dim level, always agree). A language change
 //! rebuilds the window contents.
+//!
+//! Search (`dyn_settings::search`): every page's rows are listed once per
+//! language by building the pages off screen (their controls are thrown
+//! away); picking a result opens its page and tints the row for a moment.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -30,6 +35,12 @@ use objc2_app_kit::{
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
     NSWindowTitleVisibility, NSWorkspace,
 };
+use objc2_app_kit::{
+    NSAnimatablePropertyContainer, NSAnimationContext, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSSearchField,
+    NSWindowOrderingMode,
+};
+use dyn_settings::portable;
+use dyn_settings::search::{Entry, Index};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -121,6 +132,8 @@ enum Fill {
     Card,
     /// Selected sidebar row.
     Selection,
+    /// A search hit's row, tinted for a moment (clicks pass through).
+    Highlight,
 }
 
 pub struct FillIvars {
@@ -168,6 +181,15 @@ define_class!(
         fn accepts_first_mouse(&self, _e: Option<&NSEvent>) -> bool {
             true
         }
+
+        /// The search tint lies over a row: clicks reach the row's controls.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            if self.ivars().fill.get() == Fill::Highlight {
+                return std::ptr::null_mut();
+            }
+            unsafe { msg_send![super(self), hitTest: point] }
+        }
     }
 );
 
@@ -201,6 +223,10 @@ impl FillView {
             Fill::Card => (Some(rgba(1.0, 1.0, 1.0, 0.72)), Some(rgba(0.0, 0.0, 0.0, 0.07))),
             Fill::Selection if dark => (Some(rgba(1.0, 1.0, 1.0, 0.11)), None),
             Fill::Selection => (Some(rgba(0.0, 0.0, 0.0, 0.08)), None),
+            Fill::Highlight => {
+                let accent = NSColor::controlAccentColor();
+                (Some(accent.colorWithAlphaComponent(if dark { 0.24 } else { 0.16 })), Some(accent.colorWithAlphaComponent(0.55)))
+            }
         };
         layer.setBackgroundColor(bg.map(|c| c.CGColor()).as_deref());
         layer.setBorderColor(border.as_ref().map(|c| c.CGColor()).as_deref());
@@ -208,7 +234,7 @@ impl FillView {
         let radius = match self.ivars().fill.get() {
             Fill::Clear => 0.0,
             Fill::Card => 12.0,
-            Fill::Selection => 8.0,
+            Fill::Selection | Fill::Highlight => 8.0,
         };
         layer.setCornerRadius(radius);
         layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
@@ -404,6 +430,31 @@ define_class!(
             refresh_live();
         }
 
+        /// The sidebar's search field: typed (search), or Return on the same
+        /// text (open the first / picked result).
+        #[unsafe(method(searchChanged:))]
+        fn search_changed(&self, sender: Option<&AnyObject>) {
+            let Some(field) = sender.and_then(|s| s.downcast_ref::<NSSearchField>()) else { return };
+            let text = field.stringValue().to_string();
+            if let Some(s) = studio() {
+                s.on_search(text);
+            }
+        }
+
+        /// About › Settings file › Export….
+        #[unsafe(method(exportSettings:))]
+        fn export_settings(&self, _sender: Option<&AnyObject>) {
+            export_settings(self.mtm());
+            refresh_live();
+        }
+
+        /// About › Settings file › Import….
+        #[unsafe(method(importSettings:))]
+        fn import_settings(&self, _sender: Option<&AnyObject>) {
+            import_settings(self.mtm());
+            refresh_live();
+        }
+
         /// System › Reset to defaults: confirm, then every setting but the
         /// language goes back to its default.
         #[unsafe(method(resetDefaults:))]
@@ -427,6 +478,13 @@ impl StudioWindow {
         let action = match key.as_str() {
             "w" => {
                 self.performClose(None);
+                return true;
+            }
+            // ⌘F: the sidebar's search field.
+            "f" => {
+                if let Some(field) = studio().and_then(|s| s.search.borrow().clone()) {
+                    self.makeFirstResponder(Some(&field));
+                }
                 return true;
             }
             "a" => sel!(selectAll:),
@@ -550,7 +608,56 @@ struct Studio {
     bindings: RefCell<Vec<Binding>>,
     preview: RefCell<Option<Preview>>,
     rebuild_pending: Cell<bool>,
+    /// The sidebar's search field and the list under it (sections or results).
+    search: RefCell<Option<Retained<NSSearchField>>>,
+    sidebar_list: RefCell<Option<Retained<FillView>>>,
+    /// The language the sidebar was built in (rebuilt only when it changes).
+    sidebar_lang: Cell<Option<Language>>,
+    /// What the search field holds, and what it found.
+    query: RefCell<String>,
+    hits: RefCell<Vec<Hit>>,
+    /// The result last opened (drawn selected).
+    picked: Cell<Option<usize>>,
+    /// Every page's rows in one language (built on the first search).
+    index: RefCell<Option<(Language, Rc<Index<HitTarget>>)>>,
+    /// Where the open page's rows are (a search hit's tint goes there).
+    row_frames: RefCell<Vec<RowFrame>>,
+    /// Tint this row (group, title) once its page is built.
+    pending_flash: RefCell<Option<HitTarget>>,
+    /// The Developer card shows the Rex Remote Control hint.
+    rex_hint: Cell<bool>,
+    /// The next pane build keeps the scroll position (a live row came or went).
+    keep_scroll: Cell<bool>,
 }
+
+/// Where a search hit leads: its page, its card's heading and its title.
+#[derive(Clone, Debug, PartialEq)]
+struct HitTarget {
+    section: Section,
+    group: Option<String>,
+    title: String,
+}
+
+/// A search result as the sidebar lists it.
+struct Hit {
+    target: HitTarget,
+    /// "Island › Show".
+    path: String,
+}
+
+/// A row of the open page: its card, and its top and height in the card.
+struct RowFrame {
+    group: Option<String>,
+    title: String,
+    card: Retained<FillView>,
+    y: CGFloat,
+    h: CGFloat,
+}
+
+/// Most results the sidebar lists (it does not scroll).
+const MAX_HITS: usize = 10;
+/// Where the sidebar's list starts (under the brand and the search field).
+const LIST_TOP: CGFloat = 108.0;
 
 thread_local! {
     static STUDIO: RefCell<Option<Rc<Studio>>> = const { RefCell::new(None) };
@@ -568,6 +675,8 @@ thread_local! {
     static RECORDER: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     /// Why the last recorded combination was refused (an i18n key).
     static HOTKEY_ERROR: Cell<Option<&'static str>> = const { Cell::new(None) };
+    /// About › Settings file: the last export's / import's outcome.
+    static PORT_STATUS: RefCell<[Option<String>; 2]> = const { RefCell::new([None, None]) };
 }
 
 fn studio() -> Option<Rc<Studio>> {
@@ -586,10 +695,17 @@ pub fn open_section(mtm: MainThreadMarker, name: &str) {
     open(mtm);
 }
 
-/// Live state changed (Keep Awake, the weather): re-sync the open window.
+/// Live state changed (Keep Awake, the weather, Rex's Remote Control): re-sync the
+/// open window. The Developer card's Remote Control hint comes and goes with Rex's
+/// answer: the System page is rebuilt then, where it was scrolled.
 pub fn refresh_live() {
     if let Some(s) = studio() {
         s.sync(&super::current());
+        let refused = dyn_rex::remote_control() == Some(false);
+        if s.section.get() == Section::System && s.rex_hint.get() != refused {
+            s.keep_scroll.set(true);
+            s.schedule_rebuild();
+        }
     }
 }
 
@@ -660,6 +776,17 @@ impl Studio {
             bindings: RefCell::new(Vec::new()),
             preview: RefCell::new(None),
             rebuild_pending: Cell::new(false),
+            search: RefCell::new(None),
+            sidebar_list: RefCell::new(None),
+            sidebar_lang: Cell::new(None),
+            query: RefCell::new(String::new()),
+            hits: RefCell::new(Vec::new()),
+            picked: Cell::new(None),
+            index: RefCell::new(None),
+            row_frames: RefCell::new(Vec::new()),
+            pending_flash: RefCell::new(None),
+            rex_hint: Cell::new(false),
+            keep_scroll: Cell::new(false),
         };
         studio.rebuild();
         studio
@@ -695,9 +822,18 @@ impl Studio {
     }
 
     fn rebuild(&self) {
-        self.build_sidebar();
+        // The sidebar (and its search field, with the keyboard in it) stays unless
+        // the language changed.
+        if self.sidebar_lang.get() != Some(self.lang.get()) {
+            self.build_sidebar();
+            self.run_search();
+        }
+        self.fill_sidebar_list();
         self.build_pane();
         self.sync(&super::current());
+        if let Some(target) = self.pending_flash.take() {
+            self.flash(&target);
+        }
     }
 
     // ------------------------------------------------------------ sidebar
@@ -722,30 +858,26 @@ impl Studio {
 
         // Brand line under the traffic lights.
         let brand = label(mtm, t("app.name"), 11.0, unsafe { NSFontWeightSemibold }, &NSColor::tertiaryLabelColor());
-        place(&list, &brand, 22.0, 54.0, SIDEBAR_W - 40.0);
+        place(&list, &brand, 22.0, 50.0, SIDEBAR_W - 40.0);
 
-        let mut y = 74.0;
-        for section in Section::ALL {
-            let selected = section == self.section.get();
-            let row = FillView::new(
-                mtm,
-                NSRect::new(NSPoint::new(10.0, y), NSSize::new(SIDEBAR_W - 20.0, 32.0)),
-                if selected { Fill::Selection } else { Fill::Clear },
-            );
-            row.on_click(move || {
-                if let Some(s) = studio() {
-                    s.select(section);
-                }
-            });
-            let tile = icon_tile(mtm, section.symbol(), section.tile(), 22.0, 12.0);
-            tile.setFrameOrigin(NSPoint::new(8.0, 5.0));
-            row.addSubview(&tile);
-            let weight = if selected { unsafe { NSFontWeightSemibold } } else { unsafe { NSFontWeightRegular } };
-            let name = label(mtm, section.title(), 13.0, weight, &NSColor::labelColor());
-            place_v_center(&row, &name, 38.0, 32.0, SIDEBAR_W - 20.0 - 46.0);
-            list.addSubview(&row);
-            y += 34.0;
+        // Search: every keystroke lists the matching rows below; Return opens the first.
+        let field = NSSearchField::initWithFrame(NSSearchField::alloc(mtm), NSRect::new(NSPoint::new(12.0, 70.0), NSSize::new(SIDEBAR_W - 24.0, 28.0)));
+        field.setPlaceholderString(Some(&NSString::from_str(t("studio.search"))));
+        field.setSendsSearchStringImmediately(true);
+        field.setStringValue(&NSString::from_str(&self.query.borrow()));
+        let target: &AnyObject = &self.target;
+        unsafe {
+            field.setTarget(Some(target));
+            field.setAction(Some(sel!(searchChanged:)));
         }
+        list.addSubview(&field);
+        *self.search.borrow_mut() = Some(field);
+
+        // Sections or results (`fill_sidebar_list`).
+        let rows = FillView::new(mtm, NSRect::new(NSPoint::new(0.0, LIST_TOP), NSSize::new(SIDEBAR_W, WIN_H - LIST_TOP - 40.0)), Fill::Clear);
+        list.addSubview(&rows);
+        *self.sidebar_list.borrow_mut() = Some(rows);
+        self.sidebar_lang.set(Some(self.lang.get()));
 
         let version = label(
             mtm,
@@ -765,22 +897,198 @@ impl Studio {
         *self.sidebar.borrow_mut() = Some(Retained::into_super(fx));
     }
 
+    /// The list under the search field: the sections, or (while the field holds
+    /// text) the rows found, each "Title" over "Page › Group".
+    fn fill_sidebar_list(&self) {
+        let mtm = self.mtm;
+        let Some(list) = self.sidebar_list.borrow().clone() else { return };
+        for v in list.subviews().iter() {
+            v.removeFromSuperview();
+        }
+        let w = SIDEBAR_W - 20.0;
+        if self.query.borrow().trim().is_empty() {
+            let mut y = 0.0;
+            for section in Section::ALL {
+                let selected = section == self.section.get();
+                let row = FillView::new(mtm, NSRect::new(NSPoint::new(10.0, y), NSSize::new(w, 32.0)), if selected { Fill::Selection } else { Fill::Clear });
+                row.on_click(move || {
+                    if let Some(s) = studio() {
+                        s.select(section);
+                    }
+                });
+                let tile = icon_tile(mtm, section.symbol(), section.tile(), 22.0, 12.0);
+                tile.setFrameOrigin(NSPoint::new(8.0, 5.0));
+                row.addSubview(&tile);
+                let weight = if selected { unsafe { NSFontWeightSemibold } } else { unsafe { NSFontWeightRegular } };
+                let name = label(mtm, section.title(), 13.0, weight, &NSColor::labelColor());
+                place_v_center(&row, &name, 38.0, 32.0, w - 46.0);
+                list.addSubview(&row);
+                y += 34.0;
+            }
+            return;
+        }
+        let hits = self.hits.borrow();
+        if hits.is_empty() {
+            let none = label(mtm, t("studio.search.none"), 13.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor());
+            place(&list, &none, 22.0, 8.0, w - 12.0);
+            return;
+        }
+        let mut y = 0.0;
+        for (i, hit) in hits.iter().enumerate() {
+            let selected = self.picked.get() == Some(i);
+            let row = FillView::new(mtm, NSRect::new(NSPoint::new(10.0, y), NSSize::new(w, 40.0)), if selected { Fill::Selection } else { Fill::Clear });
+            // Opened on the next turn: the list is redrawn, and never under its own click.
+            row.on_click(move || {
+                super::dispatch_after(0.0, move || {
+                    if let Some(s) = studio() {
+                        s.jump(i);
+                    }
+                })
+            });
+            let title = label(mtm, &hit.target.title, 13.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor());
+            title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            place(&row, &title, 10.0, 4.0, w - 16.0);
+            let path = label(mtm, &hit.path, 11.0, unsafe { NSFontWeightRegular }, &NSColor::secondaryLabelColor());
+            path.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            place(&row, &path, 10.0, 21.0, w - 16.0);
+            list.addSubview(&row);
+            y += 42.0;
+        }
+    }
+
+    // ------------------------------------------------------------ search
+
+    /// The search field's action: new text searches; the same text again is Return.
+    fn on_search(&self, text: String) {
+        if *self.query.borrow() == text {
+            if !text.trim().is_empty() {
+                self.jump(self.picked.get().unwrap_or(0));
+            }
+            return;
+        }
+        *self.query.borrow_mut() = text;
+        self.picked.set(None);
+        self.run_search();
+        self.fill_sidebar_list();
+    }
+
+    /// Search the current text in the current language.
+    fn run_search(&self) {
+        let q = self.query.borrow().clone();
+        if q.trim().is_empty() {
+            self.hits.borrow_mut().clear();
+            return;
+        }
+        let index = self.index();
+        let hits = index
+            .search(&q, MAX_HITS)
+            .into_iter()
+            .map(|e| Hit { target: e.target.clone(), path: e.path() })
+            .collect();
+        *self.hits.borrow_mut() = hits;
+    }
+
+    /// Every page's rows in the current language (built once per language).
+    fn index(&self) -> Rc<Index<HitTarget>> {
+        let lang = self.lang.get();
+        if let Some((l, index)) = self.index.borrow().as_ref() {
+            if *l == lang {
+                return index.clone();
+            }
+        }
+        let index = Rc::new(self.build_index());
+        *self.index.borrow_mut() = Some((lang, index.clone()));
+        index
+    }
+
+    /// Build each page off screen and keep only its rows' text. What a build
+    /// leaves behind (bindings, the preview, the city field, the host list, the
+    /// Remote Control flag) is put back as it was.
+    fn build_index(&self) -> Index<HitTarget> {
+        let bindings = std::mem::take(&mut *self.bindings.borrow_mut());
+        let preview = self.preview.borrow_mut().take();
+        let city = CITY_FIELD.with(|f| f.borrow().clone());
+        let hosts = STUDIO_HOSTS.with(|h| h.borrow().clone());
+        let rex_hint = self.rex_hint.get();
+        let cfg = super::current();
+        let mut entries = Vec::new();
+        for section in Section::ALL {
+            let mut page = Page::new(self);
+            build_section(&mut page, section, &cfg);
+            for (group, title, desc) in std::mem::take(&mut page.entries) {
+                entries.push(Entry {
+                    target: HitTarget { section, group: group.clone(), title: title.clone() },
+                    section: section.title().to_string(),
+                    group,
+                    title,
+                    desc,
+                });
+            }
+            self.bindings.borrow_mut().clear();
+        }
+        *self.bindings.borrow_mut() = bindings;
+        *self.preview.borrow_mut() = preview;
+        CITY_FIELD.with(|f| *f.borrow_mut() = city);
+        STUDIO_HOSTS.with(|h| *h.borrow_mut() = hosts);
+        self.rex_hint.set(rex_hint);
+        Index::new(entries)
+    }
+
+    /// Open result `i`: its page, then tint its row.
+    fn jump(&self, i: usize) {
+        let Some(target) = self.hits.borrow().get(i).map(|h| h.target.clone()) else { return };
+        self.picked.set(Some(i));
+        self.fill_sidebar_list();
+        if self.section.get() == target.section {
+            self.flash(&target);
+        } else {
+            *self.pending_flash.borrow_mut() = Some(target.clone());
+            self.section.set(target.section);
+            self.schedule_rebuild();
+        }
+    }
+
+    /// Scroll `target`'s row into view and tint it for a moment (a Core Animation
+    /// fade; nothing runs after it).
+    fn flash(&self, target: &HitTarget) {
+        let mtm = self.mtm;
+        let frames = self.row_frames.borrow();
+        let found = frames
+            .iter()
+            .find(|f| f.title == target.title && f.group == target.group)
+            .or_else(|| frames.iter().find(|f| f.title == target.title));
+        let Some(f) = found else { return };
+        let row_y = f.card.frame().origin.y + f.y;
+        if let Some(doc) = self.scroll.documentView() {
+            let visible = self.scroll.contentView().bounds();
+            if row_y < visible.origin.y + 24.0 || row_y + f.h > visible.origin.y + visible.size.height - 24.0 {
+                doc.scrollPoint(NSPoint::new(0.0, (row_y - WIN_H / 3.0).max(0.0)));
+            }
+        }
+        let tint = FillView::new(mtm, NSRect::new(NSPoint::new(4.0, f.y + 2.0), NSSize::new(CARD_W - 8.0, (f.h - 4.0).max(1.0))), Fill::Highlight);
+        // Under the row's labels and controls.
+        f.card.addSubview_positioned_relativeTo(&tint, NSWindowOrderingMode::Below, None);
+        let fade = tint.clone();
+        super::dispatch_after(1.1, move || {
+            NSAnimationContext::beginGrouping();
+            NSAnimationContext::currentContext().setDuration(0.35);
+            fade.animator().setAlphaValue(0.0);
+            NSAnimationContext::endGrouping();
+        });
+        super::dispatch_after(1.6, move || tint.removeFromSuperview());
+    }
+
     // ------------------------------------------------------------ pane
 
     fn build_pane(&self) {
+        // A live row came or went on this page: stay where the user was.
+        let kept = self.keep_scroll.replace(false).then(|| self.scroll.contentView().bounds().origin.y);
         self.bindings.borrow_mut().clear();
         *self.preview.borrow_mut() = None;
         let mut page = Page::new(self);
         let cfg = super::current();
-        match self.section.get() {
-            Section::Glass => glass_page(&mut page, &cfg),
-            Section::Island => island_page(&mut page),
-            Section::Lyrics => lyrics_page(&mut page),
-            Section::Media => media_page(&mut page),
-            Section::System => system_page(&mut page),
-            Section::Agents => agents_page(&mut page),
-            Section::About => about_page(&mut page),
-        }
+        build_section(&mut page, self.section.get(), &cfg);
+        *self.row_frames.borrow_mut() = std::mem::take(&mut page.frames);
         let doc = page.finish();
         self.scroll.setDocumentView(Some(&doc));
         // Dev aid, debug builds only (screenshots without scrolling by hand): `DYN_STUDIO_SCROLL=<points>`.
@@ -789,7 +1097,7 @@ impl Studio {
         } else {
             0.0
         };
-        doc.scrollPoint(NSPoint::new(0.0, y));
+        doc.scrollPoint(NSPoint::new(0.0, kept.unwrap_or(y)));
         self.window.makeFirstResponder(None);
     }
 
@@ -902,6 +1210,19 @@ fn on_control(tag: usize, sender: Option<&AnyObject>) {
     s.sync(&super::current());
 }
 
+/// Build `section`'s page into `p`.
+fn build_section(p: &mut Page, section: Section, cfg: &Config) {
+    match section {
+        Section::Glass => glass_page(p, cfg),
+        Section::Island => island_page(p),
+        Section::Lyrics => lyrics_page(p),
+        Section::Media => media_page(p),
+        Section::System => system_page(p),
+        Section::Agents => agents_page(p),
+        Section::About => about_page(p),
+    }
+}
+
 // ================================================================== page builder
 
 struct Page<'a> {
@@ -910,13 +1231,19 @@ struct Page<'a> {
     doc: Retained<FillView>,
     y: CGFloat,
     card: Option<(Retained<FillView>, CGFloat)>,
+    /// The current card's heading.
+    heading: Option<String>,
+    /// Every row so far: (card heading, title, description), for search.
+    entries: Vec<(Option<String>, String, String)>,
+    /// Where every row so far sits (a search hit's tint).
+    frames: Vec<RowFrame>,
 }
 
 impl<'a> Page<'a> {
     fn new(studio: &'a Studio) -> Self {
         let mtm = studio.mtm;
         let doc = FillView::new(mtm, NSRect::new(NSPoint::ZERO, NSSize::new(PANE_W, WIN_H)), Fill::Clear);
-        Page { studio, mtm, doc, y: 40.0, card: None }
+        Page { studio, mtm, doc, y: 40.0, card: None, heading: None, entries: Vec::new(), frames: Vec::new() }
     }
 
     fn target(&self) -> &AnyObject {
@@ -936,6 +1263,7 @@ impl<'a> Page<'a> {
     /// Start a card, optionally with a small heading above it.
     fn card(&mut self, heading: Option<&str>) {
         self.end_card();
+        self.heading = heading.map(str::to_string);
         if let Some(text) = heading {
             let l = label(self.mtm, text, 13.0, unsafe { NSFontWeightSemibold }, &NSColor::labelColor());
             place(&self.doc, &l, MARGIN + 4.0, self.y, CARD_W);
@@ -965,6 +1293,7 @@ impl<'a> Page<'a> {
         }
         let control_w = control.map(|c| c.frame().size.width).unwrap_or(0.0);
         let text_w = CARD_W - 2.0 * PAD - if control_w > 0.0 { control_w + 16.0 } else { 0.0 };
+        let (row_card, row_top) = (card.clone(), *h);
 
         let title_l = label(mtm, title, 13.0, unsafe { NSFontWeightRegular }, &NSColor::labelColor());
         let title_h = title_l.fittingSize().height;
@@ -1003,6 +1332,8 @@ impl<'a> Page<'a> {
             card.addSubview(c);
         }
         *h += row_h;
+        self.entries.push((self.heading.clone(), title.to_string(), desc.unwrap_or("").to_string()));
+        self.frames.push(RowFrame { group: self.heading.clone(), title: title.to_string(), card: row_card, y: row_top, h: row_h });
         desc_l
     }
 
@@ -1803,8 +2134,11 @@ fn developer_card(p: &mut Page) {
     }))];
     rex_rows.extend(hosts_row(p));
     p.enable_when(|c| c.developer.rex, rex_rows);
-    // Rex refused a client action: Later / Mute need its Remote Control.
-    if dyn_rex::remote_control() == Some(false) {
+    // Rex refused a client action: Later / Mute need its Remote Control. The page
+    // is rebuilt when Rex's answer changes (`refresh_live`).
+    let refused = dyn_rex::remote_control() == Some(false);
+    p.studio.rex_hint.set(refused);
+    if refused {
         p.row(t("dev.rex.remote"), Some(t("dev.rex.remote_hint")), None);
     }
     let output = p.toggle(t("dev.output"), Some(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v);
@@ -2364,12 +2698,123 @@ fn about_page(p: &mut Page) {
     p.card(Some(t("onboard.about.group")));
     p.row(t("onboard.about.tour"), Some(t("onboard.about.tour.desc")), Some(&crate::onboarding::about_controls(mtm)));
 
+    port_card(p);
+
     p.card(Some(t("about.group.credits")));
     p.row(t("about.mediaremote"), Some(t("about.mediaremote.desc")), None);
     p.row(t("about.lyrics_credit"), Some("lrclib.net · music.163.com"), None);
     p.row(t("about.license"), Some(t("about.license.desc")), None);
     p.row(t("about.copyright"), Some("tiendat.work"), None);
     p.row(t("about.notices"), Some(t("about.notices.desc")), None);
+}
+
+/// About › Settings file: Export… and Import…, each row's line showing its last outcome.
+fn port_card(p: &mut Page) {
+    let mtm = p.mtm;
+    p.card(Some(t("port.group")));
+    let button = |title: &str, action: objc2::runtime::Sel| {
+        let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(p.target()), Some(action), mtm) };
+        b.setControlSize(NSControlSize::Small);
+        b.setBezelStyle(NSBezelStyle::Push);
+        b.setFrameSize(b.fittingSize());
+        b
+    };
+    let export = button(t("port.export.button"), sel!(exportSettings:));
+    let import = button(t("port.import.button"), sel!(importSettings:));
+    if let Some(desc) = p.row(t("port.export"), Some(t("port.export.desc")), Some(&export)) {
+        p.studio.bind(Binding::Text { get: |_| port_line(0, "port.export.desc"), view: desc });
+    }
+    if let Some(desc) = p.row(t("port.import"), Some(t("port.import.desc")), Some(&import)) {
+        p.studio.bind(Binding::Text { get: |_| port_line(1, "port.import.desc"), view: desc });
+    }
+}
+
+/// The export (0) / import (1) row's line: its last outcome, else `desc`.
+fn port_line(op: usize, desc: &'static str) -> String {
+    PORT_STATUS.with(|s| s.borrow()[op].clone()).unwrap_or_else(|| t(desc).to_string())
+}
+
+fn set_port_status(op: usize, line: String) {
+    PORT_STATUS.with(|s| s.borrow_mut()[op] = Some(line));
+}
+
+/// A plain alert with one OK button.
+fn tell(mtm: MainThreadMarker, text: &str) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(t("port.group")));
+    alert.setInformativeText(&NSString::from_str(text));
+    alert.runModal();
+}
+
+fn file_name(p: &std::path::Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// About › Settings file › Export…: the settings (minus this Mac's window
+/// positions and update memory) to a file the user picks.
+fn export_settings(mtm: MainThreadMarker) {
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setNameFieldStringValue(&NSString::from_str(portable::EXPORT_FILE_NAME));
+    if panel.runModal() != NSModalResponseOK {
+        return;
+    }
+    let Some(path) = panel.URL().and_then(|u| u.path()).map(|p| std::path::PathBuf::from(p.to_string())) else { return };
+    let line = match std::fs::write(&path, portable::export_json(&super::current())) {
+        Ok(()) => t("port.exported").replace("{n}", &file_name(&path)),
+        Err(e) => t("port.error").replace("{n}", &e.to_string()),
+    };
+    set_port_status(0, line);
+}
+
+/// About › Settings file › Import…: read a settings file leniently, list what
+/// changes and ask; on Apply keep `config.before-import.json` next to the
+/// config, then take the new settings.
+fn import_settings(mtm: MainThreadMarker) {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    if panel.runModal() != NSModalResponseOK {
+        return;
+    }
+    let Some(path) = panel.URLs().firstObject().and_then(|u| u.path()).map(|p| std::path::PathBuf::from(p.to_string())) else { return };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => return set_port_status(1, t("port.error").replace("{n}", &e.to_string())),
+    };
+    let current = super::current();
+    let Ok(got) = portable::import(&current, &text) else {
+        return tell(mtm, t("port.import.invalid"));
+    };
+    if got.changes.is_empty() {
+        return tell(mtm, t("port.import.same"));
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&t("port.import.confirm").replace("{n}", &got.changes.len().to_string())));
+    alert.setInformativeText(&NSString::from_str(&portable::summary(&got.changes, 12, t("port.import.more"))));
+    alert.addButtonWithTitle(&NSString::from_str(t("port.import.apply")));
+    alert.addButtonWithTitle(&NSString::from_str(t("system.reset.cancel")));
+    if alert.runModal() != NSAlertFirstButtonReturn {
+        return;
+    }
+    // Keep what is replaced: the file as it is on disk, else the settings in use.
+    let backup = super::config_path().map(|config| {
+        let to = portable::backup_path(&config);
+        let saved = if config.exists() { std::fs::copy(&config, &to).map(drop) } else { current.save_to(&to) };
+        (to, saved)
+    });
+    if let Some((_, Err(e))) = &backup {
+        return set_port_status(1, t("port.error").replace("{n}", &e.to_string()));
+    }
+    let login = got.config.system.launch_at_login;
+    let next = got.config;
+    super::update(move |c| *c = next);
+    if login != current.system.launch_at_login {
+        // The login item follows the setting, as when its switch is flipped.
+        apply_launch_at_login(login);
+    }
+    let name = backup.map_or_else(|| "\u{2014}".to_string(), |(to, _)| file_name(&to));
+    set_port_status(1, t("port.imported").replace("{n}", &name));
 }
 
 /// About › Software Update: the version and the updater's status, Skip This

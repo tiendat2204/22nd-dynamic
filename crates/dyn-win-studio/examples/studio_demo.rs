@@ -17,7 +17,9 @@
 //! * `--tab N` presses Tab N times from the navigation list (keyboard focus ring);
 //! * `--keys` runs the keyboard / label-click / focus-hand-off checks on the Lyrics page;
 //! * `--slide-probe` flips the first switch and prints where its knob is over time;
-//! * `--off` / `--disable-switches` turn some switches off / disable them (look checks).
+//! * `--off` / `--disable-switches` turn some switches off / disable them (look checks);
+//! * `--search TEXT [--pick N]` types TEXT into the search field (the list shows the rows
+//!   found) and opens result N (its page, the row ringed for a moment).
 
 #[cfg(not(windows))]
 fn main() {
@@ -176,6 +178,10 @@ mod demo {
                     std::thread::sleep(Duration::from_millis(40));
                 }
             }
+            if let Some(q) = arg("--search") {
+                std::thread::sleep(Duration::from_millis(600));
+                search(hwnd, &q, arg("--pick").and_then(|s| s.parse::<usize>().ok()));
+            }
             if flag("--dropdown") {
                 std::thread::sleep(Duration::from_millis(600));
                 if let Some(pane) = children(hwnd).into_iter().find(|h| class_of(*h) == "DynStudioPane") {
@@ -330,6 +336,27 @@ mod demo {
             let _ = EnumChildWindows(Some(parent), Some(each), LPARAM(&mut v as *mut _ as isize));
         }
         v
+    }
+
+    /// Type `q` into the search field (a direct child `Edit` of the window), then
+    /// pick result `pick` the way a click in the list does.
+    fn search(main: HWND, q: &str, pick: Option<usize>) {
+        let edit = unsafe { FindWindowExW(Some(main), None, windows::core::w!("Edit"), None) }.unwrap_or_default();
+        let nav = unsafe { FindWindowExW(Some(main), None, windows::core::w!("ListBox"), None) }.unwrap_or_default();
+        if edit.0.is_null() || nav.0.is_null() {
+            println!("search: no field / list");
+            return;
+        }
+        let text: Vec<u16> = q.encode_utf16().chain([0]).collect();
+        send(edit, WM_SETTEXT, 0, text.as_ptr() as isize);
+        println!("search {q:?}: {} items", send(nav, LB_GETCOUNT, 0, 0));
+        if let Some(i) = pick {
+            std::thread::sleep(Duration::from_millis(500));
+            send(nav, LB_SETCURSEL, i, 0);
+            let id = unsafe { GetDlgCtrlID(nav) } as usize;
+            send(main, WM_COMMAND, id | ((LBN_SELCHANGE as usize) << 16), nav.0 as isize);
+            println!("picked result {i}");
+        }
     }
 
     fn send(h: HWND, msg: u32, w: usize, l: isize) -> isize {

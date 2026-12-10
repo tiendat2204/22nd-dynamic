@@ -704,13 +704,14 @@ fn take_rex_card(key: u64) {
 /// actions (Remote Control): Later / Mute show only if it does; if not,
 /// Studio › System › Developer says how to turn it on. Never polled.
 fn probe_remote_control(session: &str, block: &str) {
-    if dyn_rex::remote_control().is_some() {
-        return;
-    }
+    // Asked again after a refusal once its back-off ran out (`dyn_rex::reprobe_due`,
+    // inside the probe): the user may have followed the Studio hint.
     DEV.with(|d| {
         if let Some(h) = d.borrow().watcher.as_ref() {
             h.probe_remote_control(session, block, |_| {
                 dispatch2::DispatchQueue::main().exec_async(|| {
+                    // The Studio's Remote Control hint follows the answer.
+                    crate::settings::refresh_studio();
                     // The buttons on the cards up now.
                     let cards: Vec<RexCard> = DEV.with(|d| d.borrow().card_info.values().cloned().collect());
                     for c in cards {

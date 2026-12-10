@@ -33,6 +33,11 @@ const TOP: i32 = 20;
 const PREVIEW_H: i32 = 150;
 const TBM_GETPOS: u32 = 0x0400;
 
+/// A search hit's row is ringed for a moment: held, then a short fade.
+const FLASH_TIMER: usize = 0x464C; // "FL"
+/// (ring opacity, how long it stays, ms) per step.
+const FLASH_STEPS: [(u8, u32); 4] = [(255, 1100), (170, 90), (100, 90), (45, 90)];
+
 // ------------------------------------------------------------------ state
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +96,8 @@ pub struct RowUi {
     pub desc_text: RefCell<String>,
     /// The row's label area (content coordinates): a click there toggles a switch row.
     pub label: Cell<RectI>,
+    /// The whole row across its card (content coordinates).
+    pub rect: Cell<RectI>,
 }
 
 pub struct HeroUi {
@@ -116,6 +123,8 @@ pub struct PaneUi {
     pub hero_icon: Option<RectI>,
     pub scroll: i32,
     pub content_h: i32,
+    /// The row a search hit rings (index into `rows`) and the ring's step in [`FLASH_STEPS`].
+    pub flash: Option<(usize, usize)>,
 }
 
 fn hinstance() -> HINSTANCE {
@@ -193,6 +202,7 @@ pub fn build(s: &Studio) {
         ui.headings.clear();
         ui.header = None;
         ui.hero = None;
+        ui.flash = None;
         ui.ctls.drain(..).map(|c| c.hwnd).collect()
     };
     send(pane, WM_SETREDRAW, 0, 0);
@@ -313,7 +323,17 @@ pub fn build(s: &Studio) {
                     (Some(add(h, CtlKind::Hotkey)), None)
                 }
             };
-            rows.push(RowUi { group: gi, row: ri, title, desc, value, control, desc_text: RefCell::new(desc_text), label: Cell::new(RectI::default()) });
+            rows.push(RowUi {
+                group: gi,
+                row: ri,
+                title,
+                desc,
+                value,
+                control,
+                desc_text: RefCell::new(desc_text),
+                label: Cell::new(RectI::default()),
+                rect: Cell::new(RectI::default()),
+            });
         }
     }
 
@@ -390,6 +410,7 @@ fn layout_once(s: &Studio) {
     };
     let mut rcs: Vec<RectI> = vec![RectI::default(); n_ctls];
     let mut labels: Vec<RectI> = vec![RectI::default(); ui_rows.len()];
+    let mut row_rects: Vec<RectI> = vec![RectI::default(); ui_rows.len()];
     let mut cards: Vec<RectI> = Vec::new();
     let mut seps: Vec<RectI> = Vec::new();
     let mut fields: Vec<(RectI, usize)> = Vec::new();
@@ -503,6 +524,7 @@ fn layout_once(s: &Studio) {
             let block_h = title_h + if desc.is_some() { q(2) + desc_h } else { 0 };
             let ty = row_top + (row_h - block_h) / 2;
             labels[ui_i] = RectI::new(card_x, row_top, pad + text_w, row_h);
+            row_rects[ui_i] = RectI::new(card_x, row_top, card_w, row_h);
             rcs[title] = RectI::new(card_x + pad, ty, text_w, title_h);
             if let Some(d) = desc {
                 rcs[d] = RectI::new(card_x + pad, ty + title_h + q(2), text_w, desc_h);
@@ -542,8 +564,9 @@ fn layout_once(s: &Studio) {
         for (c, rc) in ui.ctls.iter().zip(&rcs) {
             c.rc.set(*rc);
         }
-        for (r, l) in ui.rows.iter().zip(&labels) {
+        for ((r, l), rr) in ui.rows.iter().zip(&labels).zip(&row_rects) {
             r.label.set(*l);
+            r.rect.set(*rr);
         }
         ui.cards = cards;
         ui.seps = seps;
@@ -841,6 +864,8 @@ fn on_command(s: &Rc<Studio>, ctl: HWND, code: u32) {
             let host = s.host.borrow().clone();
             (host.action)(if checked { on } else { off });
         }
+        Control::Action { action, .. } if code == BN_CLICKED && *action == model::EXPORT_ACTION => super::port::export(s),
+        Control::Action { action, .. } if code == BN_CLICKED && *action == model::IMPORT_ACTION => super::port::import(s),
         Control::Action { action, .. } if code == BN_CLICKED => {
             let host = s.host.borrow().clone();
             (host.action)(action);
@@ -1044,6 +1069,19 @@ fn paint_scene(s: &Studio, hdc: HDC, clip: &RECT) {
         g.fill_rect((r.x + 1) as f32, r.y as f32, (r.w - 2) as f32, r.h as f32, border);
     }
     let visible = |r: RectI| r.bottom() > clip.top && r.y < clip.bottom && r.right() > clip.left && r.x < clip.right;
+    // The search hit's ring, in the accent, just inside the row's edges (the row's
+    // labels and controls sit further in).
+    if let Some((i, step)) = ui.flash {
+        if let (Some(row), Some(&(alpha, _))) = (ui.rows.get(i), FLASH_STEPS.get(step)) {
+            let r = row.rect.get().offset(0, -scroll);
+            if visible(r) {
+                let a = super::util::accent();
+                let color = (u32::from(alpha) << 24) | (a & 0x00FF_FFFF);
+                let inset = q(2);
+                g.stroke_round_rect(r.x as f32 + inset, r.y as f32 + inset, r.w as f32 - 2.0 * inset, r.h as f32 - 2.0 * inset, q(6), q(2), color);
+            }
+        }
+    }
     // Text boxes (Windows 11 style): a hairline box, the bottom edge brighter;
     // the focused one gets the accent underline.
     let focus = unsafe { GetFocus() };
@@ -1197,6 +1235,10 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             on_slider(&s, HWND(lparam.0 as *mut c_void));
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == FLASH_TIMER => {
+            flash_step(&s);
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
@@ -1226,6 +1268,63 @@ pub unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(if on_card { s.brushes.card.0 } else { s.brushes.pane.0 } as isize)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Bring row `(group, row)` into view and ring it for a moment (a search hit).
+pub fn flash_row(s: &Studio, key: (usize, usize)) {
+    let pane = s.pane.get();
+    let Some((i, rect)) = ({
+        let ui = s.ui.borrow();
+        ui.rows.iter().position(|r| (r.group, r.row) == key).map(|i| (i, ui.rows[i].rect.get()))
+    }) else {
+        return;
+    };
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(pane, &mut client);
+    }
+    let scroll = s.ui.borrow().scroll;
+    let margin = p(s, 24);
+    if rect.y - scroll < margin || rect.bottom() - scroll > client.bottom - margin {
+        // A third of the way down: the row's card heading stays in sight.
+        scroll_to(s, rect.y - client.bottom / 3);
+    }
+    let old = s.ui.borrow_mut().flash.replace((i, 0));
+    invalidate_flash(s, old);
+    invalidate_flash(s, Some((i, 0)));
+    unsafe {
+        SetTimer(Some(pane), FLASH_TIMER, FLASH_STEPS[0].1, None);
+    }
+}
+
+/// The ring's next step (fainter), or gone after the last.
+fn flash_step(s: &Studio) {
+    let pane = s.pane.get();
+    let cur = s.ui.borrow().flash;
+    let next = cur.map(|(i, step)| (i, step + 1)).filter(|(_, step)| *step < FLASH_STEPS.len());
+    s.ui.borrow_mut().flash = next;
+    invalidate_flash(s, cur);
+    unsafe {
+        match next {
+            Some((_, step)) => {
+                SetTimer(Some(pane), FLASH_TIMER, FLASH_STEPS[step].1, None);
+            }
+            None => {
+                let _ = KillTimer(Some(pane), FLASH_TIMER);
+            }
+        }
+    }
+}
+
+/// Repaint the ring's row (its card background and edges; the row's controls stay).
+fn invalidate_flash(s: &Studio, flash: Option<(usize, usize)>) {
+    let Some((i, _)) = flash else { return };
+    let ui = s.ui.borrow();
+    let Some(row) = ui.rows.get(i) else { return };
+    let r = row.rect.get().offset(0, -ui.scroll).to_rect();
+    unsafe {
+        let _ = InvalidateRect(Some(s.pane.get()), Some(&r), true);
     }
 }
 

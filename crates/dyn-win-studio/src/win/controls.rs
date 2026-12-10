@@ -199,8 +199,12 @@ fn draw_box(hwnd: HWND, st: &State, hdc: HDC, w: i32, h: i32, text: &[u16], comb
         } else {
             (RECT { left: pad / 2, top: 0, right: w - pad / 2, bottom: h }, DT_CENTER)
         };
+        // Nothing to draw for an empty text (and DrawTextW must not get an empty
+        // Vec's dangling pointer).
         let mut t = text.to_vec();
-        DrawTextW(hdc, &mut t, &mut rc, flags | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | if combo { DT_NOPREFIX } else { DRAW_TEXT_FORMAT(0) });
+        if !t.is_empty() {
+            DrawTextW(hdc, &mut t, &mut rc, flags | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | if combo { DT_NOPREFIX } else { DRAW_TEXT_FORMAT(0) });
+        }
         if let Some(o) = old {
             SelectObject(hdc, o);
         }

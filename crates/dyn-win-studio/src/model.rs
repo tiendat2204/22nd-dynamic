@@ -6,8 +6,8 @@
 //! tests below exercise every getter / setter against a [`Config`].
 
 use dyn_settings::config::{
-    Align, Config, Dock, GlassPreset, Language, Lyrics, MotionStyle, PillWidth, Position, TempUnit, Transition,
-    VisualizerStyle,
+    Align, Config, Dock, GlassPreset, Language, Lyrics, MotionStyle, MultiActivity, PillWidth, Position, TempUnit,
+    Transition, VisualizerStyle,
 };
 use dyn_core::calendar::LEAD_CHOICES;
 use dyn_core::focus::Cards;
@@ -16,8 +16,15 @@ use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
 
+mod find;
 mod onboard;
+mod port;
+// Used by the window (Windows only).
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use find::{search_index, Target};
 pub use onboard::{onboarding_step, set_onboarding_step, set_whats_new_text, whats_new_text};
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use port::{set_port_status, PortOp, EXPORT_ACTION, IMPORT_ACTION};
 
 pub const GITHUB_URL: &str = "https://github.com/tiendat2204/22nd-dynamic";
 /// Settings › Privacy & security › Notifications (notification access for apps).
@@ -486,6 +493,14 @@ fn island(lang: Language) -> Vec<Group> {
                 toggle(t("island.show_battery"), Desc::None, |c| c.island.show_battery, |c, v| c.island.show_battery = v),
                 toggle(t("island.show_cpu_ram"), Desc::None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v),
                 toggle(t("island.privacy_dots"), Desc::None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v),
+                // Two activities at once: side by side in the island, or the bubble.
+                choice(
+                    t("island.multi_activity"),
+                    text(t("island.multi_activity.desc")),
+                    MultiActivity::ALL.iter().map(|m| t(m.key())).collect(),
+                    |c| MultiActivity::ALL.iter().position(|m| *m == c.island.multi_activity).unwrap_or(0),
+                    |c, i| c.island.multi_activity = MultiActivity::ALL[i.min(MultiActivity::ALL.len() - 1)],
+                ),
             ],
         ),
         group(
@@ -1113,7 +1128,7 @@ fn about(lang: Language) -> (Option<Hero>, Vec<Group>) {
     );
     // What the app itself costs, sampled only while this page shows.
     let usage = group(None, vec![Row::new(t("about.resources"), Desc::Live(|_, _| resources_line(resources())), Control::None)]);
-    (Some(hero), vec![usage, updates, onboard::about_group(lang), credits])
+    (Some(hero), vec![usage, updates, onboard::about_group(lang), port::port_group(lang), credits])
 }
 
 #[cfg(test)]
@@ -1186,8 +1201,8 @@ mod tests {
         // plus the Windows-only System › Replace Windows volume flyout and Notifications group.
         let shape = |s: Section| -> Vec<usize> { en(s).groups.iter().map(|g| g.rows.len()).collect() };
         assert_eq!(shape(Section::Glass), [3, 4, 1]);
-        // + Island › Behavior › Shortcut (the text field).
-        assert_eq!(shape(Section::Island), [7, 5, 3, 5]);
+        // + Island › Behavior › Shortcut (the text field); Show ends with Second activity.
+        assert_eq!(shape(Section::Island), [7, 6, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1, 1, 1]);
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
@@ -1201,7 +1216,7 @@ mod tests {
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices. Windows adds "This app uses" (its own CPU
         // and RAM) above them; Getting started (the tour, What's New) sits before the credits.
-        assert_eq!(shape(Section::About), [1, 4, 2, 4]);
+        assert_eq!(shape(Section::About), [1, 4, 2, 2, 4], "+ Settings file: export, import");
         assert_eq!(shape(Section::Agents), [4, 4]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -1366,8 +1381,24 @@ mod tests {
                 }
             }
         }
-        // + AI usage: warning and critical thresholds; + Focus: island cards.
-        assert_eq!(n, 14);
+        // + AI usage: warning and critical thresholds; + Focus: island cards; + Island › Second activity.
+        assert_eq!(n, 15);
+    }
+
+    #[test]
+    fn second_activity_row_picks_pair_or_bubble() {
+        use dyn_settings::config::MultiActivity;
+        let island = en(Section::Island);
+        let row = find(&island, "Second activity");
+        let Control::Choice { items, get, set } = &row.control else { panic!() };
+        assert_eq!(items, &["Side by side", "Bubble (iPhone 14\u{2013}17 style)"]);
+        assert_eq!(get(&Config::default()), 0, "side by side by default");
+        let mut c = Config::default();
+        set(&mut c, 1);
+        assert_eq!(c.island.multi_activity, MultiActivity::Bubble);
+        set(&mut c, 9);
+        assert_eq!(c.island.multi_activity, MultiActivity::Bubble, "out of range picks the last");
+        assert!(matches!(row.desc, Desc::Text(d) if d.contains("Bubble")));
     }
 
     #[test]

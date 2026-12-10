@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::util::{self, pal, scale, send, wide, Fonts};
-use super::{keys, pane, set_studio, studio, Studio};
+use super::{find, keys, pane, set_studio, studio, Studio};
 use crate::layout::{MIN_W, SIDEBAR_W, WIN_W};
 use crate::spec::Section;
 use crate::StudioHost;
@@ -33,6 +33,10 @@ const RESOURCES_MS: u32 = 1000;
 const WIN_H: i32 = 560;
 const MIN_H: i32 = 440;
 const NAV_ITEM_H: i32 = 40;
+/// A search result: its title over where it lives.
+const NAV_HIT_H: i32 = 50;
+/// The search field's box above the list.
+const SEARCH_H: i32 = 34;
 
 // ------------------------------------------------------------------ public API
 
@@ -168,6 +172,8 @@ fn create(host: Rc<StudioHost>, section: Section) {
     studio.hwnd.set(hwnd);
     style_window(hwnd);
 
+    // The search field first: Tab goes search → list → page.
+    find::create(&studio, hwnd, hinstance());
     // Navigation list on the glass strip.
     let nav = unsafe {
         CreateWindowExW(
@@ -278,7 +284,10 @@ fn select(s: &Rc<Studio>, section: Section) {
         return;
     }
     s.section.set(section);
-    send(s.nav.get(), LB_SETCURSEL, section.index(), 0);
+    // While the list shows search results it keeps the picked result selected.
+    if !find::active(s) {
+        send(s.nav.get(), LB_SETCURSEL, section.index(), 0);
+    }
     s.ui.borrow_mut().scroll = 0;
     arm_resources(s);
     pane::build(s);
@@ -344,17 +353,52 @@ fn sample_resources() {
     crate::model::set_resources(Some(crate::model::Resources { cpu, ram: if mem_ok { mem.WorkingSetSize as u64 } else { 0 } }));
 }
 
-fn fill_nav(s: &Studio) {
+/// The sections, or (while the search field holds text) the rows it found.
+pub(super) fn fill_nav(s: &Studio) {
     let nav = s.nav.get();
+    send(nav, WM_SETREDRAW, 0, 0);
     send(nav, LB_RESETCONTENT, 0, 0);
-    for sec in Section::ALL {
-        let t = wide(sec.title(s.lang.get()));
-        send(nav, LB_ADDSTRING, 0, t.as_ptr() as isize);
+    let searching = find::active(s);
+    if searching {
+        let f = s.find.borrow();
+        if f.hits.is_empty() {
+            let t = wide(dyn_settings::i18n::t_in(s.lang.get(), "studio.search.none"));
+            send(nav, LB_ADDSTRING, 0, t.as_ptr() as isize);
+        }
+        for h in &f.hits {
+            // The item's text is what screen readers say.
+            let t = wide(&format!("{}, {}", h.title, h.path));
+            send(nav, LB_ADDSTRING, 0, t.as_ptr() as isize);
+        }
+    } else {
+        for sec in Section::ALL {
+            let t = wide(sec.title(s.lang.get()));
+            send(nav, LB_ADDSTRING, 0, t.as_ptr() as isize);
+        }
+        send(nav, LB_SETCURSEL, s.section.get().index(), 0);
     }
-    send(nav, LB_SETCURSEL, s.section.get().index(), 0);
     let fonts = s.fonts.borrow().clone();
     send(nav, WM_SETFONT, fonts.nav.0 as usize, 1);
-    send(nav, LB_SETITEMHEIGHT, 0, scale(NAV_ITEM_H, s.dpi.get()) as isize);
+    send(nav, LB_SETITEMHEIGHT, 0, scale(if searching { NAV_HIT_H } else { NAV_ITEM_H }, s.dpi.get()) as isize);
+    send(nav, WM_SETREDRAW, 1, 0);
+    unsafe {
+        let _ = InvalidateRect(Some(nav), None, true);
+    }
+}
+
+/// Open search result `i`: its page, then ring its row for a moment.
+pub(super) fn jump(s: &Rc<Studio>, i: usize) {
+    let Some(t) = find::target(s, i) else { return };
+    select(s, t.section);
+    pane::flash_row(s, (t.group, t.row));
+}
+
+/// The search field's painted box (client pixels).
+fn search_box(s: &Studio) -> RECT {
+    let dpi = s.dpi.get();
+    let pad = scale(8, dpi);
+    let sb = scale(SIDEBAR_W, dpi);
+    RECT { left: pad + scale(2, dpi), top: pad, right: sb - pad - scale(2, dpi), bottom: pad + scale(SEARCH_H, dpi) }
 }
 
 /// Position the nav and the pane; extend the glass under the nav strip.
@@ -372,8 +416,20 @@ fn apply_layout(s: &Studio) {
     let sb = scale(SIDEBAR_W, dpi);
     let pad = scale(8, dpi);
     let footer = scale(36, dpi);
+    let b = search_box(s);
+    let search = s.search.get();
+    if !search.0.is_null() {
+        // One line of text in the middle of the painted box.
+        let fonts = s.fonts.borrow().clone();
+        let lh = fonts.line_height(fonts.nav);
+        let inset = scale(10, dpi);
+        unsafe {
+            let _ = SetWindowPos(search, None, b.left + inset, b.top + (b.bottom - b.top - lh) / 2, b.right - b.left - 2 * inset, lh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    let top = b.bottom + scale(8, dpi);
     unsafe {
-        let _ = SetWindowPos(nav, None, pad, pad, sb - 2 * pad, (rc.bottom - pad - footer).max(scale(NAV_ITEM_H, dpi)), SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(nav, None, pad, top, sb - 2 * pad, (rc.bottom - top - footer).max(scale(NAV_ITEM_H, dpi)), SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = SetWindowPos(pane_h, None, sb, 0, (rc.right - sb).max(1), rc.bottom.max(1), SWP_NOZORDER | SWP_NOACTIVATE);
         let margins = MARGINS { cxLeftWidth: sb, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: 0 };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
@@ -390,6 +446,8 @@ fn rebuild(s: &Rc<Studio>) {
     unsafe {
         let _ = SetWindowTextW(s.hwnd.get(), PCWSTR(title.as_ptr()));
     }
+    find::relabel(s);
+    find::rerun(s);
     fill_nav(s);
     apply_layout(s);
     pane::build(s);
@@ -412,7 +470,11 @@ fn draw_nav_item(s: &Studio, dis: &DRAWITEMSTRUCT) {
     let rc = dis.rcItem;
     let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
     let focused = dis.itemState.0 & ODS_FOCUS.0 != 0;
-    let Some(section) = Section::ALL.get(dis.itemID as usize).copied() else { return };
+    let searching = find::active(s);
+    let section = Section::ALL.get(dis.itemID as usize).copied();
+    if !searching && section.is_none() {
+        return;
+    }
     unsafe {
         // Black is transparent on the glass strip.
         FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
@@ -444,9 +506,34 @@ fn draw_nav_item(s: &Studio, dis: &DRAWITEMSTRUCT) {
         let old_font = SelectObject(hdc, fonts.nav.into());
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, if selected { pal::NAV_TEXT } else { pal::NAV_TEXT_DIM });
-        let mut text: Vec<u16> = section.title(s.lang.get()).encode_utf16().collect();
-        let mut r = RECT { left: pill.left + q(16), top: rc.top, right: pill.right - q(8), bottom: rc.bottom };
-        DrawTextW(hdc, &mut text, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        let flags = DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        if searching {
+            // Title over "Page › Group"; "No results" alone and dim.
+            let f = s.find.borrow();
+            match f.hits.get(dis.itemID as usize) {
+                Some(hit) => {
+                    let mid = rc.top + (rc.bottom - rc.top) / 2;
+                    let mut title: Vec<u16> = hit.title.encode_utf16().collect();
+                    let mut r = RECT { left: pill.left + q(16), top: rc.top + q(4), right: pill.right - q(8), bottom: mid + q(1) };
+                    DrawTextW(hdc, &mut title, &mut r, flags | DT_BOTTOM);
+                    SelectObject(hdc, fonts.nav_small.into());
+                    SetTextColor(hdc, pal::NAV_TEXT_DIM);
+                    let mut path: Vec<u16> = hit.path.encode_utf16().collect();
+                    let mut r = RECT { left: pill.left + q(16), top: mid + q(2), right: pill.right - q(8), bottom: rc.bottom - q(4) };
+                    DrawTextW(hdc, &mut path, &mut r, flags | DT_TOP);
+                }
+                None => {
+                    SetTextColor(hdc, pal::NAV_TEXT_DIM);
+                    let mut text: Vec<u16> = dyn_settings::i18n::t_in(s.lang.get(), "studio.search.none").encode_utf16().collect();
+                    let mut r = RECT { left: pill.left + q(16), top: rc.top, right: pill.right - q(8), bottom: rc.bottom };
+                    DrawTextW(hdc, &mut text, &mut r, flags | DT_VCENTER);
+                }
+            }
+        } else if let Some(section) = section {
+            let mut text: Vec<u16> = section.title(s.lang.get()).encode_utf16().collect();
+            let mut r = RECT { left: pill.left + q(16), top: rc.top, right: pill.right - q(8), bottom: rc.bottom };
+            DrawTextW(hdc, &mut text, &mut r, flags | DT_VCENTER);
+        }
         SelectObject(hdc, old_font);
     }
 }
@@ -458,6 +545,18 @@ fn paint_main(s: &Studio, hwnd: HWND) {
         let dpi = s.dpi.get();
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
+        // The search field's box; its edge lights up while the field has the keyboard.
+        if !s.search.get().0.is_null() {
+            let b = search_box(s);
+            let focused = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == s.search.get();
+            let pen = CreatePen(PS_SOLID, scale(1, dpi), if focused { pal::NAV_TEXT_DIM } else { pal::SEARCH_EDGE });
+            let old_b = SelectObject(hdc, s.brushes.search.into());
+            let old_p = SelectObject(hdc, pen.into());
+            let _ = RoundRect(hdc, b.left, b.top, b.right, b.bottom, scale(10, dpi), scale(10, dpi));
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(pen.into());
+        }
         let fonts = s.fonts.borrow().clone();
         let old_font = SelectObject(hdc, fonts.nav_small.into());
         SetBkMode(hdc, TRANSPARENT);
@@ -530,9 +629,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_CTLCOLORLISTBOX => LRESULT(unsafe { GetStockObject(BLACK_BRUSH) }.0 as isize),
+        WM_CTLCOLOREDIT if HWND(lparam.0 as *mut c_void) == s.search.get() => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            unsafe {
+                SetTextColor(hdc, pal::NAV_TEXT);
+                SetBkColor(hdc, pal::SEARCH_BG);
+            }
+            LRESULT(s.brushes.search.0 as isize)
+        }
         WM_MEASUREITEM => {
             let m = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
-            m.itemHeight = scale(NAV_ITEM_H, s.dpi.get()) as u32;
+            m.itemHeight = scale(if find::active(&s) { NAV_HIT_H } else { NAV_ITEM_H }, s.dpi.get()) as u32;
             LRESULT(1)
         }
         WM_DRAWITEM => {
@@ -543,10 +650,27 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let id = wparam.0 & 0xFFFF;
-            if HWND(lparam.0 as *mut c_void) == s.nav.get() && code == LBN_SELCHANGE {
-                let i = send(s.nav.get(), LB_GETCURSEL, 0, 0).0;
-                if let Some(sec) = usize::try_from(i).ok().and_then(|i| Section::ALL.get(i)) {
+            let from = HWND(lparam.0 as *mut c_void);
+            if from == s.nav.get() && code == LBN_SELCHANGE {
+                let i = usize::try_from(send(s.nav.get(), LB_GETCURSEL, 0, 0).0).ok();
+                if find::active(&s) {
+                    if let Some(i) = i {
+                        jump(&s, i);
+                    }
+                } else if let Some(sec) = i.and_then(|i| Section::ALL.get(i)) {
                     select(&s, *sec);
+                }
+            } else if from == s.search.get() && !from.0.is_null() {
+                match code {
+                    EN_CHANGE => find::on_change(&s),
+                    EN_SETFOCUS | EN_KILLFOCUS => {
+                        // The box's edge follows the focus.
+                        let b = search_box(&s);
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), Some(&b), true);
+                        }
+                    }
+                    _ => {}
                 }
             } else if id == IDCANCEL.0 as usize && lparam.0 == 0 {
                 unsafe {
