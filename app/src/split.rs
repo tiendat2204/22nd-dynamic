@@ -57,7 +57,7 @@ impl Island {
     /// 1 split; a spring may overshoot), body-local, y up.
     pub fn bubble(&self, t: f64) -> CGRect {
         let (_, band) = self.tl();
-        let b = split::bubble_rect(band, t as f32);
+        let b = fit(split::bubble_rect(band, t as f32), band.h);
         let (x, y, w, h) = (f64::from(b.x), f64::from(b.y), f64::from(b.w), f64::from(b.h));
         CGRect::new(CGPoint::new(x, self.h - y - h), CGSize::new(w, h))
     }
@@ -66,6 +66,18 @@ impl Island {
     fn centre_y(&self) -> f64 {
         self.h - self.band.min(self.h) / 2.0
     }
+}
+
+/// The bubble never stands taller than the band it sits on: on a short band
+/// (a notch lower than [`BUBBLE`]) it shrinks about its own centre, so the
+/// docked circle stays inside the island instead of poking out above and below.
+fn fit(b: Rect, band_h: f32) -> Rect {
+    let d = b.h.min(band_h.max(0.0));
+    if d >= b.h {
+        return b;
+    }
+    let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
+    Rect::new(cx - d / 2.0, cy - d / 2.0, d, d)
 }
 
 fn flip(p: split::Pt, h: f64) -> P {
@@ -77,7 +89,7 @@ fn flip(p: split::Pt, h: f64) -> P {
 /// changes nothing on screen), then the bubble circle and the bridge.
 pub fn outline(island: Island, t: f64) -> Vec<El> {
     let (isl, band) = island.tl();
-    let b = split::bubble_rect(band, t as f32);
+    let b = fit(split::bubble_rect(band, t as f32), band.h);
     let mb = split::metaball(isl, island.radius as f32, b);
     let rect = CGRect::new(CGPoint::ZERO, CGSize::new(island.w, island.h));
     let mut out = shape::outline(rect, island.radius, island.corners);
@@ -100,7 +112,11 @@ pub fn rim_cut(island: Island, open: bool) -> Vec<El> {
     const OUT: f64 = 200.0;
     let cap = island.radius.min(island.h / 2.0).max(0.0);
     let cy = island.centre_y();
-    let e = if open { f64::from(BUBBLE) / 2.0 + 1.0 } else { 0.0 };
+    // Wide enough for the bubble (and the bridge) to pass, but always leave
+    // at least RIM_KEEP of the top and bottom edge lit on a short island.
+    const RIM_KEEP: f64 = 1.5;
+    let band = island.band.min(island.h);
+    let e = if open { (f64::from(BUBBLE).min(band) / 2.0 + 1.0).min(band / 2.0 - RIM_KEEP).max(0.0) } else { 0.0 };
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
         [El::Move((x0, y0)), El::Line((x1, y0)), El::Line((x1, y1)), El::Line((x0, y1)), El::Close]
     };
@@ -188,6 +204,7 @@ mod tests {
 
     #[test]
     fn docked_bubble_and_bridge_stay_inside_the_island() {
+        // A band lower than BUBBLE (a short notch) shrinks the bubble to fit.
         for isl in [floating(), notch(), Island { w: 110.0, h: 30.0, radius: 15.0, corners: Corners::ALL, band: 30.0 }] {
             for (x, y) in points(&outline(isl, 0.0)[OUTLINE_ELEMENTS..]) {
                 assert!((0.0..=isl.w + 1e-6).contains(&x) && (-1e-6..=isl.h + 1e-6).contains(&y), "{isl:?} ({x}, {y})");
@@ -238,10 +255,20 @@ mod tests {
         let (x0, y0, y1) = (hole[0].0, hole[0].1, hole[2].1);
         assert_eq!(x0, isl.w - 18.0, "starts where the right cap begins");
         assert!(y0 > 0.0 && y1 < isl.h, "keeps the top and bottom edges lit");
-        assert!(y1 - y0 >= f64::from(BUBBLE));
+        assert!(y1 - y0 >= f64::from(BUBBLE).min(isl.h) - 3.0, "wide enough for the bubble to pass");
         // Closed: a zero-height hole on the centre line.
         let hole = points(&closed[5..]);
         assert_eq!(hole[0].1, hole[2].1);
+    }
+
+    #[test]
+    fn bubble_fits_a_band_lower_than_bubble() {
+        let short = Island { w: 200.0, h: 30.0, radius: 15.0, corners: Corners::ALL, band: 30.0 };
+        let b = short.bubble(1.0);
+        assert_eq!((b.size.width, b.size.height), (30.0, 30.0));
+        assert_eq!(b.origin.y + b.size.height / 2.0, 15.0, "keeps its centre on the band");
+        // A tall enough band keeps the full size.
+        assert_eq!(floating().bubble(1.0).size.height, f64::from(BUBBLE));
     }
 
     #[test]
