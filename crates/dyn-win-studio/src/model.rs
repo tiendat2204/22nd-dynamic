@@ -998,10 +998,14 @@ mod tests {
         let mut c = Config::default();
         set(&mut c, 1);
         assert_eq!(c.media.visualizer_style, VisualizerStyle::Pulse);
-        assert!(matches!(row.desc, Desc::Text(d) if d.contains("this PC")), "the Windows wording");
-        let system = en(Section::System);
-        let huds = find(&system, "Keyboard & device HUDs");
-        assert!(matches!(huds.desc, Desc::Text(d) if d.contains("USB")), "the Windows wording");
+        // The ".win" wording is picked at compile time (`i18n::PLATFORM_SUFFIX`), so it
+        // only shows when the tests run on Windows.
+        if cfg!(windows) {
+            assert!(matches!(row.desc, Desc::Text(d) if d.contains("this PC")), "the Windows wording");
+            let system = en(Section::System);
+            let huds = find(&system, "Keyboard & device HUDs");
+            assert!(matches!(huds.desc, Desc::Text(d) if d.contains("USB")), "the Windows wording");
+        }
     }
 
     #[test]
@@ -1016,7 +1020,9 @@ mod tests {
         assert_eq!(c.motion.style, MotionStyle::Off);
         set(&mut c, 0);
         assert_eq!(c.motion.style, MotionStyle::Snappy);
-        assert!(matches!(row.desc, Desc::Text(d) if d.contains("animation effects")), "the Windows wording");
+        if cfg!(windows) {
+            assert!(matches!(row.desc, Desc::Text(d) if d.contains("animation effects")), "the Windows wording");
+        }
         let glass = en(Section::Glass);
         let Control::Toggle { get, set } = &find(&glass, "Specular highlights").control else { panic!() };
         assert!(get(&Config::default()));
