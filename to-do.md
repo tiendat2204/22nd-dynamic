@@ -69,6 +69,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
   - [x] macOS levels remembered across restarts (`media.app_levels`, 50 apps, LRU) + Studio "Reset all"; Windows relies on its own session memory; hand check pending — HANDOFF "Per-app volume mixer › Remembered levels"
 - [ ] Focus/DND, call activity, multi-display follow
 - [x] AI quota ring + reset countdown (Claude Code / Codex; Studio › System › AI usage, off by default) — built on `feat-quota`, hand check pending (HANDOFF › AI quota)
+- [x] Developer: Rex terminal (commands running, block waiting for you / done / error, click focuses it) and "long command finished" (Rex + shell snippets in `assets/shell/`), Studio › System › Developer — hand check pending on the Mac; Windows: long-command card only, needs `22nd-notify command-done` from the agents lane (HANDOFF "Developer")
 - [ ] Lua `init.lua` config/scripting (Rex-style): keys, actions, event hooks
 - [ ] Ideas list: `docs/research/2026-12-10-other-islands.md`, `docs/research/2026-12-10-apple-island-motion.md`
 
