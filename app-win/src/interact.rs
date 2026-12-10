@@ -81,6 +81,13 @@ fn on_key(e: KeyEvent) {
         KeyEvent::Command(KeyCommand::TogglePlay) => controller::action("toggle"),
         KeyEvent::Command(KeyCommand::Page(step)) => step_pages(step),
         KeyEvent::Command(KeyCommand::Close) => close(true),
+        // The Dev page's rows (Rex's Activity keys); elsewhere nothing.
+        KeyEvent::Command(KeyCommand::Row(step)) => log_err("dev keys", with_island(|i| i.dev_page_select(step).map(|_| ()))),
+        KeyEvent::Command(KeyCommand::Open) => {
+            if let Some(a) = with_island(|i| i.dev_page_selected()).flatten() {
+                crate::dev::run_action(&a);
+            }
+        }
         KeyEvent::Deactivated => {
             // Clicked elsewhere: close like a pointer leaving, unless pinned or hovered.
             let keep = with_island(|i| i.input_state().keep_expanded).unwrap_or(true) || crate::input::pointer_inside();

@@ -89,6 +89,104 @@ pub fn valid_id(id: &str) -> bool {
     ok("session:") || ok("block:")
 }
 
+/// A Rex window (tab) id: `window:` + uuid-ish characters only.
+pub fn valid_window(id: &str) -> bool {
+    id.strip_prefix("window:").is_some_and(|rest| !rest.is_empty() && rest.len() <= 64 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+// ---------------------------------------------------------------- seen
+
+/// Done / Error reports the user has seen ([`rex::SeenSet`]), kept in one
+/// small text file so "seen" survives a relaunch and a reconnect: a card
+/// for a seen report is never raised again.
+pub mod seen {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use dyn_core::rex::SeenSet;
+
+    static STORE: Mutex<Option<(Option<PathBuf>, SeenSet)>> = Mutex::new(None);
+
+    fn with<R>(f: impl FnOnce(&mut Option<PathBuf>, &mut SeenSet) -> R) -> R {
+        let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, set) = g.get_or_insert_with(|| (None, SeenSet::default()));
+        f(path, set)
+    }
+
+    /// Keep the set in `path` (read it now; written on each change).
+    pub fn init(path: PathBuf) {
+        let set = std::fs::read_to_string(&path).map(|t| SeenSet::parse(&t)).unwrap_or_default();
+        with(|p, s| {
+            *p = Some(path);
+            *s = set;
+        });
+    }
+
+    pub fn contains(key: &str) -> bool {
+        with(|_, s| s.contains(key))
+    }
+
+    /// The user saw report `key`: remember it (and save, when it is new).
+    pub fn mark(key: &str) {
+        let save = with(|p, s| s.insert(key).then(|| p.clone().map(|p| (p, s.to_text()))).flatten());
+        if let Some((path, text)) = save {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- rex do
+
+/// The two Rex client actions the island may ask for, each on the user's
+/// own click: "Later" (`client.tab.unread`: the pane keeps its unread dot,
+/// nothing re-alerts) and "Mute" (`client.tab.mute`). They need Rex's
+/// Settings › General › Remote Control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DoAction {
+    Later { block: String },
+    Mute { window: String },
+}
+
+impl DoAction {
+    /// `rex do …` arguments, or `None` for an invalid id.
+    pub fn args(&self) -> Option<Vec<String>> {
+        let (action, arg) = match self {
+            DoAction::Later { block } if block.starts_with("block:") && valid_id(block) => ("client.tab.unread", vec![format!("block_id={block}"), "unread=true".into()]),
+            DoAction::Mute { window } if valid_window(window) => ("client.tab.mute", vec![format!("window_id={window}"), "muted=true".into()]),
+            _ => return None,
+        };
+        let mut a: Vec<String> = ["--autostart=false", CALL_TIMEOUT, "do", action].map(String::from).to_vec();
+        a.extend(arg);
+        Some(a)
+    }
+}
+
+/// Whether Rex accepts `rex do` client actions (Remote Control on):
+/// `None` until the first Rex card probed it ([`Hub::probe_remote_control`]).
+pub fn remote_control() -> Option<bool> {
+    match REMOTE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+static REMOTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Debug demos only (`demo-command:rex`): pretend the probe answered.
+#[doc(hidden)]
+pub fn demo_remote_control(ok: bool) {
+    set_remote(ok);
+}
+
+fn set_remote(ok: bool) {
+    REMOTE.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Call {
     /// The CLI arguments (after the binary), or `None` for an invalid id.
     pub fn args(&self) -> Option<Vec<String>> {
@@ -121,6 +219,11 @@ pub fn events_args() -> Vec<String> {
 /// `rex focus -s <session> <block>`: the user clicked a Rex card. `None`
 /// for an invalid id.
 pub fn focus_args(session: &str, block: &str) -> Option<Vec<String>> {
+    // An agent card knows only its pane (`$REX_BLOCK`): a full block id is
+    // a target of its own.
+    if session.is_empty() {
+        return (valid_id(block) && block.starts_with("block:")).then(|| ["--autostart=false", CALL_TIMEOUT, "focus", block].map(String::from).to_vec());
+    }
     (valid_id(session) && valid_id(block)).then(|| ["--autostart=false", CALL_TIMEOUT, "focus", "-s", session, block].map(String::from).to_vec())
 }
 
@@ -360,6 +463,22 @@ impl Watcher {
         bin.is_some_and(|bin| focus_with(&Cli { bin, server: self.shared.server.clone() }, session, block))
     }
 
+    /// Run a client action (the user's click) off the caller's thread;
+    /// `done(accepted)` runs there when Rex answered. False at once before
+    /// the watcher has connected once, or for an invalid id.
+    pub fn perform(&self, a: &DoAction, done: impl FnOnce(bool) + Send + 'static) -> bool {
+        let bin = self.shared.bin.lock().ok().and_then(|b| b.clone());
+        let Some(cmd) = bin.and_then(|bin| Cli { bin, server: self.shared.server.clone() }.command(a.args()?)) else { return false };
+        let mut cmd = cmd;
+        thread::Builder::new()
+            .name("rex-do".into())
+            .spawn(move || {
+                let ok = cmd.stdout(Stdio::null()).status().is_ok_and(|s| s.success());
+                done(ok);
+            })
+            .is_ok()
+    }
+
     /// Stop: the `rex events` child is killed before this returns.
     pub fn stop(&self) {
         if let Ok(mut c) = self.shared.ctl.lock() {
@@ -423,6 +542,7 @@ pub fn tag_remote(host: &str, ev: DevEvent) -> DevEvent {
             DevEvent::RexRunning(list.into_iter().map(|b| RunningBlock { label: rex_hosts::with_host(&b.label, host), ..b }).collect())
         }
         DevEvent::RexStatus(ch) => DevEvent::RexStatus(StatusChange { label: rex_hosts::with_host(&ch.label, host), ..ch }),
+        DevEvent::RexNotice(n) => DevEvent::RexNotice(rex::RexNotice { label: rex_hosts::with_host(&n.label, host), ..n }),
         DevEvent::CommandDone(mut ev) => {
             if let CommandSource::Rex { label, .. } = &mut ev.source {
                 *label = rex_hosts::with_host(label, host);
@@ -492,9 +612,12 @@ fn refresh_session(cli: &Cli, b: &mut Boards, session: &str) {
             seed_block(cli, b, session, &block);
         }
     }
-    if let Some((id, focused)) = cli.call(&Call::View { session: session.into() }).and_then(|j| rex::parse_view(&j)) {
-        if id == session {
-            b.rex.set_view(session, focused);
+    if let Some(json) = cli.call(&Call::View { session: session.into() }) {
+        if let Some((id, focused)) = rex::parse_view(&json) {
+            if id == session {
+                b.rex.set_view(session, focused);
+                b.rex.set_windows(session, &rex::parse_view_windows(&json));
+            }
         }
     }
 }
@@ -579,8 +702,11 @@ fn connect(sh: &Shared, sink: &EventSink, cli: &Cli) {
     let t0 = Instant::now();
     let emit = |out: RexOut| {
         sink(Event::Dev(match out {
+            // A Done / Error the user already saw (this run or an earlier one) stays seen.
+            RexOut::Status(ch) if matches!(ch.state, RexState::Done | RexState::Error) && seen::contains(&ch.seen_key) => return,
             RexOut::Status(ch) => DevEvent::RexStatus(ch),
             RexOut::Done(ev) => DevEvent::CommandDone(ev),
+            RexOut::Notice(n) => DevEvent::RexNotice(n),
         }))
     };
     let mut boards = Boards::default();
@@ -739,6 +865,10 @@ impl HubState {
                 }
                 out.push(DevEvent::RexStatus(ch));
             }
+            DevEvent::RexNotice(n) => {
+                self.sessions.insert(n.session_id.clone(), server.to_string());
+                out.push(DevEvent::RexNotice(n));
+            }
             DevEvent::CommandDone(ev) => {
                 if let CommandSource::Rex { session_id, .. } = &ev.source {
                     self.sessions.insert(session_id.clone(), server.to_string());
@@ -769,20 +899,16 @@ impl HubState {
                 }
             }
             DevEvent::RexGone => {
-                // A remote host went: only its activities go.
-                self.running.remove(server);
-                self.sessions.retain(|_, s| s != server);
+                // A remote host stopped answering: its running blocks stay,
+                // dimmed as "Waiting" (Rex's look for an unreachable host),
+                // until it answers again (its next list replaces them) or is
+                // turned off ([`Hub::set_remotes`]); its cards go.
+                if let Some(list) = self.running.get_mut(server) {
+                    list.iter_mut().for_each(|b| b.stale = true);
+                }
                 out.push(DevEvent::RexRunning(self.all_running()));
                 for (session_id, block_id) in self.blocked.remove(server).unwrap_or_default() {
-                    out.push(DevEvent::RexStatus(StatusChange {
-                        session_id,
-                        block_id,
-                        label: String::new(),
-                        state: RexState::Idle,
-                        app: String::new(),
-                        title: String::new(),
-                        msg: String::new(),
-                    }));
+                    out.push(DevEvent::RexStatus(StatusChange { session_id, block_id, state: RexState::Idle, ..Default::default() }));
                 }
                 for (block_id, port) in self.ports.remove(server).unwrap_or_default() {
                     out.push(DevEvent::PortClosed { block_id, port });
@@ -856,6 +982,16 @@ impl Hub {
     pub fn set_remotes(&mut self, labels: &[String]) {
         let want = rex_hosts::watch_list(labels);
         self.remotes.retain(|l, _| want.contains(l)); // Drop stops the rest.
+        // A host turned off: its (possibly "Waiting") rows go now.
+        let dropped = self.state.lock().ok().map(|mut s| {
+            let before = s.running.len();
+            s.running.retain(|server, _| server.is_empty() || want.contains(server));
+            s.sessions.retain(|_, server| server.is_empty() || want.contains(server));
+            (s.running.len() != before).then(|| s.all_running())
+        });
+        if let Some(Some(list)) = dropped {
+            (self.sink)(Event::Dev(DevEvent::RexRunning(list)));
+        }
         for l in want {
             if !self.remotes.contains_key(&l) {
                 if let Some(w) = start_remote_with(self.sink_for(&l), &l, self.find.clone()) {
@@ -876,6 +1012,40 @@ impl Hub {
         match self.remotes.get(&server) {
             Some(w) => w.focus(session, block),
             None => self.local.as_ref().is_some_and(|w| w.focus(session, block)),
+        }
+    }
+
+    fn watcher_for(&self, session: &str) -> Option<&Watcher> {
+        let server = self.state.lock().ok().and_then(|s| s.sessions.get(session).cloned()).unwrap_or_default();
+        match self.remotes.get(&server) {
+            Some(w) => Some(w),
+            None => self.local.as_ref(),
+        }
+    }
+
+    /// A client action on the server `session` belongs to (the user's click
+    /// on Later / Mute); `done(accepted)` on a worker thread.
+    pub fn perform(&self, session: &str, a: &DoAction, done: impl FnOnce(bool) + Send + 'static) -> bool {
+        self.watcher_for(session).is_some_and(|w| w.perform(a, done))
+    }
+
+    /// Once per run, when the first Rex card shows: does Rex accept client
+    /// actions (Remote Control)? Asks it to mark that card's own pane unread
+    /// (which Rex has already done for a Done / Error / Blocked pane), so the
+    /// probe changes nothing the user sees. [`remote_control`] holds the
+    /// answer; `done` runs (on a worker thread) once it is known.
+    pub fn probe_remote_control(&self, session: &str, block: &str, done: impl FnOnce(bool) + Send + 'static) {
+        use std::sync::atomic::Ordering;
+        if remote_control().is_some() || PROBING.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let started = self.perform(session, &DoAction::Later { block: block.to_string() }, move |ok| {
+            set_remote(ok);
+            PROBING.store(false, Ordering::Relaxed);
+            done(ok);
+        });
+        if !started {
+            PROBING.store(false, Ordering::Relaxed);
         }
     }
 
@@ -946,6 +1116,36 @@ mod tests {
         assert_eq!(Call::View { session: "x".into() }.args(), None);
         assert_eq!(focus_args(S, "block:\"}"), None);
         assert_eq!(focus_args(S, B).unwrap()[2..], ["focus", "-s", S, B]);
+        assert_eq!(focus_args("", B).unwrap()[2..], ["focus", B], "a pane on its own");
+        assert_eq!(focus_args("", S), None);
+        assert_eq!(focus_args("", "--x"), None);
+    }
+
+    #[test]
+    fn client_actions_are_checked_and_never_autostart() {
+        let later = DoAction::Later { block: B.into() }.args().unwrap();
+        assert_eq!(later, ["--autostart=false", CALL_TIMEOUT, "do", "client.tab.unread", &format!("block_id={B}"), "unread=true"]);
+        let w = "window:01a258a1-2192-7d0b-a07c-0000000000aa";
+        let mute = DoAction::Mute { window: w.into() }.args().unwrap();
+        assert_eq!(mute[2..], ["do", "client.tab.mute", &format!("window_id={w}"), "muted=true"]);
+        for bad in ["", "--x", "block:a b", "session:x", "window:1;x"] {
+            assert_eq!(DoAction::Later { block: bad.into() }.args(), None, "{bad}");
+            assert_eq!(DoAction::Mute { window: bad.into() }.args(), None, "{bad}");
+        }
+        assert_eq!(DoAction::Mute { window: B.into() }.args(), None, "a block is not a window");
+    }
+
+    #[test]
+    fn seen_reports_persist_in_their_file() {
+        let path = std::env::temp_dir().join(format!("dyn-rex-seen-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        seen::init(path.clone());
+        assert!(!seen::contains("block:1|x|t"));
+        seen::mark("block:1|x|t");
+        assert!(seen::contains("block:1|x|t"));
+        seen::init(path.clone());
+        assert!(seen::contains("block:1|x|t"), "read back after a relaunch");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1077,9 +1277,12 @@ mod tests {
 
     #[test]
     fn remote_events_carry_the_host() {
-        let run = RunningBlock { session_id: S.into(), block_id: B.into(), label: "api".into(), command: "cargo".into() };
+        let run = RunningBlock { session_id: S.into(), block_id: B.into(), label: "api".into(), command: "cargo".into(), ..Default::default() };
         let DevEvent::RexRunning(r) = tag_remote("studio", DevEvent::RexRunning(vec![run])) else { panic!() };
         assert_eq!(r[0].label, "api · studio");
+        let note = rex::RexNotice { label: "api".into(), bell: true, ..Default::default() };
+        let DevEvent::RexNotice(n) = tag_remote("studio", DevEvent::RexNotice(note)) else { panic!() };
+        assert_eq!(n.label, "api · studio");
         let DevEvent::PortOpened(c) = tag_remote("studio", DevEvent::PortOpened(card(B, 3000))) else { panic!() };
         assert_eq!((c.host.as_deref(), c.openable(), c.title().as_str()), (Some("studio"), false, "studio:3000"));
         let done = dyn_core::dev::CommandEvent {
@@ -1096,28 +1299,23 @@ mod tests {
     #[test]
     fn the_hub_merges_servers_and_cleans_up_after_a_host() {
         let mut h = HubState::default();
-        let run = |s: &str, b: &str| RunningBlock { session_id: s.into(), block_id: b.into(), label: String::new(), command: "x".into() };
+        let run = |s: &str, b: &str| RunningBlock { session_id: s.into(), block_id: b.into(), command: "x".into(), ..Default::default() };
         assert_eq!(h.route("", DevEvent::RexRunning(vec![run("session:l", "block:l")])), [DevEvent::RexRunning(vec![run("session:l", "block:l")])]);
         let out = h.route("studio", DevEvent::RexRunning(vec![run("session:r", "block:r")]));
         assert_eq!(out, [DevEvent::RexRunning(vec![run("session:l", "block:l"), run("session:r", "block:r")])]);
         // Only this machine's on-screen blocks count.
         assert!(h.route("studio", DevEvent::RexOnScreen(vec!["block:r".into()])).is_empty());
         assert_eq!(h.route("", DevEvent::RexOnScreen(vec![])).len(), 1);
-        let blocked = StatusChange {
-            session_id: "session:r".into(),
-            block_id: "block:r".into(),
-            label: "api · studio".into(),
-            state: RexState::Blocked,
-            app: String::new(),
-            title: String::new(),
-            msg: String::new(),
-        };
+        let blocked =
+            StatusChange { session_id: "session:r".into(), block_id: "block:r".into(), label: "api · studio".into(), state: RexState::Blocked, ..Default::default() };
         h.route("studio", DevEvent::RexStatus(blocked));
         h.route("studio", DevEvent::PortOpened(card("block:r", 3000)));
         assert_eq!(h.sessions.get("session:r").map(String::as_str), Some("studio"));
-        // The host goes: its pill entries, waiting card and port card go; the local ones stay.
+        // The host stops answering: its rows stay as "Waiting" (stale), its
+        // waiting card and port card go; the local ones stay as they were.
         let out = h.route("studio", DevEvent::RexGone);
-        assert_eq!(out[0], DevEvent::RexRunning(vec![run("session:l", "block:l")]));
+        let stale = RunningBlock { stale: true, ..run("session:r", "block:r") };
+        assert_eq!(out[0], DevEvent::RexRunning(vec![run("session:l", "block:l"), stale]));
         assert!(matches!(&out[1], DevEvent::RexStatus(c) if c.state == RexState::Idle && c.block_id == "block:r"));
         assert_eq!(out[2], DevEvent::PortClosed { block_id: "block:r".into(), port: 3000 });
         assert_eq!(out.len(), 3);

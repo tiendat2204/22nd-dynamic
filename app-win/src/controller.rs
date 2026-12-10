@@ -505,6 +505,7 @@ fn handle(ev: Event) {
             if let Event::Agent(a) = &ev {
                 if settings::read(|c| c.agents.enabled) {
                     crate::dev_page::on_agent(&a.msg);
+                    crate::dev::on_agent(&a.msg);
                 }
             }
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
@@ -830,6 +831,7 @@ pub(crate) fn publish_live() {
         update_line: crate::update::status_line(lang),
         update_available: crate::update::available(),
         rex_hosts_line: crate::dev::hosts_line(lang),
+        rex_remote_refused: dyn_rex::remote_control() == Some(false),
     };
     if dyn_win_studio::live_status() != live {
         dyn_win_studio::set_live_status(live);

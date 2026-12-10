@@ -116,6 +116,71 @@ pub struct AgentMsg {
     pub always_rule: String,
     /// Request number assigned by the listener (pairs a withdrawal with its request).
     pub ask_id: u64,
+    /// The Rex pane the agent runs in (`$REX_BLOCK`, which the hook inherits),
+    /// or empty: its card opens that pane, and Rex's own status card for the
+    /// same pane is not shown ([`AgentBlocks`]).
+    pub rex_block: String,
+}
+
+/// A Rex block id as the bridge may pass it: `block:` + up to 64 of
+/// `[A-Za-z0-9-]` (never a flag, never JSON- or shell-breaking).
+pub fn valid_rex_block(id: &str) -> bool {
+    id.strip_prefix("block:").is_some_and(|r| !r.is_empty() && r.len() <= 64 && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// Which Rex pane each agent session lives in (from [`AgentMsg::rex_block`]):
+/// one card per pane, the agent's (it has Allow / Deny and the tool), so
+/// Rex's status card for that pane stays away while the session lives.
+#[derive(Clone, Debug, Default)]
+pub struct AgentBlocks {
+    /// (session key, block), newest last.
+    links: Vec<(u64, String)>,
+}
+
+impl AgentBlocks {
+    /// Sessions remembered at most (the oldest go first).
+    pub const MAX: usize = 32;
+
+    /// Fold a message. Returns the block when this message newly ties a
+    /// session to it (the app takes Rex's card for that block away).
+    pub fn observe(&mut self, msg: &AgentMsg) -> Option<String> {
+        let key = session_key(msg.source, &msg.session);
+        if msg.phase == Phase::Ended {
+            self.links.retain(|(k, _)| *k != key);
+            return None;
+        }
+        if msg.source == Source::Script || !valid_rex_block(&msg.rex_block) {
+            return None;
+        }
+        if self.links.iter().any(|(k, b)| *k == key && *b == msg.rex_block) {
+            return None;
+        }
+        self.links.retain(|(k, _)| *k != key);
+        if self.links.len() >= Self::MAX {
+            self.links.remove(0);
+        }
+        self.links.push((key, msg.rex_block.clone()));
+        Some(msg.rex_block.clone())
+    }
+
+    /// An agent session lives in Rex block `block`.
+    pub fn covers(&self, block: &str) -> bool {
+        self.links.iter().any(|(_, b)| b == block)
+    }
+
+    /// The Rex block session `key` lives in.
+    pub fn block_of(&self, key: u64) -> Option<&str> {
+        self.links.iter().find(|(k, _)| *k == key).map(|(_, b)| b.as_str())
+    }
+
+    pub fn clear(&mut self) {
+        self.links.clear();
+    }
+
+    /// Every (session key, block).
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.links.iter().map(|(k, b)| (*k, b.as_str()))
+    }
 }
 
 /// Characters that can hide or reorder what is shown: the whole Unicode
@@ -205,6 +270,9 @@ impl AgentMsg {
             self.icon.clear();
         }
         self.always_rule = clean(&self.always_rule, TEXT_MAX);
+        if !valid_rex_block(&self.rex_block) {
+            self.rex_block.clear();
+        }
         // "Always Allow" needs a rule we can show, and a request shown in full.
         self.can_always = self.can_always
             && !self.always_rule.is_empty()
@@ -281,7 +349,9 @@ pub fn session_key(source: Source, session: &str) -> u64 {
     h.max(1)
 }
 
-/// What the app shows for a session after a message.
+/// What the app shows for a session after a message (one per message,
+/// consumed at once: its size does not matter).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     /// Nothing changes on screen.
@@ -754,6 +824,28 @@ mod tests {
         assert!(r.answered());
         assert_eq!(rx.try_recv(), Ok(Decision::Deny));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rex_blocks_are_checked_and_tie_one_pane_to_a_session() {
+        const B: &str = "block:01a258a1-2192-7d0b-a07c-000000000000";
+        for bad in ["", "block:", "--x", "block:a b", "block:a\"b", "session:x", "block:a;rm"] {
+            assert_eq!(AgentMsg { rex_block: bad.into(), ..Default::default() }.sanitized().rex_block, "", "{bad}");
+        }
+        assert_eq!(AgentMsg { rex_block: B.into(), ..Default::default() }.sanitized().rex_block, B);
+        let mut links = AgentBlocks::default();
+        let m = |phase, block: &str| AgentMsg { rex_block: block.into(), ..msg(phase, "s") };
+        assert_eq!(links.observe(&m(Phase::Working, B)).as_deref(), Some(B), "newly tied");
+        assert_eq!(links.observe(&m(Phase::Done, B)), None, "already known");
+        assert!(links.covers(B) && links.block_of(K("s")) == Some(B));
+        assert_eq!(links.observe(&m(Phase::Working, "")), None, "no block: the link stays");
+        assert!(links.covers(B));
+        links.observe(&m(Phase::Ended, ""));
+        assert!(!links.covers(B), "the session ended");
+        let script = AgentMsg { source: Source::Script, rex_block: B.into(), ..msg(Phase::Info, "x") };
+        assert_eq!(links.observe(&script), None);
+        // Sub-agents report as Working (hooks), never Done.
+        assert_eq!(kind(&AgentBoard::new().apply(plain(Phase::Working, "s"), true, 30.0)), Some(Kind::Agent));
     }
 
     #[test]

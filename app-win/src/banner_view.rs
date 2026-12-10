@@ -58,6 +58,8 @@ pub(super) struct BannerView {
     /// The icon bytes last handed to the image (by pointer), so a re-render
     /// doesn't copy them again.
     icon_of: Cell<usize>,
+    /// The pointer is over the island (the × shows).
+    hover: Cell<bool>,
 }
 
 impl BannerView {
@@ -79,10 +81,12 @@ impl BannerView {
         let header = text(HEADER)?;
         let title = text(TITLE_TEXT)?;
         let body = text(BODY)?;
-        let (close_disc, _) = solid(c, &root, (1.0, 1.0, 1.0, CLOSE_DISC))?;
+        // The ×: a dark disc with a hairline (it may sit over the icon), shown on hover.
+        let (close_disc, _) = solid(c, &root, (0.18, 0.18, 0.2, 0.96))?;
         let close_clip = round_clip(c, &close_disc, (banner::CLOSE_SIDE, banner::CLOSE_SIDE), banner::CLOSE_SIDE / 2.0)?;
+        // No glyph until hovered ([`BannerView::set_hover`]).
         let close = text(TextStyle::icon(CLOSE_GLYPH, label(Label::Primary)))?;
-        close.set_text(&glyph_str("xmark"))?;
+        close_disc.SetIsVisible(false)?;
         let (copy_pill, copy_brush) = solid(c, &root, (1.0, 1.0, 1.0, CLOSE_DISC))?;
         let copy_clip = round_clip(c, &copy_pill, (80.0, banner::COPY_H), banner::COPY_H / 2.0)?;
         let copy_glyph = text(TextStyle::icon(COPY_GLYPH, label(Label::Primary)))?;
@@ -106,6 +110,7 @@ impl BannerView {
             copy_glyph,
             copy_label,
             icon_of: Cell::new(0),
+            hover: Cell::new(false),
         })
     }
 
@@ -113,15 +118,40 @@ impl BannerView {
         self.root.SetIsVisible(on)
     }
 
-    /// Body lines `b` needs (1–2) in the banner's text column.
-    pub(super) fn lines_for(r: &Renderer, b: &Banner, lang: Language) -> Result<u8> {
+    /// Body lines `b` needs (1–2) in a text column `w` wide.
+    fn lines_in(r: &Renderer, b: &Banner, lang: Language, w: f32) -> Result<u8> {
         let l = banner::lines(b, lang);
         if l.body.is_empty() {
             return Ok(1);
         }
         let mut one = BODY;
         one.lines = 1;
-        Ok(banner::body_lines(r.measure(&l.body, &one)?, Layout::text_w()))
+        Ok(banner::body_lines(r.measure(&l.body, &one)?, w))
+    }
+
+    /// The banner's layout: a card with an action (Copy code, a meeting's
+    /// Join, a port's Open, Update) gets its trailing capsule (the body
+    /// measured beside it); a notification the plain layout.
+    pub(super) fn layout_for(r: &Renderer, b: &Banner, lang: Language) -> Result<Layout> {
+        if b.otp.is_none() && b.join.is_none() && !b.update {
+            return Ok(Layout::new(Self::lines_in(r, b, lang, Layout::text_w())?));
+        }
+        let key = match (&b.otp, b.update) {
+            (Some(_), _) => None,
+            (None, true) => Some("update.update"),
+            (None, false) if crate::dev::is_port_banner(b) => Some("dev.ports.open"),
+            (None, false) => Some("calendar.join"),
+        };
+        let w = Self::copy_width(r, lang, key)?;
+        Ok(Layout::with_action(Self::lines_in(r, b, lang, Layout::action_text_w(w))?, w))
+    }
+
+    /// The pointer is over the island: the × shows (hover only, Apple / Rex).
+    pub(super) fn set_hover(&self, on: bool) -> Result<()> {
+        self.hover.set(on);
+        self.close_disc.SetIsVisible(on)?;
+        // A text surface shows whenever it has text: the glyph comes and goes.
+        self.close.set_text(&if on { glyph_str("xmark") } else { String::new() })
     }
 
     /// The button's width for its label in `lang`: "Copy code" (and

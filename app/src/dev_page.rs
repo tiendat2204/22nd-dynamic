@@ -171,7 +171,7 @@ pub fn demo(kind: &str) {
         b.on_agent(&agent(Source::Claude, "a", Phase::Working, "22nd-dynamic"), t0 - 754.0);
         b.on_agent(&agent(Source::Codex, "b", Phase::Ask, "website"), t0 - 41.0);
         b.on_agent(&agent(Source::Claude, "c", Phase::Done, "api-server"), t0 - 380.0);
-        let block = |s: &str, l: &str, c: &str| RunningBlock { session_id: format!("session:{s}"), block_id: format!("block:{s}"), label: l.into(), command: c.into() };
+        let block = |s: &str, l: &str, c: &str| RunningBlock { session_id: format!("session:{s}"), block_id: format!("block:{s}"), label: l.into(), command: c.into(), ..Default::default() };
         b.set_running(&[block("1", "api", "cargo"), block("2", "web", "pnpm")], t0 - 96.0);
         b.set_progress("block:1", Some(Progress { fraction: 0.66, label: "287/432".into() }));
         b.port_opened(PortCard { session_id: "session:2".into(), block_id: "block:2".into(), port: 5173, program: "vite".into(), label: "web".into(), host: None });

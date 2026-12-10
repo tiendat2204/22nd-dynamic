@@ -86,6 +86,12 @@ impl CommandEvent {
         self.exit.map(|c| c == 0)
     }
 
+    /// The user cancelled it (Ctrl+C: exit 130 from a POSIX shell, or
+    /// Windows' `STATUS_CONTROL_C_EXIT`): not "done", so no card (Rex's rule).
+    pub fn cancelled(&self) -> bool {
+        matches!(self.exit, Some(130) | Some(-1_073_741_510))
+    }
+
     /// The Rex block this ran in, if known (either source).
     pub fn rex_block(&self) -> Option<&str> {
         match &self.source {
@@ -120,6 +126,8 @@ pub enum DevEvent {
     PortOpened(crate::rex_ports::PortCard),
     /// That port closed, or its block / host went away: drop its card silently.
     PortClosed { block_id: String, port: u16 },
+    /// A terminal's own notification (OSC 9 / 777) or bell in a Rex block.
+    RexNotice(crate::rex::RexNotice),
 }
 
 // ---------------------------------------------------------------- names
@@ -389,7 +397,7 @@ impl DevRules {
     /// that ran it is not the frontmost app (unless "always show").
     pub fn should_show(&self, ev: &CommandEvent, terminal_frontmost: bool) -> bool {
         let long = ev.duration_ms.is_some_and(|ms| ms >= u64::from(self.threshold_secs) * 1000);
-        long && !is_ignored(&ev.name, &self.ignore) && (self.always_show || !terminal_frontmost)
+        long && !ev.cancelled() && !is_ignored(&ev.name, &self.ignore) && (self.always_show || !terminal_frontmost)
     }
 }
 
@@ -673,6 +681,10 @@ mod tests {
         assert!(!r.should_show(&unknown, false), "an unknown duration never counts");
         let always = DevRules { always_show: true, ..DevRules::default() };
         assert!(always.should_show(&shell("cargo build", 0, 12_000), true));
+        // Cancelled (Ctrl+C) is not done, even with "always show".
+        assert!(!always.should_show(&shell("cargo build", 130, 60_000), false));
+        assert!(!r.should_show(&shell("cargo build", -1_073_741_510, 60_000), false));
+        assert!(shell("x", 130, 1).cancelled() && !shell("x", 1, 1).cancelled());
     }
 
     #[test]

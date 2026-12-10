@@ -18,11 +18,24 @@
 //! - `block_closed`, `session_destroyed`, `session_view_changed`,
 //!   `session_label_changed`: structure changes (labels are re-read).
 //!
+//! - `progress_report` (ConEmu OSC 9;4), `desktop_notification` (OSC 9 /
+//!   OSC 777) and `bell`: terminal events from the same stream. Progress
+//!   stands in for the root record only while the block has no OSC 7501
+//!   record (the protocol's rule); notifications and bells become
+//!   [`RexOut::Notice`] (rate-limited per block, [`NOTICE_GAP_SECS`]).
+//!
+//! Notification hygiene (Rex's own rules, from its changelog): only the
+//! main program's record raises a card, never a sub-agent's (a record whose
+//! parent record exists), unless it is blocked; a cancel (Esc / Ctrl+C) is
+//! reported `idle` and raises nothing; a background task finishing under a
+//! working parent is a child record and raises nothing; Done / Error that
+//! the user has seen stay seen across relaunches ([`SeenSet`]).
+//!
 //! Rex does not report a typed command's exit code (only the block's own
 //! program's, `child_exited`); the shell snippet fills that in
 //! ([`crate::dev::DoneMerger`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::Value;
 
@@ -32,6 +45,16 @@ use crate::dev::{CommandEvent, CommandSource};
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 /// Longest text kept from a status record (characters).
 pub const TEXT_MAX: usize = 120;
+/// Longest terminal notification title kept (characters).
+pub const NOTICE_TITLE_MAX: usize = 60;
+/// A block's terminal notifications and bells: at most one per this many
+/// seconds (the protocol's advice for notifications).
+pub const NOTICE_GAP_SECS: f64 = 3.0;
+/// Seen Done / Error reports remembered ([`SeenSet`]).
+pub const SEEN_MAX: usize = 256;
+/// The record OSC 9;4 progress stands in as (never a real record's id: the
+/// protocol's ids are `[A-Za-z0-9_.+-/]`).
+const OSC_KEY: &str = "\u{1}osc9;4";
 
 /// Foreground process names that mean "at the prompt".
 const SHELLS: &[&str] =
@@ -81,6 +104,9 @@ pub struct StatusRecord {
     /// What a blocked program waits for: `permission`, `question`, `auth`.
     pub kind: String,
     pub progress: Option<u8>,
+    /// When the program last reported it (Rex's timestamp, as sent): with
+    /// the block and the id it names one report ([`seen_key`]).
+    pub updated_at: String,
 }
 
 /// One block of a session (`session.list_blocks`).
@@ -113,6 +139,13 @@ pub enum RexMsg {
     /// another session now): re-read the clients. Server-wide joins / leaves
     /// are not reported: every CLI call is one.
     ClientsChanged,
+    /// OSC 9;4 progress (`progress_report`): ConEmu's `state` (0 remove,
+    /// 1 value, 2 error, 3 busy, 4 paused) and the percentage.
+    Progress { session_id: String, block_id: String, state: u8, progress: Option<u8> },
+    /// OSC 9 / OSC 777 (`desktop_notification`).
+    Notify { session_id: String, block_id: String, title: String, body: String },
+    /// The terminal rang its bell.
+    Bell { session_id: String, block_id: String },
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -139,6 +172,7 @@ pub fn parse_record(r: &Value) -> StatusRecord {
         msg: clean(&s(r, "msg"), TEXT_MAX),
         kind: s(r, "kind"),
         progress: r.get("progress").and_then(Value::as_u64).map(|p| p.min(100) as u8),
+        updated_at: clean(&s(r, "updated_at"), 40),
     }
 }
 
@@ -196,8 +230,49 @@ pub fn parse_event_line(line: &str) -> Option<RexMsg> {
             let exit_code = bp.get("exit_code").and_then(Value::as_i64).unwrap_or(-1) as i32;
             Some(RexMsg::ChildExited { session_id, block_id, exit_code })
         }
+        "progress_report" => {
+            let state = bp.get("state").and_then(Value::as_u64).filter(|s| *s <= 4)? as u8;
+            let progress = bp.get("progress").and_then(Value::as_u64).map(|p| p.min(100) as u8);
+            Some(RexMsg::Progress { session_id, block_id, state, progress })
+        }
+        "desktop_notification" => {
+            let (title, body) = (clean(&s(bp, "title"), NOTICE_TITLE_MAX), clean(&s(bp, "body"), TEXT_MAX));
+            (!title.is_empty() || !body.is_empty()).then_some(RexMsg::Notify { session_id, block_id, title, body })
+        }
+        "bell" => Some(RexMsg::Bell { session_id, block_id }),
         _ => None,
     }
+}
+
+/// `session.view`: each window and the blocks in it (the layout's shape is
+/// not documented: every `block:` id anywhere under a window counts).
+pub fn parse_view_windows(json: &str) -> Vec<(String, Vec<String>)> {
+    fn blocks_in(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(x) if x.starts_with("block:") => {
+                if !out.contains(x) {
+                    out.push(x.clone());
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| blocks_in(x, out)),
+            Value::Object(m) => m.values().for_each(|x| blocks_in(x, out)),
+            _ => {}
+        }
+    }
+    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    v.get("windows")
+        .and_then(Value::as_array)
+        .map(|ws| {
+            ws.iter()
+                .filter_map(|w| {
+                    let id = s(w, "window_id");
+                    let mut blocks = Vec::new();
+                    blocks_in(w, &mut blocks);
+                    (!id.is_empty()).then_some((id, blocks))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `rex ls --json` / `session.list`: (session id, label).
@@ -290,40 +365,93 @@ struct Block {
     label: String,
     running: Option<Running>,
     records: BTreeMap<String, StatusRecord>,
+    /// A real OSC 7501 record arrived: OSC 9;4 progress no longer stands in
+    /// (until the records are cleared).
+    real: bool,
+    /// The Rex window (tab) the block is in (`session.view`).
+    window: String,
+}
+
+/// Most urgent first: blocked > error > done > working > idle.
+fn rank(s: RexState) -> u8 {
+    match s {
+        RexState::Blocked => 4,
+        RexState::Error => 3,
+        RexState::Done => 2,
+        RexState::Working => 1,
+        RexState::Idle => 0,
+    }
+}
+
+/// The parent of a record id: `a/b` → `a`, a top-level `a` → the root `""`,
+/// the root → none.
+fn parent(id: &str) -> Option<&str> {
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.rsplit_once('/').map_or("", |(p, _)| p))
+    }
 }
 
 impl Block {
     /// The most urgent state among the records (blocked > error > done > working).
     fn state(&self) -> RexState {
-        let rank = |s: RexState| match s {
-            RexState::Blocked => 4,
-            RexState::Error => 3,
-            RexState::Done => 2,
-            RexState::Working => 1,
-            RexState::Idle => 0,
-        };
         self.records.values().map(|r| r.state).max_by_key(|s| rank(*s)).unwrap_or_default()
     }
 
-    /// The record that carries [`Block::state`].
+    /// A record that speaks for the program: its parent record is absent
+    /// (the main program's), or it is blocked (a sub-agent waiting for you
+    /// still needs you).
+    fn speaks(&self, id: &str, r: &StatusRecord) -> bool {
+        r.state == RexState::Blocked || parent(id).is_none_or(|p| !self.records.contains_key(p))
+    }
+
+    /// The state a card follows: the most urgent among the records that
+    /// speak for the program (a sub-agent's Done / Error never raises one).
+    fn card_state(&self) -> RexState {
+        self.records.iter().filter(|(id, r)| self.speaks(id, r)).map(|(_, r)| r.state).max_by_key(|s| rank(*s)).unwrap_or_default()
+    }
+
+    /// The record that carries [`Block::card_state`].
     fn lead(&self) -> Option<&StatusRecord> {
+        let st = self.card_state();
+        self.records.iter().rev().find(|(id, r)| r.state == st && self.speaks(id, r)).map(|(_, r)| r)
+    }
+
+    /// The latest message of a working / waiting program (the Dev tab's capsule).
+    fn message(&self) -> String {
         let st = self.state();
-        self.records.values().rev().find(|r| r.state == st)
+        self.records.values().rev().find(|r| r.state == st && !r.msg.is_empty()).map(|r| r.msg.clone()).unwrap_or_default()
+    }
+
+    /// The progress of the record that carries [`Block::state`].
+    fn progress(&self) -> Option<u8> {
+        let st = self.state();
+        self.records.values().rev().find(|r| r.state == st).and_then(|r| r.progress)
     }
 }
 
 /// A block running a command or a working program.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunningBlock {
     pub session_id: String,
     pub block_id: String,
     pub label: String,
     /// The foreground command (empty when only a status record says working).
     pub command: String,
+    /// `Working`, or `Blocked` while it waits for the user.
+    pub state: RexState,
+    /// The program's latest message (its status record's `msg`), may be empty.
+    pub msg: String,
+    /// The program's progress (OSC 7501, or OSC 9;4 standing in), 0–100.
+    pub progress: Option<u8>,
+    /// Its server stopped answering (a remote host dropped): shown as
+    /// "Waiting", dimmed, until it answers again or goes.
+    pub stale: bool,
 }
 
 /// A block's status changed to waiting for the user, done or error.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusChange {
     pub session_id: String,
     pub block_id: String,
@@ -335,6 +463,23 @@ pub struct StatusChange {
     pub app: String,
     pub title: String,
     pub msg: String,
+    /// The report this card is for ([`seen_key`]); empty: cannot be marked seen.
+    pub seen_key: String,
+    /// The Rex window (tab) the block is in, when known (Mute).
+    pub window_id: String,
+}
+
+/// A terminal's own notification or bell (`desktop_notification`, `bell`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RexNotice {
+    pub session_id: String,
+    pub block_id: String,
+    /// Session / block name ([`display_label`]).
+    pub label: String,
+    /// The notification's title and body; both empty for a bell.
+    pub title: String,
+    pub body: String,
+    pub bell: bool,
 }
 
 /// What a tracker update asks the app to do.
@@ -344,19 +489,85 @@ pub enum RexOut {
     Status(StatusChange),
     /// A command finished in a block (no exit code; duration when known).
     Done(CommandEvent),
+    /// A terminal notification or a bell (rate-limited per block).
+    Notice(RexNotice),
 }
 
 /// "No longer waiting": the block's card goes.
 fn idle_change(session_id: String, block_id: String) -> StatusChange {
-    StatusChange {
-        session_id,
-        block_id,
-        label: String::new(),
-        state: RexState::Idle,
-        app: String::new(),
-        title: String::new(),
-        msg: String::new(),
+    StatusChange { session_id, block_id, state: RexState::Idle, ..Default::default() }
+}
+
+/// The key that names one Done / Error report: block, record id and its
+/// `updated_at` (empty when Rex sent no timestamp: then it is never "seen",
+/// so a later report can still raise its card).
+pub fn seen_key(block_id: &str, r: &StatusRecord) -> String {
+    if r.updated_at.is_empty() || block_id.is_empty() {
+        String::new()
+    } else {
+        format!("{block_id}|{}|{}", r.id, r.updated_at)
     }
+}
+
+/// Done / Error reports the user has seen (clicked, viewed the pane, sent
+/// "Later"), newest last, at most [`SEEN_MAX`]: kept in a small text file
+/// by the app so "seen" survives a relaunch or a reconnect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeenSet {
+    keys: VecDeque<String>,
+}
+
+impl SeenSet {
+    /// One key per line (anything odd is skipped); the newest [`SEEN_MAX`] kept.
+    pub fn parse(text: &str) -> SeenSet {
+        let mut s = SeenSet::default();
+        for l in text.lines().map(str::trim) {
+            if !l.is_empty() && l.len() <= 400 && !l.chars().any(char::is_control) {
+                s.insert(l);
+            }
+        }
+        s
+    }
+
+    pub fn to_text(&self) -> String {
+        self.keys.iter().map(|k| format!("{k}\n")).collect()
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        !key.is_empty() && self.keys.iter().any(|k| k == key)
+    }
+
+    /// Remember `key` (the newest). Returns whether it was new.
+    pub fn insert(&mut self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        let had = match self.keys.iter().position(|k| k == key) {
+            Some(i) => {
+                self.keys.remove(i);
+                true
+            }
+            None => false,
+        };
+        self.keys.push_back(key.to_string());
+        while self.keys.len() > SEEN_MAX {
+            self.keys.pop_front();
+        }
+        !had
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+/// A Done / Error card the user has already seen: not shown again.
+pub fn already_seen(ch: &StatusChange, seen: &SeenSet) -> bool {
+    matches!(ch.state, RexState::Done | RexState::Error) && seen.contains(&ch.seen_key)
 }
 
 /// Tracks every Rex block from the snapshot and the event stream.
@@ -371,6 +582,8 @@ pub struct RexBoard {
     /// Changes found outside [`RexBoard::apply`] (a waiting block that went
     /// away in a snapshot): [`RexBoard::drain`].
     pending: Vec<RexOut>,
+    /// When each block last raised a notice (rate limit).
+    last_notice: BTreeMap<String, f64>,
 }
 
 impl RexBoard {
@@ -409,6 +622,14 @@ impl RexBoard {
             Some(b) => self.focused.insert(session_id.to_string(), b),
             None => self.focused.remove(session_id),
         };
+    }
+
+    /// A session's windows and their blocks ([`parse_view_windows`]): which
+    /// tab each block is in (Mute names the tab).
+    pub fn set_windows(&mut self, session_id: &str, windows: &[(String, Vec<String>)]) {
+        for (id, b) in self.blocks.iter_mut().filter(|(_, b)| b.session_id == session_id) {
+            b.window = windows.iter().find(|(_, bs)| bs.contains(id)).map(|(w, _)| w.clone()).unwrap_or_default();
+        }
     }
 
     /// The sessions Rex clients show (`client.list`).
@@ -480,11 +701,29 @@ impl RexBoard {
             session_id: b.session_id.clone(),
             block_id: block_id.to_string(),
             label: self.label_of(block_id),
-            state: b.state(),
+            state: b.card_state(),
+            seen_key: seen_key(block_id, &lead),
+            window_id: b.window.clone(),
             app: lead.app,
             title: lead.title,
             msg: lead.msg,
         })
+    }
+
+    fn card_state_of(&self, block_id: &str) -> RexState {
+        self.blocks.get(block_id).map(Block::card_state).unwrap_or_default()
+    }
+
+    /// One notice per block per [`NOTICE_GAP_SECS`].
+    fn notice_due(&mut self, block_id: &str, now: f64) -> bool {
+        if self.last_notice.get(block_id).is_some_and(|t| now - t < NOTICE_GAP_SECS) {
+            return false;
+        }
+        if self.last_notice.len() >= 512 {
+            self.last_notice.clear();
+        }
+        self.last_notice.insert(block_id.to_string(), now);
+        true
     }
 
     /// Apply one event at `now` (seconds, any monotonic clock).
@@ -502,6 +741,10 @@ impl RexBoard {
                     (None, false) => b.running = Some(Running { name: fg, since: Some(now) }),
                     // Back at the prompt: the command finished.
                     (Some(r), true) => {
+                        // OSC 9;4 progress belonged to the command.
+                        let before = b.card_state();
+                        b.records.remove(OSC_KEY);
+                        self.status_out(&block_id, before, &mut out);
                         let label = self.label_of(&block_id);
                         out.push(RexOut::Done(CommandEvent {
                             name: r.name,
@@ -514,18 +757,54 @@ impl RexBoard {
                 }
             }
             RexMsg::Status { session_id, block_id, record } => {
-                let before = self.blocks.get(&block_id).map(Block::state).unwrap_or_default();
-                self.block(&session_id, &block_id).records.insert(record.id.clone(), record);
+                let before = self.card_state_of(&block_id);
+                let b = self.block(&session_id, &block_id);
+                // A real report: OSC 9;4 stops standing in (the protocol's rule).
+                b.records.remove(OSC_KEY);
+                b.real = true;
+                b.records.insert(record.id.clone(), record);
                 self.status_out(&block_id, before, &mut out);
             }
             RexMsg::StatusRemoved { block_id, ids, .. } => {
-                let before = self.blocks.get(&block_id).map(Block::state).unwrap_or_default();
+                let before = self.card_state_of(&block_id);
                 if let Some(b) = self.blocks.get_mut(&block_id) {
                     for id in &ids {
                         b.records.remove(id);
                     }
+                    if b.records.is_empty() {
+                        b.real = false;
+                    }
                 }
                 self.status_out(&block_id, before, &mut out);
+            }
+            RexMsg::Progress { session_id, block_id, state, progress } => {
+                let before = self.card_state_of(&block_id);
+                let b = self.block(&session_id, &block_id);
+                if b.real {
+                    return out;
+                }
+                if state == 0 {
+                    b.records.remove(OSC_KEY);
+                } else {
+                    let st = if state == 2 { RexState::Error } else { RexState::Working };
+                    let app = b.running.as_ref().map(|r| r.name.clone()).unwrap_or_default();
+                    let progress = if state == 3 { None } else { progress };
+                    b.records.insert(OSC_KEY.into(), StatusRecord { id: OSC_KEY.into(), state: st, app, progress, ..Default::default() });
+                }
+                self.status_out(&block_id, before, &mut out);
+            }
+            RexMsg::Notify { session_id, block_id, title, body } => {
+                if self.notice_due(&block_id, now) {
+                    let label = self.label_of(&block_id);
+                    out.push(RexOut::Notice(RexNotice { session_id, block_id, label, title, body, bell: false }));
+                }
+            }
+            RexMsg::Bell { session_id, block_id } => {
+                // Only for a block the user is not looking at.
+                if !self.on_screen().contains(&block_id) && self.notice_due(&block_id, now) {
+                    let label = self.label_of(&block_id);
+                    out.push(RexOut::Notice(RexNotice { session_id, block_id, label, bell: true, ..Default::default() }));
+                }
             }
             RexMsg::ChildExited { block_id, .. } => {
                 if let Some(b) = self.blocks.get_mut(&block_id) {
@@ -574,6 +853,10 @@ impl RexBoard {
                 block_id: id.clone(),
                 label: self.label_of(id),
                 command: b.running.as_ref().map(|r| r.name.clone()).unwrap_or_default(),
+                state: if b.state() == RexState::Blocked { RexState::Blocked } else { RexState::Working },
+                msg: b.message(),
+                progress: b.progress(),
+                stale: false,
             })
             .collect()
     }
@@ -645,7 +928,8 @@ mod tests {
         let exited = block_event("child_exited", r#"{"exit_code":1,"error":"exit status 1"}"#);
         assert_eq!(parse_event_line(&exited), Some(RexMsg::ChildExited { session_id: S.into(), block_id: B.into(), exit_code: 1 }));
         // Events the tracker does not use.
-        assert_eq!(parse_event_line(&block_event("bell", "{}")), None);
+        assert_eq!(parse_event_line(&block_event("bell", "{}")), Some(RexMsg::Bell { session_id: S.into(), block_id: B.into() }));
+        assert_eq!(parse_event_line(&block_event("title_changed", r#"{"title":"x"}"#)), None);
         assert_eq!(parse_event_line(r#"{"type":"client_joined","payload":{"client_id":"c"}}"#), None);
         assert_eq!(parse_event_line("not json"), None);
     }
@@ -759,6 +1043,113 @@ mod tests {
         let removed = block_event("program_status_removed", r#"{"ids":["build"],"reason":"prompt"}"#);
         assert!(apply(&mut b, &removed, 5.0).is_empty());
         assert!(b.running().is_empty());
+    }
+
+    fn status_of(id: &str, state: &str, msg: &str) -> String {
+        block_event(
+            "program_status_changed",
+            &format!(r#"{{"id":"{id}","reason":"report","record":{{"id":"{id}","state":"{state}","app":"claude-code","msg":"{msg}","updated_at":"2026-12-10T10:00:0{}Z"}}}}"#, msg.len() % 10),
+        )
+    }
+
+    #[test]
+    fn sub_agents_never_raise_cards_unless_blocked() {
+        let mut b = board();
+        assert!(apply(&mut b, &status_of("", "working", "thinking"), 0.0).is_empty());
+        // A sub-agent (child of the root) finishes or fails while the main program works.
+        assert!(apply(&mut b, &status_of("task1", "done", "sub done"), 1.0).is_empty());
+        assert!(apply(&mut b, &status_of("task1/bg", "error", "bg failed"), 2.0).is_empty());
+        // A sub-agent waiting for you still needs you.
+        let out = apply(&mut b, &status_of("task2", "blocked", "Allow?"), 3.0);
+        let [RexOut::Status(ch)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!((ch.state, ch.msg.as_str()), (RexState::Blocked, "Allow?"));
+        // The main program's own Done raises the card.
+        apply(&mut b, &status_of("task2", "working", "ok"), 4.0);
+        let out = apply(&mut b, &status_of("", "done", "all done"), 5.0);
+        let [RexOut::Status(ch)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!((ch.state, ch.msg.as_str()), (RexState::Done, "all done"));
+        assert!(!ch.seen_key.is_empty() && ch.seen_key.starts_with(B));
+        // A cancel (Esc) is reported idle: nothing.
+        apply(&mut b, &status_of("", "working", "again"), 6.0);
+        assert!(apply(&mut b, &status_of("", "idle", ""), 7.0).is_empty());
+    }
+
+    #[test]
+    fn running_blocks_carry_state_message_and_progress() {
+        let mut b = board();
+        apply(&mut b, &status_of("", "working", "Editing main.rs"), 0.0);
+        let r = &b.running()[0];
+        assert_eq!((r.state, r.msg.as_str(), r.stale), (RexState::Working, "Editing main.rs", false));
+        apply(&mut b, &status_of("", "blocked", "Allow edit?"), 1.0);
+        assert_eq!(b.running()[0].state, RexState::Blocked);
+    }
+
+    #[test]
+    fn osc_9_4_progress_stands_in_until_a_real_record() {
+        let mut b = board();
+        apply(&mut b, &process("winget"), 0.0);
+        let p = |state: u8, pr: u8| block_event("progress_report", &format!(r#"{{"state":{state},"progress":{pr}}}"#));
+        assert!(apply(&mut b, &p(1, 40), 1.0).is_empty());
+        assert_eq!(b.running()[0].progress, Some(40));
+        // An error state raises the error card.
+        let out = apply(&mut b, &p(2, 40), 2.0);
+        assert!(matches!(out.as_slice(), [RexOut::Status(StatusChange { state: RexState::Error, .. })]), "{out:?}");
+        assert!(apply(&mut b, &p(0, 0), 3.0).is_empty());
+        assert_eq!(b.running()[0].progress, None);
+        // A real OSC 7501 record: progress is ignored from then on.
+        apply(&mut b, &status("build", "working"), 4.0);
+        apply(&mut b, &p(2, 10), 5.0);
+        assert_eq!(b.running()[0].progress, None);
+        assert_eq!(parse_event_line(&p(9, 1)), None, "unknown state");
+    }
+
+    #[test]
+    fn notifications_and_bells_are_rate_limited_and_bells_skip_the_shown_block() {
+        let mut b = board();
+        let note = block_event("desktop_notification", r#"{"title":"Build\u0007 done","body":"3 warnings"}"#);
+        let out = apply(&mut b, &note, 0.0);
+        let [RexOut::Notice(n)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!((n.title.as_str(), n.body.as_str(), n.label.as_str(), n.bell), ("Build done", "3 warnings", "api", false));
+        assert!(apply(&mut b, &note, 1.0).is_empty(), "within the gap");
+        let bell = block_event("bell", "{}");
+        assert!(apply(&mut b, &bell, 2.0).is_empty(), "still within the gap");
+        assert!(matches!(apply(&mut b, &bell, 3.5).as_slice(), [RexOut::Notice(RexNotice { bell: true, .. })]));
+        // The block on screen: no bell.
+        b.set_view(S, Some(B.into()));
+        assert!(apply(&mut b, &bell, 10.0).is_empty());
+        assert_eq!(parse_event_line(&block_event("desktop_notification", r#"{"title":"","body":""}"#)), None);
+    }
+
+    #[test]
+    fn windows_name_each_blocks_tab() {
+        let view = format!(r#"{{"session_id":"{S}","windows":[{{"window_id":"window:1","layout":{{"split":[{{"block_id":"block:x"}},{{"leaf":{{"block_id":"{B}"}}}}]}}}},{{"window_id":"window:2","focused_block_id":"block:y"}}]}}"#);
+        let w = parse_view_windows(&view);
+        assert_eq!(w, [("window:1".to_string(), vec!["block:x".to_string(), B.to_string()]), ("window:2".to_string(), vec!["block:y".to_string()])]);
+        let mut b = board();
+        b.set_windows(S, &w);
+        let out = apply(&mut b, &status("", "blocked"), 0.0);
+        let [RexOut::Status(ch)] = out.as_slice() else { panic!() };
+        assert_eq!(ch.window_id, "window:1");
+    }
+
+    #[test]
+    fn seen_reports_stay_seen() {
+        let mut s = SeenSet::default();
+        assert!(s.insert("a|x|1") && !s.insert("a|x|1") && !s.insert(""));
+        for i in 0..SEEN_MAX + 5 {
+            s.insert(&format!("k{i}"));
+        }
+        assert_eq!(s.len(), SEEN_MAX);
+        assert!(!s.contains("a|x|1"), "oldest dropped");
+        let back = SeenSet::parse(&format!("{}\nbad\u{7}line\n\n", s.to_text()));
+        assert_eq!(back, s);
+        let ch = StatusChange { state: RexState::Done, seen_key: "b|r|t".into(), ..Default::default() };
+        let mut seen = SeenSet::default();
+        assert!(!already_seen(&ch, &seen));
+        seen.insert("b|r|t");
+        assert!(already_seen(&ch, &seen));
+        assert!(!already_seen(&StatusChange { state: RexState::Blocked, ..ch.clone() }, &seen), "blocked always shows");
+        assert_eq!(seen_key("b", &StatusRecord::default()), "", "no timestamp: never seen");
     }
 
     #[test]

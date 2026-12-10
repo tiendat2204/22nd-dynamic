@@ -2,7 +2,7 @@
 //! script events over the local IPC listener (`dyn-ipc`).
 //!
 //! ```text
-//! 22nd-notify hook [<Event>] [--agent claude|codex|gemini|cursor|copilot] [--timeout <secs>]
+//! 22nd-notify hook [<Event>] [--agent claude|codex|gemini|cursor|copilot] [--timeout <secs>] [--rex-block <id>]
 //!     Reads the hook's JSON on stdin and forwards it. For a PermissionRequest
 //!     it waits for the island's Allow / Deny and prints the decision JSON.
 //!     When the island is not running, turned off, or does not answer in
@@ -34,7 +34,7 @@ const WAIT_DEFAULT: u64 = 320;
 const WAIT_MAX: u64 = 3600;
 
 const USAGE: &str = "usage:
-  22nd-notify hook [<Event>] [--agent claude|codex|gemini|cursor|copilot] [--timeout <secs>]
+  22nd-notify hook [<Event>] [--agent claude|codex|gemini|cursor|copilot] [--timeout <secs>] [--rex-block <id>]
   22nd-notify send --title <text> [--body <text>] [--icon <symbol>] [--status info|working|waiting|done|error] [--id <key>]";
 
 fn main() -> ExitCode {
@@ -126,7 +126,12 @@ fn run_hook(args: &[String]) {
         return;
     }
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&input) else { return };
-    let Some(call) = hook::parse(source, a.words.first().map(String::as_str), &json) else { return };
+    let Some(mut call) = hook::parse(source, a.words.first().map(String::as_str), &json) else { return };
+    // The agent runs in a Rex pane: the hook inherits `$REX_BLOCK` (or the
+    // command line names it), so its card opens that pane and Rex's own
+    // card for it stays away. Checked again by the listener.
+    let rex_block = a.get("rex-block").map(str::to_string).or_else(|| std::env::var("REX_BLOCK").ok());
+    call.msg = hook::with_rex_block(call.msg, rex_block.as_deref());
     let Some(endpoint) = Endpoint::default_for_user() else { return };
     let hello = Hello { v: VERSION, wait: call.wait, command: None, msg: call.msg };
     let Ok(Some(decision)) = client::post(&endpoint, &hello, Duration::from_secs(wait)) else { return };

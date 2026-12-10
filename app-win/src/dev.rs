@@ -109,6 +109,23 @@ struct Dev {
     next_token: u64,
     /// Failure cards waiting for their first error (the read or the timeout shows it).
     pending: Vec<u64>,
+    /// Agent sessions' Rex panes (`$REX_BLOCK`): one card per pane, the agent's.
+    agent_blocks: dyn_core::agent::AgentBlocks,
+    /// Rex status cards up, by block key: what Later / Mute / "seen" need.
+    card_info: HashMap<u64, RexCard>,
+    /// Rex tabs muted from a card (this run): their cards stay away.
+    muted: Vec<String>,
+}
+
+/// A Rex status card on the island.
+#[derive(Clone)]
+struct RexCard {
+    id: u64,
+    session: String,
+    block: String,
+    seen_key: String,
+    window: String,
+    activity: Activity,
 }
 
 /// A command running in one Rex block, and what its output said last.
@@ -206,6 +223,10 @@ pub fn on_settings(cfg: &Config) {
         (start, stopped)
     });
     if start {
+        // Done / Error the user saw stay seen across relaunches.
+        if let Some(dir) = dyn_core::paths::data_dir() {
+            dyn_rex::seen::init(dir.join("rex-seen.txt"));
+        }
         let mut hub = dyn_rex::Hub::new(ui::sink());
         hub.start_local();
         // No launch notification for Rex here: try now, then back off.
@@ -298,6 +319,12 @@ extern "system" fn on_foreground(_: HWINEVENTHOOK, event: u32, _: HWND, _: i32, 
     if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
+    // Connected: a Rex window coming to the front shows its panes; their
+    // cards close (Rex's rule: they clear when you look at their pane).
+    if DEV.with(|d| d.try_borrow().map(|d| d.connected && !d.card_info.is_empty()).unwrap_or(false)) {
+        ui::post(retract_viewed);
+        return;
+    }
     // Only while waiting for a connection: a Rex window in front means its
     // server runs now.
     if DEV.with(|d| d.try_borrow().map(|d| d.connected || d.hub.is_none()).unwrap_or(true)) {
@@ -368,6 +395,11 @@ pub fn on_dev(ev: DevEvent) {
                 // Rex answers now: its hosts too.
                 refresh_hosts();
             }
+            retract_viewed();
+        }
+        DevEvent::RexNotice(n) => {
+            remember_block(&n.session_id, &n.block_id, &n.label);
+            on_notice(&n);
         }
         DevEvent::RexGone => {
             DEV.with(|d| {
@@ -463,6 +495,7 @@ fn clear_rex() {
         let mut d = d.borrow_mut();
         d.rex_blocks.clear();
         d.last_running.clear();
+        d.card_info.clear();
         (d.running.take(), std::mem::take(&mut d.rex_cards))
     });
     for id in running.map(|(id, _)| id).into_iter().chain(cards.into_values()) {
@@ -667,18 +700,29 @@ fn card_activity(card: &dyn_style::dev::Card) -> Activity {
 
 /// A block waits for you, finished or failed (or stopped waiting).
 fn on_status(ch: &StatusChange) {
-    if !rex_on() {
-        return;
+    if rex_on() {
+        show_status(ch);
     }
+}
+
+fn show_status(ch: &StatusChange) {
     let key = key_of(&ch.block_id);
     let lang = lang();
     let Some(card) = dyn_style::dev::rex_card(ch, t(lang)) else {
         // No longer waiting: its card goes.
-        if let Some(id) = DEV.with(|d| d.borrow_mut().rex_cards.remove(&key)) {
-            remove(id);
-        }
+        take_rex_card(key);
         return;
     };
+    // One card per pane: an agent whose hook named this pane has its own
+    // (with Allow / Deny); a tab muted from a card stays quiet.
+    let (covered, muted) = DEV.with(|d| {
+        let d = d.borrow();
+        (d.agent_blocks.covers(&ch.block_id), !ch.window_id.is_empty() && d.muted.contains(&ch.window_id))
+    });
+    if covered || muted {
+        take_rex_card(key);
+        return;
+    }
     // Don't notify what the user is looking at (the block on screen while a
     // Rex window is in front; other tabs and sessions still get their card).
     let (always, on_screen) = DEV.with(|d| {
@@ -687,12 +731,148 @@ fn on_status(ch: &StatusChange) {
     });
     let source = CommandSource::Rex { session_id: ch.session_id.clone(), block_id: ch.block_id.clone(), label: String::new() };
     if !always && terminal_is_frontmost(&source, frontmost().as_deref(), on_screen.as_deref()) {
+        // Seen as it happened.
+        dyn_rex::seen::mark(&ch.seen_key);
         return;
     }
     let secs = if ch.state == RexState::Blocked { DEV_WAITING_SECS } else { DEV_DONE_SECS };
-    let id = show(Kind::DevStatus, key, card_activity(&card), secs, focus_click(&ch.session_id, &ch.block_id));
-    DEV.with(|d| d.borrow_mut().rex_cards.insert(key, id));
+    let activity = card_activity(&card);
+    let click = focus_click(&ch.session_id, &ch.block_id);
+    let id = show(Kind::DevStatus, key, activity.clone(), secs, click);
+    let info = RexCard {
+        id,
+        session: ch.session_id.clone(),
+        block: ch.block_id.clone(),
+        seen_key: ch.seen_key.clone(),
+        window: ch.window_id.clone(),
+        activity,
+    };
+    DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        d.rex_cards.insert(key, id);
+        d.card_info.insert(key, info);
+    });
+    probe_remote_control(&ch.session_id, &ch.block_id);
 }
+
+/// Block `key`'s Rex card goes (if up).
+fn take_rex_card(key: u64) {
+    let id = DEV.with(|d| {
+        let mut d = d.borrow_mut();
+        d.card_info.remove(&key);
+        d.rex_cards.remove(&key)
+    });
+    if let Some(id) = id {
+        remove(id);
+    }
+}
+
+/// The first Rex card of the run asks Rex once whether it takes client
+/// actions (Remote Control): Later / Mute show only if it does; if not,
+/// Studio › System › Developer says how to turn it on. Never polled.
+fn probe_remote_control(session: &str, block: &str) {
+    if dyn_rex::remote_control().is_some() {
+        return;
+    }
+    DEV.with(|d| {
+        if let Some(h) = d.borrow().hub.as_ref() {
+            h.probe_remote_control(session, block, |_| {
+                ui::post_from_any(|| {
+                    // Draw the buttons on the card up now (or the Studio hint).
+                    let cards: Vec<RexCard> = DEV.with(|d| d.borrow().card_info.values().cloned().collect());
+                    for c in cards {
+                        if live(c.id) {
+                            with_system(|sys| (sys.update_activity(c.id, c.activity.clone()), ()));
+                        }
+                    }
+                    crate::controller::publish_live();
+                });
+            });
+        }
+    });
+}
+
+/// Rex is in front: the cards of the panes on screen close, and what they
+/// said counts as seen (Rex clears its notifications the same way).
+fn retract_viewed() {
+    let Some(front) = frontmost() else { return };
+    let (on_screen, cards) = DEV.with(|d| {
+        let d = d.borrow();
+        (d.on_screen.clone(), d.card_info.iter().map(|(k, c)| (*k, c.clone())).collect::<Vec<_>>())
+    });
+    for (key, c) in cards {
+        let source = CommandSource::Rex { session_id: c.session.clone(), block_id: c.block.clone(), label: String::new() };
+        if terminal_is_frontmost(&source, Some(&front), on_screen.as_deref()) {
+            dyn_rex::seen::mark(&c.seen_key);
+            take_rex_card(key);
+        }
+    }
+}
+
+/// The card's Later / Mute (for the alert card's trailing buttons): only on
+/// a Rex status card, and only once Rex said it takes client actions.
+pub fn card_actions(id: u64) -> Option<(DevAction, Option<DevAction>)> {
+    if dyn_rex::remote_control() != Some(true) {
+        return None;
+    }
+    let c = DEV.with(|d| d.borrow().card_info.values().find(|c| c.id == id).cloned())?;
+    let later = DevAction::later(&c.session, &c.block)?;
+    Some((later, DevAction::mute(&c.session, &c.window)))
+}
+
+/// An agent message (`agents.enabled`): a session tied to a Rex pane takes
+/// that pane's Rex card away (its own card speaks for it).
+pub fn on_agent(msg: &dyn_core::agent::AgentMsg) {
+    let msg = msg.clone().sanitized();
+    let block = DEV.with(|d| d.borrow_mut().agent_blocks.observe(&msg));
+    if let Some(b) = block {
+        take_rex_card(key_of(&b));
+    }
+}
+
+/// The Rex pane behind an agent card `id` (the hook's `$REX_BLOCK`).
+fn agent_pane(id: u64) -> Option<DevAction> {
+    let links: Vec<(u64, String)> = DEV.with(|d| d.borrow().agent_blocks.iter().map(|(k, b)| (k, b.to_string())).collect());
+    let (_, block) = links.into_iter().find(|(key, _)| with_system(|sys| (Reaction::default(), sys.agent_card(*key))) == Some(id))?;
+    let session = DEV.with(|d| d.borrow().rex_blocks.get(&block).map(|(s, _)| s.clone())).unwrap_or_default();
+    DevAction::focus(&session, &block)
+}
+
+/// A terminal's own notification or bell (`desktop_notification`, `bell`):
+/// a short card, attributed to its pane, unless that pane already has a card
+/// (Rex's or an agent's) or the user is looking at it.
+fn on_notice(n: &dyn_core::rex::RexNotice) {
+    if rex_on() {
+        show_notice(n);
+    }
+}
+
+fn show_notice(n: &dyn_core::rex::RexNotice) {
+    let key = key_of(&n.block_id);
+    let (covered, carded, on_screen) = DEV.with(|d| {
+        let d = d.borrow();
+        (d.agent_blocks.covers(&n.block_id), d.rex_cards.get(&key).is_some_and(|id| live(*id)), d.on_screen.clone())
+    });
+    let source = CommandSource::Rex { session_id: n.session_id.clone(), block_id: n.block_id.clone(), label: String::new() };
+    if covered || carded || terminal_is_frontmost(&source, frontmost().as_deref(), on_screen.as_deref()) {
+        return;
+    }
+    let tr = t(lang());
+    let (title, sub) = if n.bell {
+        (n.label.clone(), tr("dev.rex.bell").to_string())
+    } else if n.title.is_empty() {
+        (n.body.clone(), n.label.clone())
+    } else {
+        (n.title.clone(), [n.body.as_str(), n.label.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "))
+    };
+    let (r, g, b, _) = dyn_style::status::Status::Blocked.tint();
+    let text = format!("{}{} · {}", crate::polish::DEV_MARK, title, sub);
+    let a = Activity { icon: NOTICE_ICON.into(), text, level: None, tint: (r, g, b), command: None, id: 0 };
+    show(Kind::DevStatus, key, a, DEV_DONE_SECS, focus_click(&n.session_id, &n.block_id));
+}
+
+/// A terminal notification's / bell's glyph (`polish::alert_for` reads it as attention).
+pub const NOTICE_ICON: &str = "bell.badge";
 
 /// A command finished: checked against the ignore list on its full line,
 /// then only its short name is kept (`DevRules::admit`); Rex's and the
@@ -1099,7 +1279,8 @@ fn open_file(f: &OpenFile) {
 /// The activity `id` on the island was clicked: its developer action, if it
 /// has one. Returns whether it was ours.
 pub fn click(id: u64) -> bool {
-    let Some(a) = DEV.with(|d| d.borrow().clicks.get(&id).cloned()) else { return false };
+    // An agent card whose hook named its Rex pane opens that pane.
+    let Some(a) = DEV.with(|d| d.borrow().clicks.get(&id).cloned()).or_else(|| agent_pane(id)) else { return false };
     run(&a);
     true
 }
@@ -1117,7 +1298,40 @@ fn run(a: &DevAction) {
         // Rex may bring its window forward.
         allow_foreground();
         DEV.with(|d| d.borrow().hub.as_ref().map(|h| h.focus(session, block)));
+        // Opened: its card is seen.
+        let key = key_of(block);
+        if let Some(seen) = DEV.with(|d| d.borrow().card_info.get(&key).map(|c| c.seen_key.clone())) {
+            dyn_rex::seen::mark(&seen);
+        }
         return;
+    }
+    match a {
+        DevAction::Later { session, block } => {
+            // The card goes and stays seen; the pane keeps its unread dot in Rex.
+            let key = key_of(block);
+            if let Some(seen) = DEV.with(|d| d.borrow().card_info.get(&key).map(|c| c.seen_key.clone())) {
+                dyn_rex::seen::mark(&seen);
+            }
+            take_rex_card(key);
+            let act = dyn_rex::DoAction::Later { block: block.clone() };
+            DEV.with(|d| d.borrow().hub.as_ref().map(|h| h.perform(session, &act, |_| {})));
+            return;
+        }
+        DevAction::Mute { session, window } => {
+            // Rex mutes the tab; the island keeps it quiet too (this run).
+            let keys: Vec<u64> = DEV.with(|d| {
+                let mut d = d.borrow_mut();
+                if !d.muted.contains(window) {
+                    d.muted.push(window.clone());
+                }
+                d.card_info.iter().filter(|(_, c)| &c.window == window).map(|(k, _)| *k).collect()
+            });
+            keys.into_iter().for_each(take_rex_card);
+            let act = dyn_rex::DoAction::Mute { window: window.clone() };
+            DEV.with(|d| d.borrow().hub.as_ref().map(|h| h.perform(session, &act, |_| {})));
+            return;
+        }
+        _ => {}
     }
     match *a {
         DevAction::PortOpen(p) => {
@@ -1132,7 +1346,7 @@ fn run(a: &DevAction) {
                 open_file(&f);
             }
         }
-        DevAction::Focus { .. } => {}
+        DevAction::Focus { .. } | DevAction::Later { .. } | DevAction::Mute { .. } => {}
     }
 }
 
@@ -1179,6 +1393,37 @@ pub fn demo(kind: &str) {
     let lang = settings::read(|c| c.system.language);
     let rex = || CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() };
     match kind {
+        // A Rex status card with Later / Mute (`:rex`), or without (`:rex-off`:
+        // Remote Control off; Studio's Developer section shows the hint).
+        "rex" | "rex-off" => {
+            dyn_rex::demo_remote_control(kind == "rex");
+            let ch = StatusChange {
+                session_id: "session:0000demo".into(),
+                block_id: "block:0000demo".into(),
+                label: "api".into(),
+                state: RexState::Done,
+                app: "claude-code".into(),
+                msg: "Refactor finished".into(),
+                window_id: "window:0000demo".into(),
+                ..Default::default()
+            };
+            show_status(&ch);
+            crate::controller::publish_live();
+            return;
+        }
+        // A terminal's bell / notification in a Rex block.
+        "bell" | "notify" => {
+            let n = dyn_core::rex::RexNotice {
+                session_id: "session:0000demo".into(),
+                block_id: "block:0000bell".into(),
+                label: "api".into(),
+                title: if kind == "notify" { "Tests passed".into() } else { String::new() },
+                body: if kind == "notify" { "412 passed, 0 failed".into() } else { String::new() },
+                bell: kind == "bell",
+            };
+            show_notice(&n);
+            return;
+        }
         "progress" => {
             let at = move |line: &str, done: u64| {
                 let p = Progress { fraction: done as f32 / 432.0, label: format!("{done}/432") };

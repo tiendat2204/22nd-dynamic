@@ -96,6 +96,9 @@ pub struct LiveStatus {
     /// Developer › Remote hosts: the hosts Rex lists ("Rex hosts: studio,
     /// attic"), none yet, or Rex did not answer.
     pub rex_hosts_line: String,
+    /// Rex refused a client action (its Remote Control is off): Developer
+    /// shows how to turn it on (Later / Mute on Rex cards need it).
+    pub rex_remote_refused: bool,
 }
 
 thread_local! {
@@ -968,6 +971,9 @@ fn system(lang: Language) -> Vec<Group> {
                     },
                 )
                 .when(|c| c.developer.rex),
+                // Only once a Rex card's probe found Remote Control off (never polled).
+                Row::new(t("dev.rex.remote"), Desc::Live(|_, lang| tr(lang, "dev.rex.remote_hint").to_string()), Control::None)
+                    .when(|c| c.developer.rex && live_status().rex_remote_refused),
                 toggle(t("dev.output"), text(t("dev.output.desc")), |c| c.developer.rex_output, |c, v| c.developer.rex_output = v)
                     .when(|c| c.developer.rex),
                 toggle(t("dev.vscode"), text(t("dev.vscode.desc")), |c| c.developer.open_in_vscode, |c, v| c.developer.open_in_vscode = v)
@@ -1187,9 +1193,10 @@ mod tests {
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
         // provider rows; Developer (Rex, ports, remote hosts as a text field, live output, VS Code,
-        // long commands, threshold, always, ignore, snippet, Dev tab); then Keep Awake (switch, for
-        // an hour). Focus: switch, cards, peeks, lyrics, status (macOS adds Sounds: Windows has none).
-        assert_eq!(shape(Section::System), [5, 4, 4, 5, 4, 3, 9, 11, 2, 3]);
+        // long commands, threshold, always, ignore, snippet, Dev tab, and the Rex Remote Control hint
+        // that shows only once Rex refused a client action); then Keep Awake (switch, for an hour).
+        // Focus: switch, cards, peeks, lyrics, status (macOS adds Sounds: Windows has none).
+        assert_eq!(shape(Section::System), [5, 4, 4, 5, 4, 3, 9, 12, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices. Windows adds "This app uses" (its own CPU
