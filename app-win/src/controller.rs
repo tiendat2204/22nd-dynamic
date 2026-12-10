@@ -226,6 +226,7 @@ pub fn start() {
         s.sys = SystemState::new(system::Settings::from_config(&cfg));
         s.started = true;
     });
+    start_focus();
     apply_settings(&cfg);
     schedule_trim();
     if cfg.notifications.enabled {
@@ -262,6 +263,7 @@ pub fn shutdown() {
     for t in [&LYRIC_T, &ART_T, &GUARD_T, &TICK_T, &TRIM_T, &ACTIVITY_T, &ACCESS_T, &PEEK_T, &COPY_T] {
         t.with(|t| t.cancel());
     }
+    FOCUS.with(|f| f.borrow_mut().take());
     crate::backends::shutdown();
     crate::dev::shutdown();
     crate::interact::shutdown();
@@ -298,6 +300,7 @@ fn apply_settings(cfg: &Config) {
 
 /// Apply Studio settings that live in the controller.
 fn on_settings(cfg: &Config) {
+    apply_quiet(cfg);
     crate::backends::apply(cfg);
     crate::dev::on_settings(cfg);
     apply_agents(cfg);
@@ -341,8 +344,10 @@ fn on_settings(cfg: &Config) {
         let mut s = s.borrow_mut();
         let refilter = s.web_filter != cfg.media.web_browsing_mode;
         s.web_filter = cfg.media.web_browsing_mode;
-        let relyric = s.lyrics_enabled != cfg.lyrics.enabled;
-        s.lyrics_enabled = cfg.lyrics.enabled;
+        // A Focus can hold the lyrics back (`dyn_core::focus`) without changing the setting.
+        let lyrics_on = cfg.lyrics.enabled && dyn_core::focus::current().lyrics;
+        let relyric = s.lyrics_enabled != lyrics_on;
+        s.lyrics_enabled = lyrics_on;
         if relyric {
             s.lines = Arc::new(Vec::new());
             s.lyric = None;
@@ -355,7 +360,7 @@ fn on_settings(cfg: &Config) {
         let raw = STATE.with(|s| s.borrow().raw_now.clone());
         on_now_playing(raw);
     }
-    if relyric && cfg.lyrics.enabled {
+    if relyric && STATE.with(|s| s.borrow().lyrics_enabled) {
         if let Some(n) = STATE.with(|s| s.borrow().now.clone()) {
             request_lyrics(&n);
         }
@@ -421,6 +426,8 @@ fn handle(ev: Event) {
     if debug_on() {
         debug_event(&ev);
     }
+    // A Focus holds some cards back (`dyn_core::focus`).
+    let Some(ev) = dyn_core::focus::gate(ev, &dyn_core::focus::current()) else { return };
     match ev {
         Event::NowPlaying(np) => on_now_playing(np),
         Event::Lyrics(u) => {
@@ -514,6 +521,45 @@ pub(crate) fn with_system<R>(f: impl FnOnce(&mut SystemState) -> (Reaction, R)) 
     let (r, out) = STATE.with(|s| f(s.borrow_mut().sys.at(now_s())));
     apply_system(r);
     out
+}
+
+// ---------------------------------------------------------------- focus
+
+thread_local! {
+    /// The Windows Focus subscription (`focus.follow_system`), and whether Focus is on.
+    static FOCUS: RefCell<Option<dyn_win_system::FocusWatch>> = const { RefCell::new(None) };
+    static FOCUS_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Subscribe to Windows Focus sessions (one event subscription, no polling).
+fn start_focus() {
+    let watch = dyn_win_system::FocusWatch::start(|on| ui::post_from_any(move || on_focus(on)));
+    let on = watch.as_ref().map(|(_, on)| *on);
+    eprintln!("22nd Dynamic: Windows Focus {}", on.map_or("unsupported", |o| if o { "on" } else { "off" }));
+    dyn_core::focus::set_system_focus(on);
+    FOCUS_ON.with(|f| f.set(on == Some(true)));
+    FOCUS.with(|f| *f.borrow_mut() = watch.map(|(w, _)| w));
+}
+
+/// Windows Focus turned on / off: re-apply the settings under the new quiet layer.
+fn on_focus(on: bool) {
+    dyn_core::focus::set_system_focus(Some(on));
+    FOCUS_ON.with(|f| f.set(on));
+    if STATE.with(|s| s.borrow().started) {
+        on_settings(&settings::current());
+    }
+    if dyn_win_studio::is_open() {
+        dyn_win_studio::refresh();
+    }
+}
+
+/// Put the quiet layer in force: the Studio's Focus preset while Windows Focus is on.
+fn apply_quiet(cfg: &Config) {
+    let on = FOCUS_ON.with(Cell::get);
+    let layer = dyn_core::focus::QuietLayer::for_focus(on, cfg.focus.follow_system, cfg.focus.layer());
+    if dyn_core::focus::set_current(layer) {
+        eprintln!("22nd Dynamic: quiet layer {layer:?} (Focus {})", if on { "on" } else { "off" });
+    }
 }
 
 // ---------------------------------------------------------------- agents
@@ -1527,7 +1573,7 @@ fn up_next(old: Option<&str>, new: Option<&str>, np: Option<&NowPlaying>) {
         since_user_skip: since,
     };
     let text = np
-        .filter(|_| crate::glance::peek_wanted(old, new, gate))
+        .filter(|_| dyn_core::focus::current().peeks && crate::glance::peek_wanted(old, new, gate))
         .and_then(|n| crate::glance::peek_text(&n.title, &n.artist));
     let on = text.is_some();
     STATE.with(|s| s.borrow_mut().peek = text);

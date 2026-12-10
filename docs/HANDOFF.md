@@ -1469,6 +1469,79 @@ lines); check the pipe refuses another user (`\\.\pipe\22nd-dynamic-<user>`).
 - Whether Claude Code shows its terminal prompt while the hook waits (or only after) was not tested
   live (no real Claude Code was run against the bridge, by instruction).
 
+## Polish wave 2026-12-11 — focus
+
+Lane G. Design: `docs/research/2026-12-11-two-activities-focus.md` Q2. Windows built, tested and read live
+(Focus state only); macOS type-checked with the Rust stub, **the Swift filter has never been compiled**.
+
+### What landed
+- `dyn_core::focus` (pure, tested): `QuietLayer` (island cards All / Important only / None, track peeks,
+  lyrics, sounds), `filter(Card, layer) -> Show | Suppress`, `gate(Event, layer)` (held events dropped; a
+  finished download leaves like a cancelled one so no "Downloaded" card; an agent ask held under *None* is
+  answered Pass so the agent asks in its terminal), `allows_kind(Kind, layer)` for arbiter pushes. Important =
+  agent permission asks, timer done, meeting starting now, battery at ≤ 10 %. Never held: HUDs, the user's own
+  feedback (charger, Bluetooth, USB), ongoing activities (download ring, meeting countdown, running commands).
+  Held cards are dropped, not queued. The layer is process-wide and never written to `settings.toml`.
+- `[focus]` settings: `follow_system` (on), `cards` (important), `peeks` (off), `lyrics` (on), `sounds` (off).
+  Studio › System › Focus on both apps, with a live status line.
+- Windows: `dyn_win_system::FocusWatch` (`FocusSessionManager.IsFocusActive` + `IsFocusActiveChanged`, one
+  subscription, feature `UI_Shell`). Focus on + "Quiet the island during Focus" → the preset is in force.
+- Windows Do Not Disturb break-through: `dyn-win-notify` now reads `SHQueryUserNotificationState` per new
+  banner: `QUNS_QUIET_TIME` = the island holds the toast too (stays in Action Center); busy / D3D full screen /
+  presentation / app keep today's "island shows it". With `DYN_DEBUG=1` the raw value is logged on change
+  (`[notify] SHQueryUserNotificationState = n`).
+- macOS: `crates/dyn-focus` — `swift/FocusFilter.swift` (`IslandFocusFilter: SetFocusFilterIntent`, four
+  optional parameters; a Focus that ends calls `perform()` with all unset = inactive), compiled by `build.rs`
+  with `xcrun swiftc` into `libdynfocus.a` on a Mac host only (falls back to the stub with a cargo warning if
+  swiftc fails; `DYN_FOCUS_SKIP_SWIFT_BUILD` forces the stub, `check-macos.sh` sets it). Unset filter values
+  come from the Studio preset. `packaging/bundle.sh` runs `appintentsmetadataprocessor` (skips with a warning
+  without full Xcode or with a stub build; fails loudly if the tool ran but `Metadata.appintents` is missing;
+  `DYN_FOCUS_SKIP_METADATA=1` skips it).
+
+### Mac spike checklist (about a day, before trusting the filter)
+1. In a throwaway Xcode macOS app target (module name `DynFocus`), add `crates/dyn-focus/swift/FocusFilter.swift`.
+   Build with `xcodebuild -verbose`. Save the full `ExtractAppIntentsMetadata` command and the
+   `*_const_extract_protocols.json`. Replace `swift/protocols.json` with that file and the processor call in
+   `packaging/bundle.sh` with the captured flags; set `XCODE_PINNED` to `xcodebuild -version`'s build number.
+2. `cargo build` on the Mac: no `dyn-focus: swiftc failed` warning; `nm target/debug/22nd-dynamic | grep
+   dyn_focus_register` finds the symbol; the `DynFocus.swiftconstvalues` file exists under `target/*/build/dyn-focus-*/out`.
+3. `packaging/bundle.sh`, install to /Applications, launch. `Contents/Resources/Metadata.appintents` exists.
+   Release build: check the `__swift5_*` sections survive `strip = true` and `-dead_strip`
+   (`otool -l … | grep __swift5_types`); the processor reads the types from the binary.
+4. System Settings › Focus › Work › Focus filters › Add filter: "22nd Dynamic" is listed (ad-hoc signed may
+   not register: retry with Developer ID). Set Island cards = Important only.
+5. Turn Work on and off from Control Center with the app running (objc2 `NSApp.run()`, not
+   `NSApplicationMain`): the log shows `quiet layer QuietLayer { cards: Important, … }` and back to `All`.
+   Quit the app, turn Work on, launch: the launch read of `.current` applies it.
+6. If 4 or 5 fail at runtime (not the metadata): fall back to an App Intents extension
+   (`PlugIns/FocusFilter.appex`, sandboxed) + an App Group `UserDefaults` for the values + a Darwin
+   notification (`notify_post`) that the app observes with `notify_register_dispatch`; keep `dyn_focus::start`'s API.
+
+### Hand check (macOS, after the spike)
+1. Work Focus with cards = Important only: a Bluetooth connect, an output change, a download done, an agent
+   "done" — no cards (Bluetooth connect still shows: feedback). An agent permission ask, the timer done, a
+   battery at 10 % — shown. The timer done plays no sound (Sounds off).
+2. Track change during Focus: no "Up Next" peek. Lyrics row stays (Lyrics on); set Lyrics off in the filter:
+   it goes, and comes back when Focus ends. Studio › System › Focus "Now" line follows.
+3. "Quiet the island during Focus" off: nothing held while Work is on.
+
+### Hand check (Windows)
+1. Studio › System › Focus "Now" line: "Focus is off". Start a Focus session (Clock app or Notification
+   Center › Focus) yourself: the line says on, the log prints `quiet layer …`; a Teams / Slack toast does not
+   show on the island; the timer page's "done" does. Stop Focus: everything shows again.
+2. **Do Not Disturb (no Focus session):** turn DND on in Notification Center, run with `DYN_DEBUG=1`, send a
+   toast (e.g. a test toast from an app) and read `[notify] SHQueryUserNotificationState = n`. If `n` is 6
+   (quiet time) the island holds it now; if it is 2 / 7 the island still breaks through DND (note the value;
+   a best-effort DND read via WNF would be the next step). Never toggle DND from code.
+3. A full-screen game / presentation: toasts still show on the island as before.
+
+### Risks / open points
+- Windows has no documented DND read; only Focus sessions and `QUNS_QUIET_TIME` quiet the island.
+- The meeting "starting now" card (a banner) is not held under Island cards = None; Rex status / port cards
+  are held under Important only, the Rex running pill is not.
+- A held card is dropped, not queued; a working agent pill that was up when Focus began is replaced by
+  nothing (its next card is held), so it goes with the session's next update.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

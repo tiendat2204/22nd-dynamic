@@ -1500,6 +1500,38 @@ fn hot_process_rows(p: &mut Page) {
     p.enable_when(|c| c.hot_process.enabled, rows);
 }
 
+/// System › Focus (`focus.*`): follow the Focus filter, and the values it leaves unset.
+fn focus_rows(p: &mut Page) {
+    use dyn_core::focus::Cards;
+    p.card(Some(t("focus.group")));
+    p.toggle(t("focus.follow"), Some(t("focus.follow.desc")), |c| c.focus.follow_system, |c, v| c.focus.follow_system = v);
+    let labels: Vec<&str> = Cards::ALL.iter().map(|k| t(k.key())).collect();
+    let cards = p.segmented(
+        t("focus.cards"),
+        Some(t("focus.cards.desc")),
+        &labels,
+        |c| Cards::ALL.iter().position(|k| *k == c.focus.cards).unwrap_or(1),
+        |c, i| c.focus.cards = Cards::ALL[i.min(Cards::ALL.len() - 1)],
+    );
+    let peeks = p.toggle(t("focus.peeks"), None, |c| c.focus.peeks, |c, v| c.focus.peeks = v);
+    let lyrics = p.toggle(t("focus.lyrics"), None, |c| c.focus.lyrics, |c, v| c.focus.lyrics = v);
+    let sounds = p.toggle(t("focus.sounds"), None, |c| c.focus.sounds, |c, v| c.focus.sounds = v);
+    let mut rows = vec![cards];
+    rows.extend([peeks, lyrics, sounds].into_iter().map(Retained::into_super));
+    p.enable_when(|c| c.focus.follow_system, rows);
+    if let Some(desc) = p.row(t("focus.status"), Some(""), None) {
+        p.studio.bind(Binding::Text {
+            get: |c| match dyn_core::focus::system_focus() {
+                None => t("focus.status.unknown").to_string(),
+                Some(false) => t("focus.status.off").to_string(),
+                Some(true) if !c.focus.follow_system => t("focus.status.ignored").to_string(),
+                Some(true) => t("focus.status.on").replace("{n}", t(dyn_core::focus::current().cards.key())),
+            },
+            view: desc,
+        });
+    }
+}
+
 fn system_page(p: &mut Page) {
     p.header(t("section.system"), t("system.subtitle"));
 
@@ -1534,6 +1566,7 @@ fn system_page(p: &mut Page) {
     });
 
     hot_process_rows(p);
+    focus_rows(p);
 
     p.card(Some(t("system.group.weather")));
     p.toggle(t("weather.enabled"), Some(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v);

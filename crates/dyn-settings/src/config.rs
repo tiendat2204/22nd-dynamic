@@ -872,6 +872,40 @@ impl Default for HotProcess {
     }
 }
 
+// ------------------------------------------------------------------ focus
+
+/// The quiet layer while a system Focus is on (`dyn_core::focus`): Windows Focus
+/// sessions apply this preset; on macOS a Focus filter sets its own values and
+/// this preset fills the ones it leaves unset. Never written by a Focus.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Focus {
+    /// Quiet the island while a Focus is on.
+    pub follow_system: bool,
+    /// Island cards shown meanwhile.
+    pub cards: dyn_core::focus::Cards,
+    /// "Up Next" peeks meanwhile.
+    pub peeks: bool,
+    /// The lyric pill meanwhile.
+    pub lyrics: bool,
+    /// The island's sounds meanwhile.
+    pub sounds: bool,
+}
+
+impl Focus {
+    /// The preset as a layer.
+    pub fn layer(&self) -> dyn_core::focus::QuietLayer {
+        dyn_core::focus::QuietLayer { cards: self.cards, peeks: self.peeks, lyrics: self.lyrics, sounds: self.sounds }
+    }
+}
+
+impl Default for Focus {
+    fn default() -> Self {
+        let d = dyn_core::focus::QuietLayer::FOCUS_DEFAULT;
+        Focus { follow_system: true, cards: d.cards, peeks: d.peeks, lyrics: d.lyrics, sounds: d.sounds }
+    }
+}
+
 // ------------------------------------------------------------------ motion
 
 /// How the island moves (Rex's "Animation style"). Reduce Motion (macOS) /
@@ -1010,6 +1044,7 @@ pub struct Config {
     pub agents: Agents,
     pub updates: Updates,
     pub hot_process: HotProcess,
+    pub focus: Focus,
 }
 
 impl Default for Config {
@@ -1032,6 +1067,7 @@ impl Default for Config {
             agents: Agents::default(),
             updates: Updates::default(),
             hot_process: HotProcess::default(),
+            focus: Focus::default(),
         }
     }
 }
@@ -1288,6 +1324,18 @@ fn set_at(root: &mut Value, path: &[String], value: Option<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_preset_defaults() {
+        let d = Focus::default();
+        assert!(d.follow_system);
+        assert_eq!(d.layer(), dyn_core::focus::QuietLayer::FOCUS_DEFAULT);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.focus, Focus::default());
+        let c: Config = serde_json::from_str(r#"{"focus":{"cards":"none"}}"#).unwrap();
+        assert_eq!(c.focus.cards, dyn_core::focus::Cards::None);
+        assert!(c.focus.follow_system);
+    }
 
     #[test]
     fn hot_process_defaults_and_clamp() {

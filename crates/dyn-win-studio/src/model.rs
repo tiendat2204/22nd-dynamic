@@ -10,6 +10,7 @@ use dyn_settings::config::{
     VisualizerStyle,
 };
 use dyn_core::calendar::LEAD_CHOICES;
+use dyn_core::focus::Cards;
 use dyn_settings::config::AiQuota;
 use dyn_settings::i18n::t_in;
 
@@ -238,6 +239,16 @@ const QUOTA_CRITICAL_LABELS: [&str; 4] = ["90%", "95%", "98%", "100%"];
 /// The offered choice nearest a stored percent (a hand-edited value still shows).
 fn nearest(choices: &[u8], v: u8) -> usize {
     (0..choices.len()).min_by_key(|&i| choices[i].abs_diff(v)).unwrap_or(0)
+}
+
+/// System › Focus status: what Windows says, and what the island holds meanwhile.
+fn focus_line(c: &Config, lang: Language) -> String {
+    match dyn_core::focus::system_focus() {
+        None => tr(lang, "focus.status.unknown").to_string(),
+        Some(false) => tr(lang, "focus.status.off").to_string(),
+        Some(true) if !c.focus.follow_system => tr(lang, "focus.status.ignored").to_string(),
+        Some(true) => tr(lang, "focus.status.on").replace("{n}", tr(lang, c.focus.cards.key())),
+    }
 }
 
 /// A provider's AI usage row (0 Claude, 1 Codex): the host's line, or why there is none.
@@ -795,6 +806,23 @@ fn system(lang: Language) -> Vec<Group> {
             ],
         ),
         group(
+            Some(t("focus.group")),
+            vec![
+                toggle(t("focus.follow"), text(t("focus.follow.desc")), |c| c.focus.follow_system, |c, v| c.focus.follow_system = v),
+                choice(
+                    t("focus.cards"),
+                    text(t("focus.cards.desc")),
+                    Cards::ALL.iter().map(|k| t(k.key())).collect(),
+                    |c| Cards::ALL.iter().position(|k| *k == c.focus.cards).unwrap_or(1),
+                    |c, i| c.focus.cards = Cards::ALL[i.min(Cards::ALL.len() - 1)],
+                )
+                .when(|c| c.focus.follow_system),
+                toggle(t("focus.peeks"), Desc::None, |c| c.focus.peeks, |c, v| c.focus.peeks = v).when(|c| c.focus.follow_system),
+                toggle(t("focus.lyrics"), Desc::None, |c| c.focus.lyrics, |c, v| c.focus.lyrics = v).when(|c| c.focus.follow_system),
+                Row::new(t("focus.status"), Desc::Live(focus_line), Control::None),
+            ],
+        ),
+        group(
             Some(t("system.group.weather")),
             vec![
                 toggle(t("weather.enabled"), text(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v),
@@ -1103,8 +1131,8 @@ mod tests {
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
         // provider rows; Developer (Rex, ports, remote hosts as a text field, live output, VS Code,
         // long commands, threshold, always, ignore, snippet, Dev tab); then Keep Awake (switch, for
-        // an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 11, 2, 3]);
+        // an hour). Focus: switch, cards, peeks, lyrics, status (macOS adds Sounds: Windows has none).
+        assert_eq!(shape(Section::System), [5, 4, 4, 5, 4, 3, 9, 11, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices.
@@ -1229,8 +1257,8 @@ mod tests {
         }
         // + AI usage: on, Claude, Claude sign-in, Codex, alerts; + Developer: Rex, ports, live
         // output, VS Code, long commands, always show, Dev tab; + Agents: enabled, approvals, brand
-        // logos; + About: check for updates automatically.
-        assert_eq!(n, 53);
+        // logos; + About: check for updates automatically; + Focus: follow, peeks, lyrics.
+        assert_eq!(n, 56);
     }
 
     #[test]
@@ -1273,8 +1301,8 @@ mod tests {
                 }
             }
         }
-        // + AI usage: warning and critical thresholds.
-        assert_eq!(n, 13);
+        // + AI usage: warning and critical thresholds; + Focus: island cards.
+        assert_eq!(n, 14);
     }
 
     #[test]

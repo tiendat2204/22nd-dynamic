@@ -53,4 +53,6 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    # Focus sessions (`focus`): read IsFocusActive and its change event.
+    "UI_Shell",
 ]
