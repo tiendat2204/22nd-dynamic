@@ -220,6 +220,11 @@ pub fn swiped(entry: u64) {
 /// Open a join link with its default handler (Zoom, Teams, the browser).
 /// `DYN_OPEN_DRY_RUN` set: only log it.
 fn open(url: &str) {
+    // Only meeting apps and the browser (`meeting_link::JOIN_SCHEMES`), checked again here.
+    if !dyn_core::meeting_link::safe_join_url(url) {
+        eprintln!("22nd Dynamic: calendar: not opening a link with an unsafe scheme");
+        return;
+    }
     if std::env::var_os("DYN_OPEN_DRY_RUN").is_some() {
         eprintln!("22nd Dynamic: (dry run) would open {url}");
         return;

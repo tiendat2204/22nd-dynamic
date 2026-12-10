@@ -13,6 +13,7 @@
 //! link. No I/O.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -169,30 +170,69 @@ pub struct Candidate {
     pub at: usize,
 }
 
+/// Longest part of a field that is scanned (bytes, cut on a character
+/// boundary): calendar notes can be huge or hostile.
+pub const FIELD_MAX: usize = 32 * 1024;
+/// Most candidates kept per event (the rest are not ranked).
+pub const CANDIDATES_MAX: usize = 64;
+
+/// Schemes a join link may use (anything else — `javascript:`, `file:`,
+/// `ms-msdt:`, `search-ms:` … — is never opened).
+pub const JOIN_SCHEMES: [&str; 7] = ["http", "https", "zoommtg", "zoomus", "msteams", "facetime", "discord"];
+
+/// Whether `url` may be handed to the system's default handler: a scheme
+/// from [`JOIN_SCHEMES`] (any case), something after it, and no whitespace or
+/// control characters anywhere.
+pub fn safe_join_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else { return false };
+    !rest.is_empty() && JOIN_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme))
+}
+
+/// `s` cut to at most `max` bytes on a character boundary.
+pub fn clip(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// The best join link of an event, if any (MeetingBar's `MeetingLinkDetector.detect`).
 pub fn detect(conference: Option<&str>, event_url: Option<&str>, location: Option<&str>, notes: Option<&str>) -> Option<MeetingLink> {
     candidates(conference, event_url, location, notes).into_iter().next().map(|c| MeetingLink { provider: c.provider, url: c.url })
 }
 
-/// Every link found, best first, one per URL (`allCandidates`).
+/// Every link found, best first, one per URL (`allCandidates`). Each field
+/// is scanned up to [`FIELD_MAX`]; at most [`CANDIDATES_MAX`] are kept. The
+/// conference field's link counts only when it passes [`safe_join_url`]
+/// after unwrapping (the catalogue's own patterns only match safe schemes).
 pub fn candidates(conference: Option<&str>, event_url: Option<&str>, location: Option<&str>, notes: Option<&str>) -> Vec<Candidate> {
     let mut c = Vec::new();
-    if let Some(url) = conference.map(str::trim).filter(|u| !u.is_empty()) {
+    if let Some(url) = conference.map(|u| clip(u, FIELD_MAX).trim()).filter(|u| !u.is_empty()) {
         let url = cleanup_redirects(url);
-        let provider = detect_in(&url).map_or(&OTHER, |l| l.provider);
-        c.push(Candidate { url, provider, source: Source::ConferenceData, at: 0 });
+        if safe_join_url(&url) {
+            let provider = detect_in(&url).map_or(&OTHER, |l| l.provider);
+            c.push(Candidate { url, provider, source: Source::ConferenceData, at: 0 });
+        }
     }
     if let Some(u) = event_url {
-        c.extend(scan(u, Source::EventUrl));
+        scan(clip(u, FIELD_MAX), Source::EventUrl, &mut c);
     }
     if let Some(l) = location {
-        c.extend(scan(l, Source::Location));
+        scan(clip(l, FIELD_MAX), Source::Location, &mut c);
     }
     if let Some(n) = notes {
-        c.extend(scan(n, Source::Notes));
+        let n = clip(n, FIELD_MAX);
+        scan(n, Source::Notes, &mut c);
         let stripped = strip_html(n);
         if stripped != n {
-            c.extend(scan(&stripped, Source::StrippedHtmlNotes));
+            scan(&stripped, Source::StrippedHtmlNotes, &mut c);
         }
     }
     ranked(c)
@@ -201,23 +241,30 @@ pub fn candidates(conference: Option<&str>, event_url: Option<&str>, location: O
 /// The first catalogue match in `text` (redirects unwrapped), in catalogue
 /// order (MeetingBar's `detectMeetingLink` without custom patterns).
 pub fn detect_in(raw: &str) -> Option<MeetingLink> {
-    let text = cleanup_redirects(raw);
+    let text = cleanup_redirects(clip(raw, FIELD_MAX));
     if !text.contains("://") {
         return None;
     }
     compiled().iter().find_map(|(p, re)| re.find(&text).map(|m| MeetingLink { provider: p, url: m.as_str().to_string() }))
 }
 
-/// Every catalogue match in one field.
-fn scan(raw: &str, source: Source) -> Vec<Candidate> {
+/// Catalogue matches in one field, appended to `out` while it has room.
+fn scan(raw: &str, source: Source, out: &mut Vec<Candidate>) {
+    if out.len() >= CANDIDATES_MAX {
+        return;
+    }
     let text = cleanup_redirects(raw);
     if !text.contains("://") {
-        return Vec::new();
+        return;
     }
-    compiled()
-        .iter()
-        .flat_map(|(p, re)| re.find_iter(&text).map(|m| Candidate { url: m.as_str().to_string(), provider: p, source, at: m.start() }))
-        .collect()
+    for (p, re) in compiled() {
+        for m in re.find_iter(&text) {
+            if out.len() >= CANDIDATES_MAX {
+                return;
+            }
+            out.push(Candidate { url: m.as_str().to_string(), provider: p, source, at: m.start() });
+        }
+    }
 }
 
 // ---------------------------------------------------------------- ranking
@@ -226,43 +273,37 @@ fn scan(raw: &str, source: Source) -> Vec<Candidate> {
 /// source priority, then service tier, then the service's first appearance
 /// in its field, then the longer URL (a Zoom link with its `pwd`), then the URL.
 pub fn ranked(candidates: Vec<Candidate>) -> Vec<Candidate> {
-    // One per URL: the best of its duplicates.
-    let mut by_url: Vec<Vec<Candidate>> = Vec::new();
+    // One per URL: the best of its duplicates (hash map: linear in the candidates).
+    let pos = positions(&candidates);
+    let mut best: HashMap<String, Candidate> = HashMap::with_capacity(candidates.len());
     for c in candidates {
-        match by_url.iter_mut().find(|g| g[0].url == c.url) {
-            Some(g) => g.push(c),
-            None => by_url.push(vec![c]),
+        match best.get(&c.url) {
+            Some(b) if order(b, &c, &pos) != Ordering::Greater => {}
+            _ => {
+                best.insert(c.url.clone(), c);
+            }
         }
     }
-    let mut deduped: Vec<Candidate> = by_url
-        .into_iter()
-        .filter_map(|g| {
-            let pos = positions(&g);
-            g.into_iter().min_by(|a, b| order(a, b, &pos))
-        })
-        .collect();
+    let mut deduped: Vec<Candidate> = best.into_values().collect();
     let pos = positions(&deduped);
     deduped.sort_by(|a, b| order(a, b, &pos));
     deduped
 }
 
-type Positions = Vec<((Source, &'static str), usize)>;
+type Positions = HashMap<(Source, &'static str), usize>;
 
 /// Earliest match offset per (source, service).
 fn positions(c: &[Candidate]) -> Positions {
-    let mut out: Positions = Vec::new();
+    let mut out: Positions = HashMap::new();
     for x in c {
-        let key = (x.source, x.provider.name);
-        match out.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, at)) => *at = (*at).min(x.at),
-            None => out.push((key, x.at)),
-        }
+        let at = out.entry((x.source, x.provider.name)).or_insert(x.at);
+        *at = (*at).min(x.at);
     }
     out
 }
 
 fn order(a: &Candidate, b: &Candidate, pos: &Positions) -> Ordering {
-    let group = |c: &Candidate| pos.iter().find(|(k, _)| *k == (c.source, c.provider.name)).map_or(c.at, |(_, at)| *at);
+    let group = |c: &Candidate| pos.get(&(c.source, c.provider.name)).copied().unwrap_or(c.at);
     b.source
         .priority()
         .cmp(&a.source.priority())
@@ -628,6 +669,55 @@ mod tests {
         // Not a bare Meet code: left alone.
         let longer = "https://go.copilot.clari.com/hangout/abc-defg-hijk";
         assert_eq!(cleanup_redirects(longer), longer);
+    }
+
+    #[test]
+    fn only_safe_schemes_join() {
+        for ok in ["https://meet.google.com/abc-defg-hij", "HTTPS://zoom.us/j/1", "zoommtg://zoom.us/join?confno=1", "msteams:/l/meetup-join/x", "facetime://x", "discord://discord.gg/x", "zoomus://x", "http://x"] {
+            assert!(safe_join_url(ok), "{ok}");
+        }
+        for bad in [
+            "javascript:alert(1)",
+            "JavaScript://%0aalert(1)",
+            "file:///etc/passwd",
+            "ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=x&crumb=location:\\\\evil\\share",
+            "https://meet.google.com/a b",
+            "https://x\u{7}y",
+            "https:",
+            "",
+            "meet.google.com/abc",
+        ] {
+            assert!(!safe_join_url(bad), "{bad:?}");
+        }
+        // The conference field is checked after unwrapping: a SafeLink around `file:` is dropped.
+        let wrapped = safelink_of("file:///C:/Windows/System32/calc.exe");
+        assert_eq!(cleanup_redirects(&wrapped), "file:///C:/Windows/System32/calc.exe");
+        assert_eq!(detect(Some(&wrapped), None, None, None), None);
+        assert_eq!(detect(Some("javascript:alert(1)"), None, None, Some("https://meet.google.com/abc-defg-hij")).unwrap().provider.name, "Google Meet");
+        assert_eq!(detect(Some("ms-msdt:/id PCWDiagnostic"), None, None, None), None);
+        assert_eq!(detect(Some("search-ms:query=x"), None, None, None), None);
+        // An uppercase scheme is fine.
+        assert_eq!(detect(Some("HTTPS://example.com/room"), None, None, None).unwrap().url, "HTTPS://example.com/room");
+    }
+
+    #[test]
+    fn long_notes_are_bounded() {
+        // ~2 MB of notes with thousands of links: clipped, capped, still quick.
+        let many = "https://us02web.zoom.us/j/1234567 ".repeat(60_000);
+        let t = std::time::Instant::now();
+        let c = candidates(None, None, None, Some(&many));
+        assert!(c.len() <= CANDIDATES_MAX);
+        assert!(!c.is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        // A link past the scanned part is not seen.
+        let late = format!("{}https://meet.google.com/abc-defg-hij", "x".repeat(FIELD_MAX + 10));
+        assert_eq!(detect(None, None, None, Some(&late)), None);
+        // Clipping keeps a character boundary.
+        let s = "é".repeat(10);
+        assert_eq!(clip(&s, 5), "éé");
+        let uniq: String = (0..500).map(|i| format!("https://us02web.zoom.us/j/{i} ")).collect();
+        assert_eq!(candidates(None, None, None, Some(&uniq)).len(), CANDIDATES_MAX);
     }
 
     #[test]

@@ -59,7 +59,10 @@ impl Meeting {
         calendar: String,
         links: Links<'_>,
     ) -> Meeting {
-        let join = meeting_link::detect(links.conference, links.url, links.location, links.notes).map(|l| l.url);
+        // Never a link the system would hand to something other than a meeting app or browser.
+        let join = meeting_link::detect(links.conference, links.url, links.location, links.notes)
+            .map(|l| l.url)
+            .filter(|u| meeting_link::safe_join_url(u));
         Meeting { id, title, start, end, all_day, cancelled, declined, calendar, join }
     }
 }
@@ -111,7 +114,9 @@ impl Default for Prefs {
     }
 }
 
-/// Whether `m` counts at all: not all-day, cancelled or declined, in a chosen calendar.
+/// Whether `m` counts at all: not all-day, cancelled or declined, in a
+/// chosen calendar, and with a length — a zero-length (or inverted) event is
+/// a marker or reminder, not a meeting to count down to.
 pub fn counts(m: &Meeting, calendars: &[String]) -> bool {
     !m.all_day && !m.cancelled && !m.declined && m.end > m.start && (calendars.is_empty() || calendars.contains(&m.calendar))
 }
@@ -350,6 +355,14 @@ mod tests {
     }
 
     #[test]
+    fn zero_length_events_are_not_meetings() {
+        let point = Meeting { end: T + 600, ..m("marker", T + 600, 0) };
+        let inverted = Meeting { end: T + 500, ..m("bad", T + 600, 0) };
+        assert!(!counts(&point, &[]) && !counts(&inverted, &[]));
+        assert_eq!(pick(&[point, inverted, m("real", T + 900, 15)], T, &[]).map(|m| m.id.as_str()), Some("real"));
+    }
+
+    #[test]
     fn an_ongoing_meeting_holds_until_its_end_or_the_next_is_close() {
         let ms = [m("design", T - 600, 60), m("standup", T + 1800, 15)];
         assert_eq!(pick(&ms, T, &[]).map(|m| m.id.as_str()), Some("design"));
@@ -436,5 +449,16 @@ mod tests {
             Links { location: Some("Room 4 / https://us02web.zoom.us/j/123?pwd=abc"), notes: Some("<p>hi</p>"), ..Default::default() },
         );
         assert_eq!(x.join.as_deref(), Some("https://us02web.zoom.us/j/123?pwd=abc"));
+        let unsafe_link = Meeting::from_fields(
+            "2".into(),
+            "Phish".into(),
+            (T, T + 900),
+            false,
+            false,
+            false,
+            "Work".into(),
+            Links { conference: Some("ms-msdt:/id PCWDiagnostic"), ..Default::default() },
+        );
+        assert_eq!(unsafe_link.join, None);
     }
 }
