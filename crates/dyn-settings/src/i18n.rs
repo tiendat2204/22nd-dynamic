@@ -956,6 +956,8 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     // ---- What's New island card: its line and trailing capsule
     ("whatsnew.card.body", "What's new in this version", "Có gì mới trong phiên bản này", "此版本的新功能"),
     ("whatsnew.card.see", "See", "Xem", "查看"),
+    // ---- Scheduled cards (`22nd-notify schedule`): the card's title when none was given
+    ("schedule.title", "Reminder", "Lời nhắc", "提醒"),
 ];
 
 /// Suffix of a platform variant: on this platform `t_in(lang, "about.tagline")` reads the
