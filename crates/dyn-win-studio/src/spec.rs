@@ -15,9 +15,16 @@ pub enum Section {
     System,
     Agents,
     About,
+    /// Not in the sidebar: opened by the What's New card and Studio › About.
+    WhatsNew,
+    /// Not in the sidebar: the first-run setup (`dyn_onboard::Flow`).
+    Welcome,
 }
 
 impl Section {
+    /// Pages opened by name only (no sidebar row).
+    pub const HIDDEN: [Section; 2] = [Self::WhatsNew, Self::Welcome];
+
     pub const ALL: [Section; 7] = [Self::Glass, Self::Island, Self::Lyrics, Self::Media, Self::System, Self::Agents, Self::About];
 
     /// i18n key of the section's title.
@@ -30,6 +37,8 @@ impl Section {
             Self::System => "section.system",
             Self::Agents => "section.agents",
             Self::About => "section.about",
+            Self::WhatsNew => "section.whatsnew",
+            Self::Welcome => "onboard.about.tour",
         }
     }
 
@@ -37,15 +46,16 @@ impl Section {
         t_in(lang, self.title_key())
     }
 
-    /// Position in [`Section::ALL`] (the navigation order).
+    /// Position in [`Section::ALL`] (the navigation order); `usize::MAX`
+    /// (no sidebar selection) for a [`Section::HIDDEN`] page.
     pub fn index(self) -> usize {
-        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(usize::MAX)
     }
 
     /// Parse "glass" | "island" | "lyrics" | "media" | "system" | "about" (case-insensitive).
     pub fn parse(name: &str) -> Option<Section> {
         let name = name.trim();
-        Self::ALL.iter().copied().find(|s| format!("{s:?}").eq_ignore_ascii_case(name))
+        Self::ALL.iter().chain(Self::HIDDEN.iter()).copied().find(|s| format!("{s:?}").eq_ignore_ascii_case(name))
     }
 }
 
@@ -253,6 +263,9 @@ mod tests {
         assert_eq!(Section::parse(" about "), Some(Section::About));
         assert_eq!(Section::parse("nope"), None);
         assert_eq!(Section::parse(""), None);
+        assert_eq!(Section::parse("whatsnew"), Some(Section::WhatsNew));
+        assert_eq!(Section::parse("welcome"), Some(Section::Welcome));
+        assert_eq!(Section::WhatsNew.index(), usize::MAX, "no sidebar row");
     }
 
     #[test]

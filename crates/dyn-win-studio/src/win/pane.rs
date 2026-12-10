@@ -16,6 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWind
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::controls;
 use super::edit;
 use super::gfx::Gfx;
 use super::swatch;
@@ -221,6 +222,7 @@ pub fn build(s: &Studio) {
         let tagline = add(make_static(pane, h.tagline, fonts.body, SS_CENTER.0), CtlKind::HeroLine);
         let b = make(pane, w!("BUTTON"), h.github_label, BS_PUSHBUTTON as u32 | WS_TABSTOP.0, fonts.body);
         dark(b, w!("DarkMode_Explorer"));
+        controls::button(b);
         let button = add(b, CtlKind::Button);
         hero = Some(HeroUi { name, version, tagline, button });
     } else {
@@ -262,6 +264,7 @@ pub fn build(s: &Studio) {
                     send(h, TBM_SETPAGESIZE, 0, (spec.steps() / 10).max(1) as isize);
                     send(h, TBM_SETLINESIZE, 0, 1);
                     dark(h, w!("DarkMode_Explorer"));
+                    controls::slider(h);
                     let v = add(make_static(pane, "", fonts.body, SS_RIGHT.0), CtlKind::Value);
                     (Some(add(h, CtlKind::Slider)), Some(v))
                 }
@@ -282,6 +285,7 @@ pub fn build(s: &Studio) {
                             let _ = SetWindowTheme(info.hwndList, w!("DarkMode_Explorer"), PCWSTR::null());
                         }
                     }
+                    controls::combo(h);
                     (Some(add(h, CtlKind::Combo)), None)
                 }
                 Control::Accent => {
@@ -291,6 +295,7 @@ pub fn build(s: &Studio) {
                 Control::ClearOffsets { label } | Control::Reset { label, .. } | Control::Link { label, .. } | Control::Action { label, .. } => {
                     let h = make(pane, w!("BUTTON"), label, BS_PUSHBUTTON as u32 | tab, fonts.body);
                     dark(h, w!("DarkMode_Explorer"));
+                    controls::button(h);
                     (Some(add(h, CtlKind::Button)), None)
                 }
                 Control::Text { get, button, .. } => {
@@ -298,6 +303,7 @@ pub fn build(s: &Studio) {
                     let b = button.map(|(label, _)| {
                         let b = make(pane, w!("BUTTON"), label, BS_PUSHBUTTON as u32 | tab, fonts.body);
                         dark(b, w!("DarkMode_Explorer"));
+                        controls::button(b);
                         add(b, CtlKind::Button)
                     });
                     (Some(add(h, CtlKind::Edit)), b)
@@ -665,6 +671,14 @@ pub fn sync(s: &Studio) {
     }
     let cfg = s.cfg.borrow().clone();
     let lang = s.lang.get();
+    // The app's accent stands in for a grey system accent (switches, sliders).
+    let app_accent = cfg.accent.rgb().map(crate::switch::rgb_u32);
+    if super::util::app_accent() != app_accent {
+        super::util::set_app_accent(app_accent);
+        unsafe {
+            let _ = RedrawWindow(Some(s.pane.get()), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+    }
     let (page, preview) = {
         let ui = s.ui.borrow();
         (ui.page.clone(), ui.preview)

@@ -9,15 +9,41 @@ use crate::{volume, HudError};
 use dyn_core::{Event, EventSink, HudKind};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
 /// In report-only mode macOS applies the change after our callback returns;
 /// wait a little before reading the new level.
 const REPORT_DELAY: Duration = Duration::from_millis(60);
-/// How often the worker re-checks brightness availability (display hot-plug).
-const REPROBE_EVERY: Duration = Duration::from_secs(5);
+/// The swallow self-check (macOS 27.2+) reads the level again this long
+/// after our own step: a system that handled the key too has stepped by then.
+const VERIFY_DELAY: Duration = Duration::from_millis(250);
+
+/// What the worker is asked to do.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Msg {
+    Key(Job),
+    /// Displays were added, removed or reconfigured: re-check brightness /
+    /// backlight availability (instead of a timed re-probe).
+    Reprobe,
+}
+
+/// Slot of a kind in [`Shared::system_owns`] (CapsLock / NumLock: none).
+fn kind_slot(kind: HudKind) -> Option<usize> {
+    match kind {
+        HudKind::Volume => Some(0),
+        HudKind::Brightness => Some(1),
+        HudKind::KeyboardBacklight => Some(2),
+        HudKind::CapsLock | HudKind::NumLock => None,
+    }
+}
+
+/// `DYN_DEBUG` set: per-key log lines (read once).
+pub(crate) fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DYN_DEBUG").is_some())
+}
 
 pub(crate) struct Shared {
     pub swallow: AtomicBool,
@@ -27,6 +53,13 @@ pub(crate) struct Shared {
     pub keyboard_ok: AtomicBool,
     /// Report Caps Lock toggles (`set_caps_lock_hud`).
     pub caps_lock_hud: AtomicBool,
+    /// macOS 27.2+: check after the first swallowed keys that the system
+    /// really did not act on them too ([`double_stepped`]).
+    pub verify: bool,
+    /// Per kind ([`kind_slot`]): the system handles that key itself (the
+    /// self-check saw a double step) — pass it through and never report it,
+    /// so only one HUD (the system's) shows.
+    pub system_owns: [AtomicBool; 3],
 }
 
 impl Shared {
@@ -38,7 +71,13 @@ impl Shared {
             brightness_ok: AtomicBool::new(false),
             keyboard_ok: AtomicBool::new(false),
             caps_lock_hud: AtomicBool::new(false),
+            verify: crate::macos_at_least(MENU_BAR_OSD.0, MENU_BAR_OSD.1),
+            system_owns: [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)],
         }
+    }
+
+    fn system_owns(&self, kind: HudKind) -> bool {
+        kind_slot(kind).is_some_and(|i| self.system_owns[i].load(Relaxed))
     }
 }
 
@@ -55,7 +94,7 @@ pub(crate) struct Job {
 struct TapCtx {
     port: CFMachPortRef,
     shared: Arc<Shared>,
-    jobs: Sender<Job>,
+    jobs: Sender<Msg>,
     /// Whether the last key-down of each key was swallowed, so its key-up matches.
     swallowed_down: [bool; HudKey::ALL.len()],
     sink: EventSink,
@@ -109,12 +148,15 @@ impl TapCtx {
             self.swallowed_down[idx] = false;
             return false;
         }
-        let available = match key.kind() {
-            HudKind::Volume => volume::controllable(),
-            HudKind::Brightness => self.shared.brightness_ok.load(Relaxed),
-            HudKind::KeyboardBacklight => self.shared.keyboard_ok.load(Relaxed),
-            HudKind::CapsLock | HudKind::NumLock => false,
-        };
+        // The self-check found the system acting on this key too: it is the
+        // system's (its HUD alone), never ours as well.
+        let available = !self.shared.system_owns(key.kind())
+            && match key.kind() {
+                HudKind::Volume => volume::controllable(),
+                HudKind::Brightness => self.shared.brightness_ok.load(Relaxed),
+                HudKind::KeyboardBacklight => self.shared.keyboard_ok.load(Relaxed),
+                HudKind::CapsLock | HudKind::NumLock => false,
+            };
         let swallow = available
             && self.shared.can_swallow.load(Relaxed)
             && self.shared.swallow.load(Relaxed);
@@ -122,7 +164,7 @@ impl TapCtx {
         // Holding mute auto-repeats; only the first press toggles.
         let act = available && !(key == HudKey::Mute && aux.repeat);
         if act {
-            let _ = self.jobs.send(Job { key, fine: is_fine(flags), perform: swallow });
+            let _ = self.jobs.send(Msg::Key(Job { key, fine: is_fine(flags), perform: swallow }));
         }
         swallow
     }
@@ -188,7 +230,7 @@ unsafe extern "C" fn tap_callback(
 /// Body of the tap thread: create the tap, report the outcome, run until stopped.
 pub(crate) fn run_tap(
     shared: Arc<Shared>,
-    jobs: Sender<Job>,
+    jobs: Sender<Msg>,
     sink: EventSink,
     swallow_requested: bool,
     started: SyncSender<Result<TapStarted, HudError>>,
@@ -283,7 +325,7 @@ impl Backends {
 }
 
 pub(crate) fn run_worker(
-    jobs: Receiver<Job>,
+    jobs: Receiver<Msg>,
     shared: Arc<Shared>,
     sink: EventSink,
     ready: SyncSender<()>,
@@ -294,28 +336,76 @@ pub(crate) fn run_worker(
     };
     backends.probe(&shared);
     let _ = ready.send(());
+    // Per kind: what the swallow self-check has seen (macOS 27.2+).
+    let mut verdicts = [Verdict::Unchecked; 3];
+    // Messages taken off the queue during a self-check, handled next.
+    let mut pending: Vec<Msg> = Vec::new();
 
     loop {
-        let first = match jobs.recv_timeout(REPROBE_EVERY) {
-            Ok(j) => j,
-            Err(RecvTimeoutError::Timeout) => {
+        // Blocks until a key or a display change: no timed wake-ups.
+        let first = if pending.is_empty() {
+            match jobs.recv() {
+                Ok(m) => m,
+                Err(_) => return,
+            }
+        } else {
+            pending.remove(0)
+        };
+        let first = match first {
+            Msg::Key(j) => j,
+            Msg::Reprobe => {
+                // Several per reconfiguration (one per display): one probe.
+                let rest: Vec<Msg> = jobs.try_iter().collect();
+                pending.extend(rest.into_iter().filter(|m| matches!(m, Msg::Key(_))));
                 backends.probe(&shared);
+                if debug() {
+                    eprintln!(
+                        "dyn-mac-hud: displays changed: brightness {}, keyboard light {}",
+                        shared.brightness_ok.load(Relaxed),
+                        shared.keyboard_ok.load(Relaxed)
+                    );
+                }
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => return,
         };
         if !first.perform {
             std::thread::sleep(REPORT_DELAY);
         }
         // Coalesce whatever queued up meanwhile (key repeat).
-        let batch: Vec<Job> = std::iter::once(first).chain(jobs.try_iter()).collect();
+        let mut batch: Vec<Job> = vec![first];
+        let mut reprobe = false;
+        let queued: Vec<Msg> = pending.drain(..).chain(jobs.try_iter()).collect();
+        for m in queued {
+            match m {
+                Msg::Key(j) => batch.push(j),
+                Msg::Reprobe => reprobe = true,
+            }
+        }
+        if reprobe {
+            backends.probe(&shared);
+        }
+        let single = batch.len() == 1;
         let mut reports: Vec<HudKind> = Vec::new();
         for job in batch {
             let kind = job.key.kind();
             if job.perform {
                 match backends.perform(job) {
-                    Some(s) => sink(Event::Hud(s)),
-                    // Swallowed but failed: stop swallowing this kind until it works again.
+                    Some(s) => {
+                        if debug() {
+                            eprintln!(
+                                "dyn-mac-hud: swallowed {:?} -> {:.3}{}",
+                                job.key,
+                                s.level,
+                                if s.muted { " (muted)" } else { "" }
+                            );
+                        }
+                        sink(Event::Hud(s));
+                        if shared.verify && single {
+                            verify(&backends, &shared, &jobs, &mut verdicts, &mut pending, job, s);
+                        }
+                    }
+                    // Swallowed but failed: stop swallowing this kind until the
+                    // next display change re-probes it.
                     None => match kind {
                         HudKind::Brightness => shared.brightness_ok.store(false, Relaxed),
                         HudKind::KeyboardBacklight => shared.keyboard_ok.store(false, Relaxed),
@@ -334,5 +424,65 @@ pub(crate) fn run_worker(
                 sink(Event::Hud(s));
             }
         }
+    }
+}
+
+/// macOS 27.2+ self-check of the swallow, on a lone key press of a kind not
+/// judged yet: read the level again after [`VERIFY_DELAY`]. One more step
+/// the same way means the system handled the key too (its own HUD showed
+/// beside ours, and the level moved twice): log it, put the level back and
+/// leave that key to the system from now on, so only one HUD shows. Keys
+/// pressed meanwhile wait in `pending` (their own changes would spoil the
+/// reading: then no verdict this time).
+fn verify(
+    backends: &Backends,
+    shared: &Shared,
+    jobs: &Receiver<Msg>,
+    verdicts: &mut [Verdict; 3],
+    pending: &mut Vec<Msg>,
+    job: Job,
+    set: dyn_core::HudState,
+) {
+    let kind = job.key.kind();
+    let (Some(slot), Some(up)) = (kind_slot(kind), job.key.direction()) else { return };
+    if verdicts[slot] != Verdict::Unchecked || set.muted {
+        return;
+    }
+    // The output the step went to: a switch during the wait (another
+    // device, another level) is no evidence, and nothing may be written to
+    // a device that never got our step.
+    let output = || if kind == HudKind::Volume { volume::default_output() } else { None };
+    let before = output();
+    std::thread::sleep(VERIFY_DELAY);
+    pending.extend(jobs.try_iter());
+    // A display change (brightness) or another key of this kind spoils the reading.
+    if pending.iter().any(|m| matches!(m, Msg::Reprobe) || matches!(m, Msg::Key(j) if j.key.kind() == kind)) {
+        return;
+    }
+    if output() != before {
+        return;
+    }
+    let Some(read) = backends.read(kind) else { return };
+    if output() != before {
+        return;
+    }
+    let step = step_size(job.fine);
+    match double_stepped(set.level, read.level, up, step) {
+        Some(false) => {
+            verdicts[slot] = Verdict::Ours;
+            eprintln!("22nd Dynamic: HUD check ({kind:?}): the system HUD stays hidden (key swallowed)");
+        }
+        Some(true) => {
+            verdicts[slot] = Verdict::System;
+            shared.system_owns[slot].store(true, Relaxed);
+            eprintln!(
+                "22nd Dynamic: HUD check ({kind:?}): macOS acted on the swallowed key too \
+                 (set {:.3}, read {:.3}); leaving this key to the system HUD",
+                set.level, read.level
+            );
+            // Undo our own step (the system's stays, matching its HUD).
+            let _ = backends.perform(Job { key: job.key.reverse(), fine: job.fine, perform: true });
+        }
+        None => {}
     }
 }

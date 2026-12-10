@@ -327,6 +327,94 @@ pub fn volume_hud_level(reported: f32, muted: bool, live: Option<f32>) -> Option
     live.map(|v| v.clamp(0.0, 1.0))
 }
 
+// ---------------------------------------------------------------- segmented HUD (A1)
+
+/// Segments of the segmented HUD bar: one per 1/16 key step, as macOS 27.2.
+pub const HUD_SEGMENTS: usize = 16;
+/// Gap between two segments, points.
+pub const HUD_SEGMENT_GAP: f64 = 2.0;
+/// Alpha of an empty segment (white).
+pub const HUD_SEGMENT_EMPTY_ALPHA: f64 = 0.18;
+
+/// One segment: its x and width in the bar, and how much of it is filled
+/// (0, ¼, ½, ¾ or 1 — the ⌥⇧ quarter steps).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HudSegment {
+    pub x: f64,
+    pub w: f64,
+    pub fill: f64,
+}
+
+/// The segmented bar in a track `width` wide at `level` (0..=1): equal
+/// segments with [`HUD_SEGMENT_GAP`] between them, filled from the left in
+/// quarter segments (a level between quarters rounds to the nearest).
+pub fn hud_segments(width: f64, level: f32) -> Vec<HudSegment> {
+    let n = HUD_SEGMENTS as f64;
+    let w = ((width - HUD_SEGMENT_GAP * (n - 1.0)) / n).max(0.5);
+    let quarters = (f64::from(level.clamp(0.0, 1.0)) * n * 4.0).round();
+    (0..HUD_SEGMENTS)
+        .map(|i| {
+            let fill = ((quarters - i as f64 * 4.0) / 4.0).clamp(0.0, 1.0);
+            HudSegment { x: i as f64 * (w + HUD_SEGMENT_GAP), w, fill }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- collapse (audit #5)
+
+/// Seconds into a collapse (the height spring `h`, from `from_h` to `to_h`)
+/// until the height is within `1.3 ×` the target: the incoming compact
+/// content waits for it, so it never sits at its final place while the
+/// shape is still tall around the flying artwork (shape first, content
+/// last). At least `CONTENT.in_delay`, at most 75 % of the spring.
+pub fn collapse_content_delay(h: Spring, from_h: f64, to_h: f64) -> f64 {
+    let floor = CONTENT.in_delay;
+    let limit = (h.duration * 0.75).max(floor);
+    let near = to_h * 1.3;
+    if from_h <= near {
+        return floor;
+    }
+    let mut t = 0.0;
+    while t < limit {
+        let (y, _) = h.state_at(t, from_h, to_h, 0.0);
+        if y <= near {
+            return t.max(floor);
+        }
+        t += 1.0 / 240.0;
+    }
+    limit
+}
+
+// ---------------------------------------------------------------- karaoke (audit #6)
+
+/// The current lyric line waits dimmed for its karaoke fill only while a
+/// fill for that very line exists (`fill_text`); a line with no fill (no
+/// word timing, a fill for another line) is drawn in full.
+pub fn karaoke_dims(karaoke: bool, fill_text: Option<&str>, current: Option<&str>) -> bool {
+    karaoke && fill_text.is_some_and(|f| current.is_some_and(|c| c == f))
+}
+
+// ---------------------------------------------------------------- text swap (audit #4)
+
+/// Opacity keyframes over a text cross-fade: the old text fades out, the
+/// label passes through nothing, then the new text fades in — never two
+/// legible lines on top of each other. (key times, values)
+pub const TEXT_SWAP_KEYS: ([f64; 4], [f64; 4]) = ([0.0, 0.42, 0.58, 1.0], [1.0, 0.0, 0.0, 1.0]);
+
+// ---------------------------------------------------------------- glass density (audit #1)
+
+/// The black dim over the macOS 26 Liquid Glass that brings the glass (its
+/// preset `tint`, drawn at full alpha by `NSGlassEffectView`) to at least
+/// `floor` total darkening (`dyn_style::glass::COMPACT_FLOOR` /
+/// `CARD_FLOOR`, as on Windows); the user's dim stays live as a delta from
+/// the preset's default.
+pub fn glass_dim_floor(tint: (f64, f64, f64, f64), default_dim: f64, user_dim: f64, floor: f32) -> f32 {
+    let (r, g, b, a) = tint;
+    let tint_dark = a * (1.0 - (r + g + b) / 3.0);
+    let floor_dim = (1.0 - (1.0 - f64::from(floor)) / (1.0 - tint_dark).max(1e-3)).clamp(0.0, 1.0);
+    (floor_dim.max(default_dim) + (user_dim - default_dim)).clamp(0.0, 1.0) as f32
+}
+
 // ---------------------------------------------------------------- dev flags
 
 /// `--glass-merge`: the macOS 26 `NSGlassEffectContainerView` experiment.
@@ -341,6 +429,77 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn hud_segments_fill_by_key_steps_and_quarters() {
+        let s = hud_segments(160.0, 0.5);
+        assert_eq!(s.len(), HUD_SEGMENTS);
+        // 16 segments and 15 gaps span the track.
+        let last = s[HUD_SEGMENTS - 1];
+        assert!(close(last.x + last.w, 160.0));
+        assert!(close(s[1].x - (s[0].x + s[0].w), HUD_SEGMENT_GAP));
+        assert_eq!(s.iter().filter(|x| x.fill == 1.0).count(), 8, "8 of 16 at one half");
+        assert!(s[8..].iter().all(|x| x.fill == 0.0));
+        // One ⌥⇧ quarter step past 8 segments.
+        let q = hud_segments(160.0, 0.5 + 1.0 / 64.0);
+        assert!(close(q[8].fill, 0.25));
+        assert!(hud_segments(160.0, 0.0).iter().all(|x| x.fill == 0.0));
+        assert!(hud_segments(160.0, 1.0).iter().all(|x| x.fill == 1.0));
+        assert!(hud_segments(160.0, 2.0).iter().all(|x| x.fill == 1.0), "clamped");
+    }
+
+    #[test]
+    fn compact_content_waits_for_the_collapse() {
+        let h = Spring { duration: 0.42, bounce: 0.0 };
+        let d = collapse_content_delay(h, 220.0, 34.0);
+        assert!(d > CONTENT.in_delay, "waits past the plain delay: {d}");
+        assert!(d <= 0.42 * 0.75 + 1e-9);
+        let (y, _) = h.state_at(d, 220.0, 34.0, 0.0);
+        assert!(y <= 34.0 * 1.3 + 0.5, "near the compact height by then: {y}");
+        // Already short: no extra wait.
+        assert!(close(collapse_content_delay(h, 40.0, 34.0), CONTENT.in_delay));
+    }
+
+    #[test]
+    fn karaoke_dims_only_a_line_with_its_fill() {
+        assert!(karaoke_dims(true, Some("la la"), Some("la la")));
+        assert!(!karaoke_dims(true, None, Some("la la")), "no fill: full white");
+        assert!(!karaoke_dims(true, Some("old line"), Some("la la")), "a fill for another line");
+        assert!(!karaoke_dims(false, Some("la la"), Some("la la")));
+    }
+
+    #[test]
+    fn glass_floor_raises_light_presets_only() {
+        use dyn_settings::GlassPreset;
+        use dyn_style::glass::{CARD_FLOOR, COMPACT_FLOOR};
+        let total = |p: GlassPreset, dim: f32| {
+            let (r, g, b, a) = p.tint();
+            let t = a * (1.0 - (r + g + b) / 3.0);
+            1.0 - (1.0 - t) * (1.0 - f64::from(dim))
+        };
+        for p in GlassPreset::ALL {
+            for floor in [COMPACT_FLOOR, CARD_FLOOR] {
+                let d = glass_dim_floor(p.tint(), p.default_dim(), p.default_dim(), floor);
+                assert!(total(p, d) >= f64::from(floor) - 1e-4, "{p:?} at {floor}: {}", total(p, d));
+                assert!(f64::from(d) >= p.default_dim() - 1e-6, "never lighter than the preset");
+            }
+        }
+        // Liquid is dark already: its dim stays the user's.
+        let l = GlassPreset::Liquid;
+        assert!((f64::from(glass_dim_floor(l.tint(), l.default_dim(), 0.5, CARD_FLOOR)) - 0.5).abs() < 1e-6);
+        // The user's change stays a delta.
+        let c = GlassPreset::Crystal;
+        let base = glass_dim_floor(c.tint(), c.default_dim(), c.default_dim(), COMPACT_FLOOR);
+        let more = glass_dim_floor(c.tint(), c.default_dim(), c.default_dim() + 0.1, COMPACT_FLOOR);
+        assert!((more - base - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn text_swap_never_shows_both() {
+        let (t, v) = TEXT_SWAP_KEYS;
+        assert!(t.windows(2).all(|w| w[0] <= w[1]) && t[0] == 0.0 && t[3] == 1.0);
+        assert_eq!(v, [1.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]

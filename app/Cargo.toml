@@ -23,7 +23,9 @@ dyn-weather.workspace = true
 dyn-quota.workspace = true
 dyn-rex.workspace = true
 dyn-update.workspace = true
+dyn-onboard.workspace = true
 dyn-ipc = { path = "../crates/dyn-ipc" }
+dyn-focus = { path = "../crates/dyn-focus" }
 serde_json.workspace = true
 objc2.workspace = true
 block2.workspace = true

@@ -213,11 +213,12 @@ impl Worker {
                 }
                 // An app met for the first time: Windows has already shown this toast as its
                 // own banner (its banner is off from now on), so the island does not repeat it.
-                // Unless Windows holds banners back (Focus Assist / Do Not Disturb, a full-screen
-                // app, presentation): then it showed none, and the island must.
-                let windows_pops_up = !popped.is_empty() && windows_shows_banners();
+                // Unless Windows holds banners back for a full-screen app or presentation: then
+                // it showed none, and the island must. Held for quiet time: the island holds it too.
+                let state = if fresh.is_some() { banner_state() } else { WinBanners::Shown };
+                let windows_pops_up = !popped.is_empty() && state == WinBanners::Shown;
                 banner = fresh
-                    .filter(|f| !island_skips(&f.aumid, &popped, windows_pops_up))
+                    .filter(|f| state != WinBanners::HeldQuiet && !island_skips(&f.aumid, &popped, windows_pops_up))
                     .map(|f| toast_banner(f, &mut self.next_id));
             }
         }
@@ -234,8 +235,8 @@ impl Worker {
             }
             let found = scan_all_social_tabs(&self.wins, self.scanner.as_mut());
             if let Some(tab) = self.tabs.observe(found) {
-                // One banner per tick; a toast wins.
-                if banner.is_none() {
+                // One banner per tick; a toast wins. Quiet time holds it like a toast.
+                if banner.is_none() && banner_state() != WinBanners::HeldQuiet {
                     banner = Some(tab_banner(tab, &mut self.next_id));
                 }
             }
@@ -263,11 +264,41 @@ fn island_skips(aumid: &str, popped: &[String], windows_pops_up: bool) -> bool {
     windows_pops_up && !aumid.is_empty() && popped.iter().any(|a| a.eq_ignore_ascii_case(aumid))
 }
 
-/// Windows shows notification banners now (not Focus Assist / Do Not Disturb, full screen,
-/// presentation mode, or the quiet time after sign-in). Unknown counts as not.
-fn windows_shows_banners() -> bool {
-    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_ACCEPTS_NOTIFICATIONS};
-    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS)
+/// What Windows does with notification banners now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinBanners {
+    /// Windows shows them.
+    Shown,
+    /// Held for a full-screen app, presentation mode, a busy app, a locked screen (or unknown):
+    /// Windows showed none, so the island shows the toast.
+    HeldBusy,
+    /// Held because the user asked for quiet (`QUNS_QUIET_TIME`; Do Not Disturb, where Windows
+    /// reports it here): the island holds the toast too and never breaks through.
+    HeldQuiet,
+}
+
+/// `SHQueryUserNotificationState`'s value (`None`: the call failed) as a [`WinBanners`].
+fn classify_quns(quns: Option<i32>) -> WinBanners {
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME};
+    match quns {
+        Some(v) if v == QUNS_ACCEPTS_NOTIFICATIONS.0 => WinBanners::Shown,
+        Some(v) if v == QUNS_QUIET_TIME.0 => WinBanners::HeldQuiet,
+        _ => WinBanners::HeldBusy,
+    }
+}
+
+/// Windows' banner state now (asked once per new banner, never on a timer). With
+/// `DYN_DEBUG` set, logs the raw value when it changes (the Do Not Disturb hand check).
+fn banner_state() -> WinBanners {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use windows::Win32::UI::Shell::SHQueryUserNotificationState;
+    static LAST: AtomicI32 = AtomicI32::new(i32::MIN);
+    let quns = unsafe { SHQueryUserNotificationState() }.ok().map(|s| s.0);
+    let raw = quns.unwrap_or(-1);
+    if LAST.swap(raw, Ordering::Relaxed) != raw && std::env::var_os("DYN_DEBUG").is_some() {
+        eprintln!("[notify] SHQueryUserNotificationState = {raw} ({:?})", classify_quns(quns));
+    }
+    classify_quns(quns)
 }
 
 fn next(id: &mut u64) -> u64 {
@@ -317,7 +348,17 @@ fn tab_banner(t: TabUnread, id: &mut u64) -> Banner {
 
 #[cfg(test)]
 mod tests {
-    use super::island_skips;
+    use super::{classify_quns, island_skips, WinBanners};
+
+    #[test]
+    fn quiet_time_holds_and_full_screen_shows_on_the_island() {
+        assert_eq!(classify_quns(Some(5)), WinBanners::Shown, "QUNS_ACCEPTS_NOTIFICATIONS");
+        assert_eq!(classify_quns(Some(6)), WinBanners::HeldQuiet, "QUNS_QUIET_TIME");
+        for v in [1, 2, 3, 4, 7] {
+            assert_eq!(classify_quns(Some(v)), WinBanners::HeldBusy, "QUNS {v}: busy / full screen / presentation");
+        }
+        assert_eq!(classify_quns(None), WinBanners::HeldBusy, "unknown: as before");
+    }
 
     #[test]
     fn only_a_toast_windows_already_popped_up_is_skipped() {

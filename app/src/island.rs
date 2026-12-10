@@ -350,6 +350,9 @@ pub struct Island {
     dev_tab: Cell<bool>,
     /// The tab track (its width follows the tab count).
     tab_track: Retained<NSView>,
+    /// The same recessed track behind the header buttons (pin, output,
+    /// gear: `layout::tab_track::trailing`), so the chrome reads as one style.
+    head_track: Retained<NSView>,
     /// The accent dot on the Dev tab: an agent waits for you.
     dev_badge: Retained<NSView>,
     page: Cell<Page>,
@@ -397,6 +400,8 @@ pub struct Island {
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     /// Darkening over the glass (0 = clear glass, 1 = solid). "Glass Opacity" setting.
     glass_dim: Cell<f32>,
+    /// The dim on a card / the expanded island (a higher density floor).
+    glass_dim_card: Cell<f32>,
     /// Liquid Glass view (macOS 26+) for the preset tint.
     glass_effect: Option<Retained<NSGlassEffectView>>,
     /// Trackpad scroll → volume steps.
@@ -988,6 +993,14 @@ fn set_role_text(t: &NSTextField, role: TextRole, text: &str) {
     t.setAttributedStringValue(&crate::widgets::tracked(&text, &font, &fg, s.tracking));
 }
 
+/// Set a plain label's text only when it differs (a same-text set still
+/// invalidates and redraws the label).
+fn set_text_if_changed(t: &NSTextField, text: &str) {
+    if t.stringValue().to_string() != text {
+        t.setStringValue(&NSString::from_str(text));
+    }
+}
+
 fn layer_view(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
     let v = NSView::initWithFrame(NSView::alloc(mtm), frame);
     v.setWantsLayer(true);
@@ -1209,6 +1222,15 @@ fn variable_symbol(name: &str, points: CGFloat, value: f64) -> Option<Retained<N
                     NSImage::imageWithSystemSymbolName_variableValue_accessibilityDescription(&NSString::from_str(name), pct / 100.0, None),
                 )?;
                 let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(points, weight);
+                // SF Symbols 7 Variable Draw (macOS 26+): the value draws the
+                // variable layers' length, instead of switching them on/off.
+                let cfg = if crate::fx::variable_draw() {
+                    cfg.configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithVariableValueMode(
+                        objc2_app_kit::NSImageSymbolVariableValueMode::Draw,
+                    ))
+                } else {
+                    cfg
+                };
                 img.imageWithSymbolConfiguration(&cfg)
             })
             .clone()
@@ -2002,6 +2024,56 @@ struct ActivityView {
     value: Retained<NSTextField>,
     /// Progress ring around the glyph (`Activity::ring`).
     ring: crate::ring::ProgressRing,
+    /// The segmented HUD bar (`system.hud_style`): every segment dim, and
+    /// the filled ones over them — one path each, rebuilt per level.
+    segs_empty: Retained<objc2_quartz_core::CAShapeLayer>,
+    segs_fill: Retained<objc2_quartz_core::CAShapeLayer>,
+}
+
+impl ActivityView {
+    /// Bar or segments: the track's own background and the fill view are
+    /// the bar; the two shape layers the segments.
+    fn set_segmented(&self, on: bool) {
+        if self.segs_empty.isHidden() != on {
+            return;
+        }
+        motion::no_actions(|| {
+            self.segs_empty.setHidden(!on);
+            self.segs_fill.setHidden(!on);
+            let bg = (!on).then(|| ramp(Label::Quaternary).CGColor());
+            layer(&self.track).setBackgroundColor(bg.as_deref());
+        });
+        self.fill.setHidden(on);
+    }
+
+    /// The segments for `level` in a track of `size`, filled in `tint`.
+    fn draw_segments(&self, size: NSSize, level: f32, tint: &NSColor) {
+        use objc2_core_graphics::CGMutablePath;
+        let h = size.height;
+        let empty = CGMutablePath::new();
+        let filled = CGMutablePath::new();
+        for s in crate::polish::hud_segments(size.width, level) {
+            let add = |path: &CGMutablePath, w: CGFloat| {
+                if w <= 0.0 {
+                    return;
+                }
+                // CGPathAddRoundedRect asserts on corners wider than half the rect.
+                let r = 1.5_f64.min(w / 2.0).min(h / 2.0);
+                unsafe { CGMutablePath::add_rounded_rect(Some(path), std::ptr::null(), CGRect::new(CGPoint::new(s.x, 0.0), CGSize::new(w, h)), r, r) };
+            };
+            add(&empty, s.w);
+            add(&filled, s.w * s.fill);
+        }
+        motion::no_actions(|| {
+            for l in [&self.segs_empty, &self.segs_fill] {
+                l.setFrame(CGRect::new(CGPoint::ZERO, size));
+            }
+            self.segs_empty.setPath(Some(&empty));
+            self.segs_empty.setFillColor(Some(&color(1.0, 1.0, 1.0, crate::polish::HUD_SEGMENT_EMPTY_ALPHA).CGColor()));
+            self.segs_fill.setPath(Some(&filled));
+            self.segs_fill.setFillColor(Some(&tint.CGColor()));
+        });
+    }
 }
 
 struct CompactView {
@@ -2019,6 +2091,8 @@ struct ExpandedView {
     root: Retained<NSView>,
     /// Everything on the media page but the output picker's sheet.
     content: Retained<NSView>,
+    /// The equalizer trailing the title (`media::EQ`), as in the compact pill.
+    eq: Retained<NSView>,
     art: Retained<NSImageView>,
     title: Retained<NSTextField>,
     artist: Retained<NSTextField>,
@@ -2071,7 +2145,26 @@ impl Island {
 
     /// Push Studio settings into the island (called at launch and on every change).
     pub fn apply_settings(&self, cfg: &crate::settings::Config) {
-        let dim_changed = (self.glass_dim.replace(cfg.glass.dim as f32) - cfg.glass.dim as f32).abs() > 1e-4;
+        // macOS 27: the Liquid Glass follows the system's clear ↔ opaque
+        // slider (System Settings › Appearance); our darkening on top would
+        // fight it, so it goes (Increase Contrast keeps its floor,
+        // `black_opacity`). Older systems / the vibrancy fallback: our dim.
+        let follow = cfg.glass.follow_system && self.glass_effect.is_some() && crate::fx::system_glass_slider();
+        // Liquid Glass (macOS 26) with our own dim: at least the density
+        // floors of the shared look (capsule / card), so light presets stay
+        // legible over a light desktop (UI/UX audit #1). The vibrancy
+        // fallback is dark already: the plain dim.
+        let (dim, dim_card) = if follow {
+            (0.0, 0.0)
+        } else if self.glass_effect.is_some() {
+            let g = &cfg.glass;
+            let f = |floor| crate::polish::glass_dim_floor(g.preset.tint(), g.preset.default_dim(), g.dim, floor);
+            (f(dyn_style::glass::COMPACT_FLOOR), f(dyn_style::glass::CARD_FLOOR))
+        } else {
+            (cfg.glass.dim as f32, cfg.glass.dim as f32)
+        };
+        self.glass_dim_card.set(dim_card);
+        let dim_changed = (self.glass_dim.replace(dim) - dim).abs() > 1e-4;
         if let Some(g) = &self.glass_effect {
             let (r, gr, b, a) = cfg.glass.preset.tint();
             let tint = color(r, gr, b, a);
@@ -2114,8 +2207,19 @@ impl Island {
         let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
         let solid = crate::accessibility::reduce_transparency();
         if dim_changed && !black && !solid {
-            let dim = black_opacity(black, solid, self.glass_dim.get(), crate::accessibility::increase_contrast());
+            let dim = black_opacity(black, solid, self.shape_dim(self.mode()), crate::accessibility::increase_contrast());
             motion::fade(&layer(&self.black), dim, timing::RIM_FADE, 0.0);
+        }
+    }
+
+    /// The glass dim for the shape `mode` shows: the card floor on the
+    /// expanded island and on an alert card, the capsule's otherwise.
+    fn shape_dim(&self, mode: Mode) -> f32 {
+        let card = mode == Mode::Expanded || (mode == Mode::Activity && self.alert.borrow().is_some());
+        if card {
+            self.glass_dim_card.get()
+        } else {
+            self.glass_dim.get()
         }
     }
 
@@ -2357,7 +2461,12 @@ impl Island {
             // Fixed layout inside the expanded page (`EXPANDED`, origin bottom-left).
             use tok_layout::media as m;
             let r = |rect| flip(rect, crate::widgets::EXPANDED.height);
-            let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::TITLE));
+            let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::title_with_eq()));
+            // The compact equalizer trails the title here too (compact → expanded continuity).
+            let eq = build_eq(mtm);
+            eq.setFrame(r(m::EQ));
+            crate::accessibility::set_decorative(&eq);
+            content.addSubview(&eq);
 
             for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &translation, &prev, &toggle, &next] {
                 content.addSubview(v);
@@ -2395,7 +2504,7 @@ impl Island {
                 Retained::into_super(Retained::into_super(toggle.clone())),
                 Retained::into_super(Retained::into_super(next.clone())),
             ];
-            ExpandedView { root, content, art, title, artist, source, source_icon, source_id: RefCell::new(String::new()), elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows }
+            ExpandedView { root, content, art, title, artist, source, source_icon, source_id: RefCell::new(String::new()), elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows, eq }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -2433,6 +2542,17 @@ impl Island {
         // that springs between them (accent is for state only).
         let (tab_track, tab_dividers) = build_tab_track(mtm, Page::ALL.len());
         tabbar.addSubview(&tab_track);
+        let head_track = {
+            use tok_layout::tab_track as tt;
+            let v = layer_view(mtm, flip(tt::trailing(3), TAB_ROW));
+            let l = layer(&v);
+            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::FILL_WHITE).CGColor()));
+            l.setCornerRadius(CGFloat::from(tt::RADIUS));
+            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            crate::accessibility::set_decorative(&v);
+            tabbar.addSubview(&v);
+            v
+        };
         let tab_capsule = layer_view(mtm, flip(tok_layout::tab_track::capsule(0), TAB_ROW));
         raise_capsule(&tab_capsule);
         tabbar.addSubview(&tab_capsule);
@@ -2519,7 +2639,15 @@ impl Island {
             root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
             clip.addSubview(&root);
             let ring = crate::ring::ProgressRing::new(&layer(&root));
-            ActivityView { root, icon, text, track, fill, value, ring }
+            let segs_empty = objc2_quartz_core::CAShapeLayer::new();
+            let segs_fill = objc2_quartz_core::CAShapeLayer::new();
+            motion::no_actions(|| {
+                for l in [&segs_empty, &segs_fill] {
+                    l.setHidden(true);
+                    layer(&track).addSublayer(l);
+                }
+            });
+            ActivityView { root, icon, text, track, fill, value, ring, segs_empty, segs_fill }
         };
         let alert_view = build_alert_view(mtm, &host);
         clip.addSubview(&alert_view.root);
@@ -2660,6 +2788,7 @@ impl Island {
             dev,
             dev_tab: Cell::new(true),
             tab_track,
+            head_track,
             dev_badge,
             page: Cell::new(Page::Media),
             pending_seek: RefCell::new(None),
@@ -2687,6 +2816,7 @@ impl Island {
             display: RefCell::new(Display::default()),
             tracking: RefCell::new(None),
             glass_dim: Cell::new(dyn_settings::Glass::default().dim as f32),
+            glass_dim_card: Cell::new(dyn_settings::Glass::default().dim as f32),
             glass_effect,
             scroll: RefCell::new(dyn_core::input::ScrollAccumulator::default()),
             hover_gen: Cell::new(0),
@@ -4101,7 +4231,7 @@ impl Island {
             let a = new.as_ref().expect("attention_fires: an activity");
             let effect = a.effect.or(a.status.map(|s| s.effect())).unwrap_or(dyn_style::symbol::SymbolEffect::Bounce);
             let icon = if carded { &self.alert_view.icon } else { &self.activity.icon };
-            crate::fx::symbol_effect(icon, effect, delay);
+            crate::fx::arrival_effect(icon, effect, delay);
         } else if old.is_some() && new.is_none() {
             // The pill went: no pulse (or a pending effect) on its hidden icon.
             crate::fx::stop_effects(&self.activity.icon);
@@ -4253,6 +4383,11 @@ impl Island {
         };
 
         let frame = self.align(self.rect_for(mode));
+        // The shape's height on screen before this move (collapse content timing).
+        let shown_h = {
+            let bl = layer(&self.body);
+            unsafe { bl.presentationLayer() }.map_or(bl.bounds().size.height, |p| p.bounds().size.height)
+        };
         let radius = self.radius_for(mode, frame.size);
         let corners = self.corners_for();
 
@@ -4451,7 +4586,7 @@ impl Island {
         // body's own background covers the island only, not the bubble).
         let fill = fill_color(black, solid, attach);
         motion::no_actions(|| kl.setBackgroundColor(Some(&fill.CGColor())));
-        let dim = fill_opacity(black, solid, self.glass_dim.get(), high_contrast, attach);
+        let dim = fill_opacity(black, solid, self.shape_dim(mode), high_contrast, attach);
         motion::fade(&kl, dim, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
         let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
         // Shadow only under glass (the notch-black island merges with the bezel).
@@ -4490,6 +4625,13 @@ impl Island {
                     no_delay
                 } else if m == Mode::Activity && (prev != Mode::Activity || alert_arrived) {
                     materialize
+                } else if prev == Mode::Expanded && m == Mode::Compact && !springs.fade {
+                    // Collapse: the compact content resolves as the shape
+                    // nears its height, not at its final place while the
+                    // shape is still tall around the flying art (shape first).
+                    let h = crate::polish::axes(spring, false).h;
+                    let delay = crate::polish::collapse_content_delay(h, shown_h, frame.size.height);
+                    ContentTransition { in_delay: delay, in_duration: 0.2, ..timing::CONTENT }
                 } else {
                     timing::CONTENT
                 };
@@ -4960,6 +5102,9 @@ impl Island {
                     let rects = tok_layout::activity_rects((size.width as f32, h as f32));
                     let r = |rect| self.align(flip(rect, h));
                     a.icon.setFrame(r(rects.icon));
+                    // A text-only activity ("Caps Lock on") leads right after
+                    // its glyph (the shared rect starts there; `layout_ring`
+                    // left-aligns it), as Apple's.
                     a.text.setFrame(r(rects.text));
                     if has_level {
                         a.track.setFrame(r(rects.track));
@@ -5298,6 +5443,11 @@ impl Island {
             self.pin.setFrame(pin);
             self.pin_capsule.setFrame(flip(tok_layout::pin_capsule_rect(output), TAB_ROW));
         }
+        // The header track holds pin (+ output) + gear.
+        let head = flip(tok_layout::tab_track::trailing(if output { 3 } else { 2 }), TAB_ROW);
+        if self.head_track.frame() != head {
+            motion::no_actions(|| self.head_track.setFrame(head));
+        }
         {
             // The clock (and battery %) ticks roll digit by digit while shown.
             let text = idle_text(&d);
@@ -5329,13 +5479,13 @@ impl Island {
         };
         let mut faded_text_changed = false;
         if self.compact.text.stringValue().to_string() != compact_text {
-            push_transition(&self.compact.text);
+            swap_transition(&self.compact.text);
             self.compact.text.setStringValue(&ns(&compact_text));
             faded_text_changed = true;
         }
         let notch_lyric = peek.or(d.lyric.as_deref().filter(|l| !l.trim().is_empty())).unwrap_or(&d.title);
         if self.compact.lyric.stringValue().to_string() != notch_lyric {
-            push_transition(&self.compact.lyric);
+            swap_transition(&self.compact.lyric);
             self.compact.lyric.setStringValue(&ns(notch_lyric));
             faded_text_changed = true;
         }
@@ -5347,9 +5497,16 @@ impl Island {
         // No spectrum source on macOS: every visualizer style loops the bars, Off stills them.
         let eq_style = crate::settings::read(|c| c.media.visualizer_style);
         // Decorative loop: paused under Low Power Mode (`Springs::loops`).
-        set_eq_running(&self.compact.eq, d.playing && eq_style != dyn_settings::VisualizerStyle::Off && motion::springs().loops);
+        let eq_on = d.playing && eq_style != dyn_settings::VisualizerStyle::Off && motion::springs().loops;
         let high = crate::accessibility::increase_contrast();
-        set_eq_look(&self.compact.eq, &rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high)));
+        let eq_look = rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high));
+        // The expanded page's equalizer (trailing the title) is the same one;
+        // its loop renders only while its page is shown (a hidden root draws nothing).
+        self.expanded.eq.setHidden(!d.has_media);
+        for eq in [&self.compact.eq, &self.expanded.eq] {
+            set_eq_running(eq, eq_on);
+            set_eq_look(eq, &eq_look);
+        }
         // Timer compact (the timer is attached; media, if any, is in the
         // bubble): timer icon on the left, countdown on the right wing.
         let timer_only = compact_shows_timer(&d);
@@ -5362,27 +5519,33 @@ impl Island {
             let dir = (on_screen && old != *t && !old.is_empty()).then(|| dyn_style::roll::direction(&old, t));
             self.wing_roll.set(t, &color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0), dir);
         }
-        if timer_only {
-            if let Some(img) = symbol("timer", f64::from(tok_layout::TIMER_GLYPH_PT)) {
-                self.compact.art.setImageScaling(NSImageScaling::ScaleNone);
-                self.compact.art.setImage(Some(&img));
-            }
-            self.compact.art.setContentTintColor(Some(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0)));
-        } else {
-            if self.compact_timer.get() {
+        // Only when the tile changes hands (not every refresh).
+        if timer_only != self.compact_timer.get() {
+            if timer_only {
+                if let Some(img) = symbol("timer", f64::from(tok_layout::TIMER_GLYPH_PT)) {
+                    self.compact.art.setImageScaling(NSImageScaling::ScaleNone);
+                    self.compact.art.setImage(Some(&img));
+                }
+                self.compact.art.setContentTintColor(Some(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0)));
+            } else {
                 // The timer let go of the tile: the artwork comes back.
                 set_art(&self.compact.art, self.artwork.borrow().as_deref(), COMPACT_ART_TILE);
             }
-            self.compact.art.setContentTintColor(Some(&ramp(Label::Tertiary)));
+        }
+        if !timer_only {
+            let tint = ramp(Label::Tertiary);
+            if self.compact.art.contentTintColor().is_none_or(|c| !c.isEqual(Some(&tint))) {
+                self.compact.art.setContentTintColor(Some(&tint));
+            }
         }
         self.compact_timer.set(timer_only);
 
         // The System Monitor page (a no-op when nothing changed).
         self.system.apply(&d.monitor, &d.quota_rows, d.accent);
         let e = &self.expanded;
-        e.title.setStringValue(&ns(if d.has_media { &d.title } else { crate::settings::t("island.not_playing") }));
+        set_text_if_changed(&e.title, if d.has_media { &d.title } else { crate::settings::t("island.not_playing") });
         self.update_title();
-        e.artist.setStringValue(&ns(&d.artist));
+        set_text_if_changed(&e.artist, &d.artist);
         set_role_text(&e.source, TextRole::Source, &d.source);
         if *e.source_id.borrow() != d.source_id {
             let icon = (!d.source_id.is_empty()).then(|| app_icon(&d.source_id)).flatten();
@@ -5402,9 +5565,13 @@ impl Island {
                 crate::accessibility::set_label(&self.bubble, &label);
             }
         }
-        e.elapsed.setStringValue(&ns(&fmt_time(d.position)));
-        e.remaining.setStringValue(&ns(&format!("-{}", fmt_time((d.duration - d.position).max(0.0)))));
-        layout_times(e);
+        let elapsed = fmt_time(d.position);
+        let remaining = format!("-{}", fmt_time((d.duration - d.position).max(0.0)));
+        if e.elapsed.stringValue().to_string() != elapsed || e.remaining.stringValue().to_string() != remaining {
+            e.elapsed.setStringValue(&ns(&elapsed));
+            e.remaining.setStringValue(&ns(&remaining));
+            layout_times(e);
+        }
         let description = format!("{} of {}", fmt_time(d.position), fmt_time(d.duration));
         // Per tick: comparisons only, the slider is touched when its value moves.
         let slider = d.has_media.then(|| (d.position.round() as i64, d.duration.round() as i64));
@@ -5464,7 +5631,9 @@ impl Island {
         let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
         let karaoke = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Karaoke);
-        // Karaoke: the line waits dimmed for its accent fill.
+        // Karaoke: the line waits dimmed for its fill — only a line that has
+        // one (no word timing, a long line: full white, never stuck at 45 %).
+        let karaoke = crate::polish::karaoke_dims(karaoke, d.karaoke.as_ref().map(|f| f.text.as_str()), d.lyric.as_deref());
         let current = if karaoke { color(1.0, 1.0, 1.0, KARAOKE_BASE_ALPHA) } else { color(mix(r), mix(g), mix(b), Label::Primary.alpha_for(high)) };
         e.lyrics.set_colors(&current, &ramp(Label::Primary));
         drop(d);
@@ -5555,8 +5724,11 @@ impl Island {
         if let Some(img) = img.filter(|i| a.icon.image().is_none_or(|on| !std::ptr::eq(&*on, &**i))) {
             a.icon.setImage(Some(&img));
         }
-        a.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
-        a.text.setStringValue(&NSString::from_str(&act.text));
+        let tint = color(r, g, b, 1.0);
+        if a.icon.contentTintColor().is_none_or(|c| !c.isEqual(Some(&tint))) {
+            a.icon.setContentTintColor(Some(&tint));
+        }
+        set_text_if_changed(&a.text, &act.text);
         crate::accessibility::set_label(&a.root, &speech::with_bubble(act.spoken(), bubble_label(&d)));
         let kind = speech::kind(&act.icon);
         let same_kind = *self.value_kind.borrow() == kind;
@@ -5581,12 +5753,22 @@ impl Island {
                 self.value_roll.set(&text, &ramp(Label::Secondary), dir);
             }
             let tw = a.track.frame().size;
-            let fl = layer(&a.fill);
-            fl.setBackgroundColor(Some(&color(r, g, b, 1.0).CGColor()));
-            // SMOOTH: a HUD level glides (key repeat retargets from what is on screen).
-            motion::spring_change(&fl, motion::springs().collapse, || {
-                a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
-            });
+            // The volume / brightness HUD as 16 segments (macOS 27.2's look,
+            // `system.hud_style`); other levels (battery) keep the bar.
+            let hud = activity_symbol(&act.icon, act.level).1.is_some();
+            let segmented = hud && crate::settings::read(|c| c.system.hud_style).segmented(crate::fx::system_hud_segmented());
+            a.set_segmented(segmented);
+            if segmented {
+                // Instant per press, as the system's: one path per value, no tween.
+                a.draw_segments(tw, level, &tint);
+            } else {
+                let fl = layer(&a.fill);
+                fl.setBackgroundColor(Some(&tint.CGColor()));
+                // SMOOTH: a HUD level glides (key repeat retargets from what is on screen).
+                motion::spring_change(&fl, motion::springs().collapse, || {
+                    a.fill.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(tw.width * level.clamp(0.0, 1.0) as f64, tw.height)));
+                });
+            }
         }
         match &act.ring {
             Some(ring) => {
@@ -5622,7 +5804,9 @@ impl Island {
     fn layout_ring(&self, size: NSSize, floating: bool) {
         let a = &self.activity;
         let on = self.display.borrow().activity.as_ref().is_some_and(|x| x.ring.is_some());
-        a.text.setAlignment(if on && floating { objc2_app_kit::NSTextAlignment::Left } else { objc2_app_kit::NSTextAlignment::Right });
+        // Floating pill: the label leads after the glyph (ring or text-only
+        // activity); under the notch it ends the right wing.
+        a.text.setAlignment(if floating { objc2_app_kit::NSTextAlignment::Left } else { objc2_app_kit::NSTextAlignment::Right });
         if !on {
             a.ring.hide();
             return;
@@ -6842,6 +7026,31 @@ impl Progress {
 /// same text a second time, 1–2 pt off (a doubled title on a track change).
 fn notch_lyric_row(notch: bool, peek: bool, lyrics: bool) -> bool {
     notch && (peek || lyrics)
+}
+
+/// The compact title / lyric swap: as [`push_transition`], but a fade runs
+/// out before in (`polish::TEXT_SWAP_KEYS`): the old text is gone before the
+/// new one shows, so a title and a lyric (other alignments) never sit on top
+/// of each other, both legible (UI/UX audit, track change).
+fn swap_transition(v: &NSView) {
+    use crate::settings::Transition;
+    push_transition(v);
+    let (kind, speed) = crate::settings::read(|c| (c.lyrics.transition, c.lyrics.transition_speed));
+    if !matches!(kind, Transition::Fade | Transition::Karaoke) || motion::fades() {
+        return;
+    }
+    let Some(l) = v.layer() else { return };
+    let (times, values) = crate::polish::TEXT_SWAP_KEYS;
+    let k = objc2_quartz_core::CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    let times: Vec<_> = times.iter().map(|&t| NSNumber::new_f64(t)).collect();
+    // Relative to the label's own opacity (1 unless something dims it).
+    let base = f64::from(l.opacity());
+    let values: Vec<Retained<AnyObject>> =
+        values.iter().map(|&o| Retained::into_super(Retained::into_super(Retained::into_super(NSNumber::new_f64(o * base))))).collect();
+    unsafe { k.setValues(Some(&NSArray::from_retained_slice(&values))) };
+    k.setKeyTimes(Some(&NSArray::from_retained_slice(&times)));
+    k.setDuration(motion::secs(timing::text_transition(speed)));
+    l.addAnimation_forKey(&k, Some(&NSString::from_str("textSwap")));
 }
 
 /// Slide the next text in from below (lyrics / titles).

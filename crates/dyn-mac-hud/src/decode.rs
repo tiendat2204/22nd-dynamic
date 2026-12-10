@@ -116,6 +116,19 @@ impl HudKey {
     pub(crate) fn index(self) -> usize {
         self as usize
     }
+
+    /// The key stepping the other way (mute: itself).
+    pub fn reverse(self) -> HudKey {
+        match self {
+            HudKey::VolumeUp => HudKey::VolumeDown,
+            HudKey::VolumeDown => HudKey::VolumeUp,
+            HudKey::BrightnessUp => HudKey::BrightnessDown,
+            HudKey::BrightnessDown => HudKey::BrightnessUp,
+            HudKey::IlluminationUp => HudKey::IlluminationDown,
+            HudKey::IlluminationDown => HudKey::IlluminationUp,
+            HudKey::Mute => HudKey::Mute,
+        }
+    }
 }
 
 /// Shift+Option held → fine step.
@@ -172,9 +185,53 @@ pub fn step_level(current: f32, up: bool, step: f32) -> f32 {
     (n * step).clamp(0.0, 1.0)
 }
 
+/// First macOS whose volume / brightness OSD is the segmented bar under the
+/// menu-bar icon (MacRumors 2026-09-21: shown only for keyboard changes).
+pub const MENU_BAR_OSD: (u32, u32) = (27, 2);
+
+/// The self-check after a swallowed key we performed (macOS 27.2+, see
+/// `tap::run_worker`): we set `set` stepping `up` by `step`; `read` is the
+/// level a moment later. `Some(true)`: it moved on by about one more step the
+/// same way, so the system handled the key as well (the swallow did not
+/// reach it: two HUDs, a double step). `Some(false)`: it stayed. `None`: no
+/// verdict (at an end, where a second step can't show).
+pub fn double_stepped(set: f32, read: f32, up: bool, step: f32) -> Option<bool> {
+    let at_end = if up { set >= 1.0 - 1e-3 } else { set <= 1e-3 };
+    if at_end {
+        return None;
+    }
+    let moved = if up { read - set } else { set - read };
+    Some(moved >= step * 0.5)
+}
+
+/// What the self-check knows about one HUD kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Verdict {
+    /// Not checked yet (or no verdict so far).
+    #[default]
+    Unchecked,
+    /// The swallow holds: only our HUD shows.
+    Ours,
+    /// The system acts on the key too: leave the key to it (one HUD, its own).
+    System,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_step_is_one_more_step_the_same_way() {
+        let s = COARSE_STEP;
+        assert_eq!(double_stepped(0.5, 0.5, true, s), Some(false), "held: ours alone");
+        assert_eq!(double_stepped(0.5, 0.5 + s, true, s), Some(true), "the system stepped too");
+        assert_eq!(double_stepped(0.5, 0.5 - s, false, s), Some(true));
+        assert_eq!(double_stepped(0.5, 0.5 + s, false, s), Some(false), "the other way: not a double step");
+        assert_eq!(double_stepped(0.5, 0.505, true, s), Some(false), "quantisation noise");
+        assert_eq!(double_stepped(1.0, 1.0, true, s), None, "at the top a second step can't show");
+        assert_eq!(double_stepped(0.0, 0.0, false, s), None);
+        assert_eq!(double_stepped(0.25, 0.25 + FINE_STEP, true, FINE_STEP), Some(true));
+    }
 
     fn data1(code: u32, state: u32, repeat: bool) -> i64 {
         ((code << 16) | (state << 8) | repeat as u32) as i64

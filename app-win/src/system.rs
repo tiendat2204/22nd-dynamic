@@ -521,6 +521,9 @@ impl SystemState {
     /// through here too). Every push gets a fresh id (an identical HUD, volume already at
     /// 100%, is re-shown); a push of the same slot replaces the previous one.
     pub fn push(&mut self, kind: Kind, a: Activity) -> Reaction {
+        if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+            return Reaction::default();
+        }
         // Alert-worthy events show as the alert card for its dwell.
         let alert = dwells(&a);
         let p = if alert {
@@ -567,6 +570,9 @@ impl SystemState {
     /// [`SystemState::push`] into a keyed slot (one live entry per key) for `secs` (an alert card dwells its own
     /// time, hover holding it). Returns the arbiter id.
     pub fn push_keyed_for(&mut self, kind: Kind, key: u64, a: Activity, secs: f64) -> (Reaction, u64) {
+        if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) {
+            return (Reaction::default(), 0);
+        }
         let alert = dwells(&a);
         let secs = if alert { dyn_style::alert::DWELL } else { secs };
         let p = self.arbiter.push_keyed_for(kind, key, a, self.now, secs);
@@ -637,6 +643,8 @@ impl SystemState {
         match step {
             Step::None => Reaction::default(),
             Step::Remove { key } => self.remove_agent(key),
+            // A Focus holds this card: the session's older one goes too.
+            Step::Push { kind, key, .. } if !dyn_core::focus::allows_kind(kind, &dyn_core::focus::current()) => self.remove_agent(key),
             Step::Push { kind, key, secs, msg } => {
                 let a = agent_activity(kind, &msg, self.settings.language, self.settings.brand_logos);
                 let p = self.arbiter.push_keyed_for(kind, key, a, self.now, secs);

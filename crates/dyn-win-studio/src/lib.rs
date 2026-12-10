@@ -37,6 +37,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod controls;
 mod field;
 mod layout;
 mod model;
@@ -52,6 +53,7 @@ use std::rc::Rc;
 pub use model::{
     live_status, notification_access, set_live_status, set_notification_access, LiveStatus, NotificationAccess, DEV_SNIPPET_ACTION,
 };
+pub use model::{onboarding_step, set_onboarding_step, set_whats_new_text, whats_new_text};
 
 /// A settings mutation handed to [`StudioHost::update`].
 #[cfg(windows)]
@@ -81,6 +83,13 @@ pub fn open(host: Rc<StudioHost>, section: Option<&str>) {
 #[cfg(windows)]
 pub fn refresh() {
     win::refresh();
+}
+
+/// Rebuild the open page from scratch (its rows changed shape, e.g. the
+/// setup moved to its next step), scrolled to the top.
+#[cfg(windows)]
+pub fn rebuild() {
+    win::rebuild_page();
 }
 
 /// Whether the window currently exists.

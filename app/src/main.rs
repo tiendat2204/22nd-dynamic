@@ -60,6 +60,8 @@ mod tint;
 #[cfg(target_os = "macos")]
 mod update;
 #[cfg(target_os = "macos")]
+mod onboarding;
+#[cfg(target_os = "macos")]
 mod widgets;
 #[cfg(target_os = "macos")]
 mod settings;

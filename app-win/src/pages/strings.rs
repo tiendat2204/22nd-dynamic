@@ -4,11 +4,6 @@
 use dyn_settings::i18n::t_in;
 use dyn_settings::Language;
 
-/// "Shelf".
-pub fn shelf_title(lang: Language) -> &'static str {
-    t_in(lang, "island.shelf")
-}
-
 /// "Drop files here".
 pub fn drop_hint(lang: Language) -> &'static str {
     t_in(lang, "island.drop_files")
@@ -90,7 +85,6 @@ mod tests {
     #[test]
     fn shared_keys_exist() {
         for l in Language::ALL {
-            assert!(!shelf_title(l).is_empty());
             assert!(!drop_hint(l).is_empty());
             assert!(!focus_done(l).is_empty());
         }

@@ -38,7 +38,8 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
 use super::config::{
-    Accent, Align, Config, Dock, GlassPreset, Language, MotionStyle, PillWidth, Position, Transition, VisualizerStyle,
+    Accent, Align, Config, Dock, GlassPreset, HudStyle, Language, MotionStyle, PillWidth, Position, Transition,
+    VisualizerStyle,
 };
 use super::t;
 use super::login;
@@ -1171,7 +1172,18 @@ fn glass_page(p: &mut Page, cfg: &Config) {
             }
         },
     );
-    p.number(t("glass.dim"), Some(t("glass.dim.desc")), PERCENT, |c| c.glass.dim, |c, v| c.glass.dim = v);
+    // macOS 27+ (Liquid Glass): the system's transparency slider can set how
+    // clear the island is; our darkening then stands aside.
+    let system_slider = crate::fx::system_glass_slider() && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+    if system_slider {
+        p.toggle(t("glass.follow_system"), Some(t("glass.follow_system.desc")), |c| c.glass.follow_system, |c, v| {
+            c.glass.follow_system = v
+        });
+    }
+    let dim = p.number(t("glass.dim"), Some(t("glass.dim.desc")), PERCENT, |c| c.glass.dim, |c, v| c.glass.dim = v);
+    if system_slider {
+        p.enable_when(|c| !c.glass.follow_system, dim);
+    }
     p.toggle(t("glass.shadow"), None, |c| c.glass.shadow, |c, v| c.glass.shadow = v);
 
     p.card(Some(t("glass.group.light")));
@@ -1500,6 +1512,38 @@ fn hot_process_rows(p: &mut Page) {
     p.enable_when(|c| c.hot_process.enabled, rows);
 }
 
+/// System › Focus (`focus.*`): follow the Focus filter, and the values it leaves unset.
+fn focus_rows(p: &mut Page) {
+    use dyn_core::focus::Cards;
+    p.card(Some(t("focus.group")));
+    p.toggle(t("focus.follow"), Some(t("focus.follow.desc")), |c| c.focus.follow_system, |c, v| c.focus.follow_system = v);
+    let labels: Vec<&str> = Cards::ALL.iter().map(|k| t(k.key())).collect();
+    let cards = p.segmented(
+        t("focus.cards"),
+        Some(t("focus.cards.desc")),
+        &labels,
+        |c| Cards::ALL.iter().position(|k| *k == c.focus.cards).unwrap_or(1),
+        |c, i| c.focus.cards = Cards::ALL[i.min(Cards::ALL.len() - 1)],
+    );
+    let peeks = p.toggle(t("focus.peeks"), None, |c| c.focus.peeks, |c, v| c.focus.peeks = v);
+    let lyrics = p.toggle(t("focus.lyrics"), None, |c| c.focus.lyrics, |c, v| c.focus.lyrics = v);
+    let sounds = p.toggle(t("focus.sounds"), None, |c| c.focus.sounds, |c, v| c.focus.sounds = v);
+    let mut rows = vec![cards];
+    rows.extend([peeks, lyrics, sounds].into_iter().map(Retained::into_super));
+    p.enable_when(|c| c.focus.follow_system, rows);
+    if let Some(desc) = p.row(t("focus.status"), Some(""), None) {
+        p.studio.bind(Binding::Text {
+            get: |c| match dyn_core::focus::system_focus() {
+                None => t("focus.status.unknown").to_string(),
+                Some(false) => t("focus.status.off").to_string(),
+                Some(true) if !c.focus.follow_system => t("focus.status.ignored").to_string(),
+                Some(true) => t("focus.status.on").replace("{n}", t(dyn_core::focus::current().cards.key())),
+            },
+            view: desc,
+        });
+    }
+}
+
 fn system_page(p: &mut Page) {
     p.header(t("section.system"), t("system.subtitle"));
 
@@ -1507,6 +1551,14 @@ fn system_page(p: &mut Page) {
     p.toggle(t("system.replace_hud"), Some(t("system.replace_hud.desc")), |c| c.system.replace_system_hud, |c, v| {
         c.system.replace_system_hud = v
     });
+    let hud_styles: Vec<&str> = HudStyle::ALL.iter().map(|s| t(s.key())).collect();
+    p.popup(
+        t("system.hud_style"),
+        Some(t("system.hud_style.desc")),
+        &hud_styles,
+        |c| HudStyle::ALL.iter().position(|s| *s == c.system.hud_style).unwrap_or(0),
+        |c, i| c.system.hud_style = HudStyle::ALL[i.min(HudStyle::ALL.len() - 1)],
+    );
     p.toggle(t("system.charging"), Some(t("system.charging.desc")), |c| c.system.charging_activity, |c, v| {
         c.system.charging_activity = v
     });
@@ -1534,6 +1586,7 @@ fn system_page(p: &mut Page) {
     });
 
     hot_process_rows(p);
+    focus_rows(p);
 
     p.card(Some(t("system.group.weather")));
     p.toggle(t("weather.enabled"), Some(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v);
@@ -2294,6 +2347,9 @@ fn about_page(p: &mut Page) {
     p.block(&hero, 236.0);
 
     update_card(p);
+
+    p.card(Some(t("onboard.about.group")));
+    p.row(t("onboard.about.tour"), Some(t("onboard.about.tour.desc")), Some(&crate::onboarding::about_controls(mtm)));
 
     p.card(Some(t("about.group.credits")));
     p.row(t("about.mediaremote"), Some(t("about.mediaremote.desc")), None);

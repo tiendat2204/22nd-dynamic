@@ -58,12 +58,9 @@ pub mod shelf {
     use super::{contains, page_heights, Rect};
 
     pub const HEADER_GLYPH: Rect = Rect::new(22.0, 20.0, 20.0, 18.0);
-    /// Title ("Shelf") starts here; its width is measured.
-    pub const TITLE_X: f32 = 46.0;
-    pub const TITLE_Y: f32 = 20.0;
-    pub const TITLE_H: f32 = 18.0;
-    pub const COUNT_Y: f32 = 21.0;
-    pub const COUNT_H: f32 = 16.0;
+    /// The item count ("8 items") after the tray glyph: the tab already says
+    /// "Shelf", so the header carries no title of its own.
+    pub const COUNT: Rect = Rect::new(46.0, 20.0, 200.0, 18.0);
     /// "Clear" pill, right end of the header.
     pub const CLEAR: Rect = Rect::new(328.0, 16.0, 74.0, 26.0);
     /// Dashed drop zone over the tile row (shown while a drag hovers a full
@@ -72,9 +69,11 @@ pub mod shelf {
     /// Space under the zone / tile row to the page's bottom edge.
     pub const BOTTOM: f32 = 14.0;
     /// The drop zone of the empty shelf, on its shorter page
-    /// (`page_heights::SHELF_EMPTY`).
-    pub const ZONE_EMPTY: Rect = Rect::new(ZONE.x, ZONE.y, ZONE.w, page_heights::SHELF_EMPTY - ZONE.y - BOTTOM);
-    pub const ZONE_RADIUS: f32 = 20.0;
+    /// (`page_heights::SHELF_EMPTY`): the empty shelf has no header, so the
+    /// zone takes the whole page, `BOTTOM` clear of the tab row too.
+    pub const ZONE_EMPTY: Rect = Rect::new(ZONE.x, BOTTOM, ZONE.w, page_heights::SHELF_EMPTY - 2.0 * BOTTOM);
+    /// Concentric with the island's corners (radius 42, inset 18).
+    pub const ZONE_RADIUS: f32 = 24.0;
     /// The tile row (clipped; scrolls sideways).
     pub const ROW: Rect = Rect::new(12.0, 52.0, 396.0, 112.0);
     pub const TILE_W: f32 = 80.0;
@@ -103,13 +102,29 @@ pub mod shelf {
         }
     }
 
-    pub fn title(width: f32) -> Rect {
-        Rect::new(TITLE_X, TITLE_Y, width, TITLE_H)
+    /// Opacity of a tile the row's edge cuts (Rex fades trailing content
+    /// instead of cutting it hard).
+    pub const CUT_OPACITY: f32 = 0.3;
+    /// The "+3" pill over the trailing edge while tiles hide past it.
+    pub const MORE_H: f32 = 24.0;
+    const MORE_MARGIN: f32 = 10.0;
+
+    /// Tile `i` of `n` is not wholly inside the row scrolled by `scroll`.
+    pub fn is_cut(i: usize, n: usize, scroll: f32) -> bool {
+        let t = tile_in_strip(i, n);
+        t.x < scroll - 0.5 || t.right() > scroll + ROW.w + 0.5
     }
 
-    /// Item count, after the title.
-    pub fn count(title_w: f32) -> Rect {
-        Rect::new(TITLE_X + title_w + 8.0, COUNT_Y, 120.0, COUNT_H)
+    /// Tiles past the row's trailing edge (cut or wholly hidden).
+    pub fn hidden_after(n: usize, scroll: f32) -> usize {
+        (0..n).filter(|&i| tile_in_strip(i, n).right() > scroll + ROW.w + 0.5).count()
+    }
+
+    /// The "+N" pill, `w` wide, at the row's trailing end, centred on the
+    /// tiles' icons.
+    pub fn more(w: f32) -> Rect {
+        let icon_mid = ROW.y + (ROW.h - TILE_H) / 2.0 + ICON.y + ICON.h / 2.0;
+        Rect::new(ROW.right() - MORE_MARGIN - w, icon_mid - MORE_H / 2.0, w, MORE_H)
     }
 
     /// Width of the scrolling strip for `n` tiles (at least the row).
@@ -155,6 +170,8 @@ pub mod shelf {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Hit {
         Clear,
+        /// The "+N" pill: scroll on to the hidden tiles.
+        More,
         /// The × on a hovered tile.
         Remove(usize),
         Tile(usize),
@@ -162,9 +179,12 @@ pub mod shelf {
 
     /// What `p` (page coordinates) is over. The × of a tile only exists while
     /// the pointer is over that tile, so it needs no hover state here.
-    pub fn hit(p: (f32, f32), n: usize, scroll: f32) -> Option<Hit> {
+    pub fn hit(p: (f32, f32), n: usize, scroll: f32, more_w: f32) -> Option<Hit> {
         if n > 0 && contains(CLEAR, p) {
             return Some(Hit::Clear);
+        }
+        if hidden_after(n, scroll) > 0 && contains(more(more_w), p) {
+            return Some(Hit::More);
         }
         let i = tile_at(p, n, scroll)?;
         let t = tile(i, n, scroll);
@@ -216,6 +236,18 @@ pub mod timer {
     pub const CHIP_GAP: f32 = dyn_style::focus::CHIP_GAP;
     pub const CHIPS_X: f32 = dyn_style::focus::CHIPS_X;
     pub const CHIPS_Y: f32 = RING_Y + 95.0;
+    /// While a run counts down the chips hide and the status / digits /
+    /// reset column moves down this far, centring it on the ring.
+    pub const RUN_SHIFT: f32 = 24.0;
+
+    /// The reset button, moved down while running.
+    pub fn reset(running: bool) -> Rect {
+        if running {
+            Rect::new(RESET.x, RESET.y + RUN_SHIFT, RESET.w, RESET.h)
+        } else {
+            RESET
+        }
+    }
 
     /// Preset chip `i` (0..4).
     pub fn chip(i: usize) -> Rect {
@@ -236,15 +268,20 @@ pub mod timer {
         Custom,
     }
 
-    /// What `p` (page coordinates) is over, for `presets` preset chips.
-    pub fn hit(p: (f32, f32), presets: usize) -> Option<Hit> {
+    /// What `p` (page coordinates) is over, for `presets` preset chips
+    /// (hidden, so never hit, while `running`).
+    pub fn hit(p: (f32, f32), presets: usize, running: bool) -> Option<Hit> {
         // The toggle is a disc: its corners belong to the ring beneath.
         let c = (TOGGLE.x + TOGGLE.w / 2.0, TOGGLE.y + TOGGLE.h / 2.0);
         if (p.0 - c.0).hypot(p.1 - c.1) <= TOGGLE.w / 2.0 {
             return Some(Hit::Toggle);
         }
-        if (p.0 - (RESET.x + RESET.w / 2.0)).hypot(p.1 - (RESET.y + RESET.h / 2.0)) <= RESET.w / 2.0 {
+        let reset = reset(running);
+        if (p.0 - (reset.x + reset.w / 2.0)).hypot(p.1 - (reset.y + reset.h / 2.0)) <= reset.w / 2.0 {
             return Some(Hit::Reset);
+        }
+        if running {
+            return None;
         }
         if let Some(i) = (0..presets).find(|&i| contains(chip(i), p)) {
             return Some(Hit::Preset(i));
@@ -290,7 +327,7 @@ mod tests {
     fn pages_fit_their_content_heights() {
         let empty = page_heights::SHELF_EMPTY;
         let full = page_heights::SHELF;
-        for r in [shelf::ZONE_EMPTY, shelf::EMPTY_GLYPH, shelf::EMPTY_HINT, shelf::EMPTY_SUB, shelf::CLEAR, shelf::HEADER_GLYPH] {
+        for r in [shelf::ZONE_EMPTY, shelf::EMPTY_GLYPH, shelf::EMPTY_HINT, shelf::EMPTY_SUB, shelf::CLEAR, shelf::HEADER_GLYPH, shelf::more(40.0)] {
             assert!(r.bottom() <= empty - shelf::BOTTOM, "{r:?} below the empty shelf");
         }
         assert_eq!(shelf::ZONE_EMPTY.bottom(), empty - shelf::BOTTOM);
@@ -306,9 +343,14 @@ mod tests {
         assert!(shelf::EMPTY_HINT.y >= shelf::EMPTY_GLYPH.bottom());
 
         let h = shown_h(Page::Timer);
-        for r in [timer::RING, timer::TOGGLE, timer::STATUS, timer::DIGITS, timer::RESET, timer::chip(0), timer::custom_chip(4)] {
+        for r in [timer::RING, timer::TOGGLE, timer::STATUS, timer::DIGITS, timer::RESET, timer::chip(0), timer::custom_chip(4), timer::reset(true)] {
             assert!(r.y >= 0.0 && r.bottom() <= h, "{r:?} outside the timer page");
         }
+        // Running, the digits column centres on the ring.
+        let top = timer::STATUS.y + timer::RUN_SHIFT;
+        let bottom = timer::DIGITS.bottom() + timer::RUN_SHIFT;
+        let ring_mid = timer::RING.y + timer::RING.h / 2.0;
+        assert!(((top + bottom) / 2.0 - ring_mid).abs() <= 2.0, "{top}..{bottom} vs {ring_mid}");
     }
 
     /// What the expanded island shows of `page` (Timer, no shelf items): its
@@ -416,15 +458,15 @@ mod tests {
         let n = 3;
         let t1 = shelf::tile(1, n, 0.0);
         // Middle of the icon.
-        assert_eq!(shelf::hit((t1.x + 40.0, t1.y + 40.0), n, 0.0), Some(shelf::Hit::Tile(1)));
+        assert_eq!(shelf::hit((t1.x + 40.0, t1.y + 40.0), n, 0.0, 40.0), Some(shelf::Hit::Tile(1)));
         // The × corner of the same tile.
-        assert_eq!(shelf::hit((t1.x + 68.0, t1.y + 10.0), n, 0.0), Some(shelf::Hit::Remove(1)));
+        assert_eq!(shelf::hit((t1.x + 68.0, t1.y + 10.0), n, 0.0, 40.0), Some(shelf::Hit::Remove(1)));
         // The gap between two tiles hits nothing.
         let gap = (t1.right() + 2.0, t1.y + 40.0);
-        assert_eq!(shelf::hit(gap, n, 0.0), None);
+        assert_eq!(shelf::hit(gap, n, 0.0, 40.0), None);
         // Above the row (header) and below it.
-        assert_eq!(shelf::hit((t1.x + 40.0, shelf::ROW.y - 1.0), n, 0.0), None);
-        assert_eq!(shelf::hit((t1.x + 40.0, shelf::ROW.bottom() + 1.0), n, 0.0), None);
+        assert_eq!(shelf::hit((t1.x + 40.0, shelf::ROW.y - 1.0), n, 0.0, 40.0), None);
+        assert_eq!(shelf::hit((t1.x + 40.0, shelf::ROW.bottom() + 1.0), n, 0.0, 40.0), None);
         // Scrolled-away tiles are not hit outside the row.
         let t0 = shelf::tile(0, 24, 100.0);
         assert!(t0.right() < shelf::ROW.x + 80.0);
@@ -434,8 +476,30 @@ mod tests {
     #[test]
     fn clear_button_only_with_items() {
         let p = (shelf::CLEAR.x + 5.0, shelf::CLEAR.y + 5.0);
-        assert_eq!(shelf::hit(p, 2, 0.0), Some(shelf::Hit::Clear));
-        assert_eq!(shelf::hit(p, 0, 0.0), None);
+        assert_eq!(shelf::hit(p, 2, 0.0, 40.0), Some(shelf::Hit::Clear));
+        assert_eq!(shelf::hit(p, 0, 0.0, 40.0), None);
+    }
+
+    #[test]
+    fn cut_tiles_fade_and_a_pill_counts_the_hidden_ones() {
+        // 8 tiles: 4 whole ones, the 5th cut by the edge, 3 more past it.
+        assert_eq!(shelf::hidden_after(8, 0.0), 4);
+        assert!(!shelf::is_cut(3, 8, 0.0));
+        assert!(shelf::is_cut(4, 8, 0.0));
+        assert!(shelf::is_cut(7, 8, 0.0));
+        // Few tiles: nothing hidden.
+        assert_eq!(shelf::hidden_after(4, 0.0), 0);
+        assert!(!shelf::is_cut(0, 4, 0.0));
+        // Scrolled to the end: nothing after, the first ones cut at the lead.
+        let end = shelf::max_scroll(8);
+        assert_eq!(shelf::hidden_after(8, end), 0);
+        assert!(shelf::is_cut(0, 8, end));
+        // The pill takes its click only while tiles hide.
+        let m = shelf::more(40.0);
+        assert!(m.right() <= shelf::ROW.right() && m.y >= shelf::ROW.y && m.bottom() <= shelf::ROW.bottom());
+        let p = (m.x + 5.0, m.y + 5.0);
+        assert_eq!(shelf::hit(p, 8, 0.0, 40.0), Some(shelf::Hit::More));
+        assert_ne!(shelf::hit(p, 8, end, 40.0), Some(shelf::Hit::More));
     }
 
     #[test]
@@ -473,20 +537,26 @@ mod tests {
     fn timer_hit_testing() {
         use timer::Hit;
         let centre = (timer::TOGGLE.x + 32.0, timer::TOGGLE.y + 32.0);
-        assert_eq!(timer::hit(centre, 4), Some(Hit::Toggle));
+        assert_eq!(timer::hit(centre, 4, false), Some(Hit::Toggle));
         // The toggle's bounding-box corner is outside the disc.
-        assert_eq!(timer::hit((timer::TOGGLE.x + 1.0, timer::TOGGLE.y + 1.0), 4), None);
-        assert_eq!(timer::hit((timer::RESET.x + 16.0, timer::RESET.y + 16.0), 4), Some(Hit::Reset));
+        assert_eq!(timer::hit((timer::TOGGLE.x + 1.0, timer::TOGGLE.y + 1.0), 4, false), None);
+        assert_eq!(timer::hit((timer::RESET.x + 16.0, timer::RESET.y + 16.0), 4, false), Some(Hit::Reset));
         for i in 0..4 {
             let c = timer::chip(i);
-            assert_eq!(timer::hit((c.x + 20.0, c.y + 14.0), 4), Some(Hit::Preset(i)));
+            assert_eq!(timer::hit((c.x + 20.0, c.y + 14.0), 4, false), Some(Hit::Preset(i)));
         }
         // The gap between chips.
-        assert_eq!(timer::hit((timer::chip(0).right() + 3.0, timer::CHIPS_Y + 14.0), 4), None);
+        assert_eq!(timer::hit((timer::chip(0).right() + 3.0, timer::CHIPS_Y + 14.0), 4, false), None);
         let c = timer::custom_chip(4);
-        assert_eq!(timer::hit((c.x + 5.0, c.y + 5.0), 4), Some(Hit::Custom));
+        assert_eq!(timer::hit((c.x + 5.0, c.y + 5.0), 4, false), Some(Hit::Custom));
+        // Running: the chips are gone and the reset button moved down.
+        assert_eq!(timer::hit((c.x + 5.0, c.y + 5.0), 4, true), None);
+        assert_eq!(timer::hit((timer::chip(0).x + 20.0, timer::CHIPS_Y + 14.0), 4, true), None);
+        let r = timer::reset(true);
+        assert_eq!(timer::hit((r.x + 16.0, r.y + 16.0), 4, true), Some(Hit::Reset));
+        assert_eq!(timer::hit(centre, 4, true), Some(Hit::Toggle));
         // The ring itself and empty space hit nothing.
-        assert_eq!(timer::hit((timer::RING.x + 4.0, timer::RING.y + 64.0), 4), None);
-        assert_eq!(timer::hit((300.0, 100.0), 4), None);
+        assert_eq!(timer::hit((timer::RING.x + 4.0, timer::RING.y + 64.0), 4, false), None);
+        assert_eq!(timer::hit((300.0, 100.0), 4, false), None);
     }
 }

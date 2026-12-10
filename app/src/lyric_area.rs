@@ -23,7 +23,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSColor, NSTextAlignment, NSTextField, NSView};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction};
 
 use super::{flip, layer, role_label};
@@ -113,7 +113,11 @@ impl LyricArea {
     /// Text colours of the current line and its neighbours.
     pub(super) fn set_colors(&self, current: &NSColor, neighbour: &NSColor) {
         for (i, t) in self.rows.iter().enumerate() {
-            t.setTextColor(Some(if i == CUR { current } else { neighbour }));
+            let c = if i == CUR { current } else { neighbour };
+            // Refreshes repeat the same colours: a set redraws the row.
+            if t.textColor().is_none_or(|old| !old.isEqual(Some(c))) {
+                t.setTextColor(Some(c));
+            }
         }
     }
 

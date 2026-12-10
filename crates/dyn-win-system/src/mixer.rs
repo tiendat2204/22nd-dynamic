@@ -388,7 +388,10 @@ fn scan(b: &mut Bound, tx: &Sender<Cmd>, names: &mut HashMap<String, String>) ->
     }
     for (_, t) in &sessions {
         if !names.contains_key(&t.key) {
-            let name = t.path.as_deref().and_then(file_description).unwrap_or_else(|| mixer::fallback_name(&t.key));
+            let stem = mixer::fallback_name(&t.key);
+            let info = t.path.as_deref().map(|p| (version_string(p, "FileDescription"), version_string(p, "ProductName")));
+            let (desc, product) = info.unwrap_or_default();
+            let name = app_display_name(desc, product, &stem);
             names.insert(t.key.clone(), name);
         }
     }
@@ -457,8 +460,16 @@ fn exe_key(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase()
 }
 
-/// The executable's `FileDescription` ("Spotify", "Google Chrome"), if any.
-fn file_description(path: &str) -> Option<String> {
+/// The name a mixer row shows: the executable's `FileDescription` ("Spotify", "Google
+/// Chrome"); its `ProductName` when the description is missing or just the file name
+/// again ("ytm-rs"); else the file name (`stem`).
+fn app_display_name(desc: Option<String>, product: Option<String>, stem: &str) -> String {
+    let real = |n: &Option<String>| n.as_deref().map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(stem)).map(str::to_owned);
+    real(&desc).or_else(|| real(&product)).or(desc.filter(|d| !d.trim().is_empty())).unwrap_or_else(|| stem.to_owned())
+}
+
+/// One string of the executable's version resource (`FileDescription`, `ProductName`), if any.
+fn version_string(path: &str, key: &str) -> Option<String> {
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
     // SAFETY: the version block is a buffer we own for the whole lookup.
     unsafe {
@@ -482,7 +493,7 @@ fn file_description(path: &str) -> Option<String> {
             }
             _ => (0x0409, 0x04b0),
         };
-        let (p, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription"))?;
+        let (p, len) = query(&format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}"))?;
         if p.is_null() || len == 0 {
             return None;
         }
@@ -496,6 +507,17 @@ fn file_description(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_names_prefer_a_real_description_then_the_product() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(app_display_name(s("Google Chrome"), s("Google Chrome"), "chrome"), "Google Chrome");
+        assert_eq!(app_display_name(s("ytm-rs"), s("YouTube Music"), "ytm-rs"), "YouTube Music");
+        assert_eq!(app_display_name(None, s("YouTube Music"), "ytm-rs"), "YouTube Music");
+        assert_eq!(app_display_name(s("  "), None, "vlc"), "vlc");
+        assert_eq!(app_display_name(s("YTM-RS"), None, "ytm-rs"), "YTM-RS");
+        assert_eq!(app_display_name(None, None, "discord"), "discord");
+    }
 
     #[test]
     fn exe_keys_are_lowercase_file_names() {

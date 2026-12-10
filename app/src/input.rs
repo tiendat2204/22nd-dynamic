@@ -377,6 +377,29 @@ fn drag_has_files() -> bool {
     pb.types().is_some_and(|types| types.iter().any(|t| &*t == unsafe { NSPasteboardTypeFileURL }))
 }
 
+/// Dragged events of one press during which the drag pasteboard is read to
+/// see a drag session start (it writes the pasteboard as the drag begins).
+const DRAG_PROBE_EVENTS: u32 = 24;
+/// After those, the pasteboard is still checked this often until mouse-up.
+const DRAG_PROBE_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Per press: how far the pasteboard check got.
+#[derive(Clone, Copy, Debug, Default)]
+struct DragProbe {
+    /// Dragged events checked so far.
+    events: u32,
+    /// The drag's content is known: files (`Some(true)`) or not.
+    files: Option<bool>,
+    /// The change count to hand on once files are known.
+    count: i64,
+    /// When the pasteboard was last checked (the throttle past `DRAG_PROBE_EVENTS`).
+    last: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static DRAG_PROBE: std::cell::Cell<DragProbe> = std::cell::Cell::new(DragProbe::default());
+}
+
 /// Watch drags in other apps (global monitors: no permission needed): a file drag within
 /// `DRAG_NEAR_PT` of the island opens it on the Shelf; leaving the zone, or dropping
 /// elsewhere, lets it rest again. Over the panel itself the drop catcher takes the drop.
@@ -384,12 +407,45 @@ pub fn start_drag_watch() {
     let down = block2::RcBlock::new(|_e: NonNull<NSEvent>| {
         let count = drag_pasteboard().changeCount() as i64;
         DRAG.with(|d| d.borrow_mut().mouse_down(count));
+        DRAG_PROBE.with(|p| p.set(DragProbe { events: 0, files: None, count, last: None }));
     });
     let dragged = block2::RcBlock::new(|_e: NonNull<NSEvent>| {
-        let count = drag_pasteboard().changeCount() as i64;
+        // The drag pasteboard (pasteboard-server IPC) is read only while
+        // this drag may still turn into a file drag: a drag session writes it
+        // in its first moves. A window move or a text selection is checked
+        // every event for `DRAG_PROBE_EVENTS`, then every `DRAG_PROBE_EVERY`;
+        // a non-file drag no more once it is known.
+        let mut probe = DRAG_PROBE.with(|p| p.get());
+        let count = match probe.files {
+            Some(false) => return,
+            Some(true) => probe.count,
+            // Past the first moves: a payload published later in the same
+            // press is still seen, checked at most every `DRAG_PROBE_EVERY`.
+            None if probe.events >= DRAG_PROBE_EVENTS
+                && probe.last.is_some_and(|t| t.elapsed() < DRAG_PROBE_EVERY) =>
+            {
+                return
+            }
+            None => {
+                probe.events = probe.events.saturating_add(1);
+                probe.last = Some(std::time::Instant::now());
+                drag_pasteboard().changeCount() as i64
+            }
+        };
+        let seen = std::cell::Cell::new(None);
+        let has_files = || {
+            let f = drag_has_files();
+            seen.set(Some(f));
+            f
+        };
         // The island's geometry only once the drag carries files (ordinary drags stop here).
         let inside = || island::with(|i| !i.hidden() && near(i.screen_rect())).unwrap_or(false);
-        let edge = DRAG.with(|d| d.borrow_mut().dragged(count, drag_has_files, inside));
+        let edge = DRAG.with(|d| d.borrow_mut().dragged(count, has_files, inside));
+        if let Some(f) = seen.get() {
+            probe.files = Some(f);
+            probe.count = count;
+        }
+        DRAG_PROBE.with(|p| p.set(probe));
         match edge {
             Some(DragEdge::Entered) => island::with(|i| i.drag_hover(true)),
             Some(DragEdge::Left) => island::with(|i| i.drag_hover(false)),

@@ -51,6 +51,29 @@ extern "C" {
     ) -> i32;
     pub fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
     pub fn CGPreflightListenEventAccess() -> bool;
+    /// Delivered on the registering thread's run loop (the main thread here).
+    pub fn CGDisplayRegisterReconfigurationCallback(
+        callback: CGDisplayReconfigurationCallBack,
+        user_info: *mut c_void,
+    ) -> i32;
+    pub fn CGDisplayRemoveReconfigurationCallback(
+        callback: CGDisplayReconfigurationCallBack,
+        user_info: *mut c_void,
+    ) -> i32;
+}
+
+pub type CGDisplayReconfigurationCallBack = unsafe extern "C" fn(CGDirectDisplayID, u32, *mut c_void);
+/// `kCGDisplayBeginConfigurationFlag`: the change is about to happen (a
+/// second call follows when it is done).
+pub const kCGDisplayBeginConfigurationFlag: u32 = 1;
+
+/// `NSOperatingSystemVersion`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OsVersion {
+    pub major: isize,
+    pub minor: isize,
+    pub patch: isize,
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
