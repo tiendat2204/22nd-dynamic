@@ -305,11 +305,13 @@ fn material(glass: bool, high_contrast: bool) -> Material {
     }
 }
 
-/// One copy of the island's material: backdrop, tint and dim fills.
+/// One copy of the island's material: backdrop, tint and dim fills (and,
+/// on the island only, the card density over the dim).
 struct MaterialLayers {
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     dim: SpriteVisual,
+    density: Option<SpriteVisual>,
 }
 
 /// The dim layer's colour: black at the glass dim alpha.
@@ -351,6 +353,9 @@ pub struct Glass {
     tint_brush: CompositionColorBrush,
     /// Black at the glass dim alpha (shared by every material copy).
     dim_brush: CompositionColorBrush,
+    /// Black at `glass::card_extra`: the extra dim a card carries over the
+    /// capsule's (its visual's opacity follows the island's height).
+    density_brush: CompositionColorBrush,
     host: Option<CompositionBrush>,
     solid: CompositionBrush,
     /// Opaque black, under High Contrast.
@@ -463,6 +468,11 @@ impl Glass {
         let tint = fill(&tint_brush.cast()?)?;
         let dim_brush = compositor.CreateColorBrushWithColor(dim_color(look.dim))?;
         let dim = fill(&dim_brush.cast()?)?;
+        // Shape density (`glass` floors): more black on a card than on the
+        // capsule, cross-faded by the island's height by expression (below),
+        // so a morph carries it on the compositor.
+        let density_brush = compositor.CreateColorBrushWithColor(dim_color(dyn_style::glass::card_extra(look)))?;
+        let density = fill(&density_brush.cast()?)?;
 
         let content = compositor.CreateContainerVisual()?;
         content.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
@@ -571,6 +581,7 @@ impl Glass {
         shape.ring_set(&e, &SHADOW_THIN, THIN_RINGS, &format!("1 - {t}"))?;
         shape.ring_set(&e, &SHADOW_THICK, THICK_RINGS, &t)?;
         bind(&e, &rim_gain, "Opacity", &rim_gain_expr())?;
+        bind(&e, &density, "Opacity", &t)?;
         bind(&e, &specular_brush, "EllipseCenter", "Vector2(spot.x, 0)")?;
 
         let glass = Glass {
@@ -589,9 +600,10 @@ impl Glass {
             rim_light: Cell::new(look.rim_light),
             outline,
             outline_brush,
-            materials: RefCell::new(vec![MaterialLayers { backdrop, tint, dim }]),
+            materials: RefCell::new(vec![MaterialLayers { backdrop, tint, dim, density: Some(density) }]),
             tint_brush,
             dim_brush,
+            density_brush,
             host,
             solid,
             contrast_fill,
@@ -705,6 +717,7 @@ impl Glass {
         let (r, g, b, a) = look.tint;
         let tint = color(r, g, b, a);
         let dim = dim_color(look.dim);
+        let density = dim_color(dyn_style::glass::card_extra(look));
         self.rim_wanted.set(rim_opacity(look));
         let rim = if self.high_contrast.get() { 0.0 } else { rim_opacity(look) };
         let switched_on = look.rim_light && !self.rim_light.replace(look.rim_light);
@@ -713,12 +726,15 @@ impl Glass {
             self.tint_brush.SetColor(tint)?;
             motion::stop(&self.dim_brush, "Color")?;
             self.dim_brush.SetColor(dim)?;
+            motion::stop(&self.density_brush, "Color")?;
+            self.density_brush.SetColor(density)?;
             motion::stop(&self.rim, "Opacity")?;
             return self.rim.SetOpacity(rim);
         }
         let c = &self._compositor;
         ease_color(c, &self.tint_brush, "Color", tint, timing::RIM_FADE)?;
         ease_color(c, &self.dim_brush, "Color", dim, timing::RIM_FADE)?;
+        ease_color(c, &self.density_brush, "Color", density, timing::RIM_FADE)?;
         let delay = if switched_on { timing::RIM_FADE_DELAY } else { 0.0 };
         motion::ease(c, &self.rim, "Opacity", rim, timing::RIM_FADE, delay, None)
     }
@@ -778,6 +794,9 @@ impl Glass {
         };
         layers.backdrop.SetBrush(brush)?;
         layers.tint.SetIsVisible(m == Material::Glass)?;
+        if let Some(d) = &layers.density {
+            d.SetIsVisible(m == Material::Glass)?;
+        }
         layers.dim.SetIsVisible(m == Material::Glass)
     }
 
@@ -798,6 +817,7 @@ impl Glass {
             backdrop: fill(&self.solid)?,
             tint: fill(&self.tint_brush.cast()?)?,
             dim: fill(&self.dim_brush.cast()?)?,
+            density: None,
         };
         let children = parent.Children()?;
         children.InsertAtBottom(&layers.dim)?;
@@ -837,7 +857,7 @@ mod tests {
 
     #[test]
     fn rim_fades_to_zero_when_off() {
-        let on = GlassLook { tint: (0.0, 0.0, 0.0, 0.1), dim: 0.4, rim_light: true, rim_intensity: 0.6, glint: true };
+        let on = GlassLook { tint: (0.0, 0.0, 0.0, 0.1), dim: 0.4, dim_card: 0.5, rim_light: true, rim_intensity: 0.6, glint: true };
         assert!((rim_opacity(&on) - 0.6).abs() < 1e-6);
         assert_eq!(rim_opacity(&GlassLook { rim_light: false, ..on }), 0.0);
         assert_eq!(rim_opacity(&GlassLook { rim_intensity: 3.0, ..on }), 1.0);

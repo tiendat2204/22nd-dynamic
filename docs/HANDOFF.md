@@ -2145,3 +2145,22 @@ numbers, neutral white-on-translucent controls, an 8 pt grid.
 - Source app icon (no `source_id` icon lookup); the System value's split colour (one `TextSurface` colour).
 - Nudge reveal uses the media-header band; not seen on a Windows machine.
 - The Dev page's section captions ("AGENTS") still use tracked caps (not touched here).
+
+## Polish wave 2026-12-11 — island
+
+Windows island fixes from `docs/research/2026-12-11-uiux-audit.md` (checked live on Windows). Shared tokens changed, so
+the macOS app shifts a little too — type-checked only:
+
+- **Label ramp** (`look::Label`): Secondary 0.60 → 0.72, Tertiary 0.38 → 0.50. Mac: artist, times, source eyebrow,
+  inactive tabs and the gear read brighter; check nothing that was meant to recede now competes with the title.
+- **Gear rect** (`layout::gear_rect`) moved 8 pt left (362, the last slot of the new trailing track
+  `layout::tab_track::trailing`, mirroring the first tab). Mac: gear, output and pin all shift 8 pt left; check hit
+  targets and that nothing overlaps. The trailing recessed track itself is drawn on Windows only (Mac lane: draw it
+  like the tab track).
+- **Activity text rect** (`layout::activity_rects`) now starts after the icon (`ACTIVITY_TEXT_GAP`); Windows
+  lead-aligns the label. Mac still right-aligns it inside the wider rect (same look); the audit's gap fix there is to
+  lead-align it too.
+- New on Windows only (the Mac lane can mirror): glass density floors per shape (`glass::COMPACT_FLOOR` 0.66 /
+  `CARD_FLOOR` 0.75), out-before-in Fade text transition, content held until the shape nearly settles
+  (`app-win/src/morph.rs::content_hold`), the expanded equalizer trailing the title (`media::EQ`,
+  `media::title_with_eq`), a dot under active shuffle / repeat, untitled media resting idle.
