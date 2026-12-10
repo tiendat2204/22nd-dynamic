@@ -136,6 +136,14 @@ pub struct HudState {
     pub muted: bool,
 }
 
+/// A volume key press that cannot move the level: up at 100 %, down at 0 %. Windows would still
+/// show its flyout for it, so a host replacing that flyout swallows the key and shows its own
+/// HUD at the end instead. A muted output is never at an end: the key unmutes it.
+pub fn volume_key_at_end(up: bool, level: f32, muted: bool) -> bool {
+    const EDGE: f32 = 0.005;
+    !muted && if up { level >= 1.0 - EDGE } else { level <= EDGE }
+}
+
 // ---------------------------------------------------------------- media
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -422,6 +430,17 @@ pub struct DeviceEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_keys_at_the_ends() {
+        assert!(volume_key_at_end(true, 1.0, false));
+        assert!(volume_key_at_end(true, 0.999_99, false), "float noise at 100 %");
+        assert!(!volume_key_at_end(true, 0.98, false));
+        assert!(volume_key_at_end(false, 0.0, false));
+        assert!(!volume_key_at_end(false, 0.01, false), "1 % still steps down");
+        assert!(!volume_key_at_end(true, 0.0, false) && !volume_key_at_end(false, 1.0, false));
+        assert!(!volume_key_at_end(true, 1.0, true) && !volume_key_at_end(false, 0.0, true), "muted: the key unmutes");
+    }
 
     fn l(start: f64) -> LyricLine {
         LyricLine { start, ..Default::default() }

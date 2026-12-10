@@ -47,6 +47,7 @@ mod power;
 mod privacy;
 mod spectrum;
 mod startup;
+mod volkeys;
 mod worker;
 
 pub use audio::{list_output_devices, read_audio_state, read_volume, set_default_output, set_muted, set_volume};
@@ -92,6 +93,7 @@ impl SystemMonitor {
     /// If the OS refuses to create the wake event or the thread.
     pub fn start(sink: EventSink) -> Self {
         let (waker, rx) = Waker::new().expect("create wake event");
+        volkeys::set_sink(Some(sink.clone()));
         let w = waker.clone();
         let worker = std::thread::Builder::new()
             .name("dyn-win-system".into())
@@ -124,7 +126,8 @@ impl SystemMonitor {
     /// `--osd-guard <pid>`, which the host must answer with [`osd_guard`] before anything
     /// else) that restores the flyout if this process dies; off, or dropping the monitor,
     /// restores it and stops the guard. Only flyouts visible right after a volume or
-    /// brightness change from someone else are touched.
+    /// brightness change from someone else are touched. A volume key at 0 % / 100 % (no
+    /// change, flyout regardless) is swallowed by a keyboard hook and emits `Hud` at the end.
     pub fn set_replace_windows_osd(&self, on: bool) {
         osd::set_replace_windows_osd(on);
     }
@@ -148,6 +151,7 @@ impl Drop for SystemMonitor {
         }
         // Quit: Windows' flyout comes back and the guard stops.
         osd::set_replace_windows_osd(false);
+        volkeys::set_sink(None);
     }
 }
 

@@ -11,7 +11,11 @@
 //! Only flyout hosts that are visible right after a volume or brightness change are touched, in
 //! a short burst of scans, so other small Explorer windows of the same class are left alone
 //! unless they happen to show at that moment. No timer runs otherwise.
+//!
+//! A volume key at 0 % / 100 % changes nothing, so it never starts a burst; while hiding,
+//! [`crate::volkeys`] swallows such a press before Windows sees it and shows the island's HUD.
 
+use crate::volkeys::VolumeKeys;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::Mutex;
@@ -128,9 +132,12 @@ impl Osd {
 struct Shared {
     osd: Osd,
     guard: Option<Child>,
+    /// The volume-key hook, only while hiding.
+    keys: Option<VolumeKeys>,
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { osd: Osd { enabled: false, guard: false, bursting: false, last_change: None }, guard: None });
+static SHARED: Mutex<Shared> =
+    Mutex::new(Shared { osd: Osd { enabled: false, guard: false, bursting: false, last_change: None }, guard: None, keys: None });
 
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -164,8 +171,13 @@ fn run(s: &mut Shared, step: Step) {
             let child = spawn_guard().inspect_err(|e| eprintln!("osd: guard failed, the flyout stays: {e}")).ok();
             s.osd.guard_started(child.is_some());
             s.guard = child;
+            if s.osd.hiding() && s.keys.is_none() {
+                s.keys = VolumeKeys::start();
+            }
         }
         Step::Restore { .. } => {
+            // Keys first: no press is swallowed once the flyout may show again.
+            s.keys = None;
             restore();
             // A guard that is still running is stopped; a dead one is reaped.
             if let Some(mut child) = s.guard.take() {

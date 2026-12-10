@@ -41,8 +41,8 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] macOS: hover-open (90 ms) expands the pill before a two-finger swipe starts, so compact swipes rarely reach the track skip
 - [ ] macOS: Shelf and Timer pages are not localised (English under vi); Studio vi subtitles truncated
 
-- [ ] Windows: first toast of each app still shows twice when "hide system banner" is on; if the app crashes with it on, banners stay hidden until the option is turned off (no guard)
-- [ ] Windows: volume key at 0 % / 100 % still shows the native flyout when replacing it
+- [x] Windows: first toast of each app still shows twice when "hide system banner" is on; if the app crashes with it on, banners stay hidden until the option is turned off (no guard) — fixed (type-checked, needs a Windows check): apps hidden before are hidden again up front (`banner-apps.txt`); an app met for the first time keeps Windows' banner for that one toast and the island skips it; `--banner-guard <pid>` process restores on any end, a start with a left-over ledger restores first
+- [x] Windows: volume key at 0 % / 100 % still shows the native flyout when replacing it — fixed (type-checked, needs a Windows check): while replacing, a low-level keyboard hook swallows up at 100 % / down at 0 % (not when muted) and shows the island HUD at the end
 - [ ] Windows: opening the right-click menu / Share sheet may close an island opened by the hotkey
 - [ ] Windows: drag-near zone is a heuristic (mouse capture + left button); no zone while auto-hidden
 - [x] Windows: clock digits drawn per character (kerning lost) — each rolling glyph now sits at its pen position from one DirectWrite layout of the whole string (cluster metrics, `dyn_style::roll::cluster_advances`); tabular figures kept (hand check pending)

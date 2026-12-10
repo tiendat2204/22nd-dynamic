@@ -144,6 +144,9 @@ struct Worker {
 
 impl Worker {
     fn emit(&self, e: Event) {
+        if let Event::Audio(a) = &e {
+            crate::volkeys::note_audio(a.volume, a.muted);
+        }
         (self.sink)(e);
     }
 
