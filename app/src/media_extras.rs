@@ -152,9 +152,15 @@ pub(super) enum SliderHit {
     App(Option<usize>, f32),
 }
 
+/// Diameter of a toggle's "on" dot and its inset from the glyph box's bottom.
+const STATE_DOT: CGFloat = 4.0;
+const STATE_DOT_INSET: CGFloat = 2.0;
+
 pub(super) struct MediaExtras {
     shuffle: Retained<NSButton>,
     repeat: Retained<NSButton>,
+    /// The "on" dots under shuffle and repeat.
+    state_dots: [Retained<NSView>; 2],
     output: Retained<NSButton>,
     /// The picker: above everything on the media page.
     sheet: Retained<NSView>,
@@ -216,6 +222,20 @@ impl MediaExtras {
             b.setHidden(true);
             content.addSubview(b);
         }
+        // The "on" dot under shuffle / repeat (Apple: the active state is
+        // marked, not just brighter; as on Windows).
+        let state_dots = [&shuffle, &repeat].map(|b| {
+            let f = b.frame();
+            let y = if content.isFlipped() { f.origin.y + f.size.height - STATE_DOT_INSET - STATE_DOT } else { f.origin.y + STATE_DOT_INSET };
+            let d = layer_view(mtm, NSRect::new(NSPoint::new(f.origin.x + (f.size.width - STATE_DOT) / 2.0, y), NSSize::new(STATE_DOT, STATE_DOT)));
+            let l = layer(&d);
+            l.setCornerRadius(STATE_DOT / 2.0);
+            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 1.0).CGColor()));
+            d.setHidden(true);
+            crate::accessibility::set_decorative(&d);
+            content.addSubview(&d);
+            d
+        });
         output.setHidden(true);
         tabbar.addSubview(&output);
 
@@ -333,6 +353,7 @@ impl MediaExtras {
         MediaExtras {
             shuffle,
             repeat,
+            state_dots,
             output,
             sheet,
             content: objc2::Message::retain(content),
@@ -567,6 +588,12 @@ impl MediaExtras {
                 self.repeat.setImage(Some(&img));
             }
             self.repeat.setContentTintColor(Some(&on(m.is_on())));
+        }
+        let dots_on = [shuffle == Some(true), repeat.is_some_and(|m| m.is_on())];
+        for (dot, on) in self.state_dots.iter().zip(dots_on) {
+            if dot.isHidden() == on {
+                dot.setHidden(!on);
+            }
         }
         let outputs = has_outputs(d);
         if !outputs {

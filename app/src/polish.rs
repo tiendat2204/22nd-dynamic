@@ -401,6 +401,20 @@ pub fn karaoke_dims(karaoke: bool, fill_text: Option<&str>, current: Option<&str
 /// legible lines on top of each other. (key times, values)
 pub const TEXT_SWAP_KEYS: ([f64; 4], [f64; 4]) = ([0.0, 0.42, 0.58, 1.0], [1.0, 0.0, 0.0, 1.0]);
 
+// ---------------------------------------------------------------- glass density (audit #1)
+
+/// The black dim over the macOS 26 Liquid Glass that brings the glass (its
+/// preset `tint`, drawn at full alpha by `NSGlassEffectView`) to at least
+/// `floor` total darkening (`dyn_style::glass::COMPACT_FLOOR` /
+/// `CARD_FLOOR`, as on Windows); the user's dim stays live as a delta from
+/// the preset's default.
+pub fn glass_dim_floor(tint: (f64, f64, f64, f64), default_dim: f64, user_dim: f64, floor: f32) -> f32 {
+    let (r, g, b, a) = tint;
+    let tint_dark = a * (1.0 - (r + g + b) / 3.0);
+    let floor_dim = (1.0 - (1.0 - f64::from(floor)) / (1.0 - tint_dark).max(1e-3)).clamp(0.0, 1.0);
+    (floor_dim.max(default_dim) + (user_dim - default_dim)).clamp(0.0, 1.0) as f32
+}
+
 // ---------------------------------------------------------------- dev flags
 
 /// `--glass-merge`: the macOS 26 `NSGlassEffectContainerView` experiment.
@@ -453,6 +467,32 @@ mod tests {
         assert!(!karaoke_dims(true, None, Some("la la")), "no fill: full white");
         assert!(!karaoke_dims(true, Some("old line"), Some("la la")), "a fill for another line");
         assert!(!karaoke_dims(false, Some("la la"), Some("la la")));
+    }
+
+    #[test]
+    fn glass_floor_raises_light_presets_only() {
+        use dyn_settings::GlassPreset;
+        use dyn_style::glass::{CARD_FLOOR, COMPACT_FLOOR};
+        let total = |p: GlassPreset, dim: f32| {
+            let (r, g, b, a) = p.tint();
+            let t = a * (1.0 - (r + g + b) / 3.0);
+            1.0 - (1.0 - t) * (1.0 - f64::from(dim))
+        };
+        for p in GlassPreset::ALL {
+            for floor in [COMPACT_FLOOR, CARD_FLOOR] {
+                let d = glass_dim_floor(p.tint(), p.default_dim(), p.default_dim(), floor);
+                assert!(total(p, d) >= f64::from(floor) - 1e-4, "{p:?} at {floor}: {}", total(p, d));
+                assert!(f64::from(d) >= p.default_dim() - 1e-6, "never lighter than the preset");
+            }
+        }
+        // Liquid is dark already: its dim stays the user's.
+        let l = GlassPreset::Liquid;
+        assert!((f64::from(glass_dim_floor(l.tint(), l.default_dim(), 0.5, CARD_FLOOR)) - 0.5).abs() < 1e-6);
+        // The user's change stays a delta.
+        let c = GlassPreset::Crystal;
+        let base = glass_dim_floor(c.tint(), c.default_dim(), c.default_dim(), COMPACT_FLOOR);
+        let more = glass_dim_floor(c.tint(), c.default_dim(), c.default_dim() + 0.1, COMPACT_FLOOR);
+        assert!((more - base - 0.1).abs() < 1e-6);
     }
 
     #[test]

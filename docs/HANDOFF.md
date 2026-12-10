@@ -1511,7 +1511,15 @@ Run the app from a terminal with `DYN_DEBUG=1` for the first check so the HUD lo
 10. **Timer.** At rest (Ready) the ring is the grey track only; it fills orange when started and drains.
 11. **Shelf overflow.** Put 6+ files on the shelf: the row fades at the right edge (and the left once scrolled);
     no hard cut. All fit: no fade.
-12. **Perf.** Idle (collapsed, paused): Activity Monitor shows ~0 % CPU and no 1 s wake-ups; expanded + playing,
+12. **Expanded header and media (lane A follow-ups).** Pin, output and gear sit in one recessed track like the tabs
+    (2 slots without the output button, 3 with it); nothing overlaps after the shared 8 pt gear shift. The
+    equalizer trails the expanded title (the title stops before it; long titles still scroll). Active shuffle /
+    repeat show a small white dot under the glyph. Secondary / Tertiary labels (now 0.72 / 0.50) still recede
+    behind the title.
+13. **Glass density (macOS 26, Follow system off or before 27).** Crystal / Frosted over a white window: the
+    compact pill and the expanded card are dark enough to read (capsule ≥ 0.66, card ≥ 0.75 total darkening);
+    Liquid looks as before; the Glass Opacity slider still moves it.
+14. **Perf.** Idle (collapsed, paused): Activity Monitor shows ~0 % CPU and no 1 s wake-ups; expanded + playing,
     the times still tick each second. Hidden island (fullscreen app, "Hide island") with CPU & RAM on: sampling
     stops. Drag a window around for a while: no pasteboard work after the first moves (Instruments optional);
     a Finder file drag still opens the shelf near the island. Display sleep pauses the hot-process sampler.

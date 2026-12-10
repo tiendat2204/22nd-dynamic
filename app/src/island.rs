@@ -350,6 +350,9 @@ pub struct Island {
     dev_tab: Cell<bool>,
     /// The tab track (its width follows the tab count).
     tab_track: Retained<NSView>,
+    /// The same recessed track behind the header buttons (pin, output,
+    /// gear: `layout::tab_track::trailing`), so the chrome reads as one style.
+    head_track: Retained<NSView>,
     /// The accent dot on the Dev tab: an agent waits for you.
     dev_badge: Retained<NSView>,
     page: Cell<Page>,
@@ -397,6 +400,8 @@ pub struct Island {
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     /// Darkening over the glass (0 = clear glass, 1 = solid). "Glass Opacity" setting.
     glass_dim: Cell<f32>,
+    /// The dim on a card / the expanded island (a higher density floor).
+    glass_dim_card: Cell<f32>,
     /// Liquid Glass view (macOS 26+) for the preset tint.
     glass_effect: Option<Retained<NSGlassEffectView>>,
     /// Trackpad scroll → volume steps.
@@ -2086,6 +2091,8 @@ struct ExpandedView {
     root: Retained<NSView>,
     /// Everything on the media page but the output picker's sheet.
     content: Retained<NSView>,
+    /// The equalizer trailing the title (`media::EQ`), as in the compact pill.
+    eq: Retained<NSView>,
     art: Retained<NSImageView>,
     title: Retained<NSTextField>,
     artist: Retained<NSTextField>,
@@ -2143,7 +2150,20 @@ impl Island {
         // fight it, so it goes (Increase Contrast keeps its floor,
         // `black_opacity`). Older systems / the vibrancy fallback: our dim.
         let follow = cfg.glass.follow_system && self.glass_effect.is_some() && crate::fx::system_glass_slider();
-        let dim = if follow { 0.0 } else { cfg.glass.dim as f32 };
+        // Liquid Glass (macOS 26) with our own dim: at least the density
+        // floors of the shared look (capsule / card), so light presets stay
+        // legible over a light desktop (UI/UX audit #1). The vibrancy
+        // fallback is dark already: the plain dim.
+        let (dim, dim_card) = if follow {
+            (0.0, 0.0)
+        } else if self.glass_effect.is_some() {
+            let g = &cfg.glass;
+            let f = |floor| crate::polish::glass_dim_floor(g.preset.tint(), g.preset.default_dim(), g.dim, floor);
+            (f(dyn_style::glass::COMPACT_FLOOR), f(dyn_style::glass::CARD_FLOOR))
+        } else {
+            (cfg.glass.dim as f32, cfg.glass.dim as f32)
+        };
+        self.glass_dim_card.set(dim_card);
         let dim_changed = (self.glass_dim.replace(dim) - dim).abs() > 1e-4;
         if let Some(g) = &self.glass_effect {
             let (r, gr, b, a) = cfg.glass.preset.tint();
@@ -2187,8 +2207,19 @@ impl Island {
         let black = self.geo.get().has_notch() && self.mode() != Mode::Expanded;
         let solid = crate::accessibility::reduce_transparency();
         if dim_changed && !black && !solid {
-            let dim = black_opacity(black, solid, self.glass_dim.get(), crate::accessibility::increase_contrast());
+            let dim = black_opacity(black, solid, self.shape_dim(self.mode()), crate::accessibility::increase_contrast());
             motion::fade(&layer(&self.black), dim, timing::RIM_FADE, 0.0);
+        }
+    }
+
+    /// The glass dim for the shape `mode` shows: the card floor on the
+    /// expanded island and on an alert card, the capsule's otherwise.
+    fn shape_dim(&self, mode: Mode) -> f32 {
+        let card = mode == Mode::Expanded || (mode == Mode::Activity && self.alert.borrow().is_some());
+        if card {
+            self.glass_dim_card.get()
+        } else {
+            self.glass_dim.get()
         }
     }
 
@@ -2430,7 +2461,12 @@ impl Island {
             // Fixed layout inside the expanded page (`EXPANDED`, origin bottom-left).
             use tok_layout::media as m;
             let r = |rect| flip(rect, crate::widgets::EXPANDED.height);
-            let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::TITLE));
+            let marquee = crate::marquee::TitleMarquee::new(mtm, title.clone(), role_label(mtm, TextRole::Title), r(m::title_with_eq()));
+            // The compact equalizer trails the title here too (compact → expanded continuity).
+            let eq = build_eq(mtm);
+            eq.setFrame(r(m::EQ));
+            crate::accessibility::set_decorative(&eq);
+            content.addSubview(&eq);
 
             for v in [&*marquee.boxv as &NSView, &artist, &source, &elapsed, &remaining, &track, &translation, &prev, &toggle, &next] {
                 content.addSubview(v);
@@ -2468,7 +2504,7 @@ impl Island {
                 Retained::into_super(Retained::into_super(toggle.clone())),
                 Retained::into_super(Retained::into_super(next.clone())),
             ];
-            ExpandedView { root, content, art, title, artist, source, source_icon, source_id: RefCell::new(String::new()), elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows }
+            ExpandedView { root, content, art, title, artist, source, source_icon, source_id: RefCell::new(String::new()), elapsed, remaining, track, fill, knob, marquee, toggle, lyrics, translation, nudge, playback_rows, eq }
         };
 
         // Expanded container: tab row + media / shelf / timer pages.
@@ -2506,6 +2542,17 @@ impl Island {
         // that springs between them (accent is for state only).
         let (tab_track, tab_dividers) = build_tab_track(mtm, Page::ALL.len());
         tabbar.addSubview(&tab_track);
+        let head_track = {
+            use tok_layout::tab_track as tt;
+            let v = layer_view(mtm, flip(tt::trailing(3), TAB_ROW));
+            let l = layer(&v);
+            l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, tt::FILL_WHITE).CGColor()));
+            l.setCornerRadius(CGFloat::from(tt::RADIUS));
+            l.setCornerCurve(unsafe { kCACornerCurveContinuous });
+            crate::accessibility::set_decorative(&v);
+            tabbar.addSubview(&v);
+            v
+        };
         let tab_capsule = layer_view(mtm, flip(tok_layout::tab_track::capsule(0), TAB_ROW));
         raise_capsule(&tab_capsule);
         tabbar.addSubview(&tab_capsule);
@@ -2741,6 +2788,7 @@ impl Island {
             dev,
             dev_tab: Cell::new(true),
             tab_track,
+            head_track,
             dev_badge,
             page: Cell::new(Page::Media),
             pending_seek: RefCell::new(None),
@@ -2768,6 +2816,7 @@ impl Island {
             display: RefCell::new(Display::default()),
             tracking: RefCell::new(None),
             glass_dim: Cell::new(dyn_settings::Glass::default().dim as f32),
+            glass_dim_card: Cell::new(dyn_settings::Glass::default().dim as f32),
             glass_effect,
             scroll: RefCell::new(dyn_core::input::ScrollAccumulator::default()),
             hover_gen: Cell::new(0),
@@ -4537,7 +4586,7 @@ impl Island {
         // body's own background covers the island only, not the bubble).
         let fill = fill_color(black, solid, attach);
         motion::no_actions(|| kl.setBackgroundColor(Some(&fill.CGColor())));
-        let dim = fill_opacity(black, solid, self.glass_dim.get(), high_contrast, attach);
+        let dim = fill_opacity(black, solid, self.shape_dim(mode), high_contrast, attach);
         motion::fade(&kl, dim, timing::BLACK_FADE, if black { timing::BLACK_FADE_DELAY } else { 0.0 });
         let (rim_on, glint_on, shadow_on) = crate::settings::read(|c| (c.glass.rim_light, c.glass.glint, c.glass.shadow));
         // Shadow only under glass (the notch-black island merges with the bezel).
@@ -5054,11 +5103,9 @@ impl Island {
                     let r = |rect| self.align(flip(rect, h));
                     a.icon.setFrame(r(rects.icon));
                     // A text-only activity ("Caps Lock on") leads right after
-                    // its glyph, as Apple's, instead of ending at the right
-                    // edge with a gap after the glyph (`layout_ring` aligns it).
-                    let text_x = rects.icon.right() + 10.0;
-                    let lead = tok_layout::Rect::new(text_x, rects.text.y, (rects.text.right() - text_x).max(0.0), rects.text.h);
-                    a.text.setFrame(r(if has_level { rects.text } else { lead }));
+                    // its glyph (the shared rect starts there; `layout_ring`
+                    // left-aligns it), as Apple's.
+                    a.text.setFrame(r(rects.text));
                     if has_level {
                         a.track.setFrame(r(rects.track));
                         a.value.setFrame(r(rects.value));
@@ -5396,6 +5443,11 @@ impl Island {
             self.pin.setFrame(pin);
             self.pin_capsule.setFrame(flip(tok_layout::pin_capsule_rect(output), TAB_ROW));
         }
+        // The header track holds pin (+ output) + gear.
+        let head = flip(tok_layout::tab_track::trailing(if output { 3 } else { 2 }), TAB_ROW);
+        if self.head_track.frame() != head {
+            motion::no_actions(|| self.head_track.setFrame(head));
+        }
         {
             // The clock (and battery %) ticks roll digit by digit while shown.
             let text = idle_text(&d);
@@ -5445,9 +5497,16 @@ impl Island {
         // No spectrum source on macOS: every visualizer style loops the bars, Off stills them.
         let eq_style = crate::settings::read(|c| c.media.visualizer_style);
         // Decorative loop: paused under Low Power Mode (`Springs::loops`).
-        set_eq_running(&self.compact.eq, d.playing && eq_style != dyn_settings::VisualizerStyle::Off && motion::springs().loops);
+        let eq_on = d.playing && eq_style != dyn_settings::VisualizerStyle::Off && motion::springs().loops;
         let high = crate::accessibility::increase_contrast();
-        set_eq_look(&self.compact.eq, &rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high)));
+        let eq_look = rgba(contrast_rgba(dyn_style::look::eq_tint(d.accent, d.playing), high));
+        // The expanded page's equalizer (trailing the title) is the same one;
+        // its loop renders only while its page is shown (a hidden root draws nothing).
+        self.expanded.eq.setHidden(!d.has_media);
+        for eq in [&self.compact.eq, &self.expanded.eq] {
+            set_eq_running(eq, eq_on);
+            set_eq_look(eq, &eq_look);
+        }
         // Timer compact (the timer is attached; media, if any, is in the
         // bubble): timer icon on the left, countdown on the right wing.
         let timer_only = compact_shows_timer(&d);
