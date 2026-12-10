@@ -82,13 +82,62 @@ Hand-check (action → expected):
    ring pill, the app quits and reopens as 0.3.1 from the same place. App in a root-owned folder → the
    DMG opens in Finder and the card says to drag it. Run via `cargo run` → Update opens the release page.
 6. Skip This Version → no card for that version on later launches; Studio still offers it.
-7. Windows: card as a banner with Update; Update → the release page in the browser; Studio › About rows.
+7. Windows: card as a banner with Update; Update installs in place (see below); Studio › About rows.
 
-TODO (Windows install in place): download the zip to `%LOCALAPPDATA%\22nd Dynamic\updates\<ver>`,
-verify the `.minisig` (`dyn_update::verify`), extract to a temp folder, check it holds `22nd
-Dynamic.exe` (one top-level `22nd Dynamic` folder, `build-windows.ps1`), copy our own exe to the temp
-folder and run it as `--apply-update <src> <dst> <pid>`: wait for the pid, rename the exe folder aside,
-move the new one in, relaunch, delete the old one; roll back on failure.
+### Windows install in place — 2026-12-10, type-checked only (needs a Windows hand check)
+
+Update on Windows now installs (`app-win/src/update.rs`; pure logic in `dyn_update::{archive, win}`, tested on
+the Mac):
+
+- **Download**: `22nd-Dynamic-windows-x64-<ver>.zip` + `.minisig` (fixed names, allowed hosts, 100 MB cap, size
+  must equal the API's) into `%LOCALAPPDATA%\22nd Dynamic\updates\<ver>\` (earlier version folders there are
+  removed first; only version-named folders), progress on the download pill ("Updating to 0.3.1 · 46%",
+  `SystemState::show_update_progress`, shown even with `system.downloads` off). Signature: the same
+  `verify::verify_file` + compiled-in key; the trusted comment must say `file:<that zip name>`.
+- **Precondition** (else fallback): the running exe is `22nd Dynamic.exe`; its folder is a real folder (no
+  reparse point) holding only plain files named in `win::PACKAGE_FILES` (the exe, `22nd-notify.exe`, LICENSE,
+  NOTICE, THIRD_PARTY_NOTICES.md, README.md); a probe file can be created in it and in its parent. Fallbacks:
+  `cargo run` → the release page; anything else (Program Files, extra files) → the verified zip's folder opens
+  in Explorer, a "Unzip the update over 22nd Dynamic" pill, Studio status `update.status.folder`.
+- **Extract** (`dyn_update::archive`, our own reader over flate2 + crc32fast, both already in Cargo.lock — no
+  `zip` crate): central directory only; no ZIP64 / multi-disk / encryption / trailing data; stored + deflate only;
+  every name UTF-8 under the one `22nd Dynamic/` folder, `/` only, no absolute, `..`, `.`, empty parts, `:`
+  (drive letters, ADS), `\`, `<>"|?*`, control chars, trailing dot / space, device names (CON, NUL, COM1…);
+  no case-insensitive duplicates or file/folder clashes; Unix symlinks / special files and the reparse-point
+  attribute refused; caps 64 entries, depth 6, 128 MB per entry, 256 MB total, enforced on the inflated bytes;
+  CRC-32 checked. It writes into `<install>.new-<pid>` (a sibling: same volume, so the swap is renames), which it
+  creates itself (refused if the name exists), files with `create_new`, and removes on any error.
+- **Check**: `<staged>\22nd Dynamic.exe` is a plain file whose version resource (`VS_FIXEDFILEINFO` product
+  version and the `ProductVersion` string, both from `app-win/build.rs`) equals the release version.
+- **Apply**: our exe is copied to `updates\<ver>\22nd-Dynamic-update-<pid>.exe` and started with
+  `--apply-update <staged> <install> <pid>` via `CreateProcessW` (full path as the application, a command line
+  built by `win::command_line` = MSVC / `CommandLineToArgvW` quoting, no inherited handles, detached, no cmd.exe /
+  PowerShell); the app quits (settings flushed). The helper (`main.rs` checks the flag before anything else)
+  accepts only absolute paths where `staged` is exactly `<install>.new-<pid>`; it waits ≤ 60 s for the pid
+  (else nothing changes), refuses if `<install>.old-<pid>` exists, renames install → `.old-<pid>` and staged →
+  install with `MoveFileExW` without REPLACE_EXISTING (40 tries × 250 ms for guard / notify / AV locks), starts
+  the new exe (running after 4 s, or exited 0 = started); if it does not start: new → staged name, old back,
+  old exe started; only then removes `.old-<pid>`'s package files and the folder if empty (an unknown file keeps
+  it). Log: `%LOCALAPPDATA%\22nd Dynamic\logs\update.log`.
+- Failures show an "Update failed" pill and the reason in Studio (new key `update.error.package`).
+- Known limits: the GNU cross-check build has no version resource (MSVC / CI builds do), so a GNU-built exe
+  can never pass the version check; leftover helper copies stay in `updates\` until the next update; the
+  `.new-<pid>` folder stays beside the install after a rollback (it is the new version, kept for a look).
+
+Hand check (Windows, owner) — needs two signed releases or a local fake (`DYN_UPDATE_API` in a debug-asserts
+build, as on macOS; the zip signed with `packaging/sign-update.sh`):
+
+1. Unzip 0.3.x to `%USERPROFILE%\Apps\22nd Dynamic`, run it, publish / serve a newer signed zip → card →
+   Update → the download pill fills → the app quits and reopens as the new version within a few seconds;
+   the folder holds the new files, no `.old-*` / `.new-*` sibling, `logs\update.log` ends `Updated { cleaned: true }`.
+2. Put a `notes.txt` in the install folder → Update → Explorer opens `updates\<ver>` with the verified zip;
+   nothing in the install folder changes.
+3. Install under `C:\Program Files\22nd Dynamic` (admin unzip) → same Explorer fallback.
+4. Tamper with the served zip (one byte) → "Update failed", Studio says the signature is invalid, the zip is gone.
+5. Serve a zip whose exe is the old version → "Update failed" (package), no `.new-*` left.
+6. Rollback: serve a zip whose exe exits 1 at once → the old version comes back and starts; `update.log` says
+   `RolledBack`; `<install>.new-<pid>` holds the bad build.
+7. SmartScreen / Defender: note whether the swapped exe prompts again on first launch (unsigned exe).
 
 ## Wave C (macOS) — UI for the Wave A backends, needs a Mac test
 
@@ -1755,9 +1804,27 @@ Center's Sound module (macOS 14–26) and the menu-bar Sound menu.
 ### Windows (type-checked only)
 
 Same shared layout: wells (accent from `UISettings`), type line, volume slider with press / drag / release
-(`Control::OutputVolume`), footer (`Control::SoundSettings`). TODO: no hover highlight on the rows (Windows
-has no per-row hover yet), no track growth on hover, the Bluetooth battery is never known (WinRT battery not
-read), and nobody has looked at it on a Windows machine.
+(`Control::OutputVolume`), footer (`Control::SoundSettings` → `ms-settings:sound`). Parity added 2026-12-10:
+the hovered row / footer gets the soft rounded highlight (`picker::hover_at` / `hover_rect`, shared and tested;
+`Island::set_pointer` → `MediaExtras::hover_at`, instant), the footer label goes Primary on hover, the volume and
+mixer slider tracks grow while hovered or dragged (`picker::slider_track`), and with the mixer on the header is
+the segmented control (recessed `tab_track::FILL_WHITE` track, raised `CAPSULE_WHITE` segment springing between
+halves on `Springs::expand`, instant under Reduce Motion; 12 pt medium sentence-case labels, shown one Primary)
+instead of the uppercase captions. Monitors use Phosphor `monitor-fill` (`display` resolves through
+`dyn_style::mark`; Segoe TVMonitor / Bluetooth fallbacks in `icons.rs`). The slider now follows the system:
+`Event::Audio` refreshes the island when the level or mute changed (not only the device list), and a refused
+write snaps back to the system level on release.
+
+TODO: the Bluetooth battery is still never known on Windows. Plan: the endpoint's `PKEY_Device_ContainerId` →
+`DeviceInformation::FindAllAsync` (kind `Device`, AQS `System.Devices.ContainerId:="{…}"`, extra property
+`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` = DEVPKEY_Bluetooth_Battery, a byte 0–100) on the monitor's MTA
+thread, at connect and on a slow timer; needs the `Devices_Enumeration` feature in `dyn-win-system` and a real
+headset to check which devnode carries the value.
+
+Hand check (Windows, owner): open the picker → hover a device row → soft highlight; hover the volume slider →
+the track thickens; "Sound settings" turns brighter on hover and opens Settings › Sound. Mixer on: the header
+is two segments, Output raised; click Apps → the raised segment slides right. A monitor output shows the monitor
+glyph. Muted output at 80 % → drag to 10 % then 40 % and release → the slider shows 40 % and the speaker is unmuted.
 
 ### Hand check (macOS, owner)
 
