@@ -196,8 +196,6 @@ impl Reaction {
 #[derive(Debug, Default)]
 pub struct SystemState {
     settings: Settings,
-    /// `developer.*`: threshold, ignore list, "terminal in front" rule.
-    dev_rules: dyn_core::dev::DevRules,
     power: Option<PowerState>,
     load: Option<LoadSample>,
     privacy: PrivacyState,
@@ -556,33 +554,11 @@ impl SystemState {
         self.sync_banner(ch)
     }
 
-    /// A command finished (the shell snippet through `22nd-notify`): the
-    /// card, unless it was short, ignored, or ran in the terminal that is in
-    /// front (`frontmost`: its exe name). One keyed slot per command name.
-    pub fn on_command(&mut self, ev: &dyn_core::dev::CommandEvent, frontmost: Option<&str>) -> Reaction {
-        // The full line is checked against the ignore list, then only the short name kept.
-        let Some(ev) = self.dev_rules.admit(ev.clone()).filter(|_| self.settings.long_commands) else {
-            return Reaction::default();
-        };
-        // No Rex watcher on Windows: a Rex block counts as on screen.
-        let front = dyn_core::dev::terminal_is_frontmost(&ev.source, frontmost, None);
-        if !self.dev_rules.should_show(&ev, front) {
-            return Reaction::default();
-        }
-        let a = crate::glance::command_activity(&ev, self.settings.language);
-        let key = dyn_core::dev::key_of(ev.rex_block().unwrap_or(&ev.name));
-        self.push_keyed(Kind::DevStatus, key, a)
-    }
-
-    /// The "long command finished" rules (Studio › Developer).
-    pub fn set_dev_rules(&mut self, rules: dyn_core::dev::DevRules) {
-        self.dev_rules = rules;
-    }
-
-    /// [`SystemState::push`] into a keyed slot (one live entry per key).
-    pub fn push_keyed(&mut self, kind: Kind, key: u64, a: Activity) -> Reaction {
+    /// [`SystemState::push`] into a keyed slot (one live entry per key) for `secs` (an alert card dwells its own
+    /// time, hover holding it). Returns the arbiter id.
+    pub fn push_keyed_for(&mut self, kind: Kind, key: u64, a: Activity, secs: f64) -> (Reaction, u64) {
         let alert = crate::polish::alert_for(&a.icon, &a.text).is_some();
-        let secs = if alert { dyn_style::alert::DWELL } else { kind.secs() };
+        let secs = if alert { dyn_style::alert::DWELL } else { secs };
         let p = self.arbiter.push_keyed_for(kind, key, a, self.now, secs);
         if alert {
             let mut dwell = dyn_style::alert::Dwell::start(self.now, dyn_style::alert::DWELL);
@@ -595,7 +571,12 @@ impl SystemState {
         if p.arrival {
             self.arrival = Some(p.id);
         }
-        Reaction { refresh: true, rearm: true, ..Default::default() }
+        (Reaction { refresh: true, rearm: true, ..Default::default() }, p.id)
+    }
+
+    /// The entry `id` is still live.
+    pub fn activity_live(&self, id: u64) -> bool {
+        self.arbiter.get(id).is_some()
     }
 
     /// The one-shot fired: drop what is due at `now`. Returns whether anything went (refresh

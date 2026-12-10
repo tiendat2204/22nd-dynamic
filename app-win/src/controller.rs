@@ -222,7 +222,6 @@ pub fn start() {
         s.notify = Some(notify);
         s.notify_on = cfg.notifications.enabled;
         s.sys = SystemState::new(system::Settings::from_config(&cfg));
-        s.sys.set_dev_rules(cfg.developer.rules());
         s.started = true;
     });
     apply_settings(&cfg);
@@ -255,6 +254,7 @@ pub fn shutdown() {
         t.with(|t| t.cancel());
     }
     crate::backends::shutdown();
+    crate::dev::shutdown();
     crate::interact::shutdown();
     let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
     drop(old); // backends stop their threads
@@ -290,7 +290,7 @@ fn apply_settings(cfg: &Config) {
 /// Apply Studio settings that live in the controller.
 fn on_settings(cfg: &Config) {
     crate::backends::apply(cfg);
-    STATE.with(|s| s.borrow_mut().sys.set_dev_rules(cfg.developer.rules()));
+    crate::dev::on_settings(cfg);
     apply_agents(cfg);
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
@@ -481,14 +481,9 @@ fn handle(ev: Event) {
         }
         // The next meeting's pill and card (`crate::meeting`).
         Event::Calendar(u) => crate::meeting::on_update(u),
-        // Developer: a long command finished (the shell snippet via `22nd-notify`). Rex
-        // has no Windows watcher yet: its events never arrive here.
-        Event::Dev(dyn_core::dev::DevEvent::CommandDone(cmd)) => {
-            let front = dyn_win_notify::foreground_exe();
-            let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).on_command(&cmd, front.as_deref()));
-            apply_system(r);
-        }
-        Event::Dev(_) => {}
+        // Developer: the Rex watcher, and a long command finished (the shell
+        // snippet via `22nd-notify`): `crate::dev`.
+        Event::Dev(d) => crate::dev::on_dev(d),
         Event::Agent(_) => {
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
@@ -1064,6 +1059,12 @@ impl InputSink for Pointer {
     fn click(&self) {
         if open_download_done() {
             return;
+        }
+        // A developer card / pill: focus its Rex block (`crate::dev`).
+        if let Some(id) = with_island(|i| i.display_snapshot().activity.map(|a| a.id)).flatten() {
+            if crate::dev::click(id) {
+                return;
+            }
         }
         self.expand();
     }
@@ -1893,7 +1894,7 @@ fn set_default_output(id: u32) {
 /// `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
-    if crate::backends::action(name) || crate::meeting::action(name) || crate::update::action(name) {
+    if crate::backends::action(name) || crate::meeting::action(name) || crate::update::action(name) || crate::dev::action(name) {
         return;
     }
     match name {
@@ -2052,6 +2053,10 @@ fn dev_action(name: &str) -> bool {
         return true;
     }
     // Wave C activities without a real download / device / network change.
+    if let Some(v) = name.strip_prefix("demo-command") {
+        crate::dev::demo(v.strip_prefix(':').unwrap_or(""));
+        return true;
+    }
     if let Some(v) = name.strip_prefix("demo-download") {
         demo_download(v == ":bytes", 0);
         return true;

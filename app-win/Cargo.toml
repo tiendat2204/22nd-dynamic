@@ -38,6 +38,8 @@ dyn-weather = { path = "../crates/dyn-weather" }
 dyn-quota = { path = "../crates/dyn-quota" }
 dyn-update = { path = "../crates/dyn-update" }
 dyn-ipc = { path = "../crates/dyn-ipc" }
+# The read-only Rex watcher (`rex` CLI, hidden console).
+dyn-rex = { path = "../crates/dyn-rex" }
 serde_json.workspace = true
 windows-numerics = "0.3"
 # `#[implement]` (the OLE drop target and drag source) expands to `::windows_core::...` paths.

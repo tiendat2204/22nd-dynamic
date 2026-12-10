@@ -26,6 +26,7 @@ dependencies = [
  "dyn-lyrics",
  "dyn-media",
  "dyn-quota",
+ "dyn-rex",
  "dyn-settings",
  "dyn-style",
  "dyn-update",
