@@ -4,7 +4,7 @@
 //! (`cargo test -p twentysecond-dynamic`). The AppKit side is `crate::input`.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use dyn_style::gesture::{SwipeDir, HOVER_BULGE};
+use dyn_style::gesture::{SwipeDir, HOVER_BULGE, SWIPE_HOVER_FLOOR_MS};
 use dyn_style::layout::{Mode, Page};
 use dyn_style::timing::ISLAND_PRESS;
 
@@ -123,12 +123,6 @@ pub fn swell_scale(pressed: bool, bulged: bool) -> f64 {
     press * bulge
 }
 
-/// The shortest hover-open delay (ms) over a resting island a swipe acts on (the compact
-/// media pill, an activity): time to land two fingers before it opens, so a swipe there
-/// skips / dismisses instead of becoming an expanded page swipe. A delay of 0 (open at
-/// once) is the user's explicit choice and stays 0.
-pub const SWIPE_HOVER_FLOOR_MS: u32 = 300;
-
 /// The hover-open delay (ms) for the resting island: the user's `delay_ms`, at least
 /// [`SWIPE_HOVER_FLOOR_MS`] where a swipe does something (`swipeable`, see [`swipes`]).
 pub fn hover_open_delay_ms(delay_ms: u32, swipeable: bool) -> u32 {
@@ -146,6 +140,50 @@ pub enum ScrollPhase {
     Ended,
     /// A mouse wheel notch (no phase).
     Wheel,
+}
+
+/// The phase flags of one scroll event (`NSEvent.phase` / `momentumPhase`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhaseBits {
+    /// `momentumPhase` is not None (the glide after lift-off).
+    pub momentum: bool,
+    /// `phase` is None (a mouse wheel, or a momentum event).
+    pub none: bool,
+    pub may_begin: bool,
+    pub began: bool,
+    pub changed: bool,
+    pub ended: bool,
+    pub cancelled: bool,
+}
+
+/// Classify a scroll event for hover-open. `moved`: this touch already began / changed
+/// (fingers travelled); returns the phase and the new `moved`. A `Cancelled` counts as
+/// [`ScrollPhase::Lifted`] only when the fingers never moved — a real swipe the system
+/// cancels mid-way must not re-arm the open.
+pub fn classify_scroll(b: PhaseBits, moved: bool) -> (ScrollPhase, bool) {
+    if b.momentum {
+        (ScrollPhase::Ended, false)
+    } else if b.none {
+        (ScrollPhase::Wheel, false)
+    } else if b.cancelled {
+        (if moved { ScrollPhase::Ended } else { ScrollPhase::Lifted }, false)
+    } else if b.ended {
+        (ScrollPhase::Ended, false)
+    } else if b.began || b.changed {
+        (ScrollPhase::Touch, true)
+    } else if b.may_begin {
+        (ScrollPhase::Touch, false)
+    } else {
+        // Stationary.
+        (ScrollPhase::Touch, moved)
+    }
+}
+
+/// A live two-finger gesture is over: an event with no phase that is not a momentum glide
+/// (a mouse wheel), or fingers landing anew (`MayBegin`) — a lost `Ended` must not keep
+/// the next gesture from starting its own axis lock.
+pub fn ends_live_gesture(b: PhaseBits) -> bool {
+    (b.none && !b.momentum) || b.may_begin
 }
 
 /// What a scroll over the resting island does to a pending hover-open.
@@ -268,6 +306,31 @@ mod tests {
         for p in [Touch, Lifted, Ended, Wheel] {
             assert_eq!(hover_on_scroll(true, p), HoverOnScroll::Keep);
         }
+    }
+
+    #[test]
+    fn a_cancel_rearms_only_when_the_fingers_never_moved() {
+        let may = PhaseBits { may_begin: true, ..Default::default() };
+        let began = PhaseBits { began: true, ..Default::default() };
+        let cancel = PhaseBits { cancelled: true, ..Default::default() };
+        let (p, moved) = classify_scroll(may, false);
+        assert_eq!((p, moved), (ScrollPhase::Touch, false));
+        assert_eq!(classify_scroll(cancel, moved), (ScrollPhase::Lifted, false));
+        let (p, moved) = classify_scroll(began, false);
+        assert_eq!((p, moved), (ScrollPhase::Touch, true));
+        assert_eq!(classify_scroll(cancel, moved), (ScrollPhase::Ended, false));
+        let wheel = PhaseBits { none: true, ..Default::default() };
+        assert_eq!(classify_scroll(wheel, true), (ScrollPhase::Wheel, false));
+        let glide = PhaseBits { none: true, momentum: true, ..Default::default() };
+        assert_eq!(classify_scroll(glide, false).0, ScrollPhase::Ended);
+    }
+
+    #[test]
+    fn wheel_or_new_touch_ends_a_live_gesture() {
+        assert!(ends_live_gesture(PhaseBits { none: true, ..Default::default() }));
+        assert!(ends_live_gesture(PhaseBits { may_begin: true, ..Default::default() }));
+        assert!(!ends_live_gesture(PhaseBits { none: true, momentum: true, ..Default::default() }));
+        assert!(!ends_live_gesture(PhaseBits { changed: true, ..Default::default() }));
     }
 
     #[test]

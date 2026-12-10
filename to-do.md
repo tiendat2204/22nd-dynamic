@@ -21,7 +21,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
   - [ ] Download ring starts at 12 o'clock, spins only while needed (no idle animation)
   - [ ] Shortcut recorder in Studio stops on Esc / save / Studio closing — records the current shortcut without toggling; rest not run
   - [ ] YouTube in a browser: Automation prompt once, lyrics then match the video
-  - [x] `--glass-merge` (macOS 26): bubble glass placement — the square grey box on macOS 27 is fixed (165a343: the island glass kept a square split reach with no mask); `--demo-split --glass-merge` now shows a round island + round bubble glass. Merge / separate motion still to watch by hand
+  - [ ] `--glass-merge` (macOS 26): bubble glass placement — fix in (165a343: the island glass kept a square split reach with no mask; `--demo-split --glass-merge` shows a round island + round bubble glass), hand check pending (merge / separate motion)
   - [ ] Natural-scrolling on/off: swipe direction is right — off passes (synthetic); on not run
 
 ## 2. Test on Windows by hand
@@ -38,8 +38,9 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 
 ## 3. Known issues / follow-ups
 
-- [x] macOS: hover-open (90 ms) expands the pill before a two-finger swipe starts — hover-open waits ≥ 300 ms where a swipe acts and any scroll / fingers landing cancels it (`gestures::hover_on_scroll`); hand check with a real trackpad pending
+- [ ] macOS: hover-open (90 ms) expands the pill before a two-finger swipe starts — fix in (hover-open waits ≥ 300 ms where a swipe acts; any scroll / fingers landing cancels it, `gestures::hover_on_scroll`), hand check with a real trackpad pending
 - [x] macOS: Shelf and Timer pages are not localised (English under vi); Studio vi subtitles truncated — routed through i18n (`widgets::strings`), descriptions wrap fully (checked in vi)
+- [ ] macOS: Timer 5m / 15m / 25m / 50m chips and VoiceOver labels (`accessibility::label`) are still English
 - [x] macOS: System page showed "—" for 1–2 s after opening — first CPU / RAM sample after 0.25 s, last sample kept (checked: values at < 1 s)
 - [ ] macOS: one unexplained volume HUD at 0 during a swipe test (hand pass, not reproduced) — no swipe → volume path found; guard added (a 0 HUD re-reads the live volume, none if unknown). Watch for it in the next pass
 - [ ] macOS: expanded 3-line lyric area sits low (next line ~10 pt above the bottom edge; hand pass minor 7)

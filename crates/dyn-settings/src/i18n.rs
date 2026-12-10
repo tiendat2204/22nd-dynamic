@@ -90,6 +90,12 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("island.group.developer", "Developer", "Nhà phát triển", "开发者"),
     ("island.hover_open", "Open on hover", "Mở khi di chuột", "悬停时展开"),
     ("island.hover_delay", "Hover delay", "Độ trễ khi di chuột", "悬停延迟"),
+    (
+        "island.hover_delay.desc",
+        "The compact media pill waits at least 300 ms, so a two-finger swipe there can skip the track.",
+        "Thanh nhạc thu gọn chờ ít nhất 300 ms để vuốt hai ngón trên đó có thể chuyển bài.",
+        "紧凑的媒体胶囊至少等待 300 毫秒，以便在其上双指轻扫切换曲目。",
+    ),
     ("island.keep_expanded", "Keep expanded", "Giữ mở rộng", "保持展开"),
     (
         "island.keep_expanded.desc",

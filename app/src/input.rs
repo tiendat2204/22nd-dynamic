@@ -247,6 +247,9 @@ pub fn hover_haptic() {
 /// commit or spring back); the rest comes back as `SwipeStep::Vertical` for the volume.
 pub fn scroll(e: &NSEvent) -> SwipeStep {
     let dy = e.scrollingDeltaY();
+    if pure::ends_live_gesture(crate::island::phase_bits(e)) {
+        SWIPE_LIVE.set(false);
+    }
     // A mouse wheel, or the glide after lift-off: never a swipe.
     if !e.hasPreciseScrollingDeltas() || e.momentumPhase() != NSEventPhase::None {
         return SwipeStep::Vertical(dy);

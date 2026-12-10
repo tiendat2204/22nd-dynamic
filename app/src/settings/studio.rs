@@ -1084,7 +1084,7 @@ fn island_page(p: &mut Page) {
     p.toggle(t("island.hover_open"), None, |c| c.island.hover_open, |c, v| c.island.hover_open = v);
     let delay = p.number(
         t("island.hover_delay"),
-        None,
+        Some(t("island.hover_delay.desc")),
         NumSpec { min: 0.0, max: Config::HOVER_DELAY_MAX_MS as f64, decimals: 0, scale: 1.0, unit: Unit::Key("unit.ms") },
         |c| c.island.hover_delay_ms as f64,
         |c, v| c.island.hover_delay_ms = v.round() as u32,

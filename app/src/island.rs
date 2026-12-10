@@ -294,6 +294,12 @@ pub struct Island {
     scroll: RefCell<dyn_core::input::ScrollAccumulator>,
     /// Cancels a pending hover-open when the pointer leaves first.
     hover_gen: Cell<u64>,
+    /// Owner of the pending hover-open: bumped by every hover event and by a
+    /// scroll over the island (which must not touch `hover_gen`: the
+    /// missed-leave recheck keys on it).
+    hover_open_gen: Cell<u64>,
+    /// The current trackpad touch over the island has moved (Began / Changed).
+    scroll_moved: Cell<bool>,
     /// Pointer is over the island's hot zone (auto-hide reveals while true).
     hover_inside: Cell<bool>,
     /// Cancels a pending fullscreen hide.
@@ -382,21 +388,17 @@ thread_local! {
     static ISLAND: RefCell<Option<std::rc::Rc<Island>>> = const { RefCell::new(None) };
 }
 
-/// A scroll event's phase for hover-open (`gestures::hover_on_scroll`).
-fn scroll_phase(e: &NSEvent) -> crate::gestures::ScrollPhase {
-    use crate::gestures::ScrollPhase;
+/// A scroll event's phase flags (`gestures::classify_scroll`, `ends_live_gesture`).
+pub fn phase_bits(e: &NSEvent) -> crate::gestures::PhaseBits {
     let (phase, momentum) = (e.phase(), e.momentumPhase());
-    if momentum != NSEventPhase::None {
-        ScrollPhase::Ended
-    } else if phase.contains(NSEventPhase::Cancelled) {
-        ScrollPhase::Lifted
-    } else if phase.contains(NSEventPhase::Ended) {
-        ScrollPhase::Ended
-    } else if phase == NSEventPhase::None {
-        ScrollPhase::Wheel
-    } else {
-        // MayBegin, Began, Stationary, Changed.
-        ScrollPhase::Touch
+    crate::gestures::PhaseBits {
+        momentum: momentum != NSEventPhase::None,
+        none: phase == NSEventPhase::None,
+        may_begin: phase.contains(NSEventPhase::MayBegin),
+        began: phase.contains(NSEventPhase::Began),
+        changed: phase.contains(NSEventPhase::Changed),
+        ended: phase.contains(NSEventPhase::Ended),
+        cancelled: phase.contains(NSEventPhase::Cancelled),
     }
 }
 
@@ -460,7 +462,7 @@ define_class!(
             if !with(|i| i.event_in_island(e)).unwrap_or(false) {
                 return;
             }
-            with(|i| i.scroll_seen(scroll_phase(e)));
+            with(|i| i.scroll_seen(phase_bits(e)));
             // Trackpad: one volume step per 26 pt of travel, glide ignored. Wheel: one per notch.
             if e.phase().contains(NSEventPhase::Began) {
                 with(|i| i.scroll.borrow_mut().reset());
@@ -2033,6 +2035,8 @@ impl Island {
             glass_effect,
             scroll: RefCell::new(dyn_core::input::ScrollAccumulator::default()),
             hover_gen: Cell::new(0),
+            hover_open_gen: Cell::new(0),
+            scroll_moved: Cell::new(false),
             hover_inside: Cell::new(false),
             suppress_gen: Cell::new(0),
             suppressed: Cell::new(false),
@@ -2455,8 +2459,7 @@ impl Island {
         if std::env::var_os("DYN_DEBUG").is_some() {
             eprintln!("hover inside={inside} mode={:?}", self.mode());
         }
-        let gen = self.hover_gen.get() + 1;
-        self.hover_gen.set(gen);
+        self.hover_gen.set(self.hover_gen.get() + 1);
         let was_tucked = self.tucked(self.mode());
         self.hover_inside.set(inside);
         if was_tucked != self.tucked(self.mode()) {
@@ -2483,7 +2486,7 @@ impl Island {
                     self.apply(Mode::Expanded, true);
                     return;
                 }
-                self.arm_hover_open(gen, delay_ms);
+                self.arm_hover_open(delay_ms);
             }
             (false, Mode::Expanded) => {
                 // Pinned: the island stays open (`dyn_style::pin`).
@@ -2496,15 +2499,19 @@ impl Island {
     }
 
     /// Open after the hover delay if the pointer is still there and no newer
-    /// hover event (or a scroll, see [`Island::scroll_seen`]) took `gen`'s place.
-    /// Where a swipe acts (the compact media pill, an activity) the delay is
-    /// at least `SWIPE_HOVER_FLOOR_MS`, time for two fingers to land.
-    fn arm_hover_open(&self, gen: u64, delay_ms: u32) {
+    /// hover event, scroll ([`Island::scroll_seen`]) or other input took its
+    /// place. Where a swipe acts (the compact media pill, an activity) the
+    /// delay is at least `SWIPE_HOVER_FLOOR_MS`, time for two fingers to land.
+    fn arm_hover_open(&self, delay_ms: u32) {
+        let gen = self.hover_gen.get();
+        let open_gen = self.hover_open_gen.get() + 1;
+        self.hover_open_gen.set(open_gen);
         let swipeable = crate::gestures::swipes(self.mode(), self.has_media());
         let delay = crate::gestures::hover_open_delay_ms(delay_ms, swipeable);
         dispatch_after(f64::from(delay) / 1000.0, move || {
             with(|i| {
-                if i.hover_gen.get() == gen && i.mode() != Mode::Expanded && i.mouse_inside() {
+                let current = i.hover_gen.get() == gen && i.hover_open_gen.get() == open_gen;
+                if current && i.mode() != Mode::Expanded && i.mouse_inside() {
                     i.apply(Mode::Expanded, true);
                 }
             });
@@ -2515,16 +2522,16 @@ impl Island {
     /// wheel notch) cancel a pending hover-open, so a two-finger swipe on the
     /// compact pill skips the track instead of opening it first; fingers that
     /// rest and lift without scrolling let hover-open count again.
-    pub fn scroll_seen(&self, phase: crate::gestures::ScrollPhase) {
+    pub fn scroll_seen(&self, bits: crate::gestures::PhaseBits) {
         use crate::gestures::HoverOnScroll;
+        let (phase, moved) = crate::gestures::classify_scroll(bits, self.scroll_moved.get());
+        self.scroll_moved.set(moved);
         match crate::gestures::hover_on_scroll(self.mode() == Mode::Expanded, phase) {
-            HoverOnScroll::Hold => self.hover_gen.set(self.hover_gen.get() + 1),
+            HoverOnScroll::Hold => self.hover_open_gen.set(self.hover_open_gen.get() + 1),
             HoverOnScroll::Rearm => {
                 let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
                 if open && delay_ms > 0 && self.hover_inside.get() {
-                    let gen = self.hover_gen.get() + 1;
-                    self.hover_gen.set(gen);
-                    self.arm_hover_open(gen, delay_ms);
+                    self.arm_hover_open(delay_ms);
                 }
             }
             HoverOnScroll::Keep => {}

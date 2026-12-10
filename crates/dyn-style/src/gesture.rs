@@ -13,6 +13,11 @@ pub const RUBBER_K: f64 = 0.55;
 /// The resting island grows this much while the pointer is over it, before it opens
 /// (NotchDrop's "popping" state).
 pub const HOVER_BULGE: f64 = 1.06;
+/// The shortest hover-open delay (ms) over a resting island a swipe acts on (the compact
+/// media pill, an activity): time to land two fingers before it opens, so a swipe there
+/// skips / dismisses instead of becoming an expanded page swipe. A delay of 0 (open at
+/// once) is the user's explicit choice and stays 0.
+pub const SWIPE_HOVER_FLOOR_MS: u32 = 300;
 /// Shortest gap (seconds) between two hover haptics (NotchDrop throttles at 0.5 s).
 pub const HAPTIC_GAP: f64 = 0.5;
 /// A file drag this close (points) to the island opens the Shelf.
