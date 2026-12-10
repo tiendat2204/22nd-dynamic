@@ -123,6 +123,62 @@ pub fn swell_scale(pressed: bool, bulged: bool) -> f64 {
     press * bulge
 }
 
+/// The shortest hover-open delay (ms) over a resting island a swipe acts on (the compact
+/// media pill, an activity): time to land two fingers before it opens, so a swipe there
+/// skips / dismisses instead of becoming an expanded page swipe. A delay of 0 (open at
+/// once) is the user's explicit choice and stays 0.
+pub const SWIPE_HOVER_FLOOR_MS: u32 = 300;
+
+/// The hover-open delay (ms) for the resting island: the user's `delay_ms`, at least
+/// [`SWIPE_HOVER_FLOOR_MS`] where a swipe does something (`swipeable`, see [`swipes`]).
+pub fn hover_open_delay_ms(delay_ms: u32, swipeable: bool) -> u32 {
+    if swipeable && delay_ms > 0 { delay_ms.max(SWIPE_HOVER_FLOOR_MS) } else { delay_ms }
+}
+
+/// A scroll event's phase as far as hover-open cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollPhase {
+    /// Fingers touched the trackpad (`MayBegin`), or a gesture began / moved.
+    Touch,
+    /// The fingers lifted without scrolling (`MayBegin` then `Cancelled`).
+    Lifted,
+    /// A gesture ended after moving, or its momentum glide.
+    Ended,
+    /// A mouse wheel notch (no phase).
+    Wheel,
+}
+
+/// What a scroll over the resting island does to a pending hover-open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverOnScroll {
+    /// Cancel it: a swipe (or the wheel's volume) is starting; the island stays as it is.
+    Hold,
+    /// The fingers rested and lifted without a swipe: hover-open counts again from now.
+    Rearm,
+    /// Nothing to do.
+    Keep,
+}
+
+/// A scroll in `phase` over the island; `expanded`: it is open (hover-open does not apply).
+/// After a real swipe or wheel scroll the island stays as it is until the pointer leaves
+/// and comes back (the swipe was the intent, not opening).
+pub fn hover_on_scroll(expanded: bool, phase: ScrollPhase) -> HoverOnScroll {
+    match (expanded, phase) {
+        (true, _) => HoverOnScroll::Keep,
+        (false, ScrollPhase::Touch | ScrollPhase::Wheel) => HoverOnScroll::Hold,
+        (false, ScrollPhase::Lifted) => HoverOnScroll::Rearm,
+        (false, ScrollPhase::Ended) => HoverOnScroll::Keep,
+    }
+}
+
+/// A trackpad scroll event starts a two-finger gesture: its `Began` phase, or a `Changed`
+/// event with no gesture live (the `Began` went elsewhere — e.g. it landed just outside
+/// the island's shape — so the axis lock must still run instead of every event counting
+/// as vertical volume travel).
+pub fn starts_gesture(began: bool, changed: bool, live: bool) -> bool {
+    began || (changed && !live)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +247,35 @@ mod tests {
         assert_eq!(swell_scale(true, false), ISLAND_PRESS.swell);
         assert_eq!(swell_scale(false, true), HOVER_BULGE);
         assert!((swell_scale(true, true) - ISLAND_PRESS.swell * HOVER_BULGE).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hover_open_waits_for_a_swipe_where_one_acts() {
+        assert_eq!(hover_open_delay_ms(90, true), SWIPE_HOVER_FLOOR_MS);
+        assert_eq!(hover_open_delay_ms(90, false), 90);
+        assert_eq!(hover_open_delay_ms(600, true), 600);
+        // "Open at once" stays at once.
+        assert_eq!(hover_open_delay_ms(0, true), 0);
+    }
+
+    #[test]
+    fn a_scroll_holds_hover_open_and_a_rest_rearms_it() {
+        use ScrollPhase::*;
+        assert_eq!(hover_on_scroll(false, Touch), HoverOnScroll::Hold);
+        assert_eq!(hover_on_scroll(false, Wheel), HoverOnScroll::Hold);
+        assert_eq!(hover_on_scroll(false, Lifted), HoverOnScroll::Rearm);
+        assert_eq!(hover_on_scroll(false, Ended), HoverOnScroll::Keep);
+        for p in [Touch, Lifted, Ended, Wheel] {
+            assert_eq!(hover_on_scroll(true, p), HoverOnScroll::Keep);
+        }
+    }
+
+    #[test]
+    fn a_missed_began_still_starts_the_gesture() {
+        assert!(starts_gesture(true, false, false));
+        assert!(starts_gesture(true, false, true));
+        assert!(starts_gesture(false, true, false));
+        assert!(!starts_gesture(false, true, true));
+        assert!(!starts_gesture(false, false, false));
     }
 }

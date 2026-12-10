@@ -42,6 +42,8 @@ thread_local! {
     static PREVIOUS_WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
     static LAST_HAPTIC: Cell<Option<f64>> = const { Cell::new(None) };
     static SWIPE: RefCell<Swipe> = RefCell::new(Swipe::default());
+    /// A two-finger gesture is live in [`SWIPE`] (begun, not yet ended or cancelled).
+    static SWIPE_LIVE: Cell<bool> = const { Cell::new(false) };
     /// The island's sideways offset under a swipe (points).
     static STRETCH: Cell<f64> = const { Cell::new(0.0) };
     /// The host layer's own `sublayerTransform` (AppKit's bounds scale) at swipe start: the
@@ -252,10 +254,12 @@ pub fn scroll(e: &NSEvent) -> SwipeStep {
     // Finger travel: with natural scrolling the deltas follow the fingers.
     let dx = if e.isDirectionInvertedFromDevice() { e.scrollingDeltaX() } else { -e.scrollingDeltaX() };
     let phase = e.phase();
-    if phase.contains(NSEventPhase::Began) {
+    if pure::starts_gesture(phase.contains(NSEventPhase::Began), phase.contains(NSEventPhase::Changed), SWIPE_LIVE.get()) {
         SWIPE.with(|s| s.borrow_mut().begin());
+        SWIPE_LIVE.set(true);
     }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+        SWIPE_LIVE.set(false);
         let (was, dir, held) = SWIPE.with(|s| {
             let mut s = s.borrow_mut();
             let was = s.horizontal();

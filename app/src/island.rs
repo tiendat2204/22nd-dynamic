@@ -382,6 +382,24 @@ thread_local! {
     static ISLAND: RefCell<Option<std::rc::Rc<Island>>> = const { RefCell::new(None) };
 }
 
+/// A scroll event's phase for hover-open (`gestures::hover_on_scroll`).
+fn scroll_phase(e: &NSEvent) -> crate::gestures::ScrollPhase {
+    use crate::gestures::ScrollPhase;
+    let (phase, momentum) = (e.phase(), e.momentumPhase());
+    if momentum != NSEventPhase::None {
+        ScrollPhase::Ended
+    } else if phase.contains(NSEventPhase::Cancelled) {
+        ScrollPhase::Lifted
+    } else if phase.contains(NSEventPhase::Ended) {
+        ScrollPhase::Ended
+    } else if phase == NSEventPhase::None {
+        ScrollPhase::Wheel
+    } else {
+        // MayBegin, Began, Stationary, Changed.
+        ScrollPhase::Touch
+    }
+}
+
 /// Shift is held for this event (drag without magnetic snap).
 fn shift_held(e: &NSEvent) -> bool {
     e.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift)
@@ -442,6 +460,7 @@ define_class!(
             if !with(|i| i.event_in_island(e)).unwrap_or(false) {
                 return;
             }
+            with(|i| i.scroll_seen(scroll_phase(e)));
             // Trackpad: one volume step per 26 pt of travel, glide ignored. Wheel: one per notch.
             if e.phase().contains(NSEventPhase::Began) {
                 with(|i| i.scroll.borrow_mut().reset());
@@ -2464,14 +2483,7 @@ impl Island {
                     self.apply(Mode::Expanded, true);
                     return;
                 }
-                // Open only if the pointer is still there after the delay.
-                dispatch_after(f64::from(delay_ms) / 1000.0, move || {
-                    with(|i| {
-                        if i.hover_gen.get() == gen && i.mode() != Mode::Expanded && i.mouse_inside() {
-                            i.apply(Mode::Expanded, true);
-                        }
-                    });
-                });
+                self.arm_hover_open(gen, delay_ms);
             }
             (false, Mode::Expanded) => {
                 // Pinned: the island stays open (`dyn_style::pin`).
@@ -2480,6 +2492,42 @@ impl Island {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Open after the hover delay if the pointer is still there and no newer
+    /// hover event (or a scroll, see [`Island::scroll_seen`]) took `gen`'s place.
+    /// Where a swipe acts (the compact media pill, an activity) the delay is
+    /// at least `SWIPE_HOVER_FLOOR_MS`, time for two fingers to land.
+    fn arm_hover_open(&self, gen: u64, delay_ms: u32) {
+        let swipeable = crate::gestures::swipes(self.mode(), self.has_media());
+        let delay = crate::gestures::hover_open_delay_ms(delay_ms, swipeable);
+        dispatch_after(f64::from(delay) / 1000.0, move || {
+            with(|i| {
+                if i.hover_gen.get() == gen && i.mode() != Mode::Expanded && i.mouse_inside() {
+                    i.apply(Mode::Expanded, true);
+                }
+            });
+        });
+    }
+
+    /// A scroll event over the island: fingers landing on the trackpad (or a
+    /// wheel notch) cancel a pending hover-open, so a two-finger swipe on the
+    /// compact pill skips the track instead of opening it first; fingers that
+    /// rest and lift without scrolling let hover-open count again.
+    pub fn scroll_seen(&self, phase: crate::gestures::ScrollPhase) {
+        use crate::gestures::HoverOnScroll;
+        match crate::gestures::hover_on_scroll(self.mode() == Mode::Expanded, phase) {
+            HoverOnScroll::Hold => self.hover_gen.set(self.hover_gen.get() + 1),
+            HoverOnScroll::Rearm => {
+                let (open, delay_ms) = crate::settings::read(|c| (c.island.hover_open, c.island.hover_delay_ms));
+                if open && delay_ms > 0 && self.hover_inside.get() {
+                    let gen = self.hover_gen.get() + 1;
+                    self.hover_gen.set(gen);
+                    self.arm_hover_open(gen, delay_ms);
+                }
+            }
+            HoverOnScroll::Keep => {}
         }
     }
 
