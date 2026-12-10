@@ -16,7 +16,7 @@ use dyn_core::EventSink;
 use crate::settings::Config;
 use dyn_core::hotkey::HotkeyAction;
 use dyn_weather::{WeatherConfig, WeatherService};
-use dyn_core::mixer::MixerAction;
+use dyn_core::mixer::{self, MixerAction, SavedLevel};
 use dyn_quota::{QuotaConfig, QuotaService};
 use dyn_mac_system::{AppVolumeMixer, CalendarWatch, DownloadWatcher, GlobalHotkey, KeepAwake};
 
@@ -46,6 +46,11 @@ struct Backends {
     /// `media.per_app_volume` (macOS 14.4+): the process-tap mixer (actions
     /// `mixer-level:…`, `mixer-mute:…`). Dropping it gives every app its own path back.
     mixer: Option<AppVolumeMixer>,
+    /// Mixer levels adjusted since `media.app_levels` was last written; written
+    /// after `mixer::SAVE_IDLE_S` of quiet (not per slider step), and on quit.
+    saved: Option<Vec<SavedLevel>>,
+    /// Bumped per adjustment: only the latest pending write runs.
+    saved_gen: u64,
 }
 
 thread_local! {
@@ -62,7 +67,7 @@ pub fn start(sink: EventSink) -> EventSink {
         eprintln!("22nd Dynamic: removed {orphans} leftover mixer taps");
     }
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None, quota: None, shown: (true, true), calendar: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, hotkey_suspended: false, mixer: None, quota: None, shown: (true, true), calendar: None, saved: None, saved_gen: 0 }));
     sink
 }
 
@@ -114,7 +119,14 @@ pub fn apply(cfg: &Config) {
         }
         // Turned on: start (and ask for the audio-capture permission the first time).
         if cfg.media.per_app_volume != b.mixer.is_some() {
-            b.mixer = if cfg.media.per_app_volume { AppVolumeMixer::start(b.sink.clone()) } else { None };
+            // The saved levels come back for the apps that run (once the
+            // audio-capture permission is granted); a write still pending wins.
+            b.mixer = if cfg.media.per_app_volume {
+                let saved = b.saved.clone().unwrap_or_else(|| cfg.media.app_levels.clone());
+                AppVolumeMixer::start(b.sink.clone(), saved)
+            } else {
+                None
+            };
         }
     });
 }
@@ -124,14 +136,69 @@ pub fn mixer_on() -> bool {
     B.with(|b| b.borrow().as_ref().is_some_and(|b| b.mixer.is_some()))
 }
 
-/// Quit: give every tapped app its own path back now.
+/// Quit: give every tapped app its own path back now (the levels adjusted
+/// last are saved first; `settings::flush` follows).
 pub fn shutdown_mixer() {
+    commit_levels();
     B.with(|b| {
         if let Some(b) = b.borrow_mut().as_mut() {
             b.mixer = None;
         }
     });
     dyn_mac_system::mixer::teardown_all();
+}
+
+/// Studio › Media › Reset all: forget every saved level and bring the
+/// running apps back to 100 % unmuted (their taps retire).
+pub fn reset_mixer_levels() {
+    B.with(|b| {
+        if let Some(b) = b.borrow_mut().as_mut() {
+            b.saved = None;
+            b.saved_gen += 1;
+            if let Some(m) = &b.mixer {
+                m.reset();
+            }
+        }
+    });
+    crate::settings::update(|c| c.media.app_levels.clear());
+}
+
+/// Write the pending saved levels to `media.app_levels` (no borrow held:
+/// `settings::update` calls [`apply`] back).
+fn commit_levels() {
+    let pending = B.with(|b| b.borrow_mut().as_mut().and_then(|b| b.saved.take()));
+    if let Some(levels) = pending {
+        crate::settings::update(|c| c.media.app_levels = levels);
+    }
+}
+
+/// A mixer adjustment: note it in the pending saved levels and write them
+/// once the slider has been quiet for `mixer::SAVE_IDLE_S`.
+fn remember_level(a: &MixerAction) {
+    let generation = B.with(|b| {
+        let mut b = b.borrow_mut();
+        let b = b.as_mut()?;
+        b.mixer.as_ref()?;
+        let saved = b.saved.get_or_insert_with(|| crate::settings::read(|c| c.media.app_levels.clone()));
+        match a {
+            MixerAction::Level { key, level } => {
+                let muted = mixer::saved_of(saved, key).1;
+                mixer::remember(saved, key, *level, muted);
+            }
+            MixerAction::Mute { key, muted } => {
+                let level = mixer::saved_of(saved, key).0;
+                mixer::remember(saved, key, level, *muted);
+            }
+        }
+        b.saved_gen += 1;
+        Some(b.saved_gen)
+    });
+    let Some(generation) = generation else { return };
+    crate::settings::dispatch_after(mixer::SAVE_IDLE_S, move || {
+        if B.with(|b| b.borrow().as_ref().is_some_and(|b| b.saved_gen == generation)) {
+            commit_levels();
+        }
+    });
 }
 
 /// The Studio's shortcut recorder starts (`true`) / stops listening: the global shortcut is
@@ -158,12 +225,13 @@ pub fn action(name: &str) -> bool {
     if let Some(a) = MixerAction::parse(name) {
         B.with(|b| {
             if let Some(m) = b.borrow().as_ref().and_then(|b| b.mixer.as_ref()) {
-                match a {
-                    MixerAction::Level { key, level } => m.set_level(&key, level),
-                    MixerAction::Mute { key, muted } => m.set_muted(&key, muted),
+                match &a {
+                    MixerAction::Level { key, level } => m.set_level(key, *level),
+                    MixerAction::Mute { key, muted } => m.set_muted(key, *muted),
                 }
             }
         });
+        remember_level(&a);
         return true;
     }
     if name == "quota-refresh" {

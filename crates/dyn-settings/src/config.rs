@@ -399,11 +399,22 @@ pub struct Media {
     /// default on macOS (it asks for the audio-capture permission), on by
     /// default on Windows (no permission).
     pub per_app_volume: bool,
+    /// macOS: the levels of the apps the user turned down or muted, by
+    /// canonical bundle id, oldest adjustment first (at most
+    /// `dyn_core::mixer::SAVED_MAX`; apps back at 100 % are removed). Applied
+    /// again when the mixer starts. Unused on Windows (it remembers each app's
+    /// session volume itself).
+    pub app_levels: Vec<dyn_core::mixer::SavedLevel>,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Media { web_browsing_mode: true, visualizer_style: VisualizerStyle::default(), per_app_volume: !cfg!(target_os = "macos") }
+        Media {
+            web_browsing_mode: true,
+            visualizer_style: VisualizerStyle::default(),
+            per_app_volume: !cfg!(target_os = "macos"),
+            app_levels: Vec::new(),
+        }
     }
 }
 
@@ -904,6 +915,8 @@ impl Config {
         // A zero per-track offset carries no information.
         l.per_track_offsets.retain(|_, v| *v != 0.0);
 
+        dyn_core::mixer::normalize_saved(&mut self.media.app_levels);
+
         let w = &mut self.weather;
         w.city = w.city.trim().chars().take(Weather::CITY_MAX).collect();
 
@@ -1320,6 +1333,22 @@ mod tests {
     fn v1_other_preset_dim_kept() {
         let c = Config::from_json(r#"{"version":1,"glass":{"preset":"smoked","dim":0.82}}"#);
         assert_eq!(c.glass.dim, 0.82);
+    }
+
+    #[test]
+    fn app_levels_default_empty_and_clean_on_load() {
+        assert!(Config::default().media.app_levels.is_empty());
+        let c = Config::from_json(r#"{"version":2,"media":{"per_app_volume":true}}"#);
+        assert!(c.media.per_app_volume && c.media.app_levels.is_empty());
+        let c = Config::from_json(
+            r#"{"version":2,"media":{"app_levels":[{"key":"a","level":0.4},{"key":"b","level":1.0},{"key":"a","level":2,"muted":true}]}}"#,
+        );
+        assert_eq!(c.media.app_levels, vec![dyn_core::mixer::SavedLevel { key: "a".into(), level: 1.0, muted: true }]);
+        // A malformed list falls back to empty, the rest of the file survives.
+        let c = Config::from_json(r#"{"version":2,"media":{"app_levels":"nope","web_browsing_mode":false}}"#);
+        assert!(c.media.app_levels.is_empty() && !c.media.web_browsing_mode);
+        let back = Config::from_json(&c.to_json());
+        assert_eq!(back, c);
     }
 
     #[test]

@@ -3,8 +3,10 @@
 //! ([`tap::Tap`]); reported as `Event::Mixer`.
 //!
 //! Only an app moved off 100 % or muted gets a tap (`dyn_core::mixer::needs_tap`):
-//! every other app keeps its untouched path to the device. Levels live in
-//! memory only, so after a restart every app is back at 100 %.
+//! every other app keeps its untouched path to the device. The app keeps the
+//! levels the user set (config `media.app_levels`) and hands them to
+//! [`AppVolumeMixer::start`]: they come back only for apps that run, and only
+//! once the audio-capture permission is granted (no tap is built before).
 //!
 //! Runs on its own thread (`dyn-mac-mixer`), which exists only while the
 //! mixer is on. Core Audio property listeners (the process list, each
@@ -18,7 +20,7 @@ pub mod tap;
 
 use crate::audio::{default_output, get, get_string};
 use crate::ffi::*;
-use dyn_core::mixer::{self, Levels, MixerApp, MixerState, Recency};
+use dyn_core::mixer::{self, Levels, MixerApp, MixerState, Recency, SavedLevel};
 use dyn_core::{Event, EventSink};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
@@ -55,6 +57,8 @@ enum Cmd {
     Mute(String, bool),
     /// The permission prompt was answered.
     Permission(bool),
+    /// Studio › Reset all: every app back to 100 % (taps retire).
+    Reset,
     Stop,
 }
 
@@ -68,15 +72,16 @@ pub struct AppVolumeMixer {
 impl AppVolumeMixer {
     /// Starts listing apps (emits the first `Event::Mixer` right away) and
     /// asks for the audio-capture permission if it was never answered.
-    /// `None` below macOS 14.4.
-    pub fn start(sink: EventSink) -> Option<AppVolumeMixer> {
+    /// `saved`: the levels kept from earlier runs, applied to those apps
+    /// while they run. `None` below macOS 14.4.
+    pub fn start(sink: EventSink, saved: Vec<SavedLevel>) -> Option<AppVolumeMixer> {
         if !supported() {
             return None;
         }
         install_panic_teardown();
         let (tx, rx) = channel();
         let ttx = tx.clone();
-        let thread = std::thread::Builder::new().name("dyn-mac-mixer".into()).spawn(move || run(rx, ttx, sink)).ok()?;
+        let thread = std::thread::Builder::new().name("dyn-mac-mixer".into()).spawn(move || run(rx, ttx, sink, saved)).ok()?;
         let ptx = std::sync::Mutex::new(tx.clone());
         permission::request(move |granted| {
             let _ = ptx.lock().map(|t| t.send(Cmd::Permission(granted)));
@@ -90,6 +95,11 @@ impl AppVolumeMixer {
 
     pub fn set_muted(&self, key: &str, muted: bool) {
         let _ = self.tx.send(Cmd::Mute(key.to_owned(), muted));
+    }
+
+    /// Every app back to 100 % unmuted (their taps ramp out).
+    pub fn reset(&self) {
+        let _ = self.tx.send(Cmd::Reset);
     }
 }
 
@@ -203,7 +213,7 @@ extern "C" fn on_change(_id: AudioObjectID, n: u32, addrs: *const PropertyAddres
     0
 }
 
-fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
+fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink, saved: Vec<SavedLevel>) {
     *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     let client = std::ptr::null_mut::<c_void>();
     let system = [
@@ -215,9 +225,11 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, sink: EventSink) {
         unsafe { AudioObjectAddPropertyListener(kAudioObjectSystemObject, a, on_change, client) };
     }
     let mut watched: HashSet<AudioObjectID> = HashSet::new();
+    let mut levels = Levels::default();
+    levels.merge_saved(&saved);
     let mut m = Mixer {
         sink,
-        levels: Levels::default(),
+        levels,
         recency: Recency::default(),
         taps: HashMap::new(),
         apps: Vec::new(),
@@ -267,6 +279,10 @@ impl Mixer {
                 Cmd::Device => device = true,
                 Cmd::Level(key, level) => m.levels.set_level(&key, level),
                 Cmd::Mute(key, muted) => m.levels.set_muted(&key, muted),
+                Cmd::Reset => {
+                    m.levels.clear();
+                    m.blocked = false;
+                }
                 // Granted: the adjusted apps get their taps now (`sync_taps`).
                 Cmd::Permission(granted) => {
                     m.permission = Some(granted);
@@ -386,7 +402,8 @@ impl Mixer {
         self.permission == Some(true)
     }
 
-    /// The rows: apps playing, heard this session, or adjusted.
+    /// The rows: apps playing, heard this session, or adjusted (saved levels
+    /// included: they stay listed while they run, silent or not).
     fn emit(&mut self) {
         for a in self.apps.iter().filter(|a| a.playing) {
             self.heard.insert(a.key.clone());
@@ -394,7 +411,7 @@ impl Mixer {
         let mut rows: Vec<MixerApp> = self
             .apps
             .iter()
-            .filter(|a| a.playing || self.heard.contains(&a.key) || self.levels.adjusted(&a.key))
+            .filter(|a| mixer::listed(a.playing, self.heard.contains(&a.key), self.levels.adjusted(&a.key)))
             .map(|a| MixerApp {
                 key: a.key.clone(),
                 name: a.name.clone(),

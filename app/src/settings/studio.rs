@@ -325,6 +325,12 @@ define_class!(
             refresh_live();
         }
 
+        /// Media › Per-app volume › Reset all.
+        #[unsafe(method(resetAppLevels:))]
+        fn reset_app_levels(&self, _sender: Option<&AnyObject>) {
+            crate::backends::reset_mixer_levels();
+        }
+
         #[unsafe(method(clearOffsets:))]
         fn clear_offsets(&self, _sender: Option<&AnyObject>) {
             super::update(|c| c.lyrics.per_track_offsets.clear());
@@ -1364,6 +1370,29 @@ fn media_page(p: &mut Page) {
             |c| c.media.per_app_volume,
             |c, v| c.media.per_app_volume = v,
         );
+        // Remembered levels (`media.app_levels`): Reset all forgets them and
+        // brings the running apps back to 100 %.
+        let reset = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(t("media.app_levels.reset")),
+                Some(p.target()),
+                Some(sel!(resetAppLevels:)),
+                p.mtm,
+            )
+        };
+        reset.setControlSize(NSControlSize::Small);
+        reset.setBezelStyle(NSBezelStyle::Push);
+        reset.setFrameSize(reset.fittingSize());
+        if let Some(desc) = p.row(t("media.app_levels"), Some(""), Some(&reset)) {
+            p.studio.bind(Binding::Text {
+                get: |c| match c.media.app_levels.len() {
+                    0 => t("media.app_levels.none").to_string(),
+                    n => t("media.app_levels.count").replace("{n}", &n.to_string()),
+                },
+                view: desc,
+            });
+        }
+        p.enable_when(|c| !c.media.app_levels.is_empty(), vec![Retained::into_super(reset)]);
     }
 }
 
@@ -1829,6 +1858,8 @@ fn confirm_reset(mtm: MainThreadMarker) -> bool {
 /// login item is removed with it (the setting's default is off).
 fn reset_to_defaults() {
     let was_registered = matches!(login::status(), login::Status::Enabled | login::Status::RequiresApproval);
+    // Drops a pending write of the mixer levels too (it would bring them back).
+    crate::backends::reset_mixer_levels();
     super::update(|c| *c = c.reset_keeping_language());
     if was_registered {
         apply_launch_at_login(false);

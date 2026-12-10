@@ -11,6 +11,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 /// One app in the mixer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixerApp {
@@ -177,8 +179,9 @@ pub fn diff(old: &[MixerApp], new: &[MixerApp]) -> MixerDiff {
     d
 }
 
-/// macOS: the levels the user set, by app key (in memory only: every app is
-/// back at 100 % after a restart, so a crash can never leave one quiet).
+/// macOS: the levels the user set, by app key. Seeded at start from the
+/// saved list ([`SavedLevel`], [`Levels::merge_saved`]); a crash can never
+/// leave an app quiet (taps are private and die with the process).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Levels {
     map: HashMap<String, (f32, bool)>,
@@ -217,12 +220,78 @@ impl Levels {
         self.map.clear();
     }
 
+    /// Merge the saved list in: an app the store already holds keeps its live
+    /// value (it was adjusted since); the others take their saved one.
+    /// Entries back at 100 % unmuted carry nothing and are skipped.
+    pub fn merge_saved(&mut self, saved: &[SavedLevel]) {
+        for s in saved {
+            if !self.map.contains_key(&s.key) && !s.key.is_empty() {
+                self.put(&s.key, clamp_level(s.level), s.muted);
+            }
+        }
+    }
+
     fn put(&mut self, key: &str, level: f32, muted: bool) {
         if needs_tap(level, muted) {
             self.map.insert(key.to_owned(), (level, muted));
         } else {
             self.map.remove(key);
         }
+    }
+}
+
+/// macOS: whether an app with an audio process gets a row — it plays, it was
+/// heard this session, or the user adjusted it (saved levels included), so a
+/// turned-down app stays listed while it runs, silent or not, and can be
+/// brought back to 100 %.
+pub fn listed(playing: bool, heard: bool, adjusted: bool) -> bool {
+    playing || heard || adjusted
+}
+
+/// macOS: seconds of slider / mute quiet before the saved levels are written
+/// (a drag sends a level per step; the config file is written once).
+pub const SAVE_IDLE_S: f64 = 1.0;
+
+/// How many apps' levels are remembered ([`remember`]); the least recently
+/// adjusted goes first.
+pub const SAVED_MAX: usize = 50;
+
+/// macOS: one app's level kept across restarts (config `media.app_levels`,
+/// oldest adjustment first). Only apps off 100 % or muted are kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedLevel {
+    /// The canonical bundle id (helpers rolled up), as [`MixerApp::key`].
+    pub key: String,
+    pub level: f32,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+/// The saved (level, muted) of `key`, or (1.0, false).
+pub fn saved_of(saved: &[SavedLevel], key: &str) -> (f32, bool) {
+    saved.iter().rev().find(|s| s.key == key).map_or((1.0, false), |s| (s.level, s.muted))
+}
+
+/// Note an adjustment in the saved list: `key` moves to the end (most recent),
+/// is removed when back at 100 % unmuted, and the oldest entries go past
+/// [`SAVED_MAX`].
+pub fn remember(saved: &mut Vec<SavedLevel>, key: &str, level: f32, muted: bool) {
+    saved.retain(|s| s.key != key);
+    let level = clamp_level(level);
+    if !key.is_empty() && needs_tap(level, muted) {
+        saved.push(SavedLevel { key: key.to_owned(), level, muted });
+    }
+    let over = saved.len().saturating_sub(SAVED_MAX);
+    saved.drain(..over);
+}
+
+/// Clean a list read from disk: drop empty keys and entries at 100 %
+/// unmuted, clamp levels (NaN = full), keep the last of duplicate keys, cap at
+/// [`SAVED_MAX`] (the newest stay).
+pub fn normalize_saved(saved: &mut Vec<SavedLevel>) {
+    let raw = std::mem::take(saved);
+    for s in raw {
+        remember(saved, &s.key, s.level, s.muted);
     }
 }
 
@@ -391,6 +460,98 @@ mod tests {
         l.set_level("y", 0.5);
         l.apply(&mut apps);
         assert_eq!((apps[0].level, apps[0].muted), (0.5, false));
+    }
+
+    fn saved(entries: &[(&str, f32, bool)]) -> Vec<SavedLevel> {
+        entries.iter().map(|&(k, l, m)| SavedLevel { key: k.into(), level: l, muted: m }).collect()
+    }
+
+    fn keys(s: &[SavedLevel]) -> Vec<&str> {
+        s.iter().map(|e| e.key.as_str()).collect()
+    }
+
+    #[test]
+    fn remember_moves_to_most_recent_and_forgets_full_volume() {
+        let mut s = saved(&[("a", 0.5, false), ("b", 1.0, true)]);
+        remember(&mut s, "a", 0.3, false);
+        assert_eq!(s, saved(&[("b", 1.0, true), ("a", 0.3, false)]));
+        // Back at 100 % unmuted: removed.
+        remember(&mut s, "b", 1.0, false);
+        assert_eq!(keys(&s), ["a"]);
+        // An untouched app set to 100 % is not added.
+        remember(&mut s, "c", 1.0, false);
+        assert_eq!(keys(&s), ["a"]);
+        remember(&mut s, "", 0.2, false);
+        assert_eq!(keys(&s), ["a"]);
+        assert_eq!(saved_of(&s, "a"), (0.3, false));
+        assert_eq!(saved_of(&s, "zz"), (1.0, false));
+    }
+
+    #[test]
+    fn remember_caps_at_fifty_dropping_the_least_recent() {
+        let mut s = Vec::new();
+        for i in 0..SAVED_MAX {
+            remember(&mut s, &format!("app{i}"), 0.5, false);
+        }
+        // Touch the oldest: it becomes the newest, so app1 is now the oldest.
+        remember(&mut s, "app0", 0.4, false);
+        remember(&mut s, "new", 0.2, true);
+        assert_eq!(s.len(), SAVED_MAX);
+        assert_eq!(s[0].key, "app2");
+        assert!(s.iter().any(|e| e.key == "app0"));
+        assert!(!s.iter().any(|e| e.key == "app1"));
+        assert_eq!(s.last().map(|e| e.key.as_str()), Some("new"));
+    }
+
+    #[test]
+    fn normalize_cleans_a_list_from_disk() {
+        let mut s = saved(&[
+            ("a", 0.5, false),
+            ("", 0.2, false),
+            ("b", 1.0, false),
+            ("c", f32::NAN, true),
+            ("d", -1.0, false),
+            ("a", 0.7, false),
+        ]);
+        normalize_saved(&mut s);
+        assert_eq!(s, saved(&[("c", 1.0, true), ("d", 0.0, false), ("a", 0.7, false)]));
+        let mut many: Vec<SavedLevel> = (0..60).map(|i| SavedLevel { key: format!("k{i}"), level: 0.1, muted: false }).collect();
+        normalize_saved(&mut many);
+        assert_eq!(many.len(), SAVED_MAX);
+        assert_eq!(many[0].key, "k10", "the newest stay");
+    }
+
+    #[test]
+    fn saved_levels_merge_under_live_ones() {
+        let mut l = Levels::default();
+        l.set_level("live", 0.2);
+        l.merge_saved(&saved(&[("live", 0.9, false), ("old", 0.4, true), ("full", 1.0, false)]));
+        assert_eq!(l.get("live"), (0.2, false), "a live adjustment wins");
+        assert_eq!(l.get("old"), (0.4, true));
+        assert!(!l.adjusted("full"));
+        let mut apps = vec![app("old", "Old", false)];
+        l.apply(&mut apps);
+        assert_eq!((apps[0].level, apps[0].muted), (0.4, true));
+        l.clear();
+        assert_eq!(l, Levels::default(), "reset all");
+    }
+
+    #[test]
+    fn adjusted_apps_stay_listed_while_silent() {
+        assert!(listed(true, false, false));
+        assert!(listed(false, true, false));
+        assert!(listed(false, false, true), "a saved / adjusted app shows while it runs, even silent");
+        assert!(!listed(false, false, false));
+    }
+
+    #[test]
+    fn saved_level_json_round_trip() {
+        let s = saved(&[("com.spotify.client", 0.3, true)]);
+        let j = serde_json::to_string(&s).unwrap();
+        assert_eq!(j, r#"[{"key":"com.spotify.client","level":0.3,"muted":true}]"#);
+        let back: Vec<SavedLevel> = serde_json::from_str(r#"[{"key":"x","level":0.5}]"#).unwrap();
+        assert_eq!(back, saved(&[("x", 0.5, false)]));
+        assert_eq!(serde_json::from_str::<Vec<SavedLevel>>(&j).unwrap(), s);
     }
 
     #[test]

@@ -204,6 +204,10 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
         "Chỉnh âm lượng từng ứng dụng ở mục Ứng dụng trong bảng chọn đầu ra, như bộ trộn âm lượng của Windows.",
         "在输出选择器的“应用”中调节每个应用的音量，与 Windows 音量合成器相同。",
     ),
+    ("media.app_levels", "Remembered levels", "Mức đã ghi nhớ", "已记住的音量"),
+    ("media.app_levels.count", "{n} apps turned down or muted", "{n} ứng dụng đã giảm hoặc tắt tiếng", "{n} 个应用已调低或静音"),
+    ("media.app_levels.none", "None — apps you turn down are remembered here.", "Chưa có — ứng dụng bạn giảm âm lượng sẽ được ghi nhớ ở đây.", "暂无，调低音量的应用会记在这里。"),
+    ("media.app_levels.reset", "Reset all", "Đặt lại tất cả", "全部重置"),
     ("island.apps", "Apps", "Ứng dụng", "应用"),
     ("island.mixer.empty", "No app is playing sound", "Không có ứng dụng nào đang phát", "没有应用在播放声音"),
     (
