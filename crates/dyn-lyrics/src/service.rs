@@ -46,10 +46,17 @@ struct Job {
     album: String,
     duration: f64,
     video_id: Option<String>,
+    /// A video in a browser (YouTube), id known or not.
+    video: bool,
 }
 
 impl Job {
     fn cache_key(&self) -> String {
+        if self.video && self.video_id.is_none() {
+            // The text-search fallback matches more loosely than an audio
+            // player's lookup: its answers (and misses) are kept apart.
+            return cache_key(&format!("{}\u{1f}video", self.key), self.duration, None);
+        }
         cache_key(&self.key, self.duration, self.video_id.as_deref())
     }
 }
@@ -105,6 +112,19 @@ impl LyricsService {
     /// known (YouTube / YouTube Music). Enables lyrics timed for that exact video
     /// and music-video intro alignment; an invalid id is ignored.
     pub fn request_with_video_id(&self, np: &NowPlaying, video_id: Option<&str>) {
+        self.send(np, video_id, false);
+    }
+
+    /// Ask for lyrics of a video playing in a browser (a YouTube tab), with
+    /// its video id when the tab exposes it. Without one this is the text
+    /// search fallback: LRCLIB / NetEase searched with the cleaned video
+    /// title (uploader channel dropped, both readings of "A - B" scored,
+    /// music-video length tolerated); Unison and SponsorBlock need the id.
+    pub fn request_video(&self, np: &NowPlaying, video_id: Option<&str>) {
+        self.send(np, video_id, true);
+    }
+
+    fn send(&self, np: &NowPlaying, video_id: Option<&str>, video: bool) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let video_id =
             video_id.map(str::trim).filter(|v| crate::youtube::is_valid_video_id(v)).map(str::to_string);
@@ -115,6 +135,7 @@ impl LyricsService {
             artist: np.artist.clone(),
             album: np.album.clone(),
             duration: np.duration,
+            video: video || video_id.is_some(),
             video_id,
         });
     }
@@ -182,7 +203,7 @@ impl Worker {
             }
         }
 
-        let q = if job.video_id.is_some() {
+        let q = if job.video {
             Query::for_video(&job.title, &job.artist, &job.album, job.duration)
         } else {
             Query::new(&job.title, &job.artist, &job.album, job.duration)
@@ -574,6 +595,39 @@ mod tests {
         let u = rx.recv_timeout(T).unwrap();
         assert_eq!(starts(&u), [13.49, 254.0]);
         assert!(http.calls.lock().unwrap().iter().all(|c| !c.contains("unison")));
+    }
+
+    #[test]
+    fn browser_video_without_id_searches_by_text() {
+        // Third-party upload, 40 s longer than the studio cut LRCLIB knows.
+        let dir = tempfile::tempdir().unwrap();
+        let http = Arc::new(FakeHttp::new(|url, q| {
+            assert!(!url.contains("unison") && !url.contains("sponsor"), "no id: {url}");
+            if url.ends_with("/search") && q.contains(&("track_name", "Mặt Mộc")) {
+                assert!(q.contains(&("artist_name", "Phương Ly")), "{q:?}");
+                return ok(&format!(
+                    "[{}]",
+                    lrclib_song("Mặt Mộc", 200.0, "[00:01.00]a\n[00:02.00]b").replace(r#""A""#, r#""Phương Ly""#)
+                ));
+            }
+            ok("[]")
+        }));
+        let (svc, rx) = service(dir.path(), http.clone(), now_clock());
+        let p = np("Phương Ly - Mặt Mộc | Official MV", "Kiều Entertainment", 240.0);
+        svc.request_video(&p, None);
+        let u = rx.recv_timeout(T).unwrap();
+        assert_eq!(u.source, "lrclib");
+        assert_eq!(u.lines.len(), 2);
+        // Kept apart from an audio player's (stricter) answer for the same tags.
+        let c = DiskCache::new(dir.path().to_path_buf(), now_clock());
+        assert!(c.get(&cache_key(&p.track_key(), p.duration, None)).is_none());
+
+        // The same session through the plain request: the channel is the artist
+        // and 40 s is too far, so nothing is found.
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, rx) = service(dir.path(), http, now_clock());
+        svc.request(&p);
+        assert!(rx.recv_timeout(T).unwrap().lines.is_empty());
     }
 
     #[test]

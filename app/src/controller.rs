@@ -505,9 +505,16 @@ fn request_lyrics(n: &NowPlaying) {
         *g
     };
     let known = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, id)| id.clone());
+    // Browser sessions ask as a video: without an id (Firefox, Automation
+    // denied, tab not in front) that is the text search fallback.
+    let browser = dyn_media::is_browser(&n.bundle_id);
     let scriptable = dyn_media::youtube::front_tab_script(&n.bundle_id).is_some();
     if known.is_some() || !scriptable {
-        lyrics.request_with_video_id(n, known.as_deref());
+        if browser {
+            lyrics.request_video(n, known.as_deref());
+        } else {
+            lyrics.request_with_video_id(n, known.as_deref());
+        }
         return;
     }
     let (np, fallback) = (n.clone(), lyrics.clone());
@@ -518,11 +525,11 @@ fn request_lyrics(n: &NowPlaying) {
         }
         let g = gen.lock().unwrap_or_else(|e| e.into_inner());
         if *g == mine {
-            lyrics.request_with_video_id(&np, id.as_deref());
+            lyrics.request_video(&np, id.as_deref());
         }
     });
     if spawned.is_err() {
-        fallback.request(n);
+        fallback.request_video(n, None);
     }
 }
 

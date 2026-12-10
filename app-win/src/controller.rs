@@ -1205,7 +1205,9 @@ fn push_artwork() {
 /// Ask for the lyrics of `n`. A browser source first has its YouTube video
 /// id looked up on a helper thread (UI Automation on the browser window; the
 /// id picks lyrics timed for that video), then asks; the id is remembered for
-/// the track. A lookup that finishes after a newer request stays silent.
+/// the track. Without an id the browser session still asks as a video (text
+/// search fallback on the cleaned title, `LyricsService::request_video`). A
+/// lookup that finishes after a newer request stays silent.
 fn request_lyrics(n: &NowPlaying) {
     let Some((lyrics, gen, cache)) = STATE.with(|s| {
         let s = s.borrow();
@@ -1220,8 +1222,12 @@ fn request_lyrics(n: &NowPlaying) {
         *g
     };
     let known = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, id)| id.clone());
-    if known.is_some() || !dyn_win_media::is_browser_aumid(&n.bundle_id) {
-        lyrics.request_with_video_id(n, known.as_deref());
+    if !dyn_win_media::is_browser_aumid(&n.bundle_id) {
+        lyrics.request(n);
+        return;
+    }
+    if known.is_some() {
+        lyrics.request_video(n, known.as_deref());
         return;
     }
     let (np, fallback) = (n.clone(), lyrics.clone());
@@ -1235,11 +1241,11 @@ fn request_lyrics(n: &NowPlaying) {
         }
         let g = gen.lock().unwrap_or_else(|e| e.into_inner());
         if *g == mine {
-            lyrics.request_with_video_id(&np, id.as_deref());
+            lyrics.request_video(&np, id.as_deref());
         }
     });
     if spawned.is_err() {
-        fallback.request(n);
+        fallback.request_video(n, None);
     }
 }
 
