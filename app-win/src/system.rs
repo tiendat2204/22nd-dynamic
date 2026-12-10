@@ -54,11 +54,14 @@ pub fn agent_activity(kind: Kind, msg: &dyn_core::agent::AgentMsg, lang: Languag
     let (r, g, b, _) = status.tint();
     let sub = tok::subtitle(msg).unwrap_or_else(|k| t_in(lang, k).to_string());
     let sub = sub.lines().next().unwrap_or("").to_string();
+    let icon = tok::glyph(msg, logos);
     let text = match kind {
         Kind::Agent | Kind::AgentAsk => tok::title(msg),
+        // A card under its status glyph: marked, so the title keeps "Claude · proj".
+        _ if icon == status.symbol() => format!("{}{} · {}", crate::polish::AGENT_MARK, tok::title(msg), sub),
         _ => format!("{} · {}", tok::title(msg), sub),
     };
-    Activity { icon: tok::glyph(msg, logos).to_string(), text, level: None, tint: (r, g, b), command: None, id: 0 }
+    Activity { icon: icon.to_string(), text, level: None, tint: (r, g, b), command: None, id: 0 }
 }
 
 /// Volume steps of scroll-volume (1/16 of the range, like macOS).
@@ -2082,6 +2085,19 @@ mod tests {
         let a = s.activity().unwrap();
         assert_eq!(a.icon, "mic.slash.fill");
         assert!(crate::polish::alert_for(&a.icon, &a.text).is_some(), "drawn as the alert card");
+    }
+
+    #[test]
+    fn agent_cards_keep_the_project_in_the_title() {
+        use dyn_core::agent::{AgentMsg, Phase, Source};
+        let msg = AgentMsg { source: Source::Claude, phase: Phase::Done, project: "proj".into(), ..Default::default() };
+        let a = agent_activity(Kind::AgentDone, &msg, Language::En, true);
+        let card = crate::polish::alert_for(&a.icon, &a.text).unwrap();
+        assert_eq!(card.title, "Claude · proj");
+        assert!(!card.subtitle.is_empty() && !card.subtitle.contains(" · "), "{card:?}");
+        // The working pill is plain text.
+        let msg = AgentMsg { phase: Phase::Working, ..msg };
+        assert_eq!(agent_activity(Kind::Agent, &msg, Language::En, true).text, "Claude · proj");
     }
 
     #[test]

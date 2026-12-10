@@ -422,18 +422,29 @@ mod tests {
         assert_eq!(command_line(&["a\0b"]), None);
     }
 
+    /// An absolute path on this host: `/apps/…` as written, `C:/apps/…` on
+    /// Windows (where a path without a drive is not absolute: refused).
+    fn abs(p: &str) -> String {
+        if cfg!(windows) && p.starts_with('/') {
+            format!("C:{p}")
+        } else {
+            p.to_string()
+        }
+    }
+
     #[test]
     fn apply_args_are_validated() {
-        let install = Path::new("/apps/22nd Dynamic");
-        let staged = staged_dir(install, 9).unwrap();
-        let args = apply_args(&staged, install, 9).unwrap();
+        let install = PathBuf::from(abs("/apps/22nd Dynamic"));
+        let staged = staged_dir(&install, 9).unwrap();
+        let args = apply_args(&staged, &install, 9).unwrap();
         let plan = parse_apply_args(&args).unwrap();
-        assert_eq!(plan.old, Path::new("/apps/22nd Dynamic.old-9"));
-        assert_eq!(plan.exe(), Path::new("/apps/22nd Dynamic/22nd Dynamic.exe"));
-        // Windows forms parse too.
+        assert_eq!(plan.old, Path::new(&abs("/apps/22nd Dynamic.old-9")));
+        assert_eq!(plan.exe(), Path::new(&abs("/apps/22nd Dynamic/22nd Dynamic.exe")));
+        // Windows forms parse too; there a path without its drive is refused.
         let w = ["--apply-update", r"C:\Apps\22nd Dynamic.new-9", r"C:\Apps\22nd Dynamic", "9"];
         if cfg!(windows) {
             assert!(parse_apply_args(&w).is_some());
+            assert_eq!(parse_apply_args(&["--apply-update", "/apps/22nd Dynamic.new-9", "/apps/22nd Dynamic", "9"]), None);
         }
         let bad: [[&str; 4]; 7] = [
             ["--apply-update", "/apps/other", "/apps/22nd Dynamic", "9"],
@@ -445,9 +456,10 @@ mod tests {
             ["--apply-update", "/apps/../x.new-9", "/apps/../x", "9"],
         ];
         for b in bad {
+            let b = b.map(abs);
             assert_eq!(parse_apply_args(&b), None, "{b:?}");
         }
-        assert_eq!(parse_apply_args(&["--apply-update", "/.new-9", "/", "9"]), None);
+        assert_eq!(parse_apply_args(&["--apply-update", &abs("/.new-9"), &abs("/"), "9"]), None);
         assert_eq!(parse_apply_args(&["--apply-update"]), None);
     }
 
@@ -467,7 +479,7 @@ mod tests {
 
     impl Fake {
         fn with_install() -> (Fake, ApplyPlan) {
-            let install = PathBuf::from("/apps/22nd Dynamic");
+            let install = PathBuf::from(abs("/apps/22nd Dynamic"));
             let staged = staged_dir(&install, 5).unwrap();
             let mut f = Fake::default();
             f.dirs.insert(install.clone());

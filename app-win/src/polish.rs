@@ -199,6 +199,9 @@ pub struct AlertContent {
 /// Leads a developer card's text (invisible): [`alert_for`] splits only
 /// those at " · " whatever their status glyph.
 pub const DEV_MARK: char = '\u{2063}';
+/// Leads an AI agent card's text (invisible): "Claude · proj · Waiting for you"
+/// splits at its last " · ", the project kept in the title.
+pub const AGENT_MARK: char = '\u{2064}';
 
 pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
     let card = |title: &str, subtitle: &str, status: Status, effect: SymbolEffect| AlertContent {
@@ -215,10 +218,17 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
         let (title, sub) = rest.split_once(" · ").unwrap_or((rest, ""));
         return Some(card(title, sub, s, s.effect()));
     }
+    // Agent cards (`system::agent_activity`): marked, under a status glyph.
+    if let Some(rest) = text.strip_prefix(AGENT_MARK) {
+        let s = status?;
+        let (title, sub) = rest.rsplit_once(" · ").unwrap_or((rest, ""));
+        return Some(card(title, sub, s, s.effect()));
+    }
     match icon {
         // The focus timer's "done" (`pages::focus_done_activity`) wiggles: the
-        // timer ended; "Downloaded · report.pdf" (`glance::download_done`) bounces.
-        "checkmark.circle.fill" => match text.rsplit_once(" · ") {
+        // timer ended; "Downloaded · report.pdf · Click to show in folder"
+        // (`glance::download_done`) bounces, the name kept with the hint.
+        "checkmark.circle.fill" => match text.split_once(" · ") {
             Some((title, sub)) => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
             None => Some(card(text, "", Status::Done, SymbolEffect::Wiggle)),
         },
@@ -253,11 +263,8 @@ pub fn alert_for(icon: &str, text: &str) -> Option<AlertContent> {
                 None => Some(card(title, sub, Status::Done, SymbolEffect::Bounce)),
             }
         }
-        // Rex status glyphs (agents: "Claude · proj · Waiting for you").
-        _ => status.map(|s| {
-            let (title, sub) = text.rsplit_once(" · ").unwrap_or((text, ""));
-            card(title, sub, s, s.effect())
-        }),
+        // Other status glyphs: one title (developer and agent cards are marked above).
+        _ => status.map(|s| card(text, "", s, s.effect())),
     }
 }
 
@@ -318,6 +325,10 @@ mod tests {
         let rex = alert_for("terminal", &format!("{DEV_MARK}make · Finished")).unwrap();
         assert_eq!((rex.title.as_str(), rex.status), ("make", Status::Done));
         assert_eq!(alert_for("terminal", "make"), None, "unmarked terminal glyph");
+        // Agent cards split at the last " · ": the project stays in the title.
+        let agent = alert_for(Status::Done.symbol(), &format!("{AGENT_MARK}Claude · proj · Finished")).unwrap();
+        assert_eq!((agent.title.as_str(), agent.subtitle.as_str(), agent.status), ("Claude · proj", "Finished", Status::Done));
+        assert_eq!(alert_for("sparkle", &format!("{AGENT_MARK}Claude · x")), None, "a brand mark is no card");
         // Indicators and banners stay on the pill.
         for icon in ["speaker.wave.2.fill", "sun.max.fill", "battery.75.bolt", "capslock.fill", crate::banner::ICON] {
             assert_eq!(alert_for(icon, "x"), None, "{icon}");

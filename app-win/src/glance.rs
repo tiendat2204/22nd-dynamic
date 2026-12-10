@@ -399,7 +399,8 @@ mod tests {
         let r = download_rects(DOWNLOAD_SIZE, true);
         assert!(r.icon.right() < r.text.x && r.text.right() < r.track.x && r.track.right() < r.value.x);
         assert!(r.track.w >= 80.0 && r.text.w >= 100.0, "{r:?}");
-        assert_eq!(r.value.right(), DOWNLOAD_SIZE.0 - 12.0);
+        // The value ends in the plain pill's trailing slot (where the equalizer ends).
+        assert_eq!(r.value.right(), crate::layout::activity_rects(DOWNLOAD_SIZE).text.right());
         // Without a total the name runs up to the value.
         let r = download_rects(DOWNLOAD_SIZE, false);
         assert!((r.text.right() - (r.value.x - 8.0)).abs() < 0.01);
