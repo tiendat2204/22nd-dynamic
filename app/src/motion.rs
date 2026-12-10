@@ -1037,6 +1037,16 @@ fn content(layer: &CALayer, t: &ContentTransition, on: bool, reduced: bool, abou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Core Animation's transaction state is process-wide and meant for one
+    /// (main) thread; tests run on parallel threads, and a layer test racing
+    /// another one can see its just-added animation vanish. Every test that
+    /// makes a layer holds this for its whole body.
+    fn core_animation() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn track(layer: &CALayer, name: &'static str) -> SpringTrack {
         TRACKS.with(|t| t.borrow()[&(layer_id(layer), name)])
@@ -1072,6 +1082,7 @@ mod tests {
         assert!(geo_moved(&g, &Geo { position: CGPoint::new(101.0, 17.0), ..g }));
         assert!(geo_moved(&g, &Geo { bounds: CGRect::new(CGPoint::ZERO, CGSize::new(210.0, 34.0)), ..g }));
         // A group whose model never changed reports no move.
+        let _ca = core_animation();
         let layer = CALayer::new();
         layer.setBounds(g.bounds);
         assert!(!Group::take(&[&layer]).moved());
@@ -1096,6 +1107,7 @@ mod tests {
 
     #[test]
     fn velocity_carries_on_retarget() {
+        let _ca = core_animation();
         let layer = CALayer::new();
         let s = Spring::SNAPPY;
         // Fresh: starts from rest.
@@ -1112,6 +1124,7 @@ mod tests {
 
     #[test]
     fn velocity_dropped_when_value_moved_elsewhere() {
+        let _ca = core_animation();
         let layer = CALayer::new();
         let s = Spring::SMOOTH;
         carry_velocity(&layer, s, 5.0, &[("position.x", 0.0, 100.0)]);
@@ -1121,6 +1134,7 @@ mod tests {
 
     #[test]
     fn settled_value_has_no_velocity() {
+        let _ca = core_animation();
         let layer = CALayer::new();
         let s = Spring::SMOOTH;
         carry_velocity(&layer, s, 1.0, &[("bounds.h", 0.0, 50.0)]);
@@ -1130,6 +1144,7 @@ mod tests {
 
     #[test]
     fn delayed_spring_reverses_from_its_start() {
+        let _ca = core_animation();
         let layer = CALayer::new();
         let s = Spring::SNAPPY;
         // Started at t = 3 with a 0.025 s lag: the track begins at 3.025.
@@ -1141,6 +1156,7 @@ mod tests {
 
     #[test]
     fn spring_key_holds_its_start_through_the_delay() {
+        let _ca = core_animation();
         let layer = CALayer::new();
         spring_key(&layer, Spring::SNAPPY, 0.0, 0.025, "transform.scale", "k", 0.5, 1.0);
         let a = unsafe { layer.animationForKey(&NSString::from_str("k")) }.expect("added");
@@ -1152,6 +1168,7 @@ mod tests {
 
     #[test]
     fn dominant_component_sets_velocity() {
+        let _ca = core_animation();
         let layer = CALayer::new();
         let s = Spring::SMOOTH;
         carry_velocity(&layer, s, 2.0, &[("bounds.w", 0.0, 300.0), ("bounds.h", 0.0, 10.0)]);
@@ -1194,6 +1211,7 @@ mod tests {
     #[test]
     fn content_retarget_keeps_the_running_transition() {
         // A layer with no presentation (never committed) reads its model.
+        let _ca = core_animation();
         let layer = CALayer::new();
         layer.setOpacity(0.0);
         content_in(&layer, &dyn_style::timing::CONTENT);
@@ -1221,6 +1239,8 @@ mod tests {
     fn reduced_press_never_scales_dims_or_springs() {
         assert_eq!(press_target(true, true), PressTarget { scale: 1.0, spring: false });
         assert_eq!(press_target(false, true), PressTarget { scale: 1.0, spring: false });
+
+        let _ca = core_animation();
 
         let layer = CALayer::new();
         layer.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(36.0, 32.0)));
