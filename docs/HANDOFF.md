@@ -1926,3 +1926,52 @@ New:
   a device running with no process object at all also counts, unnamed).
 - `proc_name` gives the executable name (≤ 32 chars): "Google Chrome Helper (Renderer)" shows as its
   app, Google Chrome, with Chrome's icon.
+
+## Island pages polish (Apple HIG + Rex) — 2026-12-10, needs a hand check
+
+The remaining pages now follow the output picker's language: sentence case, muted secondary text, monospaced
+numbers, neutral white-on-translucent controls, an 8 pt grid.
+
+- **One colour rule** (`look::progress_fill`, `toggle_tint`, `eq_tint`, `LYRIC_ACCENT_MIX = 0`): the artwork
+  colour is ambient — it stays in the artwork and the compact equalizer. The progress fill, the current lyric
+  line, the karaoke fill, shuffle / repeat (Primary on / Tertiary off) and the System bars are neutral white,
+  as Control Center's Now Playing.
+- **Now playing**: source line in sentence case (`TextRole::Source`, 11 pt Medium Tertiary) after the player's
+  16 pt app icon (`Display::source_id`, macOS); transport on a 48 pt pitch (shuffle / repeat on the same);
+  the lyric nudge is a compact stepper at the end of the source line (`media::NUDGE*`, 10 pt glyphs, mono
+  readout), hidden at rest and revealed with the tab glyphs (top-band hover, the media-header band on
+  Windows); a set offset keeps its readout showing, muted. Lyric area 10 pt under the transport, 16 pt above
+  the bottom edge (`LYRIC_AREA` 70).
+- **Shelf**: empty state = glyph, "Drop files here" (Primary), "Keep files here to drag out or AirDrop later"
+  (Secondary; `island.shelf.hint`, `.win` says "share"); `SHELF_EMPTY` 158.
+- **Timer**: status as a sentence-case caption (`text::CAPTION`, orange while running / done); five equal 38 pt
+  chips on an 8 pt gap (`dyn_style::focus`), the selected one an orange-tinted capsule; chip lengths
+  localised (`timer.chip`).
+- **System**: names in the caption style, the value's number in Primary mono digits and its detail Secondary
+  (`sysmon::value_parts`: "57%  9.2 / 16.0 GB", "82%  Charging" instead of the bolt); 4 pt bars.
+- **Compact pills**: activity glyph centred on the media artwork tile, trailing text ending on the
+  equalizer's edge (`activity_rects`), `TextRole::Activity` mono digits ("in 2 min", level values).
+- **Tab bar**: the trailing buttons pack from the gear on the 32 pt tab pitch — the pin takes the output
+  button's place when there is none (`pin_rect(output)`), no hole.
+- **VoiceOver**: `accessibility::label` holds `a11y.*` keys (en / vi / zh), read at set time and re-set on a
+  language switch (`Island::localize_labels`); to-do §3 item closed.
+- Dev: `--demo-reveal` (top band as hovered); `--demo` fills the System page (CPU, RAM, charging battery).
+
+### Hand check (macOS, owner)
+
+1. Play Music / Spotify: the app icon and name lead the source line; progress fill and lyric line white.
+2. Hover the tab row or the source line: − 0.0s + fades in at the top right; nudge, leave → it hides; with an
+   offset set the "+0.3s" stays, dim.
+3. Shelf empty: two lines centred in the dashed zone; vi / zh read fully.
+4. Timer: chips 5m … ··· equal, the selected one orange; Vietnamese shows "25p", VoiceOver reads "25 phút".
+5. System page: values right aligned, detail grey; bars white.
+6. Calendar pill / volume HUD / download ring: glyph centred where the artwork sits, trailing text ends where
+   the equalizer ends; countdown digits don't shift.
+7. No output device: pin sits right next to the gear; with outputs, pin · output · gear evenly spaced.
+8. Size 115 %: all of the above crisp.
+
+### Windows TODO
+
+- Source app icon (no `source_id` icon lookup); the System value's split colour (one `TextSurface` colour).
+- Nudge reveal uses the media-header band; not seen on a Windows machine.
+- The Dev page's section captions ("AGENTS") still use tracked caps (not touched here).
