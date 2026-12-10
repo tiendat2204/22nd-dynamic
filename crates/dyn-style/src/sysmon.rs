@@ -154,8 +154,8 @@ pub fn fill_width(track_w: f32, fraction: f32) -> f32 {
     (track_w * fraction.min(1.0)).max(MIN_FILL).min(track_w)
 }
 
-/// Bar fill colour (sRGB + alpha): the warning red, else the accent the way
-/// the progress bar takes it.
+/// Bar fill colour (sRGB + alpha): the warning red, else neutral white like
+/// the progress bar (`look::progress_fill`: the artwork accent never tints it).
 pub fn bar_color(accent: Option<(f64, f64, f64)>, warn: bool) -> (f64, f64, f64, f64) {
     if warn {
         let (r, g, b) = look::SYSTEM_RED;
@@ -179,6 +179,20 @@ pub fn value_color(row: &Row) -> Option<(f64, f64, f64, f64)> {
     match row.tint {
         Some((r, g, b)) => Some((r, g, b, 1.0)),
         None => row.warn.then(|| bar_color(None, true)),
+    }
+}
+
+/// A value split for drawing: the headline (Primary) and its detail
+/// (Secondary), Rex's "number first" — "51%" + "8.0 / 15.7 GB" (after
+/// " · "), or a charging battery's "82%" + `charging` ("Charging", in the
+/// page's language) instead of the idle pill's bolt.
+pub fn value_parts<'a>(value: &'a str, charging: &'a str) -> (&'a str, Option<&'a str>) {
+    if let Some(head) = value.strip_prefix('⚡') {
+        return (head, Some(charging));
+    }
+    match value.split_once(" · ") {
+        Some((head, detail)) => (head, Some(detail)),
+        None => (value, None),
     }
 }
 
@@ -233,6 +247,15 @@ mod tests {
     }
 
     #[test]
+    fn values_split_into_headline_and_detail() {
+        assert_eq!(value_parts("51% · 8.0 / 15.7 GB", "Charging"), ("51%", Some("8.0 / 15.7 GB")));
+        assert_eq!(value_parts("37%", "Charging"), ("37%", None));
+        assert_eq!(value_parts(NO_VALUE, "Charging"), (NO_VALUE, None));
+        let b = battery_text(&Battery { percent: 82, charging: true });
+        assert_eq!(value_parts(&b, "Đang sạc"), ("82%", Some("Đang sạc")));
+    }
+
+    #[test]
     fn rows_without_a_sample_are_dashes() {
         let r = rows(&Reading::default());
         assert_eq!(r.iter().map(|r| r.metric).collect::<Vec<_>>(), [Metric::Cpu, Metric::Ram]);
@@ -279,13 +302,14 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_is_the_accent_or_the_warning_red() {
+    fn the_bar_is_neutral_or_the_warning_red() {
         let accent = Some((0.2, 0.4, 0.9));
         assert_eq!(bar_color(accent, true), (1.0, 0.271, 0.227, 1.0));
         assert_eq!(bar_color(None, true), bar_color(accent, true));
         assert_eq!(bar_color(accent, false), look::progress_fill(accent, true));
-        // No accent: the white of a playing progress fill.
+        // Neutral white with or without an accent.
         assert_eq!(bar_color(None, false), look::progress_fill(None, true));
+        assert_eq!(bar_color(accent, false), (1.0, 1.0, 1.0, look::Label::Primary.alpha()));
     }
 
     #[test]

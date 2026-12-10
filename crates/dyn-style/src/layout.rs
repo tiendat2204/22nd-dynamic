@@ -524,9 +524,10 @@ pub mod system {
     pub const ROW_PITCH: f32 = 42.0;
     /// Text line height.
     pub const TEXT_H: f32 = 16.0;
-    /// Bar thickness and its distance under the text line's top.
-    pub const BAR_H: f32 = 6.0;
-    const BAR_DY: f32 = 22.0;
+    /// Bar thickness (the media track's 4 pt) and its distance under the text
+    /// line's top (the 16 pt line + 8).
+    pub const BAR_H: f32 = 4.0;
+    const BAR_DY: f32 = 24.0;
     /// Width of the label column ("CPU", "RAM", "Battery").
     pub const LABEL_W: f32 = 100.0;
     /// Room under the last bar.

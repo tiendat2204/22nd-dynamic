@@ -10,16 +10,15 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2_app_kit::{NSFontWeightMedium, NSFontWeightSemibold, NSTextAlignment, NSTextField, NSView};
-use objc2_foundation::{MainThreadMarker, NSRect, NSString};
+use objc2_app_kit::{NSFontWeightMedium, NSTextAlignment, NSTextField, NSView};
+use objc2_foundation::{MainThreadMarker, NSMutableAttributedString, NSRect, NSString};
 
 use dyn_style::layout::system as lay;
 use dyn_style::look::Label;
 use dyn_style::sysmon::{self, Reading, Row};
-use dyn_style::text::CAPS;
+use dyn_style::text::CAPTION;
 
-use super::timer::set_tracked;
-use super::{color, label, label_white, layer, layer_view, mono_label, round, top_rect};
+use super::{color, label, label_white, layer, layer_view, mono_label, round, styled, top_rect};
 
 struct RowView {
     root: Retained<NSView>,
@@ -53,7 +52,7 @@ impl SystemView {
         let root = layer_view(mtm, frame);
         let rows = std::array::from_fn::<_, ROWS, _>(|i| {
             let view = layer_view(mtm, frame);
-            let name = label(mtm, CAPS.size, unsafe { NSFontWeightSemibold }, CAPS.alpha);
+            let name = label(mtm, CAPTION.size, unsafe { NSFontWeightMedium }, CAPTION.alpha);
             let l = lay::label(i);
             name.setFrame(top_rect(l.x as f64, l.y as f64, l.w as f64, l.h as f64));
             let value = mono_label(mtm, 13.0, unsafe { NSFontWeightMedium }, Label::Primary.alpha());
@@ -107,15 +106,31 @@ impl SystemView {
                 continue;
             };
             view.root.setHidden(false);
+            // Muted sentence-case name; the value's number in Primary mono
+            // digits, its detail ("8.0 / 15.7 GB") Secondary (Rex).
             let name = crate::settings::t(row.metric.key());
-            view.name.setTextColor(Some(&label_white(Label::Tertiary)));
-            set_tracked(&view.name, &name.to_uppercase(), CAPS.tracking, None);
+            view.name.setTextColor(Some(&label_white(Label::Secondary)));
+            view.name.setStringValue(&NSString::from_str(name));
             let value_color = match sysmon::value_color(row) {
                 Some((r, g, b, a)) => color(r, g, b, a),
                 None => label_white(Label::Primary),
             };
             view.value.setTextColor(Some(&value_color));
-            view.value.setStringValue(&NSString::from_str(&row.value));
+            if let Some(font) = view.value.font() {
+                let (head, detail) = sysmon::value_parts(&row.value, crate::settings::t("island.charging"));
+                let text = NSMutableAttributedString::new();
+                text.appendAttributedString(&styled(head, &font, &value_color));
+                if let Some(detail) = detail {
+                    text.appendAttributedString(&styled(&format!("  {detail}"), &font, &label_white(Label::Secondary)));
+                }
+                // An attributed value draws with its own paragraph style: trailing.
+                let para = objc2_app_kit::NSMutableParagraphStyle::new();
+                para.setAlignment(NSTextAlignment::Right);
+                let all = objc2_foundation::NSRange::new(0, text.length());
+                // SAFETY: the paragraph-style key takes an NSParagraphStyle.
+                unsafe { text.addAttribute_value_range(objc2_app_kit::NSParagraphStyleAttributeName, &para, all) };
+                view.value.setAttributedStringValue(&text);
+            }
             layer(&view.track).setBackgroundColor(Some(&label_white(Label::Quaternary).CGColor()));
             let b = lay::bar(i);
             let w = sysmon::fill_width(b.w, row.fraction);

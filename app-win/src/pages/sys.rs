@@ -23,8 +23,8 @@ use crate::contrast;
 use crate::layout::Rect;
 use crate::render::{HAlign, Renderer, Rgba, TextStyle, TextSurface};
 
-/// Metric name: the shared small caps (Tertiary, tracked).
-const NAME: TextStyle = TextStyle::from_token(tokens::CAPS);
+/// Metric name: the shared sentence-case caption (Secondary).
+const NAME: TextStyle = TextStyle::from_token(tokens::CAPTION);
 /// Metric value: mono Medium, Primary, right aligned.
 const VALUE: TextStyle = TextStyle::mono(13.0, Label::Primary.alpha() as f32).align(HAlign::Right);
 

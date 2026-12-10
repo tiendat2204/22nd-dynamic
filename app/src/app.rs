@@ -238,6 +238,11 @@ define_class!(
                         outputs: if demo_picker { dyn_core::mixer::demo_outputs() } else { Vec::new() },
                         mixer: (demo_picker && !demo_plain).then(dyn_core::mixer::demo),
                         volume: demo_picker.then_some((dyn_core::mixer::DEMO_VOLUME, false)),
+                        // The System page's rows (no sampling in a demo).
+                        monitor: dyn_style::sysmon::Reading {
+                            load: Some(dyn_style::sysmon::Load { cpu: 0.37, mem_used: 9_878_000_000, mem_total: 17_179_869_184 }),
+                            battery: Some(dyn_style::sysmon::Battery { percent: 82, charging: true }),
+                        },
                         ..Default::default()
                     });
                 });
