@@ -1,0 +1,24 @@
+[package]
+name = "dyn-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "In-app updater for 22nd Dynamic: GitHub release check, minisign verification, install steps"
+
+[features]
+default = ["net"]
+# The HTTP client: the release check and the streaming download.
+net = ["dep:ureq"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# MIT, no dependencies: Ed25519 (minisign) signature verification.
+minisign-verify = "=0.3.0"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"], optional = true }
+
+[dev-dependencies]
+# Key generation and signing: the tests' throwaway keys and the
+# `update-sign` example (`packaging/sign-update.sh`). Never in the app.
+minisign = "=0.10.0"

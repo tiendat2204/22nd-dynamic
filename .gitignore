@@ -29,3 +29,7 @@ rustc-ice-*.txt
 # Windows release packages (scripts/build-windows.ps1)
 /dist/
 .playwright-mcp/
+
+# Release signing keys never live in the repository (see packaging/sign-update.sh).
+*.key
+minisign.key

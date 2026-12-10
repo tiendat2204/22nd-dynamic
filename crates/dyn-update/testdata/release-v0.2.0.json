@@ -1,0 +1,67 @@
+{
+  "url": "https://api.github.com/repos/tiendat2204/22nd-dynamic/releases/476163825",
+  "assets_url": "https://api.github.com/repos/tiendat2204/22nd-dynamic/releases/476163825/assets",
+  "upload_url": "https://uploads.github.com/repos/tiendat2204/22nd-dynamic/releases/476163825/assets{?name,label}",
+  "html_url": "https://github.com/tiendat2204/22nd-dynamic/releases/tag/v0.2.0",
+  "id": 476163825,
+  "author": {
+    "login": "redacted",
+    "id": 0,
+    "type": "User"
+  },
+  "node_id": "RE_kwDOWLRZ-c4cYa7x",
+  "tag_name": "v0.2.0",
+  "target_commitish": "main",
+  "name": "22nd Dynamic 0.2.0",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2026-12-10T04:11:53Z",
+  "updated_at": "2026-12-10T04:15:41Z",
+  "published_at": "2026-12-10T04:15:41Z",
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/tiendat2204/22nd-dynamic/releases/assets/858617817",
+      "id": 858617817,
+      "node_id": "RA_kwDOWLRZ-c4zLXfZ",
+      "name": "22nd-Dynamic-0.2.0.dmg",
+      "label": "",
+      "uploader": {
+        "login": "redacted",
+        "id": 0,
+        "type": "User"
+      },
+      "content_type": "application/x-apple-diskimage",
+      "state": "uploaded",
+      "size": 7252918,
+      "digest": "sha256:895b23921cf18914e85a83d742fb3b050295e8d0ae7f68e31b0841bfa3fd844a",
+      "download_count": 0,
+      "created_at": "2026-12-10T04:15:39Z",
+      "updated_at": "2026-12-10T04:15:40Z",
+      "browser_download_url": "https://github.com/tiendat2204/22nd-dynamic/releases/download/v0.2.0/22nd-Dynamic-0.2.0.dmg"
+    },
+    {
+      "url": "https://api.github.com/repos/tiendat2204/22nd-dynamic/releases/assets/858617816",
+      "id": 858617816,
+      "node_id": "RA_kwDOWLRZ-c4zLXfY",
+      "name": "22nd-Dynamic-0.2.0.dmg.sha256",
+      "label": "",
+      "uploader": {
+        "login": "redacted",
+        "id": 0,
+        "type": "User"
+      },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 96,
+      "digest": "sha256:3bc6c639f1dcb4d518b8b2f22005670505feee21559428cd9c114efc87ab8c67",
+      "download_count": 0,
+      "created_at": "2026-12-10T04:15:39Z",
+      "updated_at": "2026-12-10T04:15:39Z",
+      "browser_download_url": "https://github.com/tiendat2204/22nd-dynamic/releases/download/v0.2.0/22nd-Dynamic-0.2.0.dmg.sha256"
+    }
+  ],
+  "tarball_url": "https://api.github.com/repos/tiendat2204/22nd-dynamic/tarball/v0.2.0",
+  "zipball_url": "https://api.github.com/repos/tiendat2204/22nd-dynamic/zipball/v0.2.0",
+  "body": "## 22nd Dynamic 0.2.0\n\nA native Dynamic Island for macOS (and Windows, preview) — written in Rust.\n\n**New:** AI-agent status with Allow / Deny for Claude Code and Codex · AI usage ring (Claude / Codex) · Rex integration and long-command cards · calendar next meeting with Join (macOS) · per-app volume mixer · split island polish, accessibility, many fixes.\n\n### Install (macOS 14+, universal)\n1. Download `22nd-Dynamic-0.2.0.dmg`, open it, drag **22nd Dynamic** to Applications.\n2. This build is not notarized: right-click the app → **Open** the first time, or run\n   `xattr -dr com.apple.quarantine \"/Applications/22nd Dynamic.app\"`.\n\nWindows: the x64 zip will be attached once the Windows CI build runs.\n\nSHA-256 (`22nd-Dynamic-0.2.0.dmg`): `895b23921cf18914e85a83d742fb3b050295e8d0ae7f68e31b0841bfa3fd844a`\n\nBy Trieu Tien Dat — https://tiendat.work · GPL-3.0\n"
+}
