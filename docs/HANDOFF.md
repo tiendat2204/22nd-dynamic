@@ -1311,10 +1311,13 @@ haptic pacing, `HOVER_BULGE` 1.06, `COMMIT_PT` 56, `STRETCH_PT` 22, `DRAG_NEAR_P
 
 ## Per-app volume mixer — 2026-12-10, branch `feat-mixer`, needs a hand check
 
-To-do §4. The output picker gets a second view: with Studio › Media › Per-app volume on, its title row has two
-captions, **OUTPUT** and **APPS** (click to switch); Apps lists one row per app: icon, name, a level slider
-(the progress bar's track + fill; muted = grey fill) and a mute toggle. The media page grows to fit the list
-(`PageState::mixer` → `layout::mixer::content_height`, at most 6 rows, then the wheel scrolls).
+To-do §4. The output picker gets a second view: with Studio › Media › Per-app volume on, its title row is a
+two-segment control, **Output** and **Apps** (drawn like the tab row: recessed track, raised segment); Apps lists
+one row per app: icon, name, a level slider (Control Center's: white fill on a translucent track; muted = dim fill
+on a dimmer track, slashed speaker in Secondary) and a mute toggle. The media page fits the open list, devices or
+apps (`PageState::picker` → `layout::mixer::content_height`, at most 6 rows, then the wheel scrolls; never
+shorter than the "Not playing" page). macOS: the sheet has no card of its own; the media page's views fade out
+under it.
 
 Shared (tested): `dyn_core::mixer` (MixerApp / MixerState, `Event::Mixer`, level ↔ fraction in whole percent,
 macOS tap amplitude = level² (≈ −12 dB at 50 %), `needs_tap`, helper bundle-id roll-up, `Recency` ordering:
@@ -1371,9 +1374,9 @@ Dev: `--demo-mixer` (both apps) opens the picker on fake apps, no audio touched.
 ### Hand-check — macOS (owner, 14.4+)
 
 1. Studio › Media › Per-app volume on → the system asks to allow audio recording (once). Allow.
-2. Play music (Music / Spotify) and a YouTube tab. Expand, output button → OUTPUT / APPS captions; APPS lists both
+2. Play music (Music / Spotify) and a YouTube tab. Expand, output button → Output / Apps segments; Apps lists both
    apps with icons, playing ones first. Drag Spotify's slider to ~30 % → only Spotify gets quieter, no click / pop,
-   system volume unchanged. Mute → silent, glyph turns slashed + accent; unmute → back at 30 %.
+   system volume unchanged. Mute → silent, glyph turns slashed (Secondary, not the accent); unmute → back at 30 %.
 3. Back to 100 % unmuted → Audio MIDI Setup shows no extra device (no tap left). Switch output (AirPods ↔ speakers)
    while Spotify is at 30 % → it stays at 30 % on the new output.
 4. Quit from the menu with an app at 30 % → it plays at full volume at once. `kill -9` the app with an app at 30 %
