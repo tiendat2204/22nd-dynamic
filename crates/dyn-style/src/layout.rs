@@ -261,6 +261,27 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
     }
 }
 
+/// The activity pill (a level HUD, the widest pill presentation).
+pub const ACTIVITY: (f32, f32) = (290.0, 36.0);
+
+/// Narrowest text-only activity pill ([`activity_text_width`]).
+pub const ACTIVITY_TEXT_MIN_W: f32 = 120.0;
+
+/// A text-only activity pill ("Caps Lock on", no level, nothing paired):
+/// as wide as its glyph slot, the label (`text_w`, measured) and the
+/// trailing inset that [`activity_rects`] lays out — Apple sizes the compact
+/// presentation to its content — never wider than the level HUD.
+pub fn activity_text_width(text_w: f32) -> f32 {
+    let r = activity_rects(ACTIVITY);
+    let trail = ACTIVITY.0 - r.text.right();
+    let w = r.text.x + text_w.max(0.0) + trail;
+    if w.is_finite() {
+        w.clamp(ACTIVITY_TEXT_MIN_W, ACTIVITY.0)
+    } else {
+        ACTIVITY.0
+    }
+}
+
 /// Floating idle pill width: fits clock + battery + CPU/RAM text.
 pub fn idle_width(text_w: f32) -> f32 {
     (text_w + 28.0).max(110.0)
@@ -292,7 +313,7 @@ pub fn size_for(mode: Mode, input: &SizeInput) -> (f32, f32) {
     match mode {
         Mode::Idle => (idle_width(input.idle_text_w), 30.0),
         Mode::Compact => compact_size(input.lyric_pill),
-        Mode::Activity => (290.0, 36.0),
+        Mode::Activity => ACTIVITY,
         Mode::Expanded => (EXPANDED.0, page_h + TAB_ROW),
     }
 }
@@ -2001,6 +2022,19 @@ mod tests {
             assert!(rows[0].bottom() <= area.y && rows[4].y >= area.bottom());
             assert_eq!((area.y, area.bottom()), (rows[1].y, page_height(Page::Media, PageState { has_media: true, lyrics: true, translation: tr, ..PageState::default() })));
         }
+    }
+
+    #[test]
+    fn text_activity_fits_its_label() {
+        // "Num Lock on" (≈ 75 pt): glyph slot + gap + label + trailing inset.
+        let w = activity_text_width(75.0);
+        let r = activity_rects((w, ACTIVITY.1));
+        assert!((r.text.w - 75.0).abs() < 1e-3, "label box {}", r.text.w);
+        assert!(w < ACTIVITY.0 * 0.6, "{w}");
+        // Never narrower than the floor, never wider than the level HUD.
+        assert_eq!(activity_text_width(0.0), ACTIVITY_TEXT_MIN_W);
+        assert_eq!(activity_text_width(900.0), ACTIVITY.0);
+        assert_eq!(activity_text_width(f32::NAN), ACTIVITY_TEXT_MIN_W);
     }
 
     #[test]

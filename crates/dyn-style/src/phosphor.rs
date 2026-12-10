@@ -21,9 +21,8 @@ pub const VIEW_BOX: f64 = 256.0;
 pub const TAG: &str = "v2.0.8";
 
 /// SF Symbol names kept as system glyphs on purpose: a system meaning
-/// Phosphor has no picture for (AirPods, AirPlay, AirDrop) or a lock key
-/// it lacks (Num Lock's boxed `#`).
-pub const KEPT_SYSTEM: [&str; 5] = ["airpods", "airplayaudio", "airdrop", "number.square", "number.square.fill"];
+/// Phosphor has no picture for (AirPods, AirPlay, AirDrop).
+pub const KEPT_SYSTEM: [&str; 3] = ["airpods", "airplayaudio", "airdrop"];
 
 /// A vendored Phosphor icon (name = upstream file, weight suffix included).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,7 +66,9 @@ pub enum Icon {
     TimerBold,
     TrayBold,
     CpuBold,
-    GearSixFill,
+    GearSixBold,
+    NumberSquareOneFill,
+    NumberSquareOneBold,
     PushPinBold,
     PushPinFill,
     BellFill,
@@ -107,7 +108,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every vendored icon.
-    pub const ALL: [Icon; 75] = [Icon::MusicNoteFill, Icon::PlayFill, Icon::PauseFill, Icon::FastForwardFill, Icon::RewindFill, Icon::ShuffleBold, Icon::RepeatBold, Icon::RepeatOnceBold, Icon::SpeakerHifiFill, Icon::TelevisionSimpleBold, Icon::CheckBold, Icon::HeadphonesFill, Icon::SpeakerSlashFill, Icon::SpeakerSlashBold, Icon::SpeakerNoneFill, Icon::SpeakerLowFill, Icon::SpeakerHighFill, Icon::SunFill, Icon::SunDimFill, Icon::ArrowFatLineUpFill, Icon::ArrowFatLineUpBold, Icon::UsbBold, Icon::PlugsBold, Icon::BatteryChargingBold, Icon::BatteryLowBold, Icon::BatteryFullBold, Icon::BatteryEmptyBold, Icon::LightningFill, Icon::CheckCircleFill, Icon::XCircleFill, Icon::WarningCircleFill, Icon::WarningFill, Icon::DotsThreeBold, Icon::TerminalWindowBold, Icon::TerminalWindowFill, Icon::FileTextBold, Icon::TimerBold, Icon::TrayBold, Icon::CpuBold, Icon::GearSixFill, Icon::PushPinBold, Icon::PushPinFill, Icon::BellFill, Icon::CalendarBlankBold, Icon::VideoCameraFill, Icon::SparkleFill, Icon::CodeBold, Icon::HammerFill, Icon::InfoBold, Icon::XBold, Icon::ArrowCircleDownBold, Icon::MicrophoneFill, Icon::MicrophoneSlashFill, Icon::GlobeBold, Icon::WifiSlashBold, Icon::CoffeeFill, Icon::CopyBold, Icon::FolderBold, Icon::GaugeBold, Icon::ArrowCounterClockwiseBold, Icon::ArrowClockwiseBold, Icon::ArrowUpRightBold, Icon::ArrowDownBold, Icon::DownloadSimpleBold, Icon::ExportBold, Icon::MoonStarsFill, Icon::CloudFill, Icon::CloudSunFill, Icon::CloudMoonFill, Icon::CloudRainFill, Icon::CloudLightningFill, Icon::CloudSnowFill, Icon::CloudFogFill, Icon::MonitorFill, Icon::BluetoothFill];
+    pub const ALL: [Icon; 77] = [Icon::MusicNoteFill, Icon::PlayFill, Icon::PauseFill, Icon::FastForwardFill, Icon::RewindFill, Icon::ShuffleBold, Icon::RepeatBold, Icon::RepeatOnceBold, Icon::SpeakerHifiFill, Icon::TelevisionSimpleBold, Icon::CheckBold, Icon::HeadphonesFill, Icon::SpeakerSlashFill, Icon::SpeakerSlashBold, Icon::SpeakerNoneFill, Icon::SpeakerLowFill, Icon::SpeakerHighFill, Icon::SunFill, Icon::SunDimFill, Icon::ArrowFatLineUpFill, Icon::ArrowFatLineUpBold, Icon::UsbBold, Icon::PlugsBold, Icon::BatteryChargingBold, Icon::BatteryLowBold, Icon::BatteryFullBold, Icon::BatteryEmptyBold, Icon::LightningFill, Icon::CheckCircleFill, Icon::XCircleFill, Icon::WarningCircleFill, Icon::WarningFill, Icon::DotsThreeBold, Icon::TerminalWindowBold, Icon::TerminalWindowFill, Icon::FileTextBold, Icon::TimerBold, Icon::TrayBold, Icon::CpuBold, Icon::GearSixBold, Icon::NumberSquareOneFill, Icon::NumberSquareOneBold, Icon::PushPinBold, Icon::PushPinFill, Icon::BellFill, Icon::CalendarBlankBold, Icon::VideoCameraFill, Icon::SparkleFill, Icon::CodeBold, Icon::HammerFill, Icon::InfoBold, Icon::XBold, Icon::ArrowCircleDownBold, Icon::MicrophoneFill, Icon::MicrophoneSlashFill, Icon::GlobeBold, Icon::WifiSlashBold, Icon::CoffeeFill, Icon::CopyBold, Icon::FolderBold, Icon::GaugeBold, Icon::ArrowCounterClockwiseBold, Icon::ArrowClockwiseBold, Icon::ArrowUpRightBold, Icon::ArrowDownBold, Icon::DownloadSimpleBold, Icon::ExportBold, Icon::MoonStarsFill, Icon::CloudFill, Icon::CloudSunFill, Icon::CloudMoonFill, Icon::CloudRainFill, Icon::CloudLightningFill, Icon::CloudSnowFill, Icon::CloudFogFill, Icon::MonitorFill, Icon::BluetoothFill];
 
     /// The upstream file name (`assets/<weight>/<name>.svg`).
     pub const fn name(self) -> &'static str {
@@ -153,7 +154,9 @@ impl Icon {
             Icon::TimerBold => "timer-bold",
             Icon::TrayBold => "tray-bold",
             Icon::CpuBold => "cpu-bold",
-            Icon::GearSixFill => "gear-six-fill",
+            Icon::GearSixBold => "gear-six-bold",
+            Icon::NumberSquareOneFill => "number-square-one-fill",
+            Icon::NumberSquareOneBold => "number-square-one-bold",
             Icon::PushPinBold => "push-pin-bold",
             Icon::PushPinFill => "push-pin-fill",
             Icon::BellFill => "bell-fill",
@@ -234,7 +237,9 @@ impl Icon {
             Icon::TimerBold => "M128,44a96,96,0,1,0,96,96A96.11,96.11,0,0,0,128,44Zm0,168a72,72,0,1,1,72-72A72.08,72.08,0,0,1,128,212ZM164.49,99.51a12,12,0,0,1,0,17l-28,28a12,12,0,0,1-17-17l28-28A12,12,0,0,1,164.49,99.51ZM92,16A12,12,0,0,1,104,4h48a12,12,0,0,1,0,24H104A12,12,0,0,1,92,16Z",
             Icon::TrayBold => "M208,28H48A20,20,0,0,0,28,48V208a20,20,0,0,0,20,20H208a20,20,0,0,0,20-20V48A20,20,0,0,0,208,28Zm-4,24v92H179.31a19.86,19.86,0,0,0-14.14,5.86L147,168H109L90.83,149.86A19.86,19.86,0,0,0,76.69,144H52V52ZM52,204V168H75l18.14,18.14A19.86,19.86,0,0,0,107.31,192h41.38a19.86,19.86,0,0,0,14.14-5.86L181,168h23v36Z",
             Icon::CpuBold => "M152,92H104a12,12,0,0,0-12,12v48a12,12,0,0,0,12,12h48a12,12,0,0,0,12-12V104A12,12,0,0,0,152,92Zm-12,48H116V116h24Zm92,0H220V116h12a12,12,0,0,0,0-24H220V56a20,20,0,0,0-20-20H164V24a12,12,0,0,0-24,0V36H116V24a12,12,0,0,0-24,0V36H56A20,20,0,0,0,36,56V92H24a12,12,0,0,0,0,24H36v24H24a12,12,0,0,0,0,24H36v36a20,20,0,0,0,20,20H92v12a12,12,0,0,0,24,0V220h24v12a12,12,0,0,0,24,0V220h36a20,20,0,0,0,20-20V164h12a12,12,0,0,0,0-24Zm-36,56H60V60H196Z",
-            Icon::GearSixFill => "M237.94,107.21a8,8,0,0,0-3.89-5.4l-29.83-17-.12-33.62a8,8,0,0,0-2.83-6.08,111.91,111.91,0,0,0-36.72-20.67,8,8,0,0,0-6.46.59L128,41.85,97.88,25a8,8,0,0,0-6.47-.6A111.92,111.92,0,0,0,54.73,45.15a8,8,0,0,0-2.83,6.07l-.15,33.65-29.83,17a8,8,0,0,0-3.89,5.4,106.47,106.47,0,0,0,0,41.56,8,8,0,0,0,3.89,5.4l29.83,17,.12,33.63a8,8,0,0,0,2.83,6.08,111.91,111.91,0,0,0,36.72,20.67,8,8,0,0,0,6.46-.59L128,214.15,158.12,231a7.91,7.91,0,0,0,3.9,1,8.09,8.09,0,0,0,2.57-.42,112.1,112.1,0,0,0,36.68-20.73,8,8,0,0,0,2.83-6.07l.15-33.65,29.83-17a8,8,0,0,0,3.89-5.4A106.47,106.47,0,0,0,237.94,107.21ZM128,168a40,40,0,1,1,40-40A40,40,0,0,1,128,168Z",
+            Icon::GearSixBold => "M128,76a52,52,0,1,0,52,52A52.06,52.06,0,0,0,128,76Zm0,80a28,28,0,1,1,28-28A28,28,0,0,1,128,156Zm113.86-49.57A12,12,0,0,0,236,98.34L208.21,82.49l-.11-31.31a12,12,0,0,0-4.25-9.12,116,116,0,0,0-38-21.41,12,12,0,0,0-9.68.89L128,37.27,99.83,21.53a12,12,0,0,0-9.7-.9,116.06,116.06,0,0,0-38,21.47,12,12,0,0,0-4.24,9.1l-.14,31.34L20,98.35a12,12,0,0,0-5.85,8.11,110.7,110.7,0,0,0,0,43.11A12,12,0,0,0,20,157.66l27.82,15.85.11,31.31a12,12,0,0,0,4.25,9.12,116,116,0,0,0,38,21.41,12,12,0,0,0,9.68-.89L128,218.73l28.14,15.74a12,12,0,0,0,9.7.9,116.06,116.06,0,0,0,38-21.47,12,12,0,0,0,4.24-9.1l.14-31.34,27.81-15.81a12,12,0,0,0,5.85-8.11A110.7,110.7,0,0,0,241.86,106.43Zm-22.63,33.18-26.88,15.28a11.94,11.94,0,0,0-4.55,4.59c-.54,1-1.11,1.93-1.7,2.88a12,12,0,0,0-1.83,6.31L184.13,199a91.83,91.83,0,0,1-21.07,11.87l-27.15-15.19a12,12,0,0,0-5.86-1.53h-.29c-1.14,0-2.3,0-3.44,0a12.08,12.08,0,0,0-6.14,1.51L93,210.82A92.27,92.27,0,0,1,71.88,199l-.11-30.24a12,12,0,0,0-1.83-6.32c-.58-.94-1.16-1.91-1.7-2.88A11.92,11.92,0,0,0,63.7,155L36.8,139.63a86.53,86.53,0,0,1,0-23.24l26.88-15.28a12,12,0,0,0,4.55-4.58c.54-1,1.11-1.94,1.7-2.89a12,12,0,0,0,1.83-6.31L71.87,57A91.83,91.83,0,0,1,92.94,45.17l27.15,15.19a11.92,11.92,0,0,0,6.15,1.52c1.14,0,2.3,0,3.44,0a12.08,12.08,0,0,0,6.14-1.51L163,45.18A92.27,92.27,0,0,1,184.12,57l.11,30.24a12,12,0,0,0,1.83,6.32c.58.94,1.16,1.91,1.7,2.88A11.92,11.92,0,0,0,192.3,101l26.9,15.33A86.53,86.53,0,0,1,219.23,139.61Z",
+            Icon::NumberSquareOneFill => "M208,32H48A16,16,0,0,0,32,48V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V48A16,16,0,0,0,208,32ZM140,176a8,8,0,0,1-16,0V95l-11.56,7.71a8,8,0,1,1-8.88-13.32l24-16A8,8,0,0,1,140,80Z",
+            Icon::NumberSquareOneBold => "M208,28H48A20,20,0,0,0,28,48V208a20,20,0,0,0,20,20H208a20,20,0,0,0,20-20V48A20,20,0,0,0,208,28Zm-4,176H52V52H204ZM98,102.66A12,12,0,0,1,101.34,86l24-16A12,12,0,0,1,144,80v96a12,12,0,0,1-24,0V102.42L114.66,106A12,12,0,0,1,98,102.66Z",
             Icon::PushPinBold => "M238.15,78.54,177.46,17.86a20,20,0,0,0-28.3,0L97.2,70c-12.43-3.33-36.68-5.72-61.74,14.5a20,20,0,0,0-1.6,29.73l45.46,45.47-39.8,39.8a12,12,0,0,0,17,17l39.8-39.81,45.47,45.46A20,20,0,0,0,155.91,228c.46,0,.93,0,1.4-.05A20,20,0,0,0,171.87,220c4.69-6.23,11-16.13,14.44-28s3.45-22.88.16-33.4l51.7-51.87A20,20,0,0,0,238.15,78.54Zm-74.26,68.79a12,12,0,0,0-2.23,13.84c3.43,6.86,6.9,21-6.28,40.65L54.08,100.53c21.09-14.59,39.53-6.64,41-6a11.67,11.67,0,0,0,13.81-2.29l54.43-54.61,55,55Z",
             Icon::PushPinFill => "M235.33,104l-53.47,53.65c4.56,12.67,6.45,33.89-13.19,60A15.93,15.93,0,0,1,157,224c-.38,0-.75,0-1.13,0a16,16,0,0,1-11.32-4.69L96.29,171,53.66,213.66a8,8,0,0,1-11.32-11.32L85,159.71l-48.3-48.3A16,16,0,0,1,38,87.63c25.42-20.51,49.75-16.48,60.4-13.14L152,20.7a16,16,0,0,1,22.63,0l60.69,60.68A16,16,0,0,1,235.33,104Z",
             Icon::BellFill => "M221.8,175.94C216.25,166.38,208,139.33,208,104a80,80,0,1,0-160,0c0,35.34-8.26,62.38-13.81,71.94A16,16,0,0,0,48,200H88.81a40,40,0,0,0,78.38,0H208a16,16,0,0,0,13.8-24.06ZM128,216a24,24,0,0,1-22.62-16h45.24A24,24,0,0,1,128,216Z",
@@ -315,6 +320,10 @@ impl Icon {
             // Lock keys, USB devices, power.
             "capslock.fill" => ArrowFatLineUpFill,
             "capslock" => ArrowFatLineUpBold,
+            // Num Lock: a "1" key, filled when on, outline when off (Segoe's
+            // stand-in drew the digits "10", alike on and off).
+            "number.square.fill" => NumberSquareOneFill,
+            "number.square" => NumberSquareOneBold,
             "cable.connector" => UsbBold,
             "cable.connector.slash" => PlugsBold,
             "battery.100.bolt" | "battery.75.bolt" | "battery.100percent.bolt" => BatteryChargingBold,
@@ -340,7 +349,8 @@ impl Icon {
             "timer" => TimerBold,
             "tray.full.fill" | "tray.full" | "tray" => TrayBold,
             "cpu" => CpuBold,
-            "gearshape" | "gearshape.fill" => GearSixFill,
+            // Outline like the pin and the speaker beside it in the chrome.
+            "gearshape" | "gearshape.fill" => GearSixBold,
             "pin" => PushPinBold,
             "pin.fill" => PushPinFill,
             "xmark" => XBold,
@@ -465,6 +475,11 @@ mod tests {
         assert_eq!(Icon::for_symbol("play.fill"), Some(Icon::PlayFill));
         assert_eq!(Icon::for_symbol("pin"), Some(Icon::PushPinBold));
         assert_eq!(Icon::for_symbol("pin.fill"), Some(Icon::PushPinFill));
+        // The chrome's gear is an outline like the pin beside it.
+        assert_eq!(Icon::for_symbol("gearshape.fill"), Some(Icon::GearSixBold));
+        // Num Lock on / off are different pictures, not one glyph.
+        assert_eq!(Icon::for_symbol("number.square.fill"), Some(Icon::NumberSquareOneFill));
+        assert_eq!(Icon::for_symbol("number.square"), Some(Icon::NumberSquareOneBold));
         assert_eq!(Icon::for_symbol(crate::dev::FINISHED_ICON), Some(Icon::TerminalWindowBold));
         assert_eq!(Icon::for_symbol(crate::dev::RUNNING_ICON), Some(Icon::TerminalWindowFill));
         assert_eq!(Icon::for_symbol(crate::dev::OPEN_HINT_ICON), Some(Icon::FileTextBold));

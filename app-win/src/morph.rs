@@ -53,12 +53,15 @@
 //! rest rect.
 //!
 //! Shape first, content last: incoming content that doesn't travel (a mode
-//! root, an unshared view) waits for the shape ([`content_hold`]). On a
-//! collapse it comes in once the height is within [`SETTLE_RATIO`] of the
-//! compact height — before, the compact lyric sat at its final spot while
-//! the shape was still ~150 pt tall and then overlapped the shrinking art;
-//! on an expand once the shape has covered [`GROW_SHARE`] of its travel, so
-//! the content isn't cut by a shape that is still small.
+//! root, an unshared view, the next face of an activity) waits for the shape
+//! ([`content_hold`]). On a collapse it comes in once the height is within
+//! [`SETTLE_RATIO`] of the compact height — earlier, the compact lyric sat at
+//! its final spot while the shape was still ~150 pt tall and overlapped the
+//! shrinking art; at 1.3× the pill stood empty for ≈ 200 ms. Apple
+//! cross-fades the compact content in while the shape is still landing. On
+//! an expand it comes in once the shape has covered [`GROW_SHARE`] of its
+//! travel, so the content isn't cut by a shape that is still small. A text
+//! that needs a wider pill waits for the width the same way ([`reach`]).
 //!
 //! Marquee: the expanded title's scroll is off whenever the island isn't
 //! expanded on the Media page, so a collapse stops it at once; an expand
@@ -243,8 +246,13 @@ pub fn title_places(compact: &CompactRects, pages: Rect, compact_pt: f32, expand
 }
 
 /// Collapsing: incoming content waits until the height is within this
-/// factor of where it is going.
-pub const SETTLE_RATIO: f32 = 1.3;
+/// factor of where it is going (≈ 70 pt for the 36 pt pill, ≈ 200 ms into
+/// a collapse: the art has FLIPped nearly to its compact rect, so nothing
+/// overlaps, and the text's eased fade shows it as the shape lands).
+pub const SETTLE_RATIO: f32 = 2.0;
+/// Widening: incoming text waits until the width has covered this share of
+/// its travel ([`reach`]), so its line isn't cut by the pill's end.
+pub const WIDEN_SHARE: f32 = 0.9;
 /// Expanding: incoming content waits until the shape has covered this
 /// share of its height travel.
 pub const GROW_SHARE: f32 = 0.5;
@@ -274,6 +282,25 @@ pub fn content_hold(spring: Spring, delay: f64, from: f32, to: f32, clear: f32) 
     let mut t = 0.0;
     while t < HOLD_MAX {
         if ready(spring.state_at(t, from, to, 0.0).0) {
+            break;
+        }
+        t += STEP;
+    }
+    (delay.max(0.0) + t).min(HOLD_MAX)
+}
+
+/// Seconds until a dimension springing `from` → `to` on `spring` (after
+/// `delay`) has covered `share` of its travel. 0 when it doesn't grow: a
+/// narrower box never cuts its content.
+pub fn reach(spring: Spring, delay: f64, from: f32, to: f32, share: f32) -> f64 {
+    let (from, to) = (f64::from(from), f64::from(to));
+    if !(from.is_finite() && to.is_finite()) || to - from < 1.0 {
+        return 0.0;
+    }
+    const STEP: f64 = 1.0 / 240.0;
+    let mut t = 0.0;
+    while t < HOLD_MAX {
+        if (spring.state_at(t, from, to, 0.0).0 - from) / (to - from) >= f64::from(share) {
             break;
         }
         t += STEP;
@@ -502,6 +529,37 @@ mod tests {
         assert!(hold > content_hold(s, 0.02, 36.0, 214.0, 0.0) && hold < HOLD_MAX, "{hold}");
         // A clear past the target never waits for more than the target.
         assert!(content_hold(s, 0.0, 36.0, 214.0, 900.0) < HOLD_MAX);
+    }
+
+    #[test]
+    fn collapse_releases_the_content_while_the_shape_lands() {
+        // The audit: ≈ 200 ms of empty pill at 1.3×. Now well before the
+        // height settles, yet only once the shape is under 2× the pill.
+        let s = Spring::SMOOTH;
+        let compact = size(Mode::Compact).1;
+        let hold = content_hold(s, 0.0, 220.0, compact, 0.0);
+        let (h, _) = s.state_at(hold, 220.0, f64::from(compact), 0.0);
+        assert!(h <= f64::from(compact * SETTLE_RATIO) + 0.5 && h > f64::from(compact) * 1.3, "h {h}");
+        let old = {
+            let mut t = 0.0;
+            while s.state_at(t, 220.0, f64::from(compact), 0.0).0 > f64::from(compact) * 1.3 {
+                t += 1.0 / 240.0;
+            }
+            t
+        };
+        assert!(old - hold > 0.03, "earlier than at 1.3x: {hold} vs {old}");
+    }
+
+    #[test]
+    fn widening_text_waits_for_most_of_the_width() {
+        let s = Spring::SNAPPY;
+        let t = reach(s, 0.0, 150.0, 260.0, WIDEN_SHARE);
+        let (w, _) = s.state_at(t, 150.0, 260.0, 0.0);
+        assert!(w >= 150.0 + 0.9 * 110.0 - 0.5, "w {w}");
+        assert!(t > 0.05 && t < HOLD_MAX, "{t}");
+        assert_eq!(reach(s, 0.0, 260.0, 150.0, WIDEN_SHARE), 0.0, "narrowing never waits");
+        assert_eq!(reach(s, 0.0, 200.0, 200.5, WIDEN_SHARE), 0.0);
+        assert!((reach(s, 0.05, 150.0, 260.0, WIDEN_SHARE) - t - 0.05).abs() < 1e-9);
     }
 
     #[test]
