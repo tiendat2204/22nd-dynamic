@@ -395,11 +395,15 @@ pub struct Media {
     pub web_browsing_mode: bool,
     /// What the compact equalizer draws while media plays.
     pub visualizer_style: VisualizerStyle,
+    /// The output picker's Apps view: each app's own volume and mute. Off by
+    /// default on macOS (it asks for the audio-capture permission), on by
+    /// default on Windows (no permission).
+    pub per_app_volume: bool,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Media { web_browsing_mode: true, visualizer_style: VisualizerStyle::default() }
+        Media { web_browsing_mode: true, visualizer_style: VisualizerStyle::default(), per_app_volume: !cfg!(target_os = "macos") }
     }
 }
 

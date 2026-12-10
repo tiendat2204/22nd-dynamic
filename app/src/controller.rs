@@ -318,7 +318,7 @@ fn handle(ev: Event) {
             refresh();
             crate::settings::refresh_studio();
         }
-        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) => {}
+        Event::Device(_) | Event::Spectrum(_) | Event::Notification(_) | Event::Mixer(_) => {}
         Event::Hotkey(h) => crate::input::hotkey(h),
     }
 }

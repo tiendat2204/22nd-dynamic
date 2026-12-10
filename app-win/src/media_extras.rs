@@ -11,7 +11,7 @@
 use super::*;
 use crate::render::Weight;
 use dyn_core::OutputRow;
-use dyn_style::layout::{output_rect, picker, MediaChrome, PickerState, OUTPUT_GLYPH_PT};
+use dyn_style::layout::{output_rect, picker, MediaChrome, PickerState, PickerView, OUTPUT_GLYPH_PT};
 
 /// Row slots built once: enough for the tallest media page.
 const SLOTS: usize = 8;
@@ -119,7 +119,7 @@ impl MediaExtras {
             shuffle: d.has_media && d.shuffle.is_some(),
             repeat: d.has_media && d.repeat.is_some(),
             output,
-            picker: (output && self.open.get()).then(|| PickerState { rows: d.outputs.len(), first: self.first.get(), page_h }),
+            picker: (output && self.open.get()).then(|| PickerState { rows: d.outputs.len(), first: self.first.get(), page_h, view: PickerView::Outputs, apps: false }),
         }
     }
 

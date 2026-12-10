@@ -2303,6 +2303,7 @@ impl Island {
             shelf_count: self.shelf.count(),
             translation: d.has_translation,
             battery: d.monitor.battery.is_some(),
+            mixer: None,
         }
     }
 

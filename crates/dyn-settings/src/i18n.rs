@@ -189,6 +189,33 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("media.visualizer.pulse", "Pulse", "Nhịp đập", "脉冲"),
     ("media.visualizer.classic", "Classic", "Cổ điển", "经典"),
     ("media.visualizer.off", "Off", "Tắt", "关闭"),
+    // ---- per-app mixer
+    ("media.group.mixer", "Per-app volume", "Âm lượng từng ứng dụng", "按应用调节音量"),
+    ("media.per_app_volume", "Per-app volume", "Âm lượng từng ứng dụng", "按应用调节音量"),
+    (
+        "media.per_app_volume.desc",
+        "Set each app's volume under Apps in the output picker. macOS asks to allow audio recording; only apps you turn down or mute play through the island.",
+        "Chỉnh âm lượng từng ứng dụng ở mục Ứng dụng trong bảng chọn đầu ra. macOS sẽ hỏi quyền ghi âm thanh; chỉ ứng dụng bạn giảm hoặc tắt tiếng mới phát qua đảo.",
+        "在输出选择器的“应用”中调节每个应用的音量。macOS 会请求录制音频的权限；只有你调低或静音的应用才会经由灵动岛播放。",
+    ),
+    (
+        "media.per_app_volume.desc.win",
+        "Set each app's volume under Apps in the output picker, like the Windows volume mixer.",
+        "Chỉnh âm lượng từng ứng dụng ở mục Ứng dụng trong bảng chọn đầu ra, như bộ trộn âm lượng của Windows.",
+        "在输出选择器的“应用”中调节每个应用的音量，与 Windows 音量合成器相同。",
+    ),
+    ("media.per_app_volume.unsupported", "Needs macOS 14.4 or later.", "Cần macOS 14.4 trở lên.", "需要 macOS 14.4 或更高版本。"),
+    ("island.apps", "Apps", "Ứng dụng", "应用"),
+    ("island.mixer.empty", "No app is playing sound", "Không có ứng dụng nào đang phát", "没有应用在播放声音"),
+    (
+        "island.mixer.blocked",
+        "Allow 22nd Dynamic in Privacy & Security › Screen & System Audio Recording",
+        "Cho phép 22nd Dynamic trong Quyền riêng tư & Bảo mật › Ghi màn hình & âm thanh hệ thống",
+        "请在“隐私与安全性 › 录屏与系统录音”中允许 22nd Dynamic",
+    ),
+    ("island.mixer.volume", "{n} volume", "Âm lượng {n}", "{n} 音量"),
+    ("island.mixer.mute", "Mute", "Tắt tiếng", "静音"),
+    ("island.mixer.unmute", "Unmute", "Bật tiếng", "取消静音"),
     // ---- system
     ("system.subtitle", "Activities, startup and language.", "Hoạt động, khởi động và ngôn ngữ.", "活动、启动与语言。"),
     ("system.group.activities", "Activities", "Hoạt động", "活动"),

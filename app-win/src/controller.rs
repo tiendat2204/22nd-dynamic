@@ -446,6 +446,7 @@ fn handle(ev: Event) {
             }
         }
         Event::Hotkey(a) => crate::interact::on_hotkey(a),
+        Event::Mixer(_) => {}
     }
 }
 
@@ -795,6 +796,7 @@ impl Pointer {
                     action(&format!("output:{id}"));
                 }
             }
+            Control::PickerView(_) | Control::MixerLevel(..) | Control::MixerMute(_) => {}
         }
     }
 }

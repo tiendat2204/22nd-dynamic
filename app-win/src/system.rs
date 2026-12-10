@@ -291,6 +291,7 @@ impl SystemState {
             | Event::Device(_)
             | Event::Spectrum(_)
             | Event::Hotkey(_)
+            | Event::Mixer(_)
             | Event::Weather(_) => Reaction::default(),
         }
     }

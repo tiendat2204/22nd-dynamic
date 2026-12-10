@@ -14,6 +14,7 @@ pub mod hold;
 pub mod hotkey;
 pub mod input;
 pub mod karaoke;
+pub mod mixer;
 pub mod notice;
 pub mod paths;
 pub mod status;
@@ -70,6 +71,8 @@ pub enum Event {
     Hotkey(hotkey::HotkeyAction),
     /// Fresh weather for the chosen city (`weather.enabled`; about every 30 minutes).
     Weather(weather::WeatherNow),
+    /// The per-app mixer's apps (only while `media.per_app_volume` is on).
+    Mixer(mixer::MixerState),
 }
 
 // ---------------------------------------------------------------- notifications

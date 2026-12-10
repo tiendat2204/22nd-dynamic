@@ -180,6 +180,9 @@ pub struct PageState {
     /// The lyric row carries a translation line (the setting is on and the
     /// track's lyrics are bilingual): one more row under it.
     pub translation: bool,
+    /// The output picker shows its Apps view with this many apps: the media
+    /// page is at least as tall as the list ([`mixer::content_height`]).
+    pub mixer: Option<usize>,
 }
 
 /// Natural page heights, points, without the tab row (the macOS round-3
@@ -212,9 +215,16 @@ pub fn page_height(page: Page, state: PageState) -> f32 {
     use page_heights::*;
     match page {
         Page::Media if !state.has_media => NOT_PLAYING,
-        Page::Media if state.lyrics && state.translation => MEDIA_TRANSLATION,
-        Page::Media if state.lyrics => MEDIA_LYRICS,
-        Page::Media => MEDIA,
+        Page::Media => {
+            let natural = if state.lyrics && state.translation {
+                MEDIA_TRANSLATION
+            } else if state.lyrics {
+                MEDIA_LYRICS
+            } else {
+                MEDIA
+            };
+            state.mixer.map_or(natural, |n| natural.max(mixer::content_height(n)))
+        }
         Page::Shelf if state.shelf_count == 0 => SHELF_EMPTY,
         Page::Shelf => SHELF,
         Page::Timer => TIMER,
@@ -562,6 +572,26 @@ pub mod picker {
     const ROW_X: f32 = CONTENT_INSET - 8.0;
     /// Device glyph and checkmark size, points.
     pub const GLYPH_PT: f32 = 13.0;
+    /// The two captions of the title row while the mixer is on ("OUTPUT",
+    /// "APPS"): each switches the sheet's view.
+    pub const TAB_W: f32 = 96.0;
+    /// Room around a caption that still takes its click.
+    const TAB_SLOP: f32 = 5.0;
+
+    /// The caption of `view` (the left one is [`TITLE`]'s place).
+    pub fn view_tab(view: super::PickerView) -> Rect {
+        let x = match view {
+            super::PickerView::Outputs => TITLE.x,
+            super::PickerView::Apps => TITLE.x + TAB_W,
+        };
+        Rect::new(x, TITLE.y, TAB_W - 8.0, TITLE.h)
+    }
+
+    /// Where a click picks `view`'s caption.
+    pub fn view_tab_hit(view: super::PickerView) -> Rect {
+        let r = view_tab(view);
+        Rect::new(r.x - TAB_SLOP, r.y - TAB_SLOP, r.w + 2.0 * TAB_SLOP, r.h + 2.0 * TAB_SLOP)
+    }
 
     /// The sheet behind the rows for a page `page_h` tall.
     pub fn sheet(page_h: f32) -> Rect {
@@ -596,6 +626,81 @@ pub mod picker {
     pub fn visible(rows: usize, first: usize, page_h: f32) -> Range<usize> {
         let first = clamp_first(first, rows, page_h);
         first..(first + max_rows(page_h)).min(rows)
+    }
+}
+
+/// What the output picker sheet lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickerView {
+    /// The output devices.
+    #[default]
+    Outputs,
+    /// The per-app mixer: one row per app (icon, name, level slider, mute).
+    Apps,
+}
+
+/// The per-app mixer rows in the output picker's Apps view: the same row
+/// slots as the device list ([`picker::row`]), each with the app's icon, its
+/// name, a level slider (the progress bar's track and fill) and a mute
+/// toggle.
+pub mod mixer {
+    use super::{picker, Rect, TRACK_HOVER, TRACK_REST};
+
+    /// The app icon's square, points.
+    pub const ICON: f32 = 18.0;
+    pub const NAME_W: f32 = 104.0;
+    /// The mute toggle (speaker glyph at [`picker::GLYPH_PT`]).
+    pub const MUTE: (f32, f32) = (24.0, 20.0);
+    /// Rows the list grows the page for; more scroll.
+    pub const MAX_ROWS: usize = 6;
+    /// How far around the thin track a press still takes the slider.
+    const GRAB: (f32, f32) = (6.0, 9.0);
+
+    /// The parts of one mixer row.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct RowParts {
+        pub icon: Rect,
+        pub name: Rect,
+        /// The slider track at rest ([`track`] for the hovered height).
+        pub track: Rect,
+        pub mute: Rect,
+    }
+
+    /// The parts of the row in rect `r` ([`picker::row`]).
+    pub fn row_parts(r: Rect) -> RowParts {
+        let icon = Rect::new(r.x + 8.0, r.y + (r.h - ICON) / 2.0, ICON, ICON);
+        let name = Rect::new(icon.right() + 8.0, r.y + (r.h - 18.0) / 2.0, NAME_W, 18.0);
+        let mute = Rect::new(r.right() - 6.0 - MUTE.0, r.y + (r.h - MUTE.1) / 2.0, MUTE.0, MUTE.1);
+        let x = name.right() + 8.0;
+        let track = Rect::new(x, r.y + (r.h - TRACK_REST) / 2.0, mute.x - 8.0 - x, TRACK_REST);
+        RowParts { icon, name, track, mute }
+    }
+
+    /// The slider track of a row, growing about its centre while hovered or
+    /// dragged (as the progress bar does).
+    pub fn track(parts: &RowParts, hover: bool) -> Rect {
+        let t = parts.track;
+        let h = if hover { TRACK_HOVER } else { TRACK_REST };
+        Rect::new(t.x, t.y + (t.h - h) / 2.0, t.w, h)
+    }
+
+    /// Where a press takes the slider.
+    pub fn grab(parts: &RowParts) -> Rect {
+        let t = parts.track;
+        Rect::new(t.x - GRAB.0, t.y - GRAB.1, t.w + 2.0 * GRAB.0, t.h + 2.0 * GRAB.1)
+    }
+
+    /// The fraction of the track at `x` (same coordinates), clamped.
+    pub fn fraction_at(parts: &RowParts, x: f32) -> f32 {
+        ((x - parts.track.x) / parts.track.w).clamp(0.0, 1.0)
+    }
+
+    /// Media page height (under the tab row) that shows `rows` apps (at
+    /// least one: the "nothing playing" line; at most [`MAX_ROWS`]).
+    pub fn content_height(rows: usize) -> f32 {
+        let n = rows.clamp(1, MAX_ROWS) as f32;
+        // Caption, the rows, and the sheet's padding under the last one.
+        (picker::row(0).y - super::TAB_ROW) + (n - 1.0) * picker::ROW_PITCH + picker::ROW_H + 8.0
     }
 }
 
@@ -749,6 +854,12 @@ pub enum Control {
     Output,
     /// Row of the output picker: index into the picker's rows.
     Device(usize),
+    /// A caption of the picker's title row (the mixer is on): show that view.
+    PickerView(PickerView),
+    /// A mixer row's slider (index into the apps), at this fraction (0..=1).
+    MixerLevel(usize, f32),
+    /// A mixer row's mute toggle (index into the apps).
+    MixerMute(usize),
     /// The per-track lyric offset nudge: lyrics earlier (−), later (+), and
     /// its readout (back to 0). Callers hide them without lyrics.
     NudgeEarlier,
@@ -771,12 +882,16 @@ pub struct MediaChrome {
 /// An open output picker.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PickerState {
-    /// Devices listed.
+    /// Devices (Outputs view) or apps (Apps view) listed.
     pub rows: usize,
-    /// First device shown (scroll).
+    /// First row shown (scroll).
     pub first: usize,
     /// Height of the media page under the tab row.
     pub page_h: f32,
+    /// What the sheet lists.
+    pub view: PickerView,
+    /// The mixer is on: the title row has the Output / Apps captions.
+    pub apps: bool,
 }
 
 /// How far around the thin progress track a press still seeks (DIPs).
@@ -816,8 +931,23 @@ pub fn control_at_with(p: (f32, f32), pages: Rect, page: Page, chrome: &MediaChr
         return None;
     }
     if let Some(pk) = chrome.picker {
+        if pk.apps {
+            for view in [PickerView::Outputs, PickerView::Apps] {
+                if inside(picker::view_tab_hit(view), local) {
+                    return Some(Control::PickerView(view));
+                }
+            }
+        }
         let shown = picker::visible(pk.rows, pk.first, pk.page_h);
-        return shown.clone().enumerate().find(|&(slot, _)| inside(picker::row(slot), local)).map(|(_, i)| Control::Device(i));
+        let (slot, i) = shown.clone().enumerate().find(|&(slot, _)| inside(picker::row(slot), local))?;
+        if pk.view == PickerView::Outputs {
+            return Some(Control::Device(i));
+        }
+        let parts = mixer::row_parts(picker::row(slot));
+        if inside(parts.mute, local) {
+            return Some(Control::MixerMute(i));
+        }
+        return inside(mixer::grab(&parts), local).then(|| Control::MixerLevel(i, mixer::fraction_at(&parts, local.0)));
     }
     let m = (local.0, local.1 - TAB_ROW);
     let buttons = [
@@ -1073,7 +1203,7 @@ mod tests {
         let open = |rows, first| MediaChrome {
             output: true,
             shuffle: true,
-            picker: Some(PickerState { rows, first, page_h: EXPANDED.1 }),
+            picker: Some(PickerState { rows, first, page_h: EXPANDED.1, view: PickerView::Outputs, apps: false }),
             ..Default::default()
         };
         let centre = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
@@ -1087,6 +1217,65 @@ mod tests {
         assert_ne!(control_at_with(toggle, pages, Page::Media, &open(1, 0)), Some(Control::Toggle));
         let o = output_rect();
         assert_eq!(control_at_with(centre(o), pages, Page::Media, &open(3, 0)), Some(Control::Output));
+    }
+
+    #[test]
+    fn mixer_rows_hit_slider_mute_and_view_captions() {
+        let pages = Rect::new(0.0, 0.0, EXPANDED.0, TAB_ROW + EXPANDED.1);
+        let apps = |view| MediaChrome {
+            output: true,
+            picker: Some(PickerState { rows: 9, first: 1, page_h: EXPANDED.1, view, apps: true }),
+            ..Default::default()
+        };
+        let centre = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let parts = mixer::row_parts(picker::row(0));
+        // Scrolled by one: slot 0 is app 1.
+        assert_eq!(control_at_with(centre(parts.mute), pages, Page::Media, &apps(PickerView::Apps)), Some(Control::MixerMute(1)));
+        let t = parts.track;
+        assert_eq!(control_at_with((t.x + t.w / 4.0, t.y + 6.0), pages, Page::Media, &apps(PickerView::Apps)), Some(Control::MixerLevel(1, 0.25)));
+        assert_eq!(control_at_with((t.x - 5.0, t.y), pages, Page::Media, &apps(PickerView::Apps)), Some(Control::MixerLevel(1, 0.0)));
+        // The name is no control; the same spot is a device in the Outputs view.
+        assert_eq!(control_at_with(centre(parts.name), pages, Page::Media, &apps(PickerView::Apps)), None);
+        assert_eq!(control_at_with(centre(parts.name), pages, Page::Media, &apps(PickerView::Outputs)), Some(Control::Device(1)));
+        for view in [PickerView::Outputs, PickerView::Apps] {
+            let tab = centre(picker::view_tab(view));
+            assert_eq!(control_at_with(tab, pages, Page::Media, &apps(PickerView::Apps)), Some(Control::PickerView(view)));
+        }
+        // Mixer off: no captions to click.
+        let off = MediaChrome { picker: Some(PickerState { apps: false, ..apps(PickerView::Outputs).picker.unwrap() }), ..apps(PickerView::Outputs) };
+        assert_eq!(control_at_with(centre(picker::view_tab(PickerView::Apps)), pages, Page::Media, &off), None);
+    }
+
+    #[test]
+    fn mixer_row_parts_fit_the_row() {
+        let r = picker::row(0);
+        let p = mixer::row_parts(r);
+        assert!(p.icon.x >= r.x && p.mute.right() <= r.right());
+        assert!(p.name.right() < p.track.x && p.track.right() < p.mute.x);
+        assert!(p.track.w >= 120.0, "{:?}", p.track);
+        const { assert!(mixer::ICON >= MIN_GLYPH_PT) };
+        assert!(picker::view_tab(PickerView::Outputs).right() <= picker::view_tab(PickerView::Apps).x);
+        let hover = mixer::track(&p, true);
+        assert_eq!((hover.h, hover.y + hover.h / 2.0), (TRACK_HOVER, p.track.y + p.track.h / 2.0));
+    }
+
+    #[test]
+    fn mixer_list_grows_the_media_page() {
+        let st = PageState { has_media: true, ..PageState::default() };
+        for n in 0..=mixer::MAX_ROWS + 2 {
+            let h = page_height(Page::Media, PageState { mixer: Some(n), ..st });
+            // Every app up to the cap has its row; the page never shrinks.
+            assert!(picker::max_rows(h) >= n.clamp(1, mixer::MAX_ROWS), "{n} rows in {h}");
+            assert!(h >= page_heights::MEDIA);
+            let last = picker::row(n.clamp(1, mixer::MAX_ROWS) - 1);
+            assert!(last.bottom() <= picker::sheet(h).bottom(), "{n}");
+        }
+        assert_eq!(mixer::content_height(6), 210.0);
+        assert_eq!(page_height(Page::Media, PageState { mixer: Some(2), ..st }), page_heights::MEDIA);
+        assert_eq!(page_height(Page::Media, PageState { mixer: Some(6), ..st }), 210.0);
+        // Not playing: no picker, no growth.
+        assert_eq!(page_height(Page::Media, PageState { mixer: Some(6), has_media: false, ..st }), page_heights::NOT_PLAYING);
+        assert_eq!(mixer::fraction_at(&mixer::row_parts(picker::row(0)), -50.0), 0.0);
     }
 
     #[test]
@@ -1118,7 +1307,7 @@ mod tests {
 
     #[test]
     fn page_heights_follow_content() {
-        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false };
+        let st = |has_media, lyrics, shelf_count| PageState { has_media, lyrics, shelf_count, translation: false, battery: false, mixer: None };
         // Media unchanged: 178, + the three-line lyric area.
         assert_eq!(page_height(Page::Media, st(true, false, 0)), 178.0);
         assert_eq!(page_height(Page::Media, st(true, true, 0)), 178.0 + LYRIC_AREA);
@@ -1144,7 +1333,7 @@ mod tests {
     #[test]
     fn size_for_uses_the_page_height_when_given() {
         let with = |page, s| SizeInput { page, page_state: Some(s), ..input() };
-        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false };
+        let playing = PageState { has_media: true, lyrics: false, shelf_count: 0, translation: false, battery: false, mixer: None };
         let lyrics = PageState { lyrics: true, ..playing };
         // Media heights are today's.
         assert_eq!(size_for(Mode::Expanded, &with(Page::Media, playing)), (420.0, 206.0));
@@ -1302,7 +1491,7 @@ mod tests {
 
     #[test]
     fn translation_row_adds_height_under_the_lyric() {
-        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false };
+        let st = PageState { has_media: true, lyrics: true, shelf_count: 0, translation: true, battery: false, mixer: None };
         assert_eq!(page_height(Page::Media, st), page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         assert_eq!(page_heights::MEDIA_TRANSLATION, page_heights::MEDIA_LYRICS + TRANSLATION_ROW);
         // Only with the lyric row, only on the media page.
@@ -1403,7 +1592,7 @@ mod tests {
 
     #[test]
     fn system_page_height_follows_its_rows() {
-        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery };
+        let st = |battery| PageState { has_media: true, lyrics: true, shelf_count: 3, translation: true, battery, mixer: None };
         assert_eq!(page_height(Page::System, st(false)), page_heights::SYSTEM);
         assert_eq!(page_height(Page::System, st(true)), page_heights::SYSTEM_BATTERY);
         const { assert!(page_heights::SYSTEM_BATTERY > page_heights::SYSTEM) };
