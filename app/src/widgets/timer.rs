@@ -483,7 +483,7 @@ define_class!(
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         NSMenuItem::alloc(mtm),
-                        &NSString::from_str(&format!("{m} min")),
+                        &NSString::from_str(&super::strings::minutes_item(crate::settings::language(), m)),
                         Some(sel!(timerPick:)),
                         &NSString::from_str(""),
                     )
@@ -605,6 +605,11 @@ impl TimerView {
         let _ = iv.custom.set(custom);
     }
 
+    /// Re-set the page's text in the current language (Studio changed it).
+    pub fn localize(&self) {
+        self.sync(true);
+    }
+
     /// Refresh from the engine. `full` also re-syncs the ring animation and
     /// controls; the per-second tick only updates the text.
     fn sync(&self, full: bool) {
@@ -617,12 +622,15 @@ impl TimerView {
             self.correct_ring_drift();
             return;
         }
-        let status = match phase {
-            Phase::Ready => format!("FOCUS · {mins} MIN"),
-            Phase::Running { .. } => "FOCUSING".to_string(),
-            Phase::Paused { .. } => "PAUSED".to_string(),
-            Phase::Finished => "DONE".to_string(),
-        };
+        let status = super::strings::status_text(
+            crate::settings::language(),
+            match phase {
+                Phase::Ready => super::strings::Status::Ready(mins),
+                Phase::Running { .. } => super::strings::Status::Running,
+                Phase::Paused { .. } => super::strings::Status::Paused,
+                Phase::Finished => super::strings::Status::Finished,
+            },
+        );
         if let Some(s) = iv.status.get() {
             let (r, g, b) = ACCENT;
             let c = if matches!(phase, Phase::Running { .. } | Phase::Finished) { color(r, g, b, 1.0) } else { label_white(Label::Tertiary) };

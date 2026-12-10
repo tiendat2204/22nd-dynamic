@@ -351,6 +351,8 @@ pub struct Island {
     /// `--glass-merge` (macOS 26): island and bubble glass merged by an
     /// `NSGlassEffectContainerView` instead of the metaball mask.
     glass_merge: Option<GlassMerge>,
+    /// Language the Shelf / Timer pages' text was last set in.
+    page_language: Cell<Option<dyn_settings::Language>>,
 }
 
 /// The alert card's activity and its dwell (hover pauses it).
@@ -1454,6 +1456,12 @@ impl Island {
             g.setTintColor(Some(&tint));
         }
         self.rim.set_intensity(cfg.glass.rim_intensity as f32);
+        // Studio switched the language: the Shelf and Timer pages re-set their text.
+        let lang = cfg.system.language;
+        if self.page_language.replace(Some(lang)).is_some_and(|l| l != lang) {
+            self.shelf.localize();
+            self.timer.localize();
+        }
         // Ghost mode: hidden from screenshots and screen sharing.
         self.panel.setSharingType(if cfg.island.ghost_mode {
             objc2_app_kit::NSWindowSharingType::None
@@ -2032,6 +2040,7 @@ impl Island {
             alert_view,
             alert_arrived: Cell::new(false),
             glass_merge,
+            page_language: Cell::new(None),
         }
     }
 

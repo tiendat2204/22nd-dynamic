@@ -14,6 +14,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use super::strings;
+use crate::settings::language;
+
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly, Message, AllocAnyThread};
@@ -204,6 +207,9 @@ pub struct ShelfIvars {
     /// the island's height follows (`layout::page_height`).
     on_empty_change: RefCell<Option<Box<dyn Fn()>>>,
     count: OnceCell<Retained<NSTextField>>,
+    /// Header title ("Shelf") and the empty hint, re-set by [`ShelfView::localize`].
+    title: OnceCell<Retained<NSTextField>>,
+    hint: OnceCell<Retained<NSTextField>>,
     airdrop: OnceCell<Retained<NSButton>>,
     clear: OnceCell<Retained<NSButton>>,
     highlighted: Cell<bool>,
@@ -275,6 +281,8 @@ impl ShelfView {
             laid_out_empty: Cell::new(None),
             on_empty_change: RefCell::new(None),
             count: OnceCell::new(),
+            title: OnceCell::new(),
+            hint: OnceCell::new(),
             airdrop: OnceCell::new(),
             clear: OnceCell::new(),
             highlighted: Cell::new(false),
@@ -301,7 +309,7 @@ impl ShelfView {
         self.addSubview(&glyph);
 
         let title = label(mtm, 14.0, unsafe { NSFontWeightSemibold }, Label::Primary.alpha());
-        title.setStringValue(&NSString::from_str("Shelf"));
+        title.setStringValue(&NSString::from_str(strings::shelf_title(language())));
         title.setFrame(top_rect(46.0, HEADER_TOP + 4.0, 50.0, 18.0));
         self.addSubview(&title);
 
@@ -309,12 +317,12 @@ impl ShelfView {
         count.setFrame(top_rect(94.0, HEADER_TOP + 5.0, 90.0, 16.0));
         self.addSubview(&count);
 
-        let clear = pill_button(mtm, "Clear", "xmark", self, sel!(clearAll:));
+        let clear = pill_button(mtm, strings::clear(language()), "xmark", self, sel!(clearAll:));
         clear.setFrame(top_rect(W - 18.0 - 74.0, HEADER_TOP, 74.0, HEADER_H));
         self.addSubview(&clear);
 
         let airdrop_icon = if symbol("airdrop", 12.0).is_some() { "airdrop" } else { "square.and.arrow.up" };
-        let airdrop = pill_button(mtm, "AirDrop", airdrop_icon, self, sel!(airDrop:));
+        let airdrop = pill_button(mtm, strings::airdrop(language()), airdrop_icon, self, sel!(airDrop:));
         airdrop.setFrame(top_rect(W - 18.0 - 74.0 - 8.0 - 96.0, HEADER_TOP, 96.0, HEADER_H));
         self.addSubview(&airdrop);
 
@@ -339,7 +347,7 @@ impl ShelfView {
         tray.setFrame(rect(0.0, 52.0, zb.size.width, 34.0));
         empty.addSubview(&tray);
         let hint = label(mtm, 13.0, unsafe { NSFontWeightMedium }, Label::Secondary.alpha());
-        hint.setStringValue(&NSString::from_str("Drop files here"));
+        hint.setStringValue(&NSString::from_str(strings::drop_hint(language())));
         hint.setAlignment(NSTextAlignment::Center);
         hint.setFrame(rect(0.0, 26.0, zb.size.width, 18.0));
         empty.addSubview(&hint);
@@ -362,6 +370,8 @@ impl ShelfView {
         let _ = iv.zone.set(zone);
         let _ = iv.zone_view.set(zone_view.clone());
         let _ = iv.count.set(count);
+        let _ = iv.title.set(title);
+        let _ = iv.hint.set(hint);
         let _ = iv.airdrop.set(airdrop);
         let _ = iv.clear.set(clear);
     }
@@ -464,11 +474,7 @@ impl ShelfView {
         let n = items.len();
 
         if let Some(count) = iv.count.get() {
-            let text = match n {
-                0 => String::new(),
-                1 => "1 item".to_string(),
-                n => format!("{n} items"),
-            };
+            let text = strings::count_label(language(), n);
             count.setStringValue(&NSString::from_str(&text));
         }
         for b in [iv.airdrop.get(), iv.clear.get()].into_iter().flatten() {
@@ -539,6 +545,25 @@ impl ShelfView {
             set_label(c, ax::SHELF_CLEAR);
         }
         hide_images(self);
+    }
+
+    /// Re-set the page's text in the current language (Studio changed it).
+    pub fn localize(&self) {
+        let iv = self.ivars();
+        let lang = language();
+        if let Some(t) = iv.title.get() {
+            t.setStringValue(&NSString::from_str(strings::shelf_title(lang)));
+        }
+        if let Some(h) = iv.hint.get() {
+            h.setStringValue(&NSString::from_str(strings::drop_hint(lang)));
+        }
+        for (b, text) in [(iv.airdrop.get(), strings::airdrop(lang)), (iv.clear.get(), strings::clear(lang))] {
+            if let Some(b) = b {
+                let fg = b.contentTintColor().unwrap_or_else(|| label_white(Label::Primary));
+                b.setAttributedTitle(&styled(&format!(" {text}"), &medium_font(12.0), &fg));
+            }
+        }
+        self.render();
     }
 
     /// Tint the header pills' glyph and title white at `alpha` (hover reveal /
@@ -683,11 +708,8 @@ define_class!(
         fn menu_for_event(&self, _e: &NSEvent) -> Option<Retained<NSMenu>> {
             let mtm = self.mtm();
             let menu = NSMenu::new(mtm);
-            for (title, action) in [
-                ("Open", sel!(menuOpen:)),
-                ("Show in Finder", sel!(menuReveal:)),
-                ("Remove from Shelf", sel!(menuRemove:)),
-            ] {
+            let [open, reveal, remove] = strings::tile_menu(language());
+            for (title, action) in [(open, sel!(menuOpen:)), (reveal, sel!(menuReveal:)), (remove, sel!(menuRemove:))] {
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         NSMenuItem::alloc(mtm),

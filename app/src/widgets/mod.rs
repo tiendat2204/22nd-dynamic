@@ -13,6 +13,7 @@
 // Public API for the island integrator; not every item is wired yet.
 
 pub mod shelf;
+pub mod strings;
 pub mod system;
 pub mod timer;
 
