@@ -1479,7 +1479,7 @@ Shared (both apps):
 - `dyn_core::rex`: only the main program's record raises a card (a sub-agent's — a record whose parent
   exists — only when blocked); OSC 9;4 `progress_report` stands in for the root record until a real
   OSC 7501 record arrives; `desktop_notification` and `bell` become `RexOut::Notice` (one per block per
-  3 s; a bell only for a block not on screen); `RunningBlock` carries state, latest message, progress
+  3 s; a bell or notification is dropped by the app while its pane is in front); `RunningBlock` carries state, latest message, progress
   and `stale`; `StatusChange` carries `seen_key` and the block's `window_id` (`parse_view_windows`).
   `SeenSet` + `dyn_rex::seen` (`rex-seen.txt` in the data folder): a Done / Error the user saw (clicked,
   viewed the pane with Rex in front, Later) is never raised again, across relaunches and reconnects.
