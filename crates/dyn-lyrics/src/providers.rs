@@ -213,7 +213,8 @@ fn pick_speed_edit_original(q: &Query, results: &[LrclibRecord]) -> Option<Found
     originals.into_iter().find(|(_, d, _)| near(centre, *d)).map(|(_, _, f)| f.clone())
 }
 
-/// Highest-scoring accepted candidate that actually yields lyrics.
+/// Highest-scoring accepted candidate (against the query or a dashed-title
+/// reading of it) that actually yields lyrics.
 fn best<T>(
     q: &Query,
     items: &[T],
@@ -221,7 +222,7 @@ fn best<T>(
     found: impl Fn(&T) -> Option<Found>,
 ) -> Option<Found> {
     let mut scored: Vec<(f64, &T)> =
-        items.iter().filter_map(|it| q.score(&cand(it)).map(|s| (s, it))).collect();
+        items.iter().filter_map(|it| q.score_any(&cand(it)).map(|s| (s, it))).collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored.into_iter().find_map(|(_, it)| found(it))
 }
@@ -363,8 +364,9 @@ impl Provider for Netease {
             .and_then(|r| r.result)
             .map(|r| r.songs)
             .unwrap_or_default();
+        // A YouTube "A - B" title is scored under both readings too.
         let mut scored: Vec<(f64, &NeSong)> =
-            songs.iter().filter_map(|s| q.score(&s.candidate()).map(|sc| (sc, s))).collect();
+            songs.iter().filter_map(|s| q.score_any(&s.candidate()).map(|sc| (sc, s))).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         // Try the top few accepted songs; the best match is sometimes lyric-less.
         for (_, song) in scored.into_iter().take(3) {

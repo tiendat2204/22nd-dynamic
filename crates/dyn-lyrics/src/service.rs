@@ -182,8 +182,12 @@ impl Worker {
             }
         }
 
-        let q = Query::new(&job.title, &job.artist, &job.album, job.duration)
-            .with_video_id(job.video_id.as_deref());
+        let q = if job.video_id.is_some() {
+            Query::for_video(&job.title, &job.artist, &job.album, job.duration)
+        } else {
+            Query::new(&job.title, &job.artist, &job.album, job.duration)
+        }
+        .with_video_id(job.video_id.as_deref());
         let mut failed = false;
         for p in &self.providers {
             match p.fetch(&q) {

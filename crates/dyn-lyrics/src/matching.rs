@@ -6,6 +6,9 @@ use std::collections::HashSet;
 pub const MIN_TITLE_OVERLAP: f64 = 0.6;
 /// Maximum |duration difference| (seconds) when both durations are known.
 pub const MAX_DURATION_DIFF: f64 = 25.0;
+/// The same for a music video played in a browser (YouTube): intros, outros
+/// and skits make the video longer than the studio recording.
+pub const MAX_VIDEO_DURATION_DIFF: f64 = 60.0;
 
 /// Search query derived from what is playing.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +26,9 @@ pub struct Query {
     pub speed_edit: Option<SpeedEdit>,
     /// YouTube video id of the playing item, if the player exposes one.
     pub video_id: Option<String>,
+    /// A video playing in a browser (YouTube), id known or not: wider
+    /// duration tolerance, uploader channels don't count as the artist.
+    pub video: bool,
 }
 
 /// Direction of a speed edit.
@@ -141,7 +147,41 @@ impl Query {
             duration: (duration.is_finite() && duration > 0.0).then_some(duration),
             speed_edit,
             video_id: None,
+            video: false,
         }
+    }
+
+    /// Query for a video playing in a browser (YouTube / YouTube Music tab),
+    /// whose "artist" is often the uploader channel. The text-search fallback
+    /// when the tab's video id can't be read: an uploader channel that isn't
+    /// named in the title is dropped (the dashed title's
+    /// [`title_pair_variants`](Self::title_pair_variants) supply the artist),
+    /// and durations may differ by up to [`MAX_VIDEO_DURATION_DIFF`].
+    pub fn for_video(title: &str, artist: &str, album: &str, duration: f64) -> Self {
+        let mut q = Query::new(title, artist, album, duration);
+        q.video = true;
+        if is_uploader_channel(&q.artist, &q.title) {
+            q.artist.clear();
+            q.primary_artist.clear();
+        }
+        q
+    }
+
+    /// Largest accepted |duration difference| for this query.
+    pub fn max_duration_diff(&self) -> f64 {
+        if self.video {
+            MAX_VIDEO_DURATION_DIFF
+        } else {
+            MAX_DURATION_DIFF
+        }
+    }
+
+    /// Best score of `c` against this query and its dashed-title readings.
+    pub fn score_any(&self, c: &Candidate) -> Option<f64> {
+        std::iter::once(self.clone())
+            .chain(self.title_pair_variants())
+            .filter_map(|v| v.score(c))
+            .max_by(f64::total_cmp)
     }
 
     /// Attach the playing item's YouTube video id (ignored unless valid).
@@ -186,7 +226,8 @@ impl Query {
             _ => None,
         };
         let speed_edit = self.speed_edit.is_some();
-        if !speed_edit && diff.is_some_and(|d| d > MAX_DURATION_DIFF) {
+        let max_diff = self.max_duration_diff();
+        if !speed_edit && diff.is_some_and(|d| d > max_diff) {
             return None;
         }
         let artist_overlap = if self.artist.is_empty() || c.artist.is_empty() {
@@ -204,7 +245,7 @@ impl Query {
             return None;
         }
         let duration_score = match diff {
-            Some(d) if !speed_edit => 1.0 - d / MAX_DURATION_DIFF,
+            Some(d) if !speed_edit => 1.0 - d / max_diff,
             _ => 0.5,
         };
         Some(title_overlap * 2.0 + artist_overlap + duration_score)
@@ -255,6 +296,50 @@ fn is_generic_artist(a: &str) -> bool {
     ["youtube", "youtube browser tab", "youtube music"].contains(&a.trim().to_lowercase().as_str())
 }
 
+/// Words that mark an uploader channel rather than a performer.
+const CHANNEL_WORDS: &[&str] = &[
+    "entertainment", "ent", "records", "recordings", "music", "channel", "tv", "studio", "studios",
+    "media", "official", "label", "productions", "production", "network", "lyrics", "company",
+];
+
+/// The session's (cleaned) artist is the uploader channel of a video rather
+/// than its performer: it isn't named in the cleaned `title`, and either the
+/// title still carries its own "A - B" pair or the name reads like a channel
+/// ("… Entertainment", "… Records", "… TV"). " - Topic" / VEVO channels are
+/// the artist's own and were already cut to the name by [`clean_artist`].
+fn is_uploader_channel(artist: &str, title: &str) -> bool {
+    if normalize(artist).is_empty() || contains_words(title, artist) >= 1.0 {
+        return false;
+    }
+    split_dash(title).is_some() || normalize(artist).split(' ').any(|w| CHANNEL_WORDS.contains(&w))
+}
+
+/// Fold Latin diacritics (Vietnamese tones, đ, accents) on lowercase text,
+/// so "Mot Bai Hat" typed in a video title matches "Một Bài Hát".
+fn fold_diacritics(c: char) -> char {
+    const MAP: &[(&str, char)] = &[
+        ("àáâãäåāăąạảấầẩẫậắằẳẵặǎ", 'a'),
+        ("èéêëēĕėęěẹẻẽếềểễệ", 'e'),
+        ("ìíîïĩīĭįịỉǐ", 'i'),
+        ("òóôõöøōŏőơọỏốồổỗộớờởỡợǒ", 'o'),
+        ("ùúûüũūŭůűųưụủứừửữựǔ", 'u'),
+        ("ýÿŷỳỵỷỹ", 'y'),
+        ("çćĉċč", 'c'),
+        ("ďđ", 'd'),
+        ("ñńņňŉ", 'n'),
+        ("śŝşš", 's'),
+        ("źżž", 'z'),
+        ("ğĝġģ", 'g'),
+        ("ľĺļłŀ", 'l'),
+        ("ŕřŗ", 'r'),
+        ("ťţ", 't'),
+    ];
+    if c.is_ascii() {
+        return c;
+    }
+    MAP.iter().find(|(set, _)| set.contains(c)).map_or(c, |(_, base)| *base)
+}
+
 /// Drop zero-width / BOM characters (keeps ZWJ / ZWNJ) and fold fullwidth ASCII.
 fn fold_text(s: &str) -> String {
     s.chars()
@@ -301,6 +386,14 @@ pub fn clean_title_artist(title: &str, artist: &str) -> (String, String) {
     }
 
     title = remove_noise_brackets(&title);
+
+    // Japanese-style quoted title: "YOASOBI「夜に駆ける」Official Music Video".
+    if let Some((inner, outside)) = quoted_title(&title, &artist) {
+        if artist.is_empty() {
+            artist = clean_artist(&outside);
+        }
+        title = inner;
+    }
 
     // Leading "Artist - Title".
     if let Some((left, right)) = split_dash(&title) {
@@ -387,12 +480,13 @@ pub fn primary_artist(artist: &str) -> String {
     a.trim().to_string()
 }
 
-/// Lowercase, keep alphanumerics (any script), everything else becomes a space.
+/// Lowercase, fold Latin diacritics, keep alphanumerics (any script),
+/// everything else becomes a space.
 pub fn normalize(s: &str) -> String {
     let mapped: String = s
         .chars()
         .flat_map(char::to_lowercase)
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() { fold_diacritics(c) } else { ' ' })
         .collect();
     mapped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -445,6 +539,30 @@ fn split_all_dashes(s: &str) -> Vec<&str> {
     out.push(rest.trim());
     out.retain(|x| !x.is_empty());
     out
+}
+
+/// `「Title」` / `『Title』` / `【Title】` with only the artist (or nothing but
+/// noise) around it: `(title, text around it)`. 【】 also tags releases, so it
+/// counts only when the text around it names the known artist.
+fn quoted_title(title: &str, artist: &str) -> Option<(String, String)> {
+    for (open, close) in [('「', '」'), ('『', '』'), ('【', '】')] {
+        let Some(i) = title.find(open) else { continue };
+        let body = &title[i + open.len_utf8()..];
+        let Some(end) = body.find(close) else { continue };
+        let inner = tidy(&body[..end]);
+        if inner.is_empty() || has_noise_word(&inner) {
+            continue;
+        }
+        let outside = format!("{} {}", &title[..i], &body[end + close.len_utf8()..]);
+        let outside = tidy(&strip_trailing_noise(&remove_phrase_ci(&outside, "official")));
+        let names_artist = !artist.is_empty() && contains_words(&outside, artist) >= 1.0;
+        let fits = names_artist
+            || (open != '【' && (outside.is_empty() || (artist.is_empty() && !has_noise_word(&outside))));
+        if fits {
+            return Some((inner, outside));
+        }
+    }
+    None
 }
 
 /// Remove `(...)`, `[...]`, `【...】`, `（...）` groups that contain noise words.
@@ -626,7 +744,7 @@ mod tests {
     fn unicode_titles() {
         assert_eq!(ct("夜に駆ける (Official Video)", "YOASOBI").0, "夜に駆ける");
         assert_eq!(ct("Chúng Ta Của Hiện Tại | Official MV", "Sơn Tùng M-TP").0, "Chúng Ta Của Hiện Tại");
-        assert_eq!(normalize("Ánh Nắng, Của Anh!"), "ánh nắng của anh");
+        assert_eq!(normalize("Ánh Nắng, Của Anh!"), "anh nang cua anh");
     }
 
     #[test]
@@ -760,6 +878,75 @@ mod tests {
         assert_eq!(q.speed_edit, Some(SpeedEdit::Slowed));
         assert_eq!(q.title, "Song");
         assert!(q.score(&cand("Song", "A", Some(200.0))).is_some());
+    }
+
+    #[test]
+    fn vietnamese_without_tones_matches() {
+        // Uploads often drop the tones; LRCLIB / NetEase keep them.
+        let q = Query::new("Mot Bai Hat Khong Vui May (Official MV)", "Duc Phuc", "", 230.0);
+        assert!(q.score(&cand("Một Bài Hát Không Vui Mấy", "Đức Phúc", Some(231.0))).is_some());
+        assert_eq!(normalize("Đen Vâu"), "den vau");
+        assert_eq!(word_overlap("Lạ Lùng", "La Lung"), 1.0);
+    }
+
+    #[test]
+    fn japanese_quoted_titles() {
+        assert_eq!(ct("YOASOBI「夜に駆ける」Official Music Video", "YOASOBI"), ("夜に駆ける".into(), "YOASOBI".into()));
+        assert_eq!(ct("米津玄師『Lemon』", ""), ("Lemon".into(), "米津玄師".into()));
+        assert_eq!(ct("「怪物」", "YOASOBI").0, "怪物");
+        assert_eq!(ct("周杰倫 Jay Chou【告白氣球 Love Confession】Official MV", "周杰倫").0, "告白氣球 Love Confession");
+        // 【】 with no artist named around it is a tag, not the title.
+        assert_eq!(ct("Song 【Live Session】", "Someone").0, "Song 【Live Session】");
+        // Noise inside the quotes is still noise.
+        assert_eq!(ct("Ditto 【M/V】", "NewJeans").0, "Ditto");
+    }
+
+    #[test]
+    fn remix_and_feat_variants() {
+        let q = Query::new("Song (XYZ Remix) [Official Audio]", "A ft. B", "", 200.0);
+        assert_eq!((q.title.as_str(), q.artist.as_str()), ("Song (XYZ Remix)", "A"));
+        let remix = q.score(&cand("Song - XYZ Remix", "A, B", Some(201.0)));
+        assert!(remix.is_some(), "dash vs bracket remix tag");
+        assert!(q.score(&cand("Song", "A", Some(200.0))).is_none(), "the original isn't the remix");
+        let q = Query::new("Levitating (feat. DaBaby)", "Dua Lipa", "", 203.0);
+        assert!(q.score(&cand("Levitating (feat. DaBaby)", "Dua Lipa, DaBaby", Some(203.0))).is_some());
+        assert!(q.score(&cand("Levitating", "Dua Lipa", Some(204.0))).is_some());
+    }
+
+    #[test]
+    fn video_drops_uploader_channel() {
+        // Third-party uploader: artist comes from the dashed title instead.
+        let q = Query::for_video("Thành Đô - GUrbane | Official MV Lyrics", "ZuongZero Entertainment", "", 215.0);
+        assert!(q.video);
+        assert_eq!((q.title.as_str(), q.artist.as_str()), ("Thành Đô - GUrbane", ""));
+        assert!(q.score_any(&cand("GUrbane", "Thành Đô", Some(200.0))).is_some());
+        assert!(q.score(&cand("GUrbane", "Thành Đô", Some(200.0))).is_none(), "plain reading alone misses");
+        // A channel-looking name with no dash in the title.
+        let q = Query::for_video("Chúng Ta Của Hiện Tại", "Kiều Records", "", 300.0);
+        assert_eq!(q.artist, "");
+        // The artist's own channels stay.
+        let q = Query::for_video("Hello", "Adele - Topic", "", 295.0);
+        assert_eq!(q.artist, "Adele");
+        let q = Query::for_video("Sơn Tùng M-TP | CHÚNG TA CỦA HIỆN TẠI | OFFICIAL MUSIC VIDEO", "Sơn Tùng M-TP Official", "", 300.0);
+        assert_eq!((q.title.as_str(), q.artist.as_str()), ("CHÚNG TA CỦA HIỆN TẠI", "Sơn Tùng M-TP"));
+        let q = Query::for_video("Hello", "Adele", "", 295.0);
+        assert_eq!(q.artist, "Adele");
+        // Not a video: the channel is kept as before.
+        assert_eq!(Query::new("Chúng Ta Của Hiện Tại", "Kiều Records", "", 300.0).artist, "Kiều Records");
+    }
+
+    #[test]
+    fn video_duration_tolerance() {
+        // A music video runs ~40 s past the studio cut.
+        let q = Query::for_video("Bad Guy (Official Music Video)", "Billie Eilish", "", 234.0);
+        assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(194.0))).is_some());
+        assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(160.0))).is_none(), "beyond a minute");
+        let near = q.score(&cand("Bad Guy", "Billie Eilish", Some(230.0))).unwrap();
+        let far = q.score(&cand("Bad Guy", "Billie Eilish", Some(194.0))).unwrap();
+        assert!(near > far);
+        // Audio players keep the tight limit.
+        let q = Query::new("Bad Guy", "Billie Eilish", "", 234.0);
+        assert!(q.score(&cand("Bad Guy", "Billie Eilish", Some(194.0))).is_none());
     }
 
     #[test]

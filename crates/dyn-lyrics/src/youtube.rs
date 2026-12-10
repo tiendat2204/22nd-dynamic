@@ -62,12 +62,13 @@ impl Provider for Unison {
             return Ok(None);
         };
         let dur = q.duration.filter(|d| *d >= 15.0).map(|d| format!("{}", d.round() as i64));
+        let (song, artist) = unison_song_artist(q);
         let mut params: Vec<(&str, &str)> = vec![("v", vid)];
-        if !q.title.is_empty() {
-            params.push(("song", q.title.as_str()));
+        if !song.is_empty() {
+            params.push(("song", song.as_str()));
         }
-        if !q.primary_artist.is_empty() {
-            params.push(("artist", q.primary_artist.as_str()));
+        if !artist.is_empty() {
+            params.push(("artist", artist.as_str()));
         }
         if let Some(d) = &dur {
             params.push(("duration", d.as_str()));
@@ -89,6 +90,19 @@ impl Provider for Unison {
         }
         Ok(Some(Found { lines, duration: q.duration, video_timed: data.video_id.as_deref() == Some(vid) }))
     }
+}
+
+/// Song and artist sent to Unison. Without a performer (an uploader channel
+/// was dropped) a dashed "Artist - Song" title is split the YouTube way, so
+/// the server's title / artist match gets real names instead of the whole
+/// upload title.
+fn unison_song_artist(q: &Query) -> (String, String) {
+    if q.primary_artist.is_empty() {
+        if let [_, artist_first] = q.title_pair_variants().as_slice() {
+            return (artist_first.title.clone(), artist_first.primary_artist.clone());
+        }
+    }
+    (q.title.clone(), q.primary_artist.clone())
 }
 
 // ------------------------------------------------------------------ TTML
@@ -725,6 +739,21 @@ mod tests {
         assert_eq!(Unison::new(net(missing)).fetch(&q(Some("xTvyyoF_LZY"))).unwrap(), None);
         let down = FakeHttp::new(|_, _| status(503));
         assert!(Unison::new(net(down)).fetch(&q(Some("xTvyyoF_LZY"))).is_err());
+    }
+
+    #[test]
+    fn unison_gets_names_not_the_upload_title() {
+        let q = Query::for_video("Phương Ly - Mặt Mộc | Official MV", "Kiều Entertainment", "", 240.0);
+        assert_eq!(unison_song_artist(&q), ("Mặt Mộc".into(), "Phương Ly".into()));
+        let q = Query::for_video("Hello (Official Video)", "Adele", "", 295.0);
+        assert_eq!(unison_song_artist(&q), ("Hello".into(), "Adele".into()));
+        let http = FakeHttp::new(|_, q| {
+            assert!(q.contains(&("song", "Mặt Mộc")) && q.contains(&("artist", "Phương Ly")), "{q:?}");
+            status(404)
+        });
+        let q = Query::for_video("Phương Ly - Mặt Mộc | Official MV", "Kiều Entertainment", "", 240.0)
+            .with_video_id(Some("xTvyyoF_LZY"));
+        assert_eq!(Unison::new(net(http)).fetch(&q).unwrap(), None);
     }
 
     /// Manual: `cargo test -p dyn-lyrics -- --ignored live_`
