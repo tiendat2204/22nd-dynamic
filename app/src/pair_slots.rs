@@ -10,12 +10,14 @@
 //! the equalizer loop, content transitions; the value text is set at most
 //! once a second (a running timer) and only rolls the digits that change.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use dyn_core::pair::Side;
 use objc2::rc::Retained;
+use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{NSAccessibility, NSColor, NSFont, NSFontWeightSemibold, NSImageScaling, NSImageView, NSTextAlignment, NSTextField, NSView};
 use objc2_core_foundation::CGFloat;
-use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::kCACornerCurveContinuous;
 
 use dyn_style::look::Label;
@@ -59,6 +61,47 @@ pub(super) struct PairViews {
     pub lead: SlotView,
     pub trail: SlotView,
     pub divider: Retained<NSView>,
+    /// VoiceOver's two buttons, one over each side (`PairAxView`).
+    ax: [Retained<PairAxView>; 2],
+}
+
+pub struct PairAxIvars {
+    side: Cell<Side>,
+}
+
+define_class!(
+    /// One side of the pair for VoiceOver: a button over the side's region
+    /// whose press does what a click on that side does (its own action, else
+    /// its page). Draws nothing and never takes the pointer.
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PairAxIvars]
+    pub struct PairAxView;
+
+    unsafe impl NSObjectProtocol for PairAxView {}
+
+    impl PairAxView {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
+            None
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn ax_press(&self) -> bool {
+            let side = self.ivars().side.get();
+            super::with(|i| i.press_pair_side(side)).unwrap_or(false)
+        }
+    }
+);
+
+impl PairAxView {
+    fn new(mtm: MainThreadMarker, side: Side) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PairAxIvars { side: Cell::new(side) });
+        let v: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        v.setAccessibilityElement(false);
+        v.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityButtonRole }));
+        v
+    }
 }
 
 impl SlotView {
@@ -160,7 +203,6 @@ impl SlotView {
         if lead_line {
             super::set_text_if_changed(&self.text, &side.lead);
         }
-        crate::accessibility::set_label(&self.root, &side.label);
     }
 
     fn set_icon(&self, name: &str, points: CGFloat, tint: &NSColor) {
@@ -226,7 +268,6 @@ impl SlotView {
     /// `animate`, else at once.
     pub fn present(&self, on: bool, animate: bool) {
         let l = layer(&self.root);
-        self.root.setAccessibilityElement(on);
         if !on {
             // Nothing loops on the render server for a side that is gone.
             self.ring.stop();
@@ -260,6 +301,13 @@ impl SlotView {
     }
 }
 
+fn side_index(side: Side) -> usize {
+    match side {
+        Side::Leading => 0,
+        Side::Trailing => 1,
+    }
+}
+
 /// Where a side's parts go, in island coordinates.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Parts {
@@ -279,9 +327,33 @@ impl PairViews {
         parent.addSubview(&divider);
         let lead = SlotView::build(mtm, parent, NSTextAlignment::Right);
         let trail = SlotView::build(mtm, parent, NSTextAlignment::Left);
-        let v = PairViews { lead, trail, divider };
+        // Over everything else in the compact root (VoiceOver's order: leading first).
+        let ax = [PairAxView::new(mtm, Side::Leading), PairAxView::new(mtm, Side::Trailing)];
+        for a in &ax {
+            parent.addSubview(a);
+        }
+        let v = PairViews { lead, trail, divider, ax };
         v.restyle(false);
         v
+    }
+
+    /// VoiceOver's button for `side`: over `region` (island coordinates, the
+    /// island `h` high).
+    pub fn set_ax_frame(&self, side: Side, region: tok_layout::Rect, h: CGFloat) {
+        self.ax[side_index(side)].setFrame(flip(region, h));
+    }
+
+    /// VoiceOver's buttons: each side's words while paired (`labels`), else none.
+    pub fn set_ax(&self, labels: Option<(&str, &str)>) {
+        for (n, a) in self.ax.iter().enumerate() {
+            let label = labels.map(|(l, t)| if n == 0 { l } else { t });
+            a.setAccessibilityElement(label.is_some());
+            if let Some(l) = label {
+                if a.accessibilityLabel().is_none_or(|on| on.to_string() != l) {
+                    a.setAccessibilityLabel(Some(&NSString::from_str(l)));
+                }
+            }
+        }
     }
 
     /// The hairline's colour: white 15 % on glass, grey 25 % on the solid

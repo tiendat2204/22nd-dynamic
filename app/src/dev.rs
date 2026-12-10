@@ -467,6 +467,9 @@ fn show_port(card: &PortCard) -> u64 {
             click: open.clone(),
             buttons: Some(CardButtons {
                 primary: open.as_ref().map(|_| t("dev.ports.open").to_string()),
+                // A dev server's Open: the arrow on the attention blue (as Windows).
+                glyph: Some(dyn_style::dev::FOCUS_HINT_ICON.into()),
+                fill: None,
                 on_primary: open.unwrap_or_default(),
                 close_label: t("dev.ports.dismiss").into(),
                 on_close: format!("{PORT_DISMISS_PREFIX}{}", card.port),
@@ -652,6 +655,8 @@ fn on_status(ch: &StatusChange) {
         status: Some(card.status),
         detail: Some(card.subtitle),
         click: focus_click(&ch.session_id, &ch.block_id),
+        // The time it came trails the card (as Windows).
+        timed: true,
         ..Default::default()
     };
     let shown = with_actions(&activity, &ch.session_id, &ch.block_id, &ch.window_id);
@@ -790,6 +795,7 @@ fn on_notice(n: &dyn_core::rex::RexNotice) {
         status: Some(status),
         detail: Some(sub),
         click: focus_click(&n.session_id, &n.block_id),
+        timed: true,
         ..Default::default()
     };
     controller::show_activity_keyed(Kind::DevStatus, key, a, DEV_DONE_SECS);

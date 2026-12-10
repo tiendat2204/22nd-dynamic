@@ -189,6 +189,9 @@ fn card(m: &Meeting, texts: &style::Texts, secs: f64) -> Activity {
         status: Some(style::CARD_STATUS),
         buttons: Some(CardButtons {
             primary: m.join.as_ref().map(|_| t("calendar.join").to_string()),
+            // The camera and the word on a green capsule (as Windows).
+            glyph: Some(dyn_style::calendar::JOIN_GLYPH.into()),
+            fill: Some(dyn_style::look::SYSTEM_GREEN),
             on_primary: "calendar-join".into(),
             close_label: t("calendar.dismiss").into(),
             on_close: "calendar-dismiss".into(),

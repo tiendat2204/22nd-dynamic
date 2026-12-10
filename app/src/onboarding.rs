@@ -134,11 +134,12 @@ fn show_card() {
             detail: Some(subtitle),
             buttons: Some(CardButtons {
                 primary: Some(t("whatsnew.open").into()),
+                glyph: None,
+                fill: None,
                 on_primary: "whats-new-open".into(),
                 close_label: t("whatsnew.later").into(),
                 on_close: "whats-new-later".into(),
             }),
-            secondary: Some(t("whatsnew.later").into()),
             dwell: Some(dyn_onboard::CARD_SECS),
             speech: Some(title),
             ..Default::default()

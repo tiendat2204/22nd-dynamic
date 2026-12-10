@@ -598,13 +598,10 @@ mod libc_time {
     }
 }
 
-/// Update the clock now and again at the start of every minute.
+/// Update the clock now and again at the start of every minute: the idle
+/// line only (`Island::set_clock`; nothing drawn while the island is hidden).
 fn tick_clock() {
-    island::with(|i| {
-        let mut d = i.display_snapshot();
-        d.clock = clock_string();
-        i.set_display(d);
-    });
+    island::with(|i| i.set_clock(clock_string()));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

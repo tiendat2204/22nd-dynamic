@@ -63,10 +63,13 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// Launch: schedule the first automatic check.
+/// Launch: schedule the first automatic check (the tick is armed only while
+/// automatic checks are on; `on_settings` arms it when they are turned on).
 pub fn start() {
     STATE.with(|s| s.borrow_mut().due = now() + state::launch_delay(state::seed()));
-    arm_tick(state::LAUNCH_DELAY_SECS + state::LAUNCH_JITTER_SECS + 1.0);
+    if settings::read(|c| c.updates.auto_check) {
+        arm_tick(state::LAUNCH_DELAY_SECS + state::LAUNCH_JITTER_SECS + 1.0);
+    }
 }
 
 /// The schedule's tick: check when due (and the setting is on).
@@ -94,7 +97,10 @@ fn arm_tick(after: f64) {
 /// (a no-op while it runs).
 pub fn on_settings(cfg: &settings::Config) {
     if cfg.updates.auto_check {
-        arm_tick(TICK_SECS);
+        // Due sooner than a tick (turned on before the launch check ran): then.
+        let due = STATE.with(|s| s.borrow().due);
+        let wait = if due > 0.0 { (due - now()).clamp(5.0, TICK_SECS) } else { TICK_SECS };
+        arm_tick(wait);
     }
 }
 
@@ -176,11 +182,14 @@ fn show_card(r: &Release) {
             detail: Some(texts.subtitle),
             buttons: Some(CardButtons {
                 primary: Some(t("update.update").into()),
+                // The arrow and the word on the download blue (as Windows);
+                // Later is the hover ×.
+                glyph: Some(dyn_style::update::GLYPH.into()),
+                fill: Some(dyn_style::download::TINT),
                 on_primary: INSTALL.into(),
                 close_label: t("update.later").into(),
                 on_close: LATER.into(),
             }),
-            secondary: Some(t("update.later").into()),
             dwell: Some(dyn_style::update::CARD_SECS),
             speech: Some(texts.speech),
             ..Default::default()

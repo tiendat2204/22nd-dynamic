@@ -110,10 +110,12 @@ pub struct Activity {
     /// becomes a badge on the logo's corner. `icon` stays the activity's
     /// glyph name (VoiceOver wording, effects).
     pub logo: Option<String>,
-    /// The update card (`dyn_style::update`): a labelled secondary button
-    /// ("Later", firing `buttons.on_close`) in place of the ×, the primary
-    /// on the system accent, and the card as wide as its title needs.
-    pub secondary: Option<String>,
+    /// The plain alert card's trailing slot (Apple's trailing presentation):
+    /// a battery level, a charger's watts.
+    pub trailing: Option<String>,
+    /// A developer / agent card: the time it came trails it (when no
+    /// `trailing` value does).
+    pub timed: bool,
     /// An app bundle whose icon fills the card's glyph tile (the hot
     /// process card, `crate::hot`), untinted on a clear tile.
     pub app_icon: Option<String>,
@@ -154,12 +156,17 @@ impl Activity {
     }
 }
 
-/// The alert card's buttons (`dyn_style::calendar::card_rects`): an
-/// optional labelled primary button and a × that dismisses.
+/// An action card's buttons (`polish::action_rects`): an optional action
+/// capsule at the card's trailing end and a × on the tile's corner that
+/// shows on hover (VoiceOver reaches it any time).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardButtons {
-    /// The primary button's label ("Join"); `None` = only the ×.
+    /// The action's label ("Join"); `None` = only the ×.
     pub primary: Option<String>,
+    /// The glyph before the label (a meeting's camera, Update's arrow).
+    pub glyph: Option<String>,
+    /// The capsule's fill; `None`: the card's status tint.
+    pub fill: Option<(f64, f64, f64)>,
     /// Action fired by the primary button.
     pub on_primary: String,
     /// What VoiceOver calls the × ("Dismiss").
@@ -502,6 +509,23 @@ pub struct Island {
     pair_press: Cell<Option<Side>>,
     pair_scaled: Cell<Option<Side>>,
     pair_hover: Cell<Option<Side>>,
+    /// A clock minute / lyric line came while hidden: drawn on the next show.
+    clock_stale: Cell<bool>,
+    lyric_stale: Cell<bool>,
+}
+
+/// The lyric parts of the display ([`Island::set_lyric`]: a line change
+/// redraws only these).
+#[derive(Clone, Debug, Default)]
+pub struct LyricLine {
+    pub lyric: Option<String>,
+    /// The multi-line pill's next lines.
+    pub next: Vec<String>,
+    pub translation: Option<String>,
+    pub prev: Option<String>,
+    pub after: Option<String>,
+    pub idx: Option<usize>,
+    pub karaoke: Option<dyn_core::karaoke::LineFill>,
 }
 
 /// The alert card's activity and its dwell (hover pauses it).
@@ -510,8 +534,10 @@ struct AlertCard {
     dwell: dyn_style::alert::Dwell,
     /// The compact command card's layout (measured once on arrival).
     cmd: Option<dyn_style::dev::CommandRects>,
-    /// The update card's layout (`Activity::secondary`; measured on arrival).
-    wide: Option<dyn_style::update::CardRects>,
+    /// An action card's layout (`Activity::buttons`; measured on arrival).
+    action: Option<crate::polish::ActionRects>,
+    /// The time it came ("9:41"), for a timed card's trailing slot.
+    came: Option<String>,
 }
 
 /// Alert card content: a concentric tile with the glyph, title, subtitle.
@@ -550,10 +576,9 @@ struct AlertView {
     /// The status badge on a dev tool's logo (`Activity::logo`): the status
     /// glyph on a disc of the card's surface, at the logo's corner.
     badge: Retained<NSImageView>,
-    /// The update card's buttons (`Activity::secondary`): Later (a quiet
-    /// capsule, the card's close action) and Update (the accent, primary).
-    upd_later: Retained<NSButton>,
-    upd_update: Retained<NSButton>,
+    /// The plain card's trailing value (a level, the time it came): tabular
+    /// digits, secondary, right-aligned in the slot.
+    trailing: Retained<NSTextField>,
     /// `Activity::stacked`: Later over Mute in the trailing slot.
     stacked: [Retained<NSButton>; 2],
 }
@@ -1780,19 +1805,25 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     primary.setWantsLayer(true);
     primary.setFont(Some(&NSFont::systemFontOfSize_weight(CGFloat::from(dyn_style::calendar::JOIN_PT), unsafe { NSFontWeightSemibold })));
     primary.setContentTintColor(Some(&ramp(Label::Primary)));
+    primary.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
     {
         let l = layer(&primary);
         let (r, g, b) = dyn_style::look::SYSTEM_GREEN;
         l.setBackgroundColor(Some(&color(r, g, b, 0.9).CGColor()));
-        l.setCornerRadius(CGFloat::from(dyn_style::calendar::BUTTON_H) / 2.0);
+        l.setCornerRadius(CGFloat::from(crate::polish::ACTION_H) / 2.0);
         l.setCornerCurve(unsafe { kCACornerCurveContinuous });
     }
-    let close = symbol_button(mtm, "xmark", 11.0, host, sel!(actionCardClose:));
+    // The ×: a dark disc with a hairline (it sits over the tile's corner),
+    // shown while the pointer is over the card.
+    let close = symbol_button(mtm, "xmark", 9.0, host, sel!(actionCardClose:));
     close.setWantsLayer(true);
     {
         let l = layer(&close);
-        l.setBackgroundColor(Some(&ramp(Label::Quaternary).CGColor()));
-        l.setCornerRadius(CGFloat::from(dyn_style::calendar::CLOSE) / 2.0);
+        l.setBackgroundColor(Some(&color(0.18, 0.18, 0.2, 0.96).CGColor()));
+        l.setCornerRadius(CGFloat::from(crate::polish::CLOSE_SIDE) / 2.0);
+        l.setBorderWidth(0.5);
+        l.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.22).CGColor()));
+        l.setOpacity(0.0);
     }
     for b in [&primary, &close] {
         b.setHidden(true);
@@ -1904,14 +1935,13 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         b.setHidden(true);
         root.addSubview(b);
     }
-    // The update card's pair (hidden on other cards).
-    let upd_later = ask_button(host, sel!(actionCardClose:), dyn_style::agent::ButtonStyle::Secondary);
-    let upd_update = ask_button(host, sel!(actionCardPrimary:), dyn_style::agent::ButtonStyle::Primary);
-    for b in [&upd_later, &upd_update] {
-        layer(b).setCornerRadius(CGFloat::from(dyn_style::calendar::BUTTON_H) / 2.0);
-        b.setHidden(true);
-        root.addSubview(b);
-    }
+    // The plain card's trailing value (hidden on other cards).
+    let trailing = mono_label(mtm, 15.0, 1.0);
+    trailing.setTextColor(Some(&ramp(Label::Secondary)));
+    trailing.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+    trailing.setHidden(true);
+    crate::accessibility::set_decorative(&trailing);
+    root.addSubview(&trailing);
     root.setAccessibilityElement(true);
     root.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
     layer(&root).setOpacity(0.0);
@@ -1939,10 +1969,14 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
         cmd_bar,
         cmd_fill,
         badge,
-        upd_later,
-        upd_update,
+        trailing,
         stacked,
     }
+}
+
+/// The alert card's subtitle: the detail, else the status's word.
+fn alert_subtitle(a: &Activity) -> String {
+    a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default()
 }
 
 /// The command label shows its text in `rows` lines (no wrapped overflow):
@@ -2910,6 +2944,8 @@ impl Island {
             pair_press: Cell::new(None),
             pair_scaled: Cell::new(None),
             pair_hover: Cell::new(None),
+            clock_stale: Cell::new(false),
+            lyric_stale: Cell::new(false),
         }
     }
 
@@ -3802,8 +3838,9 @@ impl Island {
             dwell.pause(now);
         }
         let cmd = act.command.as_ref().map(|c| self.measure_command(&act.text, c));
-        let wide = self.measure_update(&act);
-        *self.alert.borrow_mut() = Some(AlertCard { act, dwell, cmd, wide });
+        let action = self.measure_action(&act);
+        let came = act.timed.then(|| crate::app::clock_at(std::time::SystemTime::now()));
+        *self.alert.borrow_mut() = Some(AlertCard { act, dwell, cmd, action, came });
         self.alert_arrived.set(replacing);
         self.arm_alert();
     }
@@ -3828,22 +3865,27 @@ impl Island {
         dyn_style::dev::command_rects(title_w, trailing_w, line_w, c.hint)
     }
 
-    /// The update card's layout (`Activity::secondary`), measured in the
-    /// card's own fonts; `None` for other cards.
-    fn measure_update(&self, act: &Activity) -> Option<dyn_style::update::CardRects> {
-        let later = act.secondary.as_deref()?;
-        let update = act.buttons.as_ref().and_then(|b| b.primary.as_deref()).unwrap_or_default();
+    /// An action card's layout (`Activity::buttons`: the capsule at the
+    /// trailing end, the × on the tile), measured in the card's own fonts;
+    /// `None` for other cards.
+    fn measure_action(&self, act: &Activity) -> Option<crate::polish::ActionRects> {
+        let b = act.buttons.as_ref().filter(|_| act.ask.is_none() && act.command.is_none())?;
         let v = &self.alert_view;
         v.title.setFont(Some(&alert_title_font(act.mono)));
         v.title.setStringValue(&NSString::from_str(&act.text));
         let title_w = label_width(&v.title) as f32;
-        let button_w = |b: &NSButton, s: &str| {
-            b.setTitle(&NSString::from_str(s));
-            b.fittingSize().width.ceil() as f32
-        };
-        let later_w = button_w(&v.upd_later, later);
-        let update_w = button_w(&v.upd_update, update);
-        Some(dyn_style::update::card_rects(title_w, later_w, update_w))
+        let capsule_w = b.primary.as_deref().map(|label| {
+            self.dress_primary(label, b.glyph.as_deref());
+            v.primary.fittingSize().width.ceil() as f32 + 2.0 * dyn_style::calendar::JOIN_PAD
+        });
+        Some(crate::polish::action_rects(capsule_w, title_w, alert_subtitle(act).is_empty()))
+    }
+
+    /// The action capsule's label and glyph.
+    fn dress_primary(&self, label: &str, glyph: Option<&str>) {
+        let p = &self.alert_view.primary;
+        p.setTitle(&NSString::from_str(label));
+        p.setImage(glyph.and_then(|g| symbol(g, 11.0)).as_deref());
     }
 
     /// The live key of the card up, if it is a live card.
@@ -3862,11 +3904,11 @@ impl Island {
     fn update_live_card(&self, act: Activity) -> bool {
         let before = self.card_size();
         let cmd = act.command.as_ref().map(|c| self.measure_command(&act.text, c));
-        let wide = self.measure_update(&act);
+        let action = self.measure_action(&act);
         if let Some(card) = self.alert.borrow_mut().as_mut() {
             card.act = act;
             card.cmd = cmd;
-            card.wide = wide;
+            card.action = action;
         }
         self.render_alert();
         self.card_size() != before
@@ -3921,7 +3963,26 @@ impl Island {
         if !inside {
             self.arm_alert();
         }
+        self.show_close(inside, true);
         held
+    }
+
+    /// An action card's × shows only while the pointer is over the card
+    /// (Apple / Rex); hidden it still takes VoiceOver's press.
+    fn show_close(&self, on: bool, animate: bool) {
+        let l = layer(&self.alert_view.close);
+        let to = if on { 1.0 } else { 0.0 };
+        if (l.opacity() - to).abs() < f32::EPSILON {
+            return;
+        }
+        if animate {
+            motion::fade(&l, to, timing::RIM_FADE, 0.0);
+        } else {
+            motion::no_actions(|| {
+                l.removeAllAnimations();
+                l.setOpacity(to);
+            });
+        }
     }
 
     /// Fill the card from its activity: the glyph on a tile of its status
@@ -3982,20 +4043,34 @@ impl Island {
         };
         layer(&v.tile).setBackgroundColor(Some(&tile_fill.CGColor()));
         v.badge.setHidden(cmd.is_none() || (logo.is_none() && cmd_status.is_none()));
-        let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
+        let subtitle = alert_subtitle(a);
         v.title.setStringValue(&NSString::from_str(&a.text));
         v.title.setFont(Some(&alert_title_font(a.mono)));
         v.subtitle.setStringValue(&NSString::from_str(&subtitle));
-        match c.wide {
-            Some(r) => self.layout_update_buttons(&r, a),
-            None => {
-                self.layout_card_buttons(a.buttons.as_ref());
-                v.upd_later.setHidden(true);
-                v.upd_update.setHidden(true);
+        // The plain card's trailing slot: its value, else the time it came.
+        let plain = c.action.is_none() && a.buttons.is_none() && a.ask.is_none() && cmd.is_none() && a.stacked.is_empty();
+        let trailing = crate::polish::alert_trailing(a.trailing.as_deref(), c.came.as_deref()).filter(|_| plain);
+        v.trailing.setHidden(trailing.is_none());
+        let slot_w = match &trailing {
+            Some(t) => {
+                v.trailing.setStringValue(&NSString::from_str(t));
+                let w = crate::polish::trailing_slot_w(label_width(&v.trailing) as f32);
+                v.trailing.setFrame(flip(crate::polish::trailing_rect(w), CGFloat::from(dyn_style::alert::SIZE.1)));
+                w
             }
+            None => 0.0,
+        };
+        match c.action {
+            Some(r) => self.layout_action(&r, a),
+            None => self.layout_plain(slot_w, subtitle.is_empty()),
         }
-        self.layout_stacked(&a.stacked, c.wide.is_none() && a.buttons.is_none() && a.ask.is_none() && cmd.is_none());
-        let words = if subtitle.is_empty() { a.text.clone() } else { format!("{}, {}", a.text, subtitle) };
+        self.layout_stacked(&a.stacked, c.action.is_none() && a.buttons.is_none() && a.ask.is_none() && cmd.is_none());
+        let words = match &trailing {
+            Some(t) if !subtitle.is_empty() => format!("{}, {subtitle}, {t}", a.text),
+            Some(t) => format!("{}, {t}", a.text),
+            None if subtitle.is_empty() => a.text.clone(),
+            None => format!("{}, {}", a.text, subtitle),
+        };
         // The status badge's tint (the command card's).
         let status_tint = color(r, g, b, 1.0);
         // The ask card: its own layout (`dyn_style::agent`) and the buttons.
@@ -4130,33 +4205,42 @@ impl Island {
         crate::accessibility::set_label(&v.root, &words);
     }
 
-    /// Place the card's buttons (or hide them) and fit the text column
-    /// before them (`dyn_style::calendar::card_rects`).
-    fn layout_card_buttons(&self, buttons: Option<&CardButtons>) {
+    /// A card without buttons: the text column before the trailing slot
+    /// (`slot_w`, 0: none), a lone title centred.
+    fn layout_plain(&self, slot_w: f32, one_line: bool) {
         let v = &self.alert_view;
         let h = CGFloat::from(dyn_style::alert::SIZE.1);
-        let Some(b) = buttons else {
-            let r = dyn_style::alert::rects();
-            v.title.setFrame(flip(r.title, h));
-            v.subtitle.setFrame(flip(r.subtitle, h));
-            v.primary.setHidden(true);
-            v.close.setHidden(true);
-            return;
-        };
-        let join_w = b.primary.as_ref().map(|label| {
-            v.primary.setTitle(&NSString::from_str(label));
-            v.primary.fittingSize().width.ceil() as f32 + 2.0 * dyn_style::calendar::JOIN_PAD
-        });
-        let r = dyn_style::calendar::card_rects(join_w);
+        let (title, subtitle) = crate::polish::alert_text_rects(slot_w, one_line);
+        v.title.setFrame(flip(title, h));
+        v.subtitle.setFrame(flip(subtitle, h));
+        v.primary.setHidden(true);
+        v.close.setHidden(true);
+    }
+
+    /// An action card (`polish::action_rects`): the action capsule at the
+    /// trailing end on its fill, the × on the tile's corner (hover only).
+    fn layout_action(&self, r: &crate::polish::ActionRects, a: &Activity) {
+        let v = &self.alert_view;
+        let h = CGFloat::from(r.size.1);
         v.title.setFrame(flip(r.title, h));
         v.subtitle.setFrame(flip(r.subtitle, h));
-        v.primary.setHidden(r.join.is_none());
-        if let Some(j) = r.join {
-            v.primary.setFrame(flip(j, h));
+        let Some(b) = a.buttons.as_ref() else { return };
+        v.primary.setHidden(r.action.is_none());
+        if let (Some(rect), Some(label)) = (r.action, b.primary.as_deref()) {
+            self.dress_primary(label, b.glyph.as_deref());
+            v.primary.setFrame(flip(rect, h));
+            let (cr, cg, cb) = b.fill.unwrap_or_else(|| {
+                a.status.map_or(dyn_style::look::SYSTEM_GREEN, |s| {
+                    let (r, g, b, _) = s.tint();
+                    (r, g, b)
+                })
+            });
+            layer(&v.primary).setBackgroundColor(Some(&color(cr, cg, cb, 0.9).CGColor()));
         }
         v.close.setFrame(flip(r.close, h));
         v.close.setHidden(false);
         v.close.setAccessibilityLabel(Some(&NSString::from_str(&b.close_label)));
+        self.show_close(self.mouse_inside(), false);
     }
 
     /// A Rex card's Later / Mute stacked in the trailing slot
@@ -4189,25 +4273,6 @@ impl Island {
         }
     }
 
-    /// The update card's text column and its Later / Update pair
-    /// (`dyn_style::update::card_rects`); the × and the meeting button hide.
-    fn layout_update_buttons(&self, r: &dyn_style::update::CardRects, a: &Activity) {
-        let v = &self.alert_view;
-        let h = CGFloat::from(r.size.1);
-        v.title.setFrame(flip(r.title, h));
-        v.subtitle.setFrame(flip(r.subtitle, h));
-        v.primary.setHidden(true);
-        v.close.setHidden(true);
-        let update = a.buttons.as_ref().and_then(|b| b.primary.clone()).unwrap_or_default();
-        for (b, rect, label) in [(&v.upd_later, r.later, a.secondary.clone().unwrap_or_default()), (&v.upd_update, r.update, update)] {
-            b.setTitle(&NSString::from_str(&label));
-            b.setFrame(flip(rect, h));
-            b.setHidden(false);
-        }
-        // The accent may have changed since the card was built.
-        layer(&v.upd_update).setBackgroundColor(Some(&ask_accent().CGColor()));
-    }
-
     /// Take the alert card down now (its entry `id`, or whichever shows) and
     /// let the island rest: a meeting card joined, dismissed or switched off.
     pub fn close_card(&self, id: Option<u64>) {
@@ -4229,11 +4294,11 @@ impl Island {
 
     /// The card's size: the ask card's (it grows with the command), or the alert card's.
     fn card_size(&self) -> NSSize {
-        let (cmd, wide) = self.alert.borrow().as_ref().map_or((None, None), |c| (c.cmd, c.wide));
+        let (cmd, action) = self.alert.borrow().as_ref().map_or((None, None), |c| (c.cmd, c.action));
         let (w, h) = match (self.ask_ref(), cmd) {
             (Some(q), _) => ask_rects(&q).size,
             (None, Some(r)) => r.size,
-            (None, None) => wide.map_or(dyn_style::alert::SIZE, |r| r.size),
+            (None, None) => action.map_or(dyn_style::alert::SIZE, |r| r.size),
         };
         NSSize::new(CGFloat::from(w), CGFloat::from(h))
     }
@@ -5156,6 +5221,9 @@ impl Island {
                 }
                 let parts = pair_slots::Parts { glyph: rects.trail_glyph, value: rects.trail_value, eq_right: false, text: None };
                 self.pair.trail.layout(tok_layout::Rect::new(w - wing, 0.0, wing, band), size.height, parts, scale);
+                // VoiceOver's buttons: each half (as the pointer's `hit_notch`).
+                self.pair.set_ax_frame(Side::Leading, tok_layout::Rect::new(0.0, 0.0, w / 2.0, h), size.height);
+                self.pair.set_ax_frame(Side::Trailing, tok_layout::Rect::new(w / 2.0, 0.0, w / 2.0, h), size.height);
             }
             None => {
                 let rects = dyn_style::pair::pair_rects((w, h), pill, p.trailing.wide(), scale as f32);
@@ -5171,6 +5239,9 @@ impl Island {
                 let parts = pair_slots::Parts { glyph: rects.b_glyph, value: rects.b_value, eq_right: false, text: None };
                 self.pair.trail.layout(rects.segment, size.height, parts, scale);
                 self.pair.set_divider(rects.divider, size.height);
+                // VoiceOver's buttons: the segment and the rest (`hit_floating`).
+                self.pair.set_ax_frame(Side::Leading, tok_layout::Rect::new(0.0, 0.0, rects.segment.x, h), size.height);
+                self.pair.set_ax_frame(Side::Trailing, rects.segment, size.height);
             }
         }
         self.pair.trail.resume_ring();
@@ -5203,6 +5274,15 @@ impl Island {
                 (true, false) => motion::fade(&el, to, c.out_duration, 0.0),
             }
         }
+        // VoiceOver: one button per side (its press is the side's click);
+        // the compact title is read through the leading button then.
+        self.pair.set_ax(d.pair.as_ref().map(|p| (p.leading.label.as_str(), p.trailing.label.as_str())));
+        if let Some(cell) = self.compact.text.cell() {
+            let readable = d.pair.is_none();
+            if cell.isAccessibilityElement() != readable {
+                cell.setAccessibilityElement(readable);
+            }
+        }
         let Some(p) = d.pair.as_ref() else { return };
         let eq_style = crate::settings::read(|c| c.media.visualizer_style);
         let eq_on = d.playing && eq_style != dyn_settings::VisualizerStyle::Off && motion::springs().loops;
@@ -5228,8 +5308,13 @@ impl Island {
         fn lead(p: Option<&crate::pair_view::Pair>) -> Option<&crate::pair_view::PairSide> {
             p.map(|p| &p.leading).filter(|s| !s.is_media())
         }
-        if change(lead(old), lead(new)) == Change::Replaced {
-            self.pair.lead.replace();
+        match change(lead(old), lead(new)) {
+            Change::Replaced => self.pair.lead.replace(),
+            // The leading side changes hands with the compact content (the
+            // timer's tile ↔ its ring and line, media's art and title ↔ a
+            // slot): the compact island cross-fades instead of popping.
+            Change::In | Change::Out => cross_fade(&self.compact.root, timing::CONTENT.in_duration),
+            Change::Same => {}
         }
     }
 
@@ -5310,6 +5395,25 @@ impl Island {
         })
     }
 
+    /// VoiceOver pressed a side of the pair (`pair_slots::PairAxView`): what
+    /// a click on that side does — its own action, else its page, open.
+    fn press_pair_side(&self, side: Side) -> bool {
+        if self.mode() != Mode::Compact {
+            return false;
+        }
+        let Some(s) = self.pair_side(side) else { return false };
+        if let Some(action) = s.click {
+            self.host.fire(&action);
+            return true;
+        }
+        if let Some(page) = s.page {
+            self.set_page(page);
+        }
+        self.hover_gen.set(self.hover_gen.get() + 1);
+        self.apply(Mode::Expanded, true);
+        true
+    }
+
     /// Hover-open on a pair: the page of the side the pointer entered.
     fn open_pair_page(&self) {
         let page = self.pair_hover.take().and_then(|s| self.pair_side(s)).and_then(|s| s.page);
@@ -5352,103 +5456,23 @@ impl Island {
                 self.clock_roll.relayout(&ramp(Label::Primary));
             }
             Mode::Compact => {
-                self.compact.root.setFrame(full);
-                // With the lyric row, the wings keep the notch-height top row.
-                let lyric_row = self.compact_lyric_visible();
-                let h = match self.geo.get().notch {
-                    Some(n) if lyric_row => n.height,
-                    _ => size.height,
-                };
-                // Text only fits on floating pills (the notch hides the centre).
-                let show_text = !self.geo.get().has_notch();
-                let lyric_pill = self.lyric_pill();
-                // Laid out in the top band (`h` high); flipping in the full
-                // height puts the band at the top.
-                // The same spec `floating_compact_size` sized the pill from
-                // (real line width and settings), so rects and size agree.
-                let pill = self.lyric_pill_spec();
-                debug_assert_eq!(pill.is_some(), lyric_pill);
-                let rects = tok_layout::compact_rects((size.width as f32, h as f32), pill);
-                let r = |rect| self.align(flip(rect, size.height));
-                self.compact.art.setFrame(r(rects.art));
-                self.compact.eq.setFrame(r(rects.eq));
-                self.compact.wing.setFrame(r(rects.wing));
-                self.wing_roll.relayout(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0));
-                self.compact.lyric.setHidden(!lyric_row);
-                let lyric_y = CGFloat::from(tok_layout::NOTCH_LYRIC_BOTTOM);
-                self.compact.lyric.setFrame(self.align(NSRect::new(NSPoint::new(12.0, lyric_y), NSSize::new(size.width - 24.0, 16.0))));
-                self.compact.lyric.setAlignment(crate::settings::read(|c| match c.lyrics.align {
-                    crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
-                    crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
-                    crate::settings::Align::Right => objc2_app_kit::NSTextAlignment::Right,
-                }));
-                self.compact.text.setHidden(!show_text);
-                // Lyric pill without icon: artwork hidden, text uses the room.
-                self.compact.art.setHidden(!rects.show_art);
-                self.set_compact_text_mode(lyric_pill.then_some(rects.lines));
-                self.compact.text.setFrame(r(rects.text));
-                self.layout_pair(size, h, pill);
-                self.update_text_fades();
-            }
-            Mode::Expanded => {
-                // The pages keep their `EXPANDED` (420 × 178) coordinates, top
-                // pinned under the tab row; the island shows the shown page's
-                // `page_height` of them (a lyric row hangs below, a shorter page
-                // stops early) through each page root's bounds origin.
-                let page = self.page.get();
-                let (has_media, lyrics, translation) = {
-                    let d = self.display.borrow();
-                    (d.has_media, d.has_lyrics, d.has_translation)
-                };
-                let top_pad = if self.geo.get().has_notch() { NOTCH_TOP_PAD } else { 4.0 };
-                let f = expanded_frames(size, self.page_h(), top_pad);
-                self.pages.setFrame(self.align(f.pages));
-                self.tabbar.setFrame(self.align(f.tabbar));
-                let shelf_view: &NSView = &self.shelf;
-                let timer_view: &NSView = &self.timer;
-                for v in [&*self.expanded.root, shelf_view, timer_view, &*self.system.root, &*self.dev.root] {
-                    v.setFrame(self.align(f.page));
-                    v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
-                }
-                if page == Page::Dev {
-                    self.dev.render(self.page_h() as f32, false);
-                    crate::dev_page::kick();
-                }
-                let lyric_row = has_media && lyrics && page == Page::Media;
-                self.expanded.lyrics.set_hidden(!lyric_row);
-                self.expanded.lyrics.set_frame(lyric_row && translation);
-                self.expanded.translation.setHidden(!(lyric_row && translation));
-                for b in &self.expanded.nudge {
-                    b.setHidden(!lyric_row);
-                }
-                for v in &self.expanded.playback_rows {
-                    v.setHidden(!has_media);
-                }
-                self.extras.layout(self.media_page_h());
-                // The capsule springs to the selected tab (Reduce Motion:
-                // cross-fade) — only while the tab row is on screen. Coming
-                // in (first expand, page changed while collapsed) it is
-                // simply there, not sliding over from the old tab.
-                let capsule = flip(tok_layout::tab_track::capsule(page as usize), TAB_ROW);
-                for (i, d) in self.tab_dividers.iter().enumerate() {
-                    let on = crate::polish::divider_visible(i, page as usize) && i + 1 < Page::tabs(self.dev_tab.get()).len();
-                    if (d.opacity() > 0.5) != on {
-                        motion::fade(d, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0);
+                // Under a notch the art / equalizer move when a pair forms or
+                // goes (`notch_pair_rects`): they glide there with the island.
+                let before = [self.compact.art.frame(), self.compact.eq.frame()];
+                self.layout_compact(size);
+                let glide = self.geo.get().has_notch() && self.mode() == Mode::Compact && on_screen(&self.compact.root);
+                if glide {
+                    let spring = motion::springs().for_mode(Mode::Compact);
+                    for (v, was) in [&*self.compact.art as &NSView, &self.compact.eq].into_iter().zip(before) {
+                        let now = v.frame();
+                        if now != was && was.size.width > 0.0 {
+                            motion::no_actions(|| v.setFrame(was));
+                            motion::spring_change(&layer(v), spring, || v.setFrame(now));
+                        }
                     }
                 }
-                if self.tab_capsule.frame() != capsule {
-                    if tab_row_on_screen(self.pages.isHidden(), layer(&self.pages).opacity()) {
-                        motion::spring_change(&layer(&self.tab_capsule), motion::springs().expand, || self.tab_capsule.setFrame(capsule));
-                    } else {
-                        let l = layer(&self.tab_capsule);
-                        motion::no_actions(|| {
-                            l.removeAllAnimations();
-                            self.tab_capsule.setFrame(capsule);
-                        });
-                    }
-                }
-                self.style_secondary(timing::RIM_FADE);
             }
+            Mode::Expanded => self.layout_expanded(size),
             Mode::Activity if self.alert.borrow().is_some() => {
                 // The card's content sits under the notch (notch island) or
                 // fills the card (floating).
@@ -5457,47 +5481,151 @@ impl Island {
                 self.alert_view.root.setFrame(self.align(NSRect::new(NSPoint::new(x, 0.0), card)));
                 self.render_alert();
             }
-            Mode::Activity => {
-                let a = &self.activity;
-                a.root.setFrame(full);
-                let h = size.height;
-                let wing = if let Some(n) = self.geo.get().notch { (size.width - n.width) / 2.0 } else { size.width / 2.0 };
-                a.icon.setFrame(self.align(NSRect::new(NSPoint::new(12.0, (h - 18.0) / 2.0), NSSize::new(22.0, 18.0))));
-                let has_level = self.display.borrow().activity.as_ref().is_some_and(|x| x.level.is_some());
-                let right_x = size.width - wing + 6.0;
-                let right_w = wing - 18.0;
-                if has_level {
-                    a.track.setHidden(false);
-                    a.text.setHidden(true);
-                    a.track.setFrame(self.align(NSRect::new(NSPoint::new(right_x, (h - 5.0) / 2.0), NSSize::new(right_w, 5.0))));
-                } else {
-                    a.track.setHidden(true);
-                    a.text.setHidden(false);
-                    a.text.setFrame(self.align(NSRect::new(NSPoint::new(right_x - 20.0, (h - 16.0) / 2.0), NSSize::new(right_w + 20.0, 16.0))));
-                }
-                // Floating pill: the bar runs from just after the icon to a
-                // mono level value (the notch wing has no room for the value).
-                let floating = self.geo.get().notch.is_none();
-                a.value.setHidden(!(floating && has_level));
-                if floating {
-                    // The compact media pill's slots (`layout::activity_rects`).
-                    let rects = tok_layout::activity_rects((size.width as f32, h as f32));
-                    let r = |rect| self.align(flip(rect, h));
-                    a.icon.setFrame(r(rects.icon));
-                    // A text-only activity ("Caps Lock on") leads right after
-                    // its glyph (the shared rect starts there; `layout_ring`
-                    // left-aligns it), as Apple's.
-                    a.text.setFrame(r(rects.text));
-                    if has_level {
-                        a.track.setFrame(r(rects.track));
-                        a.value.setFrame(r(rects.value));
-                    }
-                }
-                self.layout_ring(size, floating);
-                self.render_activity();
-                self.value_roll.relayout(&ramp(Label::Secondary));
+            Mode::Activity => self.layout_activity(size),
+        }
+    }
+
+    fn layout_compact(&self, size: NSSize) {
+        let full = NSRect::new(NSPoint::ZERO, size);
+        self.compact.root.setFrame(full);
+        // With the lyric row, the wings keep the notch-height top row.
+        let lyric_row = self.compact_lyric_visible();
+        let h = match self.geo.get().notch {
+            Some(n) if lyric_row => n.height,
+            _ => size.height,
+        };
+        // Text only fits on floating pills (the notch hides the centre).
+        let show_text = !self.geo.get().has_notch();
+        let lyric_pill = self.lyric_pill();
+        // Laid out in the top band (`h` high); flipping in the full
+        // height puts the band at the top.
+        // The same spec `floating_compact_size` sized the pill from
+        // (real line width and settings), so rects and size agree.
+        let pill = self.lyric_pill_spec();
+        debug_assert_eq!(pill.is_some(), lyric_pill);
+        let rects = tok_layout::compact_rects((size.width as f32, h as f32), pill);
+        let r = |rect| self.align(flip(rect, size.height));
+        self.compact.art.setFrame(r(rects.art));
+        self.compact.eq.setFrame(r(rects.eq));
+        self.compact.wing.setFrame(r(rects.wing));
+        self.wing_roll.relayout(&color(SYSTEM_ORANGE.0, SYSTEM_ORANGE.1, SYSTEM_ORANGE.2, 1.0));
+        self.compact.lyric.setHidden(!lyric_row);
+        let lyric_y = CGFloat::from(tok_layout::NOTCH_LYRIC_BOTTOM);
+        self.compact.lyric.setFrame(self.align(NSRect::new(NSPoint::new(12.0, lyric_y), NSSize::new(size.width - 24.0, 16.0))));
+        self.compact.lyric.setAlignment(crate::settings::read(|c| match c.lyrics.align {
+            crate::settings::Align::Left => objc2_app_kit::NSTextAlignment::Left,
+            crate::settings::Align::Center => objc2_app_kit::NSTextAlignment::Center,
+            crate::settings::Align::Right => objc2_app_kit::NSTextAlignment::Right,
+        }));
+        self.compact.text.setHidden(!show_text);
+        // Lyric pill without icon: artwork hidden, text uses the room.
+        self.compact.art.setHidden(!rects.show_art);
+        self.set_compact_text_mode(lyric_pill.then_some(rects.lines));
+        self.compact.text.setFrame(r(rects.text));
+        self.layout_pair(size, h, pill);
+        self.update_text_fades();
+    }
+
+    fn layout_expanded(&self, size: NSSize) {
+        // The pages keep their `EXPANDED` (420 × 178) coordinates, top
+        // pinned under the tab row; the island shows the shown page's
+        // `page_height` of them (a lyric row hangs below, a shorter page
+        // stops early) through each page root's bounds origin.
+        let page = self.page.get();
+        let (has_media, lyrics, translation) = {
+            let d = self.display.borrow();
+            (d.has_media, d.has_lyrics, d.has_translation)
+        };
+        let top_pad = if self.geo.get().has_notch() { NOTCH_TOP_PAD } else { 4.0 };
+        let f = expanded_frames(size, self.page_h(), top_pad);
+        self.pages.setFrame(self.align(f.pages));
+        self.tabbar.setFrame(self.align(f.tabbar));
+        let shelf_view: &NSView = &self.shelf;
+        let timer_view: &NSView = &self.timer;
+        for v in [&*self.expanded.root, shelf_view, timer_view, &*self.system.root, &*self.dev.root] {
+            v.setFrame(self.align(f.page));
+            v.setBoundsOrigin(NSPoint::new(0.0, f.page_origin_y));
+        }
+        if page == Page::Dev {
+            self.dev.render(self.page_h() as f32, false);
+            crate::dev_page::kick();
+        }
+        let lyric_row = has_media && lyrics && page == Page::Media;
+        self.expanded.lyrics.set_hidden(!lyric_row);
+        self.expanded.lyrics.set_frame(lyric_row && translation);
+        self.expanded.translation.setHidden(!(lyric_row && translation));
+        for b in &self.expanded.nudge {
+            b.setHidden(!lyric_row);
+        }
+        for v in &self.expanded.playback_rows {
+            v.setHidden(!has_media);
+        }
+        self.extras.layout(self.media_page_h());
+        // The capsule springs to the selected tab (Reduce Motion:
+        // cross-fade) — only while the tab row is on screen. Coming
+        // in (first expand, page changed while collapsed) it is
+        // simply there, not sliding over from the old tab.
+        let capsule = flip(tok_layout::tab_track::capsule(page as usize), TAB_ROW);
+        for (i, d) in self.tab_dividers.iter().enumerate() {
+            let on = crate::polish::divider_visible(i, page as usize) && i + 1 < Page::tabs(self.dev_tab.get()).len();
+            if (d.opacity() > 0.5) != on {
+                motion::fade(d, if on { 1.0 } else { 0.0 }, timing::RIM_FADE, 0.0);
             }
         }
+        if self.tab_capsule.frame() != capsule {
+            if tab_row_on_screen(self.pages.isHidden(), layer(&self.pages).opacity()) {
+                motion::spring_change(&layer(&self.tab_capsule), motion::springs().expand, || self.tab_capsule.setFrame(capsule));
+            } else {
+                let l = layer(&self.tab_capsule);
+                motion::no_actions(|| {
+                    l.removeAllAnimations();
+                    self.tab_capsule.setFrame(capsule);
+                });
+            }
+        }
+        self.style_secondary(timing::RIM_FADE);
+    }
+
+    fn layout_activity(&self, size: NSSize) {
+        let full = NSRect::new(NSPoint::ZERO, size);
+        let a = &self.activity;
+        a.root.setFrame(full);
+        let h = size.height;
+        let wing = if let Some(n) = self.geo.get().notch { (size.width - n.width) / 2.0 } else { size.width / 2.0 };
+        a.icon.setFrame(self.align(NSRect::new(NSPoint::new(12.0, (h - 18.0) / 2.0), NSSize::new(22.0, 18.0))));
+        let has_level = self.display.borrow().activity.as_ref().is_some_and(|x| x.level.is_some());
+        let right_x = size.width - wing + 6.0;
+        let right_w = wing - 18.0;
+        if has_level {
+            a.track.setHidden(false);
+            a.text.setHidden(true);
+            a.track.setFrame(self.align(NSRect::new(NSPoint::new(right_x, (h - 5.0) / 2.0), NSSize::new(right_w, 5.0))));
+        } else {
+            a.track.setHidden(true);
+            a.text.setHidden(false);
+            a.text.setFrame(self.align(NSRect::new(NSPoint::new(right_x - 20.0, (h - 16.0) / 2.0), NSSize::new(right_w + 20.0, 16.0))));
+        }
+        // Floating pill: the bar runs from just after the icon to a
+        // mono level value (the notch wing has no room for the value).
+        let floating = self.geo.get().notch.is_none();
+        a.value.setHidden(!(floating && has_level));
+        if floating {
+            // The compact media pill's slots (`layout::activity_rects`).
+            let rects = tok_layout::activity_rects((size.width as f32, h as f32));
+            let r = |rect| self.align(flip(rect, h));
+            a.icon.setFrame(r(rects.icon));
+            // A text-only activity ("Caps Lock on") leads right after
+            // its glyph (the shared rect starts there; `layout_ring`
+            // left-aligns it), as Apple's.
+            a.text.setFrame(r(rects.text));
+            if has_level {
+                a.track.setFrame(r(rects.track));
+                a.value.setFrame(r(rects.value));
+            }
+        }
+        self.layout_ring(size, floating);
+        self.render_activity();
+        self.value_roll.relayout(&ramp(Label::Secondary));
     }
 
     fn update_tracking(&self, mode: Mode) {
@@ -5852,32 +5980,8 @@ impl Island {
             }
         }
         let ns = |s: &str| NSString::from_str(s);
-        let lyric = d.lyric.as_deref().filter(|l| !l.is_empty());
-        // Multi-line lyric pill: the current line plus the next ones.
-        let peek = d.peek.as_deref().filter(|_| compact_media(&d));
-        let compact_text = match (peek, lyric) {
-            (Some(p), _) => p.to_string(),
-            (None, Some(l)) if !d.lyric_next.is_empty() => std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n"),
-            (None, Some(l)) => l.to_string(),
-            (None, None) => d.title.clone(),
-        };
-        let mut faded_text_changed = false;
-        if self.compact.text.stringValue().to_string() != compact_text {
-            swap_transition(&self.compact.text);
-            self.compact.text.setStringValue(&ns(&compact_text));
-            faded_text_changed = true;
-        }
-        let notch_lyric = peek.or(d.lyric.as_deref().filter(|l| !l.trim().is_empty())).unwrap_or(&d.title);
-        if self.compact.lyric.stringValue().to_string() != notch_lyric {
-            swap_transition(&self.compact.lyric);
-            self.compact.lyric.setStringValue(&ns(notch_lyric));
-            faded_text_changed = true;
-        }
-        if faded_text_changed {
-            self.update_text_fades();
-        }
+        self.render_compact_text(&d);
         // Playing: bars dance in the legible accent. Paused: they rest low in Tertiary.
-        let accent = d.accent.map(dyn_style::look::accent_on_dark);
         // No spectrum source on macOS: every visualizer style loops the bars, Off stills them.
         let eq_style = crate::settings::read(|c| c.media.visualizer_style);
         // Decorative loop: paused under Low Power Mode (`Springs::loops`).
@@ -5990,6 +6094,62 @@ impl Island {
         if (layer(&e.art).transform().m11 - art_scale).abs() > 1e-6 {
             motion::spring_scale(&layer(&e.art), art_scale, dyn_style::look::ART_SCALE_SPRING);
         }
+        self.render_lyric_area(&d);
+        // The nudge readout (its tint and visibility: `style_nudge`).
+        let offset = dyn_settings::Lyrics::offset_label(d.track_offset);
+        let offset_changed = e.nudge[1].title().to_string() != offset;
+        if offset_changed {
+            e.nudge[1].setTitle(&ns(&offset));
+            crate::accessibility::set_label(&e.nudge[1], &format!("{} {offset}", crate::settings::t("lyrics.nudge")));
+        }
+        motion::fade_background(&e.fill, &rgba(contrast_rgba(dyn_style::look::progress_fill(d.accent, d.playing), high)).CGColor(), timing::RIM_FADE);
+        self.render_lyric_colors(&d);
+        drop(d);
+        if offset_changed {
+            self.style_nudge(timing::REVEAL.fade);
+        }
+        self.sync_karaoke();
+        self.sync_progress();
+        self.render_activity();
+        self.render_bubble();
+        self.refresh_ghosts();
+    }
+
+    /// The compact title / lyric line (and the notch's lyric row): an "Up
+    /// Next" peek, the lyric (plus the multi-line pill's next lines), else
+    /// the title. A change fades through (`swap_transition`).
+    fn render_compact_text(&self, d: &Display) {
+        let ns = |s: &str| NSString::from_str(s);
+        let lyric = d.lyric.as_deref().filter(|l| !l.is_empty());
+        // Multi-line lyric pill: the current line plus the next ones.
+        let peek = d.peek.as_deref().filter(|_| compact_media(d));
+        let compact_text = match (peek, lyric) {
+            (Some(p), _) => p.to_string(),
+            (None, Some(l)) if !d.lyric_next.is_empty() => std::iter::once(l.to_string()).chain(d.lyric_next.iter().cloned()).collect::<Vec<_>>().join("\n"),
+            (None, Some(l)) => l.to_string(),
+            (None, None) => d.title.clone(),
+        };
+        let mut faded_text_changed = false;
+        if self.compact.text.stringValue().to_string() != compact_text {
+            swap_transition(&self.compact.text);
+            self.compact.text.setStringValue(&ns(&compact_text));
+            faded_text_changed = true;
+        }
+        let notch_lyric = peek.or(d.lyric.as_deref().filter(|l| !l.trim().is_empty())).unwrap_or(&d.title);
+        if self.compact.lyric.stringValue().to_string() != notch_lyric {
+            swap_transition(&self.compact.lyric);
+            self.compact.lyric.setStringValue(&ns(notch_lyric));
+            faded_text_changed = true;
+        }
+        if faded_text_changed {
+            self.update_text_fades();
+        }
+    }
+
+    /// The media page's lyric area (previous / current / next lines) and the
+    /// translation under it.
+    fn render_lyric_area(&self, d: &Display) {
+        let e = &self.expanded;
         let on_screen = self.mode.get() == Mode::Expanded && self.page.get() == Page::Media;
         let instant = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Instant);
         e.lyrics.set_lines(
@@ -6004,34 +6164,93 @@ impl Island {
         let translation = d.translation.clone().unwrap_or_default();
         if *self.shown_translation.borrow() != translation {
             push_transition(&e.translation);
-            e.translation.setStringValue(&ns(&translation));
+            e.translation.setStringValue(&NSString::from_str(&translation));
             *self.shown_translation.borrow_mut() = translation;
         }
-        // The nudge readout (its tint and visibility: `style_nudge`).
-        let offset = dyn_settings::Lyrics::offset_label(d.track_offset);
-        let offset_changed = e.nudge[1].title().to_string() != offset;
-        if offset_changed {
-            e.nudge[1].setTitle(&ns(&offset));
-            crate::accessibility::set_label(&e.nudge[1], &format!("{} {offset}", crate::settings::t("lyrics.nudge")));
-        }
-        motion::fade_background(&e.fill, &rgba(contrast_rgba(dyn_style::look::progress_fill(d.accent, d.playing), high)).CGColor(), timing::RIM_FADE);
-        let (r, g, b) = accent.unwrap_or((1.0, 1.0, 1.0));
+    }
+
+    /// The current lyric line's colour: the accent mixed in, or Karaoke's
+    /// dim base waiting for its fill.
+    fn render_lyric_colors(&self, d: &Display) {
+        let high = crate::accessibility::increase_contrast();
+        let (r, g, b) = d.accent.map(dyn_style::look::accent_on_dark).unwrap_or((1.0, 1.0, 1.0));
         let mix = |x: f64| x * LYRIC_ACCENT_MIX + (1.0 - LYRIC_ACCENT_MIX);
         let karaoke = crate::settings::read(|c| c.lyrics.transition == crate::settings::Transition::Karaoke);
         // Karaoke: the line waits dimmed for its fill — only a line that has
         // one (no word timing, a long line: full white, never stuck at 45 %).
         let karaoke = crate::polish::karaoke_dims(karaoke, d.karaoke.as_ref().map(|f| f.text.as_str()), d.lyric.as_deref());
         let current = if karaoke { color(1.0, 1.0, 1.0, KARAOKE_BASE_ALPHA) } else { color(mix(r), mix(g), mix(b), Label::Primary.alpha_for(high)) };
-        e.lyrics.set_colors(&current, &ramp(Label::Primary));
-        drop(d);
-        if offset_changed {
-            self.style_nudge(timing::REVEAL.fade);
+        self.expanded.lyrics.set_colors(&current, &ramp(Label::Primary));
+    }
+
+    /// A lyric line changed (the controller's line timer): only the lyric
+    /// parts redraw, and the island resizes only if a lyric pill / row needs
+    /// it — no full refresh. Off screen: kept, drawn on the next show.
+    pub fn set_lyric(&self, l: LyricLine) {
+        {
+            let mut d = self.display.borrow_mut();
+            d.lyric = l.lyric;
+            d.lyric_next = l.next;
+            d.translation = l.translation;
+            d.lyric_prev = l.prev;
+            d.lyric_after = l.after;
+            d.lyric_idx = l.idx;
+            d.karaoke = l.karaoke;
+        }
+        if self.suppressed.get() {
+            self.lyric_stale.set(true);
+            return;
+        }
+        self.draw_lyric();
+    }
+
+    fn draw_lyric(&self) {
+        let old_compact = self.size_for(Mode::Compact);
+        let old_expanded = self.size_for(Mode::Expanded);
+        {
+            let d = self.display.borrow();
+            self.render_compact_text(&d);
+            self.render_lyric_area(&d);
+            self.render_lyric_colors(&d);
         }
         self.sync_karaoke();
-        self.sync_progress();
-        self.render_activity();
-        self.render_bubble();
-        self.refresh_ghosts();
+        let mode = self.mode();
+        if mode == Mode::Compact && self.resting_mode() == Mode::Compact && self.size_for(Mode::Compact) != old_compact {
+            // A lyric pill stretches to the line; the notch grows its lyric row.
+            self.apply(Mode::Compact, true);
+        } else if mode == Mode::Expanded && self.size_for(Mode::Expanded) != old_expanded {
+            self.apply(Mode::Expanded, true);
+        }
+    }
+
+    /// The minute ticked: only the idle line's text rolls (the pill resizes
+    /// only if its width changes). Off screen: kept, drawn on the next show.
+    pub fn set_clock(&self, clock: String) {
+        if self.display.borrow().clock == clock {
+            return;
+        }
+        self.display.borrow_mut().clock = clock;
+        if self.suppressed.get() {
+            self.clock_stale.set(true);
+            return;
+        }
+        self.draw_clock();
+    }
+
+    fn draw_clock(&self) {
+        let old_w = self.resting_idle_w();
+        let text = idle_text(&self.display.borrow());
+        let old = self.idle.viewWithTag(1).and_then(|c| c.downcast::<NSTextField>().ok()).map(|t| t.stringValue().to_string()).unwrap_or_default();
+        if old == text {
+            return;
+        }
+        let on_screen = self.mode() == Mode::Idle && !old.is_empty();
+        let dir = on_screen.then(|| dyn_style::roll::direction(&old, &text));
+        self.clock_roll.set(&text, &ramp(Label::Primary), dir);
+        if self.resting_idle_w() != old_w && self.mode() == Mode::Idle && self.resting_mode() == Mode::Idle {
+            // "9:59" → "10:00" widens the floating pill.
+            self.apply(Mode::Idle, true);
+        }
     }
 
     /// Keep the progress fill moving: while the media page shows, one linear
@@ -6417,6 +6636,18 @@ impl Island {
             self.host.fire("sampling");
             // The AI quota feeder pauses while the island is off screen.
             crate::backends::set_visible(!hide);
+            // The media fallback's reads and the lyric timer follow (after
+            // this call: the controller reads the island back).
+            dispatch_after(0.0, move || crate::controller::island_shown(!hide));
+        }
+        if !hide {
+            // What ticked while hidden lands now.
+            if self.clock_stale.take() {
+                self.draw_clock();
+            }
+            if self.lyric_stale.take() {
+                self.draw_lyric();
+            }
         }
         motion::fade(&layer(&self.host), if hide { 0.0 } else { 1.0 }, timing::SUSPEND, 0.0);
         if hide {
