@@ -82,7 +82,17 @@ define_class!(
             let demo_update: Option<String> = args.iter().find_map(|a| {
                 (a == "--demo-update").then(String::new).or_else(|| a.strip_prefix("--demo-update=").map(str::to_string))
             });
+            // `--demo-hot[=memory|app]`: the hot process card (no sampling);
+            // `--demo-mic` / `--demo-cam`: a made-up capture's pill and dots
+            // (the real microphone and camera are never touched).
+            let demo_hot: Option<String> = args.iter().find_map(|a| {
+                (a == "--demo-hot").then(String::new).or_else(|| a.strip_prefix("--demo-hot=").map(str::to_string))
+            });
+            let demo_mic = args.iter().any(|a| a == "--demo-mic");
+            let demo_cam = args.iter().any(|a| a == "--demo-cam");
+            let demo_system = demo_hot.is_some() || demo_mic || demo_cam;
             let demo = demo_update.is_some()
+                || demo_system
                 || demo_split
                 || demo_picker
                 || demo_calendar.is_some()
@@ -170,6 +180,16 @@ define_class!(
             } else if let Some(kind) = demo_update {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
                 island::dispatch_after(0.5, move || crate::update::demo(&kind));
+            } else if demo_system {
+                island.set_display(Display { clock: clock_string(), ..Default::default() });
+                island::dispatch_after(0.5, move || {
+                    if demo_mic || demo_cam {
+                        crate::privacy_cue::demo(demo_mic, demo_cam);
+                    }
+                    if let Some(kind) = &demo_hot {
+                        crate::hot::demo(kind);
+                    }
+                });
             } else if let Some(remote) = demo_port.filter(|_| !demo_agent && !demo_command) {
                 island.set_display(Display { clock: clock_string(), ..Default::default() });
                 island::dispatch_after(0.5, move || crate::dev::demo_port(remote));

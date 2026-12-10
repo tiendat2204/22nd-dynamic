@@ -1234,7 +1234,7 @@ fn island_page(p: &mut Page) {
     p.enable_when(|c| c.island.show_clock, vec![Retained::into_super(h24)]);
     p.toggle(t("island.show_battery"), None, |c| c.island.show_battery, |c, v| c.island.show_battery = v);
     p.toggle(t("island.show_cpu_ram"), None, |c| c.island.show_cpu_ram, |c, v| c.island.show_cpu_ram = v);
-    p.toggle(t("island.privacy_dots"), None, |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v);
+    p.toggle(t("island.privacy_dots"), Some(t("island.privacy_dots.desc")), |c| c.island.privacy_dots, |c, v| c.island.privacy_dots = v);
 
     p.card(Some(t("island.group.visibility")));
     p.toggle(t("island.fullscreen_autohide"), None, |c| c.island.fullscreen_autohide, |c, v| c.island.fullscreen_autohide = v);
@@ -1468,6 +1468,38 @@ fn media_page(p: &mut Page) {
     }
 }
 
+/// System › Hot processes (`hot_process.*`): the alert and its three lines.
+fn hot_process_rows(p: &mut Page) {
+    use crate::settings::config::HotProcess;
+    p.card(Some(t("system.group.hot")));
+    p.toggle(t("hot.enabled"), Some(t("hot.enabled.desc")), |c| c.hot_process.enabled, |c, v| c.hot_process.enabled = v);
+    let (lo, hi) = HotProcess::CPU_RANGE;
+    let mut rows = p.number(
+        t("hot.cpu"),
+        Some(t("hot.cpu.desc")),
+        NumSpec { min: lo, max: hi, decimals: 0, scale: 1.0, unit: Unit::Percent },
+        |c| c.hot_process.cpu_percent,
+        |c, v| c.hot_process.cpu_percent = v,
+    );
+    let (lo, hi) = HotProcess::MINUTES_RANGE;
+    rows.extend(p.number(
+        t("hot.minutes"),
+        None,
+        NumSpec { min: lo, max: hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.min") },
+        |c| c.hot_process.minutes,
+        |c, v| c.hot_process.minutes = v,
+    ));
+    let (lo, hi) = HotProcess::MEMORY_RANGE_GB;
+    rows.extend(p.number(
+        t("hot.memory"),
+        None,
+        NumSpec { min: lo, max: hi, decimals: 0, scale: 1.0, unit: Unit::Key("unit.gb") },
+        |c| c.hot_process.memory_gb,
+        |c, v| c.hot_process.memory_gb = v,
+    ));
+    p.enable_when(|c| c.hot_process.enabled, rows);
+}
+
 fn system_page(p: &mut Page) {
     p.header(t("section.system"), t("system.subtitle"));
 
@@ -1500,6 +1532,8 @@ fn system_page(p: &mut Page) {
     p.toggle(t("system.notify_network"), Some(t("system.notify_network.desc")), |c| c.system.notify_network, |c, v| {
         c.system.notify_network = v
     });
+
+    hot_process_rows(p);
 
     p.card(Some(t("system.group.weather")));
     p.toggle(t("weather.enabled"), Some(t("weather.enabled.desc")), |c| c.weather.enabled, |c, v| c.weather.enabled = v);

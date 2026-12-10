@@ -110,6 +110,9 @@ pub struct Activity {
     /// ("Later", firing `buttons.on_close`) in place of the ×, the primary
     /// on the system accent, and the card as wide as its title needs.
     pub secondary: Option<String>,
+    /// An app bundle whose icon fills the card's glyph tile (the hot
+    /// process card, `crate::hot`), untinted on a clear tile.
+    pub app_icon: Option<String>,
 }
 
 /// The compact command card's parts besides the glyph and the command.
@@ -246,6 +249,9 @@ pub struct Display {
     pub status: String,
     /// Camera, microphone in use (privacy dots).
     pub privacy: (bool, bool),
+    /// Who uses them ("Zoom is using the microphone",
+    /// `dyn_core::privacy::summary`): the dots' tooltip and VoiceOver label.
+    pub privacy_text: String,
     /// Lines after `lyric` for a multi-line lyric pill (`pill_lines` − 1 of them).
     pub lyric_next: Vec<String>,
     /// The expanded lyric area's previous and next lines, and the active
@@ -1103,6 +1109,12 @@ thread_local! {
 /// Is `img` a drawn mark (not an SF Symbol)?
 pub(crate) fn is_drawn(img: &NSImage) -> bool {
     DRAWN.with(|d| d.borrow().contains(&(img as *const NSImage as usize)))
+}
+
+/// Mark `img` (kept alive by its owner's cache) as drawn: no native SF
+/// Symbol effects on it (an app icon).
+pub(crate) fn mark_drawn(img: &NSImage) {
+    DRAWN.with(|d| d.borrow_mut().insert(img as *const NSImage as usize));
 }
 
 /// `mark` at `points`, built once per (mark, size, Increase Contrast).
@@ -3647,18 +3659,33 @@ impl Island {
             (false, _) => dyn_style::alert::GLYPH_PT,
         };
         let glyph = logo.unwrap_or(&a.icon);
-        let shown = format!("{glyph}@{pt}");
+        let app_icon = a.app_icon.as_deref().filter(|_| cmd.is_none());
+        let shown = match app_icon {
+            Some(path) => format!("app:{path}"),
+            None => format!("{glyph}@{pt}"),
+        };
         if *v.shown_icon.borrow() != shown {
-            if let Some(img) = symbol(glyph, CGFloat::from(pt)) {
+            let img = match app_icon {
+                Some(path) => Some(crate::hot::app_icon_image(path)),
+                None => symbol(glyph, CGFloat::from(pt)),
+            };
+            if let Some(img) = img {
                 v.icon.setImage(Some(&img));
                 *v.shown_icon.borrow_mut() = shown;
             }
         }
-        v.icon.setContentTintColor(Some(&color(r, g, b, 1.0)));
+        v.icon.setContentTintColor(if app_icon.is_some() { None } else { Some(color(r, g, b, 1.0)) }.as_deref());
         v.icon.setFrame(NSRect::new(NSPoint::ZERO, v.tile.frame().size));
         let fill = if cmd.is_some() { dyn_style::dev::layout::DISC_ALPHA } else { 0.18 };
-        // Behind a logo: the neutral tile (the brand colour carries it).
-        let tile_fill = if logo.is_some() { ramp(Label::Quaternary) } else { color(r, g, b, fill) };
+        // Behind a logo: the neutral tile (the brand colour carries it); an
+        // app icon stands on its own.
+        let tile_fill = if app_icon.is_some() {
+            color(0.0, 0.0, 0.0, 0.0)
+        } else if logo.is_some() {
+            ramp(Label::Quaternary)
+        } else {
+            color(r, g, b, fill)
+        };
         layer(&v.tile).setBackgroundColor(Some(&tile_fill.CGColor()));
         v.badge.setHidden(logo.is_none() || cmd.is_none());
         let subtitle = a.detail.clone().or_else(|| a.status.map(|s| crate::settings::t(s.key()).to_owned())).unwrap_or_default();
@@ -4532,7 +4559,9 @@ impl Island {
             self.dot_mic.setFrame(CGRect::new(CGPoint::new(if cam { 10.0 } else { 0.0 }, 0.0), CGSize::new(6.0, 6.0)));
             self.dot_mic.setHidden(!mic);
         });
+        let was = dl.opacity() > 0.5;
         motion::fade(&dl, if show { 1.0 } else { 0.0 }, timing::DOTS, 0.0);
+        crate::privacy_cue::dots_shown(&self.dots, show, was, &self.display.borrow().privacy_text);
     }
 
     /// The island as the split path sees it: its size and corners, and the

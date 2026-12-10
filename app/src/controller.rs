@@ -192,6 +192,12 @@ fn start_hud(sink: EventSink, replace: bool) -> (Option<HudInterceptor>, bool) {
 /// Apply Studio settings that live in the controller (called at launch and on change).
 pub fn on_settings(cfg: &crate::settings::Config) {
     crate::backends::apply(cfg);
+    // The hot process sampler runs only while its alert is on.
+    STATE.with(|s| {
+        if let Some(m) = s.borrow().system.as_ref() {
+            m.set_hot_process(cfg.hot_process.enabled.then(|| cfg.hot_process.config()));
+        }
+    });
     crate::dev::on_settings(cfg);
     crate::agents::apply(cfg);
     if !cfg.system.downloads {
@@ -317,6 +323,8 @@ fn handle(ev: Event) {
             island::with(|i| i.set_suppressed(hide)).unwrap_or(())
         }
         Event::Privacy(p) => {
+            // Name who just started capturing (a short pill), then the dots.
+            crate::privacy_cue::on_state(&p);
             STATE.with(|s| s.borrow_mut().privacy = p);
             refresh();
         }
@@ -360,7 +368,13 @@ fn handle(ev: Event) {
         Event::Hotkey(h) => crate::input::hotkey(h),
         Event::Dev(d) => crate::dev::on_dev(d),
         Event::Agent(a) => crate::agents::on_event(a),
+        Event::HotProcess(a) => crate::hot::on_alert(&a),
     }
+}
+
+/// Feed an event as if a backend sent it (`--demo-mic`, `--demo-cam`).
+pub(crate) fn demo_event(ev: Event) {
+    handle(ev);
 }
 
 // ---------------------------------------------------------------- media
@@ -1101,6 +1115,8 @@ fn refresh_island() {
             status.extend(s.load.as_ref().map(dyn_core::status::load_label));
         }
         let privacy = if show_dots { (s.privacy.camera_in_use, s.privacy.mic_in_use) } else { (false, false) };
+        let privacy_text =
+            if show_dots { dyn_core::privacy::summary(&s.privacy, |k| crate::settings::t(k).to_owned()) } else { String::new() };
         let next = if s.lyric.is_some() { s.lyric_next.clone() } else { Vec::new() };
         let monitor = dyn_style::sysmon::Reading {
             load: s.load.map(|l| dyn_style::sysmon::Load { cpu: l.cpu, mem_used: l.mem_used_bytes, mem_total: l.mem_total_bytes }),
@@ -1119,7 +1135,7 @@ fn refresh_island() {
         } else {
             (None, None, None, None)
         };
-        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), privacy, (next, outputs, volume), monitor)
+        (s.now.clone(), s.lyric.clone(), s.accent, view, has, pos, status.join("  "), (privacy, privacy_text), (next, outputs, volume), monitor)
     });
     let (lyric_next, outputs, volume) = lyric_next;
     let peek = STATE.with(|s| s.borrow().peek.clone());
@@ -1142,7 +1158,7 @@ fn refresh_island() {
         d.accent = crate::settings::read(|c| c.accent.rgb()).or(accent);
         d.has_lyrics = has_lyrics;
         d.status = status;
-        d.privacy = privacy;
+        (d.privacy, d.privacy_text) = privacy;
         d.lyric = lyric;
         d.lyric_next = lyric_next;
         d.monitor = monitor;
@@ -1327,7 +1343,7 @@ pub fn action(name: &str) {
         "lyrics-offset-reset" => return nudge_lyrics(None),
         _ => {}
     }
-    if crate::meeting::action(name) {
+    if crate::meeting::action(name) || crate::hot::action(name) {
         return;
     }
     // A swiped-away activity (`crate::input`): gone before its time.
