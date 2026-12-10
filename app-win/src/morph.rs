@@ -253,9 +253,13 @@ const HOLD_MAX: f64 = 0.6;
 
 /// Seconds after the shape starts until incoming content may fade in: its
 /// height springs `from` → `to` on `spring` after `delay` (the axis plan's
-/// height leg). 0 when the height doesn't change.
-pub fn content_hold(spring: Spring, delay: f64, from: f32, to: f32) -> f64 {
+/// height leg). Growing, it also waits until the height reaches `clear`
+/// (capped at `to`): the bottom of the content's always-visible controls,
+/// so the shape's edge doesn't cut them as they appear. 0 when the height
+/// doesn't change.
+pub fn content_hold(spring: Spring, delay: f64, from: f32, to: f32, clear: f32) -> f64 {
     let (from, to) = (f64::from(from), f64::from(to));
+    let clear = if clear.is_finite() { f64::from(clear).min(to) } else { 0.0 };
     if !(from.is_finite() && to.is_finite()) || (to - from).abs() < 1.0 {
         return 0.0;
     }
@@ -263,7 +267,7 @@ pub fn content_hold(spring: Spring, delay: f64, from: f32, to: f32) -> f64 {
         if to < from {
             h <= to * f64::from(SETTLE_RATIO)
         } else {
-            (h - from) / (to - from) >= f64::from(GROW_SHARE)
+            (h - from) / (to - from) >= f64::from(GROW_SHARE) && h >= clear
         }
     };
     const STEP: f64 = 1.0 / 240.0;
@@ -468,7 +472,7 @@ mod tests {
         let compact = size(Mode::Compact).1;
         let expanded = 220.0;
         for s in [Spring::SMOOTH, Spring { duration: 0.45, bounce: 0.0 }] {
-            let hold = content_hold(s, 0.0, expanded, compact);
+            let hold = content_hold(s, 0.0, expanded, compact, 0.0);
             let (h, _) = s.state_at(hold, f64::from(expanded), f64::from(compact), 0.0);
             assert!(h <= f64::from(compact * SETTLE_RATIO) + 0.5, "{s:?}: h {h} at {hold}");
             // Not much earlier: the shape was still tall just before.
@@ -482,16 +486,28 @@ mod tests {
     #[test]
     fn expand_holds_content_until_half_the_travel() {
         let s = Spring::SNAPPY;
-        let hold = content_hold(s, 0.02, 36.0, 220.0);
+        let hold = content_hold(s, 0.02, 36.0, 220.0, 0.0);
         let (h, _) = s.state_at(hold - 0.02, 36.0, 220.0, 0.0);
         assert!(h >= 36.0 + 0.5 * 184.0 - 0.5);
         assert!(hold < 0.2, "{hold}");
     }
 
     #[test]
+    fn expand_waits_until_the_controls_clear_the_edge() {
+        let s = Spring { duration: 0.5 * 1.04, bounce: 0.15 };
+        let clear = 184.0;
+        let hold = content_hold(s, 0.02, 36.0, 214.0, clear);
+        let (h, _) = s.state_at(hold - 0.02, 36.0, 214.0, 0.0);
+        assert!(h >= f64::from(clear) - 0.5, "h {h}");
+        assert!(hold > content_hold(s, 0.02, 36.0, 214.0, 0.0) && hold < HOLD_MAX, "{hold}");
+        // A clear past the target never waits for more than the target.
+        assert!(content_hold(s, 0.0, 36.0, 214.0, 900.0) < HOLD_MAX);
+    }
+
+    #[test]
     fn no_height_change_no_hold() {
-        assert_eq!(content_hold(Spring::SMOOTH, 0.0, 36.0, 36.0), 0.0);
-        assert_eq!(content_hold(Spring::SMOOTH, 0.0, f32::NAN, 36.0), 0.0);
+        assert_eq!(content_hold(Spring::SMOOTH, 0.0, 36.0, 36.0, 0.0), 0.0);
+        assert_eq!(content_hold(Spring::SMOOTH, 0.0, f32::NAN, 36.0, 0.0), 0.0);
     }
 
     #[test]
