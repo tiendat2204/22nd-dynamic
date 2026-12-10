@@ -114,6 +114,17 @@ fn mr_command_id(cmd: MediaCommand) -> Option<u32> {
     })
 }
 
+/// Web players (Safari / Chrome tabs via the Media Session API) list Play and Pause
+/// but not TogglePlayPause, so MediaRemote rejects id 2 for them: resolve the toggle
+/// from the known playing state; unknown state keeps the toggle.
+fn resolve_toggle(cmd: MediaCommand, playing: Option<bool>) -> MediaCommand {
+    match (cmd, playing) {
+        (MediaCommand::TogglePlayPause, Some(true)) => MediaCommand::Pause,
+        (MediaCommand::TogglePlayPause, Some(false)) => MediaCommand::Play,
+        _ => cmd,
+    }
+}
+
 /// Adapter arguments for a command: `send <id>`, `seek <micros>`,
 /// `shuffle <mode>` or `repeat <mode>` (MediaRemote modes: shuffle 1 off,
 /// 3 tracks; repeat 1 off, 2 track, 3 playlist).
@@ -449,6 +460,7 @@ fn run_command(shared: &Shared, cmd: MediaCommand) {
     let current = shared.current.lock().unwrap().clone();
     match (mode, shared.helper.clone()) {
         (Mode::Adapter, Some(h)) => {
+            let cmd = resolve_toggle(cmd, current.as_ref().map(|n| n.is_playing));
             let Some(args) = adapter_args(cmd) else { return };
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let _ = h.command(&args).stdout(Stdio::null()).status();
@@ -483,6 +495,14 @@ mod tests {
         assert_eq!(mr_command_id(MediaCommand::Previous), Some(5));
         assert_eq!(mr_command_id(MediaCommand::Seek(1.0)), None);
         assert_eq!(mr_command_id(MediaCommand::SetShuffle(true)), None);
+    }
+
+    #[test]
+    fn toggle_resolves_to_play_or_pause_for_web_players() {
+        assert_eq!(resolve_toggle(MediaCommand::TogglePlayPause, Some(true)), MediaCommand::Pause);
+        assert_eq!(resolve_toggle(MediaCommand::TogglePlayPause, Some(false)), MediaCommand::Play);
+        assert_eq!(resolve_toggle(MediaCommand::TogglePlayPause, None), MediaCommand::TogglePlayPause);
+        assert_eq!(resolve_toggle(MediaCommand::Next, Some(true)), MediaCommand::Next);
     }
 
     #[test]
