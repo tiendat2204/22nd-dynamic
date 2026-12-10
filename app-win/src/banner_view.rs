@@ -84,10 +84,9 @@ impl BannerView {
         // The ×: a dark disc with a hairline (it may sit over the icon), shown on hover.
         let (close_disc, _) = solid(c, &root, (0.18, 0.18, 0.2, 0.96))?;
         let close_clip = round_clip(c, &close_disc, (banner::CLOSE_SIDE, banner::CLOSE_SIDE), banner::CLOSE_SIDE / 2.0)?;
+        // No glyph until hovered ([`BannerView::set_hover`]).
         let close = text(TextStyle::icon(CLOSE_GLYPH, label(Label::Primary)))?;
-        close.set_text(&glyph_str("xmark"))?;
         close_disc.SetIsVisible(false)?;
-        close.visual().SetIsVisible(false)?;
         let (copy_pill, copy_brush) = solid(c, &root, (1.0, 1.0, 1.0, CLOSE_DISC))?;
         let copy_clip = round_clip(c, &copy_pill, (80.0, banner::COPY_H), banner::COPY_H / 2.0)?;
         let copy_glyph = text(TextStyle::icon(COPY_GLYPH, label(Label::Primary)))?;
@@ -151,7 +150,8 @@ impl BannerView {
     pub(super) fn set_hover(&self, on: bool) -> Result<()> {
         self.hover.set(on);
         self.close_disc.SetIsVisible(on)?;
-        self.close.visual().SetIsVisible(on)
+        // A text surface shows whenever it has text: the glyph comes and goes.
+        self.close.set_text(&if on { glyph_str("xmark") } else { String::new() })
     }
 
     /// The button's width for its label in `lang`: "Copy code" (and

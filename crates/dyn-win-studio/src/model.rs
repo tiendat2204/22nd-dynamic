@@ -1108,9 +1108,9 @@ mod tests {
         // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
         // (macOS adds its calendars pull-down); AI usage: five switches, two thresholds, two
         // provider rows; Developer (Rex, ports, remote hosts as a text field, live output, VS Code,
-        // long commands, threshold, always, ignore, snippet, Dev tab); then Keep Awake (switch, for
-        // an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 11, 2, 3]);
+        // long commands, threshold, always, ignore, snippet, Dev tab, and the Rex Remote Control hint
+        // that shows only once Rex refused a client action); then Keep Awake (switch, for an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 9, 12, 2, 3]);
         // Software Update: status + Check Now, the new version, Skip, the automatic check
         // (macOS folds the first three into one row); then the credits: lyrics source,
         // licence, copyright, third-party notices.

@@ -177,6 +177,12 @@ pub fn remote_control() -> Option<bool> {
 static REMOTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Debug demos only (`demo-command:rex`): pretend the probe answered.
+#[doc(hidden)]
+pub fn demo_remote_control(ok: bool) {
+    set_remote(ok);
+}
+
 fn set_remote(ok: bool) {
     REMOTE.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
 }

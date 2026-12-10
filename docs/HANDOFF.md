@@ -1469,6 +1469,59 @@ lines); check the pipe refuses another user (`\\.\pipe\22nd-dynamic-<user>`).
 - Whether Claude Code shows its terminal prompt while the hook waits (or only after) was not tested
   live (no real Claude Code was run against the bridge, by instruction).
 
+## Polish wave 2026-12-11 — cards
+
+Windows cards, Dev tab and Rex / agent behaviour (UI/UX audit #8, #11, #12, #14; Rex/Apple-next R1–R6, R12).
+Shared logic is in `dyn-core` / `dyn-rex` / `dyn-style` / `dyn-ipc`; the Windows side is wired and was
+checked live on a tagged instance; the Mac side is type-checked only.
+
+Shared (both apps):
+- `dyn_core::rex`: only the main program's record raises a card (a sub-agent's — a record whose parent
+  exists — only when blocked); OSC 9;4 `progress_report` stands in for the root record until a real
+  OSC 7501 record arrives; `desktop_notification` and `bell` become `RexOut::Notice` (one per block per
+  3 s; a bell only for a block not on screen); `RunningBlock` carries state, latest message, progress
+  and `stale`; `StatusChange` carries `seen_key` and the block's `window_id` (`parse_view_windows`).
+  `SeenSet` + `dyn_rex::seen` (`rex-seen.txt` in the data folder): a Done / Error the user saw (clicked,
+  viewed the pane with Rex in front, Later) is never raised again, across relaunches and reconnects.
+- `dyn_core::dev`: exit 130 / `STATUS_CONTROL_C_EXIT` is a cancel, never a card.
+- `dyn_core::agent`: `AgentMsg::rex_block` (`$REX_BLOCK`, checked), `AgentBlocks`: one card per pane —
+  the agent's; Rex's status card for that pane is suppressed. The bridge (`22nd-notify hook`) reads
+  `$REX_BLOCK` (or `--rex-block`); no reinstall needed.
+- `dyn_rex`: `DoAction::{Later, Mute}` (`rex do client.tab.unread` / `client.tab.mute`, `--autostart=false`),
+  `Hub::probe_remote_control` (once, when the first Rex card shows: marks that card's own pane unread,
+  which Rex already did), `remote_control()`; a remote host that stops answering keeps its rows as stale
+  ("Waiting") until it answers or is turned off.
+- `dyn_style::dev_page`: sections by priority (Needs you, Failed, Done, Working; ports under Working),
+  one tile + status badge, UI-font titles, message capsule, stale rows, `nav` (keyboard selection),
+  `layout::{viewport, fades, reveal}` (rows stop above the bottom corner, fade at the scroll edge).
+- `dyn_ipc::install`: test that Rex's `rex skill setup` hooks survive install / reinstall / uninstall.
+
+Windows: action cards (port Open, Join, Update, Copy code) put the action as a trailing capsule on an
+84 pt card, × on hover only (over the icon's corner); alert cards have a trailing slot (level, time) and
+Later / Mute on Rex cards once Rex accepts client actions (else Studio › System › Developer shows a
+"Rex Remote Control" hint row); `alert.rs` now holds the alert card; one earbuds mark (no Segoe "pq");
+command cards use the UI font and one tile with a status badge; Dev tab keyboard: ↑ / ↓, Ctrl+P / N /
+K / J, Return (keyboard mode). Debug demos: `demo-command:rex|rex-off|bell|notify`.
+
+Mac hand check / follow-ups (not done, type-check only):
+- [ ] Dev tab: draw the new `Row` fields (`badge`, `capsule`, `stale`) and the squircle tile; sentence-case
+      captions (`SECTION_KEYS` are now status keys); `layout::viewport` clip + bottom fade; keyboard
+      selection via `dev_page::nav` (↑↓, ⌃N/⌃P, ⌃J/⌃K, Return).
+- [ ] `DevEvent::RexNotice` → a card (only remembered now); Later / Mute buttons on Rex cards
+      (`dyn_rex::remote_control()`, `DoAction`) and the Studio hint; retract Rex cards when the pane is
+      viewed and mark `seen` (`dyn_rex::seen::init` in the data folder, then `seen::mark`); skip Rex cards
+      for panes an agent covers (`AgentBlocks`); agent card click → `rex focus <block>`.
+- [ ] Action banners / meeting / update cards: trailing capsule at 84 pt, × on hover.
+- [ ] Check on a real Rex: `rex do client.tab.unread` with Remote Control on and off (the probe), and
+      that `session.view` windows hold the block ids (`parse_view_windows` scans the layout for them).
+
+Windows hand check:
+- [ ] Rex with Remote Control on: a Done card shows Later / Mute; Later clears the card, Rex keeps the
+      unread dot; Mute silences that tab in Rex and on the island; with it off, Studio shows the hint.
+- [ ] Claude Code in a Rex pane with our hooks: one card (the agent's), its click opens the pane.
+- [ ] A program sending OSC 9;4 (winget) shows a progress bar on its Dev row; an OSC 9 notification and a
+      bell in a background pane show a card.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then

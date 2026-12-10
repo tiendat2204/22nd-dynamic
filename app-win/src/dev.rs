@@ -700,9 +700,12 @@ fn card_activity(card: &dyn_style::dev::Card) -> Activity {
 
 /// A block waits for you, finished or failed (or stopped waiting).
 fn on_status(ch: &StatusChange) {
-    if !rex_on() {
-        return;
+    if rex_on() {
+        show_status(ch);
     }
+}
+
+fn show_status(ch: &StatusChange) {
     let key = key_of(&ch.block_id);
     let lang = lang();
     let Some(card) = dyn_style::dev::rex_card(ch, t(lang)) else {
@@ -839,9 +842,12 @@ fn agent_pane(id: u64) -> Option<DevAction> {
 /// a short card, attributed to its pane, unless that pane already has a card
 /// (Rex's or an agent's) or the user is looking at it.
 fn on_notice(n: &dyn_core::rex::RexNotice) {
-    if !rex_on() {
-        return;
+    if rex_on() {
+        show_notice(n);
     }
+}
+
+fn show_notice(n: &dyn_core::rex::RexNotice) {
     let key = key_of(&n.block_id);
     let (covered, carded, on_screen) = DEV.with(|d| {
         let d = d.borrow();
@@ -1387,6 +1393,37 @@ pub fn demo(kind: &str) {
     let lang = settings::read(|c| c.system.language);
     let rex = || CommandSource::Rex { session_id: "session:demo".into(), block_id: "block:demo".into(), label: "api".into() };
     match kind {
+        // A Rex status card with Later / Mute (`:rex`), or without (`:rex-off`:
+        // Remote Control off; Studio's Developer section shows the hint).
+        "rex" | "rex-off" => {
+            dyn_rex::demo_remote_control(kind == "rex");
+            let ch = StatusChange {
+                session_id: "session:0000demo".into(),
+                block_id: "block:0000demo".into(),
+                label: "api".into(),
+                state: RexState::Done,
+                app: "claude-code".into(),
+                msg: "Refactor finished".into(),
+                window_id: "window:0000demo".into(),
+                ..Default::default()
+            };
+            show_status(&ch);
+            crate::controller::publish_live();
+            return;
+        }
+        // A terminal's bell / notification in a Rex block.
+        "bell" | "notify" => {
+            let n = dyn_core::rex::RexNotice {
+                session_id: "session:0000demo".into(),
+                block_id: "block:0000bell".into(),
+                label: "api".into(),
+                title: if kind == "notify" { "Tests passed".into() } else { String::new() },
+                body: if kind == "notify" { "412 passed, 0 failed".into() } else { String::new() },
+                bell: kind == "bell",
+            };
+            show_notice(&n);
+            return;
+        }
         "progress" => {
             let at = move |line: &str, done: u64| {
                 let p = Progress { fraction: done as f32 / 432.0, label: format!("{done}/432") };

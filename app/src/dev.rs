@@ -301,6 +301,8 @@ pub fn on_dev(ev: DevEvent) {
                 take_card(id);
             }
         }
+        // TODO(macOS): a terminal's notification / bell card (Windows: `app-win/src/dev.rs` `on_notice`).
+        DevEvent::RexNotice(n) => remember_block(&n.session_id, &n.block_id, &n.label),
     }
 }
 
