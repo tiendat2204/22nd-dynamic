@@ -308,6 +308,10 @@ fn run() -> windows::core::Result<()> {
     if let Some(pid) = args.iter().position(|a| a == dyn_win_system::OSD_GUARD_FLAG).and_then(|i| args.get(i + 1)) {
         std::process::exit(dyn_win_system::osd_guard(pid));
     }
+    // The banner guard (`notifications.hide_system_banner`): likewise.
+    if let Some(pid) = args.iter().position(|a| a == dyn_win_notify::BANNER_GUARD_FLAG).and_then(|i| args.get(i + 1)) {
+        std::process::exit(dyn_win_notify::banner_guard(pid));
+    }
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let hold = args.iter().find_map(|a| a.strip_prefix("--demo-mode=")).and_then(layout::Mode::from_name);
     let demo_activity = has("--demo-activity");

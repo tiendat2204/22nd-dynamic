@@ -8,13 +8,28 @@
 //!
 //! Every change is first recorded with the value it replaced (none, or a number) in
 //! `hidden-banners.txt` in the app's data folder, then written. Turning the option off, turning
-//! notifications off, quitting, or starting again after a crash with the option off puts every
-//! recorded value back, unless the user changed it in the meantime (then it is theirs).
+//! notifications off, quitting, or starting again after any unclean end puts every recorded
+//! value back, unless the user changed it in the meantime (then it is theirs). Nothing is
+//! written without a guard process (this exe with `--banner-guard <pid>`, see
+//! [`banner_guard`]), which waits for the app to end in any way (crash, Task Manager, log off)
+//! and restores from the same file; restoring is idempotent, so the guard and a clean quit
+//! never fight.
+//!
+//! Windows only creates an app's key (and shows its banner) with that app's first toast, and
+//! the island only learns the app from the Action Center after that banner is up. So:
+//! - apps the island hid before are remembered in `banner-apps.txt` and hidden again as soon
+//!   as hiding starts, before their next toast;
+//! - for an app met for the first time, whose banner Windows has just shown,
+//!   [`BannerHider::hide`] says so and the island skips its own banner for that toast (one
+//!   pop-up, not two); from the next toast on, only the island shows it.
 
 use std::collections::HashSet;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS};
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteKeyValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     REG_DWORD, RRF_RT_REG_DWORD,
@@ -23,6 +38,11 @@ use windows::Win32::System::Registry::{
 pub(crate) const SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
 const BANNER: PCWSTR = w!("ShowBanner");
 const STATE_FILE: &str = "hidden-banners.txt";
+const KNOWN_FILE: &str = "banner-apps.txt";
+/// Apps remembered for hiding ahead of their toast (the oldest are dropped).
+const KNOWN_MAX: usize = 256;
+/// The command-line flag the host app must answer with [`banner_guard`].
+pub const GUARD_FLAG: &str = "--banner-guard";
 
 /// The `ShowBanner` value an app had before the island turned its banner off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +168,37 @@ pub(crate) fn plain(id: &str) -> bool {
         && id.chars().all(|c| !c.is_control())
 }
 
+/// Apps the island hid before, one id per line, oldest first. Pure.
+pub(crate) fn parse_known(text: &str) -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    for app in text.lines() {
+        if plain(app) && !apps.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+            apps.push(app.to_string());
+        }
+    }
+    let extra = apps.len().saturating_sub(KNOWN_MAX);
+    apps.drain(..extra);
+    apps
+}
+
+/// Adds `app` (once, case-insensitively) at the end, dropping the oldest past [`KNOWN_MAX`].
+/// True when the list changed. Pure.
+pub(crate) fn remember(known: &mut Vec<String>, app: &str) -> bool {
+    if !plain(app) || known.iter().any(|a| a.eq_ignore_ascii_case(app)) {
+        return false;
+    }
+    known.push(app.to_string());
+    let extra = known.len().saturating_sub(KNOWN_MAX);
+    known.drain(..extra);
+    true
+}
+
+/// Whether Windows showed its own banner for the toast that brought `app` to the island:
+/// the app's banner was on (or the app had no key yet) when it was first looked at. Pure.
+pub(crate) fn system_banner_was_on(key_exists: bool, current: Option<u32>) -> bool {
+    !key_exists || current != Some(0)
+}
+
 /// The state file in the app's data folder.
 pub(crate) fn default_state_file() -> Option<PathBuf> {
     Some(dyn_core::paths::data_dir()?.join(STATE_FILE))
@@ -160,12 +211,35 @@ pub(crate) struct BannerHider {
     ledger: Ledger,
     /// Apps looked at since the last restore: each is read from the registry once.
     checked: HashSet<String>,
+    /// Apps hidden before (`banner-apps.txt` beside the state file), hidden again up front.
+    known: Vec<String>,
+    known_done: bool,
 }
 
 impl BannerHider {
     pub fn load(root: &str, file: Option<PathBuf>) -> Self {
         let ledger = file.as_deref().and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(Ledger::default, |t| Ledger::parse(&t));
-        Self { root: root.to_string(), file, ledger, checked: HashSet::new() }
+        let mut known = known_file(file.as_deref()).and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(Vec::new, |t| parse_known(&t));
+        // A ledger left by a run that did not end cleanly names apps hidden before, too.
+        for (app, _) in ledger.entries() {
+            remember(&mut known, &app);
+        }
+        Self { root: root.to_string(), file, ledger, checked: HashSet::new(), known, known_done: false }
+    }
+
+    /// True when a previous run left banners hidden (it did not end cleanly).
+    pub fn left_hidden(&self) -> bool {
+        !self.ledger.is_empty()
+    }
+
+    /// Hides every app hidden in an earlier run, ahead of its toast (once until the next restore).
+    pub fn hide_known(&mut self) {
+        if std::mem::replace(&mut self.known_done, true) {
+            return;
+        }
+        for app in self.known.clone() {
+            self.hide(&app);
+        }
     }
 
     #[cfg(test)]
@@ -173,10 +247,12 @@ impl BannerHider {
         !self.ledger.is_empty()
     }
 
-    /// Turns `app`'s banner off (once per app until the next restore).
-    pub fn hide(&mut self, app: &str) {
+    /// Turns `app`'s banner off (once per app until the next restore). True when this is the
+    /// first look at `app` and Windows' own banner was on: the toast that brought it here
+    /// has already popped up as Windows' banner.
+    pub fn hide(&mut self, app: &str) -> bool {
         if !self.checked.insert(app.to_ascii_lowercase()) {
-            return;
+            return false;
         }
         let key = self.key(app);
         let exists = key_exists(&key);
@@ -188,6 +264,9 @@ impl BannerHider {
                 // Nothing is written that could not be put back after a crash.
                 if self.save() {
                     let _ = write(&key, BANNER, 0);
+                    if remember(&mut self.known, app) {
+                        self.save_known();
+                    }
                 } else {
                     self.ledger.remove(app);
                 }
@@ -196,11 +275,13 @@ impl BannerHider {
                 let _ = write(&key, BANNER, 0);
             }
         }
+        system_banner_was_on(exists, current)
     }
 
     /// Every recorded banner back as it was; the state file ends empty (removed).
     pub fn restore_all(&mut self) {
         self.checked.clear();
+        self.known_done = false;
         if self.ledger.is_empty() {
             return;
         }
@@ -230,6 +311,19 @@ impl BannerHider {
         }
         save_atomic(file, &self.ledger.to_text()).is_ok()
     }
+
+    fn save_known(&self) {
+        if let Some(f) = known_file(self.file.as_deref()) {
+            let mut text = self.known.join("\n");
+            text.push('\n');
+            let _ = save_atomic(&f, &text);
+        }
+    }
+}
+
+/// `banner-apps.txt` beside the state file.
+fn known_file(state: Option<&Path>) -> Option<PathBuf> {
+    Some(state?.with_file_name(KNOWN_FILE))
 }
 
 fn save_atomic(file: &Path, text: &str) -> std::io::Result<()> {
@@ -245,6 +339,56 @@ fn save_atomic(file: &Path, text: &str) -> std::io::Result<()> {
 /// `--restore-banners`). Safe to call any time; does nothing when nothing is recorded.
 pub fn restore_system_banners() {
     BannerHider::load(SETTINGS, default_state_file()).restore_all();
+}
+
+/// The guard process (the host's `main` on `--banner-guard <pid>`, before anything else):
+/// waits for that process to end, however it ends, then puts every recorded banner back. A pid
+/// it cannot open restores at once. Returns the exit code.
+pub fn banner_guard(pid: &str) -> i32 {
+    if let Ok(pid) = pid.parse::<u32>() {
+        unsafe {
+            if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                WaitForSingleObject(process, INFINITE);
+                let _ = CloseHandle(process);
+            }
+        }
+    }
+    restore_system_banners();
+    0
+}
+
+/// The running guard of this process, started on demand before the first banner is hidden.
+#[derive(Default)]
+pub(crate) struct Guard {
+    child: Option<Child>,
+}
+
+impl Guard {
+    /// True when a guard is running (started now if needed). Without one nothing may be hidden.
+    pub fn ensure(&mut self) -> bool {
+        if self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+            return true;
+        }
+        self.child = spawn_guard().inspect_err(|e| eprintln!("banners: guard failed, Windows' banners stay: {e}")).ok();
+        self.child.is_some()
+    }
+
+    /// Stops the guard (after a restore: nothing is left for it to do).
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn_guard() -> std::io::Result<Child> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new(std::env::current_exe()?)
+        .arg(GUARD_FLAG)
+        .arg(std::process::id().to_string())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
 }
 
 fn key_exists(key: &HSTRING) -> bool {
@@ -341,6 +485,32 @@ mod tests {
         assert_eq!(l.entries().len(), 1);
     }
 
+    #[test]
+    fn known_apps_stay_unique_plain_and_capped() {
+        let k = parse_known("A.App\na.app\n\\bad\n\nB.App\n");
+        assert_eq!(k, vec!["A.App".to_string(), "B.App".to_string()]);
+        let mut k = k;
+        assert!(!remember(&mut k, "b.APP"), "case-insensitive");
+        assert!(!remember(&mut k, r"\bad"));
+        assert!(remember(&mut k, "C.App"));
+        let mut many: Vec<String> = Vec::new();
+        for i in 0..KNOWN_MAX + 5 {
+            remember(&mut many, &format!("App{i}"));
+        }
+        assert_eq!(many.len(), KNOWN_MAX);
+        assert_eq!(many[0], "App5", "the oldest go first");
+        let text: String = (0..KNOWN_MAX + 3).map(|i| format!("X{i}\n")).collect();
+        assert_eq!(parse_known(&text).len(), KNOWN_MAX);
+    }
+
+    #[test]
+    fn the_first_toast_popped_up_unless_the_banner_was_already_off() {
+        assert!(system_banner_was_on(false, None), "no key: Windows' default banner");
+        assert!(system_banner_was_on(true, None));
+        assert!(system_banner_was_on(true, Some(1)));
+        assert!(!system_banner_was_on(true, Some(0)), "off already: only the island shows it");
+    }
+
     /// A registry key of the test's own, removed with it (also when an assert fails).
     struct TestRoot(String);
 
@@ -383,9 +553,10 @@ mod tests {
         write(&k_off, BANNER, 0).unwrap();
 
         let mut h = BannerHider::load(&root.settings(), Some(file.clone()));
-        for app in [absent, one, off, nested, missing] {
-            h.hide(app);
-        }
+        assert!(!h.left_hidden());
+        let shown: Vec<bool> = [absent, one, off, nested, missing].iter().map(|a| h.hide(a)).collect();
+        assert_eq!(shown, [true, true, false, true, true], "Windows showed the first toast of each, except the user's off");
+        assert!(!h.hide(one), "looked at once per run");
         for k in [&k_absent, &k_one, &k_nested] {
             assert_eq!(read(k, BANNER), Some(0));
         }
@@ -397,13 +568,24 @@ mod tests {
         // A new run (after a crash) restores from the file alone.
         drop(h);
         let mut again = BannerHider::load(&root.settings(), Some(file.clone()));
-        assert!(again.has_hidden());
+        assert!(again.has_hidden() && again.left_hidden());
+        again.restore_all();
         again.restore_all();
         assert_eq!(read(&k_absent, BANNER), None);
         assert_eq!(read(&k_one, BANNER), Some(1));
         assert_eq!(read(&k_nested, BANNER), None);
         assert_eq!(read(&k_off, BANNER), Some(0), "left as the user set it");
         assert!(!file.exists(), "an empty ledger leaves no file");
+
+        // The next run hides the remembered apps before any toast of theirs.
+        let mut next = BannerHider::load(&root.settings(), Some(file.clone()));
+        next.hide_known();
+        for k in [&k_absent, &k_one, &k_nested] {
+            assert_eq!(read(k, BANNER), Some(0), "hidden ahead of the toast");
+        }
+        assert!(!next.hide(one), "its next toast shows in the island only");
+        next.restore_all();
+        assert_eq!(read(&k_one, BANNER), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

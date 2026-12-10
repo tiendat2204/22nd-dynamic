@@ -29,6 +29,8 @@ const MAX_ICON_BYTES: u32 = 1_000_000;
 
 /// A toast that is news.
 pub(crate) struct FreshToast {
+    /// The sender's AppUserModelID (empty when Windows gives none).
+    pub aumid: String,
     pub app: String,
     pub title: String,
     pub body: String,
@@ -120,6 +122,7 @@ impl Toasts {
                 continue;
             }
             let info = n.AppInfo().ok();
+            let aumid = info.as_ref().and_then(|a| a.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default();
             let app = info
                 .as_ref()
                 .and_then(|a| a.DisplayInfo().ok())
@@ -134,7 +137,7 @@ impl Toasts {
                 && newest.as_ref().is_none_or(|(t, _)| ticks >= *t)
             {
                 let icon = info.as_ref().and_then(|a| self.icon(a));
-                newest = Some((ticks, FreshToast { app, title, body, icon }));
+                newest = Some((ticks, FreshToast { aumid, app, title, body, icon }));
             }
         }
         self.tracker.end_pass(&live);

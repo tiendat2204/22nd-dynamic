@@ -27,7 +27,7 @@ mod track;
 mod worker;
 
 pub use activate::activate_notification_target;
-pub use banners::restore_system_banners;
+pub use banners::{banner_guard, restore_system_banners, GUARD_FLAG as BANNER_GUARD_FLAG};
 pub use clipboard::copy_to_clipboard;
 pub use otp::find_otp;
 
@@ -95,6 +95,9 @@ impl NotificationMonitor {
     /// toasts the island shows (only while notifications are on and readable), recording each
     /// previous value; `false` puts them all back. Call once after [`Self::start`] with the
     /// saved setting and on every change. Dropping the monitor (quit) restores them too.
+    /// Hiding starts a guard process (this exe with `--banner-guard <pid>`, which the host must
+    /// answer with [`banner_guard`] before anything else) that restores them if this process
+    /// dies; without it nothing is hidden.
     pub fn set_hide_system_banners(&self, hide: bool) {
         let _ = self.tx.send(Msg::HideBanners(hide));
     }

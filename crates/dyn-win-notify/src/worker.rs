@@ -3,7 +3,7 @@
 //! thread drops every listener and UIA handle and blocks until re-enabled.
 
 use crate::tabs::{collect_browser_windows, scan_all_social_tabs, UiaTabScanner};
-use crate::banners::{default_state_file, BannerHider, SETTINGS};
+use crate::banners::{default_state_file, BannerHider, Guard, SETTINGS};
 use crate::otp::find_otp;
 use crate::text::classify_brand;
 use crate::toast::{FreshToast, Toasts};
@@ -50,6 +50,8 @@ struct Worker {
     /// Windows' own banners: `None` until the host says, then the option's value.
     hide_banners: Option<bool>,
     hider: BannerHider,
+    /// The guard process that restores the banners if this process ends uncleanly.
+    guard: Guard,
     /// App ids of the toasts in the last pass, while hiding.
     toast_apps: Vec<String>,
 }
@@ -74,11 +76,17 @@ pub(crate) fn run(rx: Receiver<Msg>, wake: Sender<Msg>, sink: EventSink, enabled
         next_id: 0,
         hide_banners: None,
         hider: BannerHider::load(SETTINGS, default_state_file()),
+        guard: Guard::default(),
         toast_apps: Vec::new(),
     };
+    // Banners a previous run left hidden (it ended without restoring, and its guard did not
+    // either) come back first; with the option on they are hidden again, guarded, below.
+    if w.hider.left_hidden() {
+        w.hider.restore_all();
+    }
     w.run(rx);
-    // Quitting (or the monitor dropped): Windows' banners come back.
-    w.hider.restore_all();
+    // Quitting (or the monitor dropped): Windows' banners come back, then the guard goes.
+    w.restore_banners();
     // COM objects must go before COM does.
     drop(w);
     if com {
@@ -130,7 +138,7 @@ impl Worker {
                     // One pass to see which apps are in the Action Center now.
                     self.toast_dirty = true;
                 } else {
-                    self.hider.restore_all();
+                    self.restore_banners();
                 }
             }
             Msg::HideBanners(_) => {}
@@ -151,7 +159,13 @@ impl Worker {
         self.tabs.reset();
         self.last_tab_scan = None;
         // Banners off: the island shows no toasts, so Windows must.
+        self.restore_banners();
+    }
+
+    /// Every hidden banner back; the guard is no longer needed.
+    fn restore_banners(&mut self) {
         self.hider.restore_all();
+        self.guard.stop();
     }
 
     fn tick(&mut self) {
@@ -170,16 +184,27 @@ impl Worker {
             }
             if t.allowed() && (self.toast_dirty || !t.has_events()) {
                 self.toast_dirty = false;
-                let hiding = self.hide_banners == Some(true);
-                banner = t.poll(hiding.then_some(&mut self.toast_apps)).map(|f| toast_banner(f, &mut self.next_id));
-                for app in self.toast_apps.drain(..) {
-                    self.hider.hide(&app);
+                // Nothing is hidden without a guard to put it back if this process dies.
+                let hiding = self.hide_banners == Some(true) && self.guard.ensure();
+                if hiding {
+                    // Apps hidden in earlier runs: before their toasts, not after the first.
+                    self.hider.hide_known();
                 }
+                let fresh = t.poll(hiding.then_some(&mut self.toast_apps));
+                let mut popped = Vec::new();
+                for app in self.toast_apps.drain(..) {
+                    if self.hider.hide(&app) {
+                        popped.push(app);
+                    }
+                }
+                // An app met for the first time: Windows has already shown this toast as its
+                // own banner (its banner is off from now on), so the island does not repeat it.
+                banner = fresh.filter(|f| !island_skips(&f.aumid, &popped)).map(|f| toast_banner(f, &mut self.next_id));
             }
         }
         // Toasts unreadable (access denied, no listener): the island cannot replace Windows' banners.
         if !self.toasts.as_ref().is_some_and(Toasts::allowed) {
-            self.hider.restore_all();
+            self.restore_banners();
         }
         if self.last_tab_scan.is_none_or(|t| t.elapsed() >= TAB_SCAN_INTERVAL) {
             self.last_tab_scan = Some(Instant::now());
@@ -211,6 +236,11 @@ impl Worker {
             _ => to_scan,
         }
     }
+}
+
+/// The island leaves out a toast whose app's own banner was still on when it arrived.
+fn island_skips(aumid: &str, popped: &[String]) -> bool {
+    !aumid.is_empty() && popped.iter().any(|a| a.eq_ignore_ascii_case(aumid))
 }
 
 fn next(id: &mut u64) -> u64 {
@@ -251,5 +281,19 @@ fn tab_banner(t: TabUnread, id: &mut u64) -> Banner {
         unread: t.count,
         target: BannerTarget { window: t.window, hint: t.brand.to_string() },
         otp: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::island_skips;
+
+    #[test]
+    fn only_a_toast_windows_already_popped_up_is_skipped() {
+        let popped = vec!["Slack.Desktop".to_string()];
+        assert!(island_skips("slack.desktop", &popped));
+        assert!(!island_skips("Teams", &popped));
+        assert!(!island_skips("", &popped), "no app id: shown");
+        assert!(!island_skips("Slack.Desktop", &[]));
     }
 }
