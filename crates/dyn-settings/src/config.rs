@@ -171,6 +171,32 @@ pub struct Island {
     pub auto_hide_top_edge: bool,
     /// Draw a simulated notch on displays without one (development aid).
     pub fake_notch: bool,
+    /// Two activities at once: side by side in one island (default) or the
+    /// detached bubble.
+    pub multi_activity: MultiActivity,
+}
+
+/// How the island shows a second activity (`dyn_core::pair`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiActivity {
+    /// Both in one island, leading and trailing (iPhone 18 Pro).
+    #[default]
+    Pair,
+    /// The second as an icon bubble beside the island (iPhone 14–17).
+    Bubble,
+}
+
+impl MultiActivity {
+    pub const ALL: [MultiActivity; 2] = [Self::Pair, Self::Bubble];
+
+    /// i18n key of the option's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Pair => "island.multi_activity.pair",
+            Self::Bubble => "island.multi_activity.bubble",
+        }
+    }
 }
 
 impl Island {
@@ -206,6 +232,7 @@ impl Default for Island {
             ghost_mode: false,
             auto_hide_top_edge: false,
             fake_notch: false,
+            multi_activity: MultiActivity::Pair,
         }
     }
 }
@@ -1865,5 +1892,26 @@ mod tests {
         let r = c.reset_keeping_language();
         assert!(r.updates.auto_check);
         assert_eq!(r.updates.announced, "0.3.0");
+    }
+
+    #[test]
+    fn multi_activity_defaults_to_pair_and_round_trips() {
+        assert_eq!(Config::default().island.multi_activity, MultiActivity::Pair);
+        // A config from before the setting: side by side.
+        let c = Config::from_json(r#"{"island": {"show_clock": false}}"#);
+        assert_eq!((c.island.multi_activity, c.island.show_clock), (MultiActivity::Pair, false));
+        for m in MultiActivity::ALL {
+            let mut c = Config::default();
+            c.island.multi_activity = m;
+            assert_eq!(Config::from_json(&c.to_json()).island.multi_activity, m);
+        }
+        let c = Config::from_json(r#"{"island": {"multi_activity": "bubble"}}"#);
+        assert_eq!(c.island.multi_activity, MultiActivity::Bubble);
+        // An unknown value costs only this setting.
+        let c = Config::from_json(r#"{"island": {"multi_activity": "stack", "show_clock": false}}"#);
+        assert_eq!((c.island.multi_activity, c.island.show_clock), (MultiActivity::Pair, false));
+        for m in MultiActivity::ALL {
+            assert!(crate::i18n::has_key(m.key()), "{m:?}");
+        }
     }
 }
