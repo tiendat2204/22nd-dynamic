@@ -1885,6 +1885,55 @@ action cards with the trailing capsule at 84 pt and × on hover only (meeting Jo
 the empty shelf without a header and its full-page drop zone; a "+N" shelf pill. VoiceOver reads each
 side but has no per-side press action.
 
+## Polish wave 2026-12-11 — w3win
+
+Windows only (`app-win`, `dyn-win-system` spectrum, `dyn-win-media` worker, `dyn-weather`), checked live on
+Windows. The perf audit's Windows leftovers (`docs/research/2026-12-11-perf-audit.md` #15, #18–#23; numbers under
+"After wave 3") and the paired island's screen-reader sides.
+
+- **Artwork (#15):** the renderer keeps one WIC decode per cover (`render::DecodeCache`, short side ≥ 256 px,
+  four covers at most, dropped once nothing else holds the bytes). The compact tile, the expanded art, the
+  bubble, the trailing side and the accent sample all scale from it: one decode per track instead of 3–4.
+- **Spectrum (#18):** while capturing, a switch of the default output arrives through `IMMNotificationClient`
+  (registered only while the capture runs) and reopens the capture; the 2 s `default_render_id` poll runs only
+  if that callback can't be registered.
+- **Clock and lyrics (#19):** the minute tick calls `Island::set_clock` (the idle clock, a paired agent's
+  minutes, the UIA name; the idle pill re-fits when its width changes). The lyric one-shot calls
+  `Island::set_lyric` (compact line, expanded lyric area, translation, karaoke; the pill / page re-fit). Both fall
+  back to the full refresh when more changes (a line comes or goes, lyrics load, a seek, a track change). Hidden,
+  both only keep the text. `--demo-lyrics` uses the same path.
+- **Pointer specular (#20):** a pointer event writes `spot.tx` and restarts one prebuilt glide (`x` →
+  `spot.tx`, content ease-out, the interactive spring's duration). Fades, names and the radius are cached:
+  nothing is created per move.
+- **Updates (#21):** the schedule's one-shot is armed only while `updates.auto_check` is on (switching it re-arms
+  or cancels), at the due time but at most every 30 min. A check's answer and the install's progress (each
+  whole percent) and end are posted to the UI thread; the 0.5 s / 0.2 s polls are gone.
+- **Weather (#22):** `WeatherService::set_active` pauses it while the island is hidden or the display is off
+  (no fetch, no timer; a fetch that fell due runs on show). One `ureq` agent for every request.
+- **GSMTC (#23):** the safety-net resync stretches from 5 s to 15 s once the selected session has reported a
+  change by event and three resyncs found nothing new. One resync that finds a change the events missed keeps
+  that session on 5 s while it stays selected.
+- **UIA:** a paired island's element has two Button children ("DynamicIslandLeading" / "Trailing"), each named
+  after its side, with its screen rect and an Invoke that acts as a click on that side
+  (`controller::invoke_side`: a Rex pill / agent focuses its block, else the side's page opens). Children come and
+  go with the pair (a children-invalidated event while a client listens). Checked with a UIA client script
+  against our own window: timer + demo agent → "Focus timer 04:55" (222 × 42 px) and "Claude, demo-1"
+  (90 × 42 px); Invoke on the trailing side opened the Dev page.
+- **Fix:** a toggle's "on" dot (shuffle / repeat) follows its button's frame. It was placed before the first
+  layout and only moved on the next full refresh, which the lyric labels path no longer does.
+- Hook outside the lane: `app-win/src/backends.rs` (weather `set_active`, 4 lines).
+
+To check by hand:
+- Narrator on a paired island (timer + agent, or media + timer): two buttons, each read and pressable.
+- Switch the default output while music plays with a live visualizer style: the bars carry on from the new
+  output (not driven here: it changes the owner's audio).
+- Move the pointer over the island with Specular highlights on: the spot glides after it as before (posted
+  moves only here; the real pointer was elsewhere).
+- Weather on, hide the island from the tray for > 30 min, show it: one fetch on show, none while hidden.
+- A browser video: seek in the page; the island's time follows within 5 s (browsers that skip timeline events
+  stay on the 5 s resync).
+- Studio › Updates: "Check now" still answers; turning automatic checks off leaves no timer.
+
 ## Next
 
 1. **Owner hand checks:** the DynamicRust gap-fill lists, then the round-3, round-2 and round-1 macOS and Windows lists above, then
