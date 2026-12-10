@@ -483,6 +483,8 @@ fn handle(ev: Event) {
             let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).handle(&ev));
             apply_system(r);
         }
+        // TODO(Windows): no hot process sampler yet (docs/HANDOFF.md, hot process alert).
+        Event::HotProcess(_) => {}
     }
 }
 

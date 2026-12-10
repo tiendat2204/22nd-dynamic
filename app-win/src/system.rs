@@ -347,7 +347,7 @@ impl SystemState {
             Event::Notification(b) => self.on_banner(b.clone()),
             Event::Privacy(p) => {
                 let changed = self.privacy != *p;
-                self.privacy = *p;
+                self.privacy = p.clone();
                 Reaction { refresh: changed, ..Default::default() }
             }
             Event::Load(l) => {
@@ -389,6 +389,7 @@ impl SystemState {
             | Event::Hotkey(_)
             | Event::Mixer(_)
             | Event::Dev(_)
+            | Event::HotProcess(_)
             | Event::Weather(_) => Reaction::default(),
         }
     }
@@ -1775,13 +1776,13 @@ mod tests {
     fn privacy_dots_follow_the_state_and_setting() {
         let mut s = state();
         assert_eq!(s.privacy_dots(), (false, false));
-        let r = s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: false }));
+        let r = s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: false, ..Default::default() }));
         assert!(r.refresh);
         assert_eq!(s.privacy_dots(), (true, false));
         // Same state again: nothing to redraw.
-        let r = s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: false }));
+        let r = s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: false, ..Default::default() }));
         assert!(!r.refresh);
-        s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: true }));
+        s.handle(&Event::Privacy(PrivacyState { camera_in_use: true, mic_in_use: true, ..Default::default() }));
         assert_eq!(s.privacy_dots(), (true, true));
         s.apply_settings(Settings { privacy_dots: false, ..s.settings() });
         assert_eq!(s.privacy_dots(), (false, false));
@@ -1879,7 +1880,7 @@ mod tests {
         let mut s = with(|c| c.show_cpu_ram = true);
         s.handle(&on_battery(42));
         s.handle(&load(0.1));
-        s.handle(&Event::Privacy(PrivacyState { camera_in_use: false, mic_in_use: true }));
+        s.handle(&Event::Privacy(PrivacyState { camera_in_use: false, mic_in_use: true, ..Default::default() }));
         s.handle(&Event::Hud(HudState { kind: HudKind::Volume, level: 0.5, muted: false }));
         let mut d = Display { title: "keep".into(), ..Default::default() };
         s.apply_to(&mut d);

@@ -105,11 +105,12 @@ fn read_reg_u64(key: HKEY, name: PCWSTR) -> Option<u64> {
     (r == ERROR_SUCCESS && ty == REG_QWORD).then_some(val)
 }
 
-/// Whether any app key under `parent` is currently using the device. `depth` 0 is the
+/// Pushes the app key names under `parent` currently using the device into `using`
+/// (`dyn_core::privacy::app_from_consent_key` turns them into names). `depth` 0 is the
 /// `webcam` / `microphone` key (packaged apps + the `NonPackaged` container), depth 1 the
 /// `NonPackaged` children.
 // Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/system.rs, modified 2026-12-08
-fn scan_consent_key(parent: HKEY, depth: u8, exes: &mut Option<Vec<String>>) -> bool {
+fn scan_consent_key(parent: HKEY, depth: u8, exes: &mut Option<Vec<String>>, using: &mut Vec<String>) {
     let mut name_buf = [0u16; 512];
     let mut idx = 0u32;
     loop {
@@ -119,7 +120,7 @@ fn scan_consent_key(parent: HKEY, depth: u8, exes: &mut Option<Vec<String>>) -> 
             RegEnumKeyExW(parent, idx, Some(PWSTR(name_buf.as_mut_ptr())), &mut len, None, None, None, None)
         };
         if r != ERROR_SUCCESS {
-            return false;
+            return;
         }
         idx += 1;
         let n = (len as usize).min(name_buf.len() - 1);
@@ -138,7 +139,8 @@ fn scan_consent_key(parent: HKEY, depth: u8, exes: &mut Option<Vec<String>>) -> 
             continue;
         }
         let active = if depth == 0 && name.eq_ignore_ascii_case("NonPackaged") {
-            scan_consent_key(sub, 1, exes)
+            scan_consent_key(sub, 1, exes, using);
+            false
         } else {
             let mut a = consent_in_use(
                 read_reg_u64(sub, w!("LastUsedTimeStart")),
@@ -154,36 +156,38 @@ fn scan_consent_key(parent: HKEY, depth: u8, exes: &mut Option<Vec<String>>) -> 
         // SAFETY: `sub` was opened above.
         let _ = unsafe { RegCloseKey(sub) };
         if active {
-            return true;
+            using.push(name);
         }
     }
 }
 
-/// Checks both HKCU and HKLM for apps currently using the capability.
-fn capability_in_use(path: PCWSTR, exes: &mut Option<Vec<String>>) -> bool {
+/// The apps (names) currently using the capability, from HKCU and HKLM; `None` when none is.
+fn capability_users(path: PCWSTR, exes: &mut Option<Vec<String>>) -> Option<Vec<String>> {
+    let mut using = Vec::new();
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         let mut key = HKEY::default();
         // SAFETY: opens, scans and closes a read-only key.
         unsafe {
             if RegOpenKeyExW(root, path, None, KEY_READ, &mut key) == ERROR_SUCCESS {
-                let active = scan_consent_key(key, 0, exes);
+                scan_consent_key(key, 0, exes, &mut using);
                 let _ = RegCloseKey(key);
-                if active {
-                    return true;
-                }
             }
         }
     }
-    false
+    (!using.is_empty()).then(|| dyn_core::privacy::tidy(using.iter().map(|k| dyn_core::privacy::app_from_consent_key(k)).collect()))
 }
 
 /// Current camera / microphone usage from the ConsentStore.
 // Adapted from DynamicRust (AndrewNg/AndrewQng, GPL-3.0), src/system.rs, modified 2026-12-08
 pub(crate) fn read_privacy() -> PrivacyState {
     let mut exes = None;
+    let camera = capability_users(WEBCAM_KEY, &mut exes);
+    let mic = capability_users(MIC_KEY, &mut exes);
     PrivacyState {
-        camera_in_use: capability_in_use(WEBCAM_KEY, &mut exes),
-        mic_in_use: capability_in_use(MIC_KEY, &mut exes),
+        camera_in_use: camera.is_some(),
+        mic_in_use: mic.is_some(),
+        camera_apps: camera.unwrap_or_default(),
+        mic_apps: mic.unwrap_or_default(),
     }
 }
 

@@ -368,8 +368,8 @@ impl Worker {
 
     fn refresh_privacy(&mut self) {
         let s = privacy::read_privacy();
-        if self.last_privacy != Some(s) {
-            self.last_privacy = Some(s);
+        if self.last_privacy.as_ref() != Some(&s) {
+            self.last_privacy = Some(s.clone());
             self.emit(Event::Privacy(s));
         }
     }
