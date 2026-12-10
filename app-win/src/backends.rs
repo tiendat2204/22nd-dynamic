@@ -17,7 +17,7 @@ use dyn_settings::Config;
 use dyn_core::hotkey::HotkeyAction;
 use dyn_weather::{WeatherConfig, WeatherService};
 use dyn_core::mixer::MixerAction;
-use dyn_win_system::{AudioMixer, DownloadWatcher, GlobalHotkey, KeepAwake};
+use dyn_win_system::{AudioMixer, CalendarWatch, DownloadWatcher, GlobalHotkey, KeepAwake};
 
 struct Backends {
     sink: EventSink,
@@ -34,6 +34,8 @@ struct Backends {
     weather: Option<WeatherService>,
     /// `media.per_app_volume`: the audio sessions (actions `mixer-level:…`, `mixer-mute:…`).
     mixer: Option<AudioMixer>,
+    /// `calendar.enabled`: the appointment-store reader (reports `Unavailable` unpackaged).
+    calendar: Option<CalendarWatch>,
 }
 
 thread_local! {
@@ -45,7 +47,7 @@ thread_local! {
 /// the wrapped sink for everyone else. [`apply`] starts what the settings want.
 pub fn start(sink: EventSink) -> EventSink {
     let (sink, notices) = notice::gated(sink);
-    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, mixer: None }));
+    B.with(|b| *b.borrow_mut() = Some(Backends { sink: sink.clone(), downloads: None, notices, awake: KeepAwake::new(sink.clone()), hotkey: None, weather: None, mixer: None, calendar: None }));
     sink
 }
 
@@ -70,6 +72,9 @@ pub fn apply(cfg: &Config) {
         let want = cfg.weather.active_city().map(|city| WeatherConfig { city: city.to_string(), unit: cfg.weather.units });
         if want.is_some() || b.weather.is_some() {
             b.weather.get_or_insert_with(|| WeatherService::start(b.sink.clone())).set(want);
+        }
+        if cfg.calendar.enabled != b.calendar.is_some() {
+            b.calendar = if cfg.calendar.enabled { CalendarWatch::start(b.sink.clone()) } else { None };
         }
         if cfg.system.downloads != b.downloads.is_some() {
             b.downloads = if cfg.system.downloads { DownloadWatcher::start(b.sink.clone()) } else { None };

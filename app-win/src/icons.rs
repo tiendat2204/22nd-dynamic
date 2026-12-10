@@ -49,6 +49,9 @@ pub fn glyph(symbol: &str) -> Option<char> {
         "gearshape" | "gearshape.fill" => 0xE713, // Settings
         // Notification banners.
         "bell.fill" => 0xEA8F, // Ringer
+        // The next meeting: the pill / badge, the card's Join.
+        "calendar" => 0xE787,   // Calendar
+        "video.fill" => 0xE714, // Video
         "xmark" => 0xE711,     // Cancel
         // Downloads, system notices, Keep Awake, the banner's Copy code.
         "arrow.down.circle" => 0xE896,  // Download
@@ -81,7 +84,9 @@ mod tests {
     use super::*;
 
     /// Every SF Symbol name the controller and island use.
-    const USED: [&str; 50] = [
+    const USED: [&str; 52] = [
+        "calendar",
+        "video.fill",
         "arrow.down.circle",
         "mic.fill",
         "mic.slash.fill",

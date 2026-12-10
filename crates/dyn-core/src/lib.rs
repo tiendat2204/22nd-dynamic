@@ -105,6 +105,9 @@ pub struct Banner {
     pub target: BannerTarget,
     /// A one-time code found in the title / body (digits only), for a "Copy code" button.
     pub otp: Option<String>,
+    /// A meeting's join link (the calendar's card): the button says "Join"
+    /// and opens it, instead of "Copy code".
+    pub join: Option<String>,
 }
 
 /// Where a banner came from, for bringing it to the front on click.

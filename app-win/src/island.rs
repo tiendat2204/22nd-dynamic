@@ -2628,8 +2628,9 @@ impl Island {
         let lang = self.cfg.borrow().system.language;
         let lines = banner_view::BannerView::lines_for(&self.renderer, &b, lang)?;
         let l = crate::banner::Layout::new(lines);
-        if b.otp.is_some() {
-            return Ok(Some(l.with_copy(banner_view::BannerView::copy_width(&self.renderer, lang)?)));
+        if b.otp.is_some() || b.join.is_some() {
+            let w = banner_view::BannerView::copy_width(&self.renderer, lang, b.otp.is_none())?;
+            return Ok(Some(l.with_copy(w)));
         }
         Ok(Some(l))
     }

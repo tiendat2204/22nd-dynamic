@@ -9,6 +9,7 @@ use dyn_settings::config::{
     Align, Config, Dock, GlassPreset, Language, Lyrics, MotionStyle, PillWidth, Position, TempUnit, Transition,
     VisualizerStyle,
 };
+use dyn_core::calendar::LEAD_CHOICES;
 use dyn_settings::i18n::t_in;
 
 use crate::spec::{NumSpec, Section, Unit};
@@ -73,6 +74,11 @@ pub struct LiveStatus {
     pub keep_awake_line: String,
     /// "Hanoi · Cloudy · 24°C · H:26° L:18°"; `None` before the first reading.
     pub weather_line: Option<String>,
+    /// The app can read the calendar (it has package identity; Windows keeps
+    /// the appointment store to packaged apps).
+    pub calendar_available: bool,
+    /// "Next: Standup · 10:00", "No access…"; `None` while waiting for access.
+    pub calendar_line: Option<String>,
 }
 
 thread_local! {
@@ -621,6 +627,34 @@ fn media(lang: Language) -> Vec<Group> {
     ]
 }
 
+/// The calendar's lead-time choices in `lang` ("10 min before"), built once
+/// per language from `calendar.lead.choice` (the rows want static text).
+fn lead_labels(lang: Language) -> Vec<&'static str> {
+    static LABELS: [std::sync::OnceLock<Vec<&'static str>>; 3] =
+        [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    let i = Language::ALL.iter().position(|l| *l == lang).unwrap_or(0);
+    LABELS[i]
+        .get_or_init(|| {
+            LEAD_CHOICES
+                .iter()
+                .map(|n| &*Box::leak(t_in(lang, "calendar.lead.choice").replace("{n}", &n.to_string()).into_boxed_str()))
+                .collect()
+        })
+        .clone()
+}
+
+/// The calendar's status line: not in this build, off, waiting, or what the app reported.
+fn calendar_status(c: &Config, lang: Language) -> String {
+    let live = live_status();
+    if !live.calendar_available {
+        return tr(lang, "calendar.status.unavailable").to_string();
+    }
+    if !c.calendar.enabled {
+        return tr(lang, "calendar.status.off").to_string();
+    }
+    live.calendar_line.unwrap_or_else(|| tr(lang, "calendar.status.asking").to_string())
+}
+
 fn system(lang: Language) -> Vec<Group> {
     let t = |key: &'static str| tr(lang, key);
     vec![
@@ -757,6 +791,22 @@ fn system(lang: Language) -> Vec<Group> {
             ],
         ),
         group(
+            Some(t("system.group.calendar")),
+            vec![
+                toggle(t("calendar.enabled"), text(t("calendar.enabled.desc")), |c| c.calendar.enabled, |c, v| c.calendar.enabled = v)
+                    .when(|_| live_status().calendar_available),
+                choice(
+                    t("calendar.lead"),
+                    Desc::None,
+                    lead_labels(lang),
+                    |c| LEAD_CHOICES.iter().position(|n| *n >= c.calendar.lead_min).unwrap_or(LEAD_CHOICES.len() - 1),
+                    |c, i| c.calendar.lead_min = LEAD_CHOICES[i.min(LEAD_CHOICES.len() - 1)],
+                )
+                .when(|c| c.calendar.enabled && live_status().calendar_available),
+                Row::new(t("calendar.status"), Desc::Live(calendar_status), Control::None),
+            ],
+        ),
+        group(
             Some(t("keep_awake")),
             vec![
                 Row::new(
@@ -879,8 +929,9 @@ mod tests {
         assert_eq!(shape(Section::Island), [7, 5, 3, 5]);
         assert_eq!(shape(Section::Lyrics), [2, 5, 2, 4]);
         assert_eq!(shape(Section::Media), [1, 1, 1]);
-        // Weather: switch, city, the reading, units; then Keep Awake (switch, for an hour).
-        assert_eq!(shape(Section::System), [5, 4, 4, 4, 2, 3]);
+        // Weather: switch, city, the reading, units; Calendar: switch, lead time, status
+        // (macOS adds its calendars pull-down); then Keep Awake (switch, for an hour).
+        assert_eq!(shape(Section::System), [5, 4, 4, 4, 3, 2, 3]);
         assert_eq!(shape(Section::About), [2]);
         let headings = |s: Section| -> Vec<Option<&'static str>> { en(s).groups.iter().map(|g| g.heading).collect() };
         assert_eq!(headings(Section::Glass), [Some("Material"), Some("Light"), Some("Color")]);
@@ -919,7 +970,7 @@ mod tests {
         let row = find(&p, "Keep Awake");
         let Control::ActionToggle { get, on, off } = row.control else { panic!("action switch") };
         assert_eq!((on, off), ("keep-awake:on", "keep-awake:off"));
-        set_live_status(LiveStatus { keep_awake: true, keep_awake_line: "On until 14:30".into(), weather_line: None });
+        set_live_status(LiveStatus { keep_awake: true, keep_awake_line: "On until 14:30".into(), weather_line: None, ..LiveStatus::default() });
         assert!(get());
         let Desc::Live(line) = row.desc else { panic!() };
         assert_eq!(line(&Config::default(), Language::En), "On until 14:30");
@@ -950,6 +1001,33 @@ mod tests {
     }
 
     #[test]
+    fn calendar_needs_a_packaged_build_and_reads_the_live_status() {
+        let p = en(Section::System);
+        let switch = find(&p, "Next meeting");
+        let lead = find(&p, "Show countdown");
+        let Desc::Live(status) = find(&p, "Status").desc else { panic!("live line") };
+        let Control::Choice { items, set, .. } = &lead.control else { panic!("lead choice") };
+        assert_eq!(items, &["5 min before", "10 min before", "15 min before", "30 min before"]);
+        let mut c = Config::default();
+        set(&mut c, 3);
+        assert_eq!(c.calendar.lead_min, 30);
+        // Unpackaged (the default): greyed out with the reason.
+        set_live_status(LiveStatus::default());
+        assert!(!switch.enabled.unwrap()(&c));
+        assert!(status(&c, Language::En).starts_with("Not available in this build"));
+        // Packaged: off, waiting, then the app's line.
+        set_live_status(LiveStatus { calendar_available: true, ..LiveStatus::default() });
+        assert!(switch.enabled.unwrap()(&c));
+        assert_eq!(status(&c, Language::En), "Off.");
+        c.calendar.enabled = true;
+        assert!(lead.enabled.unwrap()(&c));
+        assert_eq!(status(&c, Language::En), "Waiting for calendar access…");
+        set_live_status(LiveStatus { calendar_available: true, calendar_line: Some("Next: Standup · 10:00".into()), ..LiveStatus::default() });
+        assert_eq!(status(&c, Language::En), "Next: Standup · 10:00");
+        set_live_status(LiveStatus::default());
+    }
+
+    #[test]
     fn toggles_write_both_ways() {
         let mut n = 0;
         for p in all_pages(Language::En) {
@@ -964,7 +1042,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 36);
+        assert_eq!(n, 37);
     }
 
     #[test]
@@ -1007,7 +1085,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 10);
+        assert_eq!(n, 11);
     }
 
     #[test]

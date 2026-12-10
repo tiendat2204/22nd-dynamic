@@ -124,11 +124,16 @@ impl BannerView {
         Ok(banner::body_lines(r.measure(&l.body, &one)?, Layout::text_w()))
     }
 
-    /// The "Copy code" button's width for its label in `lang`.
-    pub(super) fn copy_width(r: &Renderer, lang: Language) -> Result<f32> {
-        let label_w = r.measure(dyn_settings::i18n::t_in(lang, "notification.copy_code"), &COPY_TEXT)?;
-        let done_w = r.measure(dyn_settings::i18n::t_in(lang, "notification.copied"), &COPY_TEXT)?;
-        Ok(2.0 * COPY_PAD + COPY_GLYPH + COPY_GAP + label_w.max(done_w).ceil() + 2.0)
+    /// The button's width for its label in `lang`: "Copy code" (and
+    /// "Copied"), or a meeting's "Join" (`join`).
+    pub(super) fn copy_width(r: &Renderer, lang: Language, join: bool) -> Result<f32> {
+        let label_w = if join {
+            r.measure(dyn_settings::i18n::t_in(lang, "calendar.join"), &COPY_TEXT)?
+        } else {
+            let copy = r.measure(dyn_settings::i18n::t_in(lang, "notification.copy_code"), &COPY_TEXT)?;
+            copy.max(r.measure(dyn_settings::i18n::t_in(lang, "notification.copied"), &COPY_TEXT)?)
+        };
+        Ok(2.0 * COPY_PAD + COPY_GLYPH + COPY_GAP + label_w.ceil() + 2.0)
     }
 
     /// Place the parts for `l`.
@@ -178,6 +183,14 @@ impl BannerView {
             self.copy_label.set_color(if copied { rgba(tint) } else { label(Label::Primary) })?;
             let fill = if copied { (tint.0, tint.1, tint.2, 0.22) } else { (1.0, 1.0, 1.0, CLOSE_DISC as f64) };
             self.copy_brush.SetColor(color(rgba(fill)))?;
+        } else if b.join.is_some() {
+            // A meeting's Join: the camera and the word on a green capsule.
+            self.copy_glyph.set_text(&glyph_str(dyn_style::calendar::JOIN_GLYPH))?;
+            self.copy_glyph.set_color(label(Label::Primary))?;
+            self.copy_label.set_text(dyn_settings::i18n::t_in(lang, "calendar.join"))?;
+            self.copy_label.set_color(label(Label::Primary))?;
+            let (r, g, b) = dyn_style::look::SYSTEM_GREEN;
+            self.copy_brush.SetColor(color(rgba((r, g, b, 0.9))))?;
         }
         let l = banner::lines(b, lang);
         let rgb = banner::accent_rgb(b.accent);
@@ -197,7 +210,10 @@ impl BannerView {
             self.badge_brush.SetColor(color(rgb_a(rgb, 0.92)))?;
             let ink = if banner::badge_text_dark(b.accent) { (0.06, 0.09, 0.16, 0.96) } else { (1.0, 1.0, 1.0, 0.98) };
             let size = if b.badge.chars().count() > 1 { BADGE_MORE } else { BADGE_ONE };
-            let mut style = TextStyle::text(size, Weight::Semibold, 0.98).align(HAlign::Center);
+            // A Segoe Fluent glyph (private use area: the calendar's badge) draws in the icon font.
+            let glyph = b.badge.chars().next().is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+            let mut style =
+                if glyph { TextStyle::icon(BADGE_ONE, ink) } else { TextStyle::text(size, Weight::Semibold, 0.98).align(HAlign::Center) };
             style.color = ink;
             self.badge_text.set_style(style)?;
             self.badge_text.set_text(b.badge)?;

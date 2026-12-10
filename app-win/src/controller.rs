@@ -278,6 +278,7 @@ fn on_settings(cfg: &Config) {
     crate::backends::apply(cfg);
     let r = STATE.with(|s| s.borrow_mut().sys.apply_settings(system::Settings::from_config(cfg)));
     apply_system(r);
+    crate::meeting::on_settings(cfg);
     // The System page's Keep Awake / weather lines (language, glance off).
     publish_live();
     // Lock keys / brightness / USB sources; the visualizer style.
@@ -452,7 +453,17 @@ fn handle(ev: Event) {
             STATE.with(|s| s.borrow_mut().mixer = Some(m));
             refresh();
         }
+        // The next meeting's pill and card (`crate::meeting`).
+        Event::Calendar(u) => crate::meeting::on_update(u),
     }
+}
+
+/// Run `f` on the system state at the activity clock (`crate::meeting`),
+/// then carry out its reaction.
+pub(crate) fn with_system<R>(f: impl FnOnce(&mut SystemState) -> (Reaction, R)) -> R {
+    let (r, out) = STATE.with(|s| f(s.borrow_mut().sys.at(now_s())));
+    apply_system(r);
+    out
 }
 
 // ---------------------------------------------------------------- system
@@ -536,7 +547,7 @@ pub fn studio_opening() {
 
 /// Keep Awake and the weather reading, for the tray check mark and the
 /// Studio's System page (re-read while open).
-fn publish_live() {
+pub(crate) fn publish_live() {
     let lang = settings::language();
     let (awake, weather) = STATE.with(|s| {
         let s = s.borrow();
@@ -547,6 +558,8 @@ fn publish_live() {
         keep_awake: awake.on,
         keep_awake_line: crate::glance::keep_awake_line(awake.on, until.as_deref(), lang),
         weather_line: weather,
+        calendar_available: dyn_win_system::has_package_identity(),
+        calendar_line: crate::meeting::status_line(lang),
     };
     if dyn_win_studio::live_status() != live {
         dyn_win_studio::set_live_status(live);
@@ -644,6 +657,8 @@ pub(crate) fn dismiss_activity() {
         return;
     }
     let Some(id) = with_island(|i| i.display_snapshot().activity.map(|a| a.id)).flatten() else { return };
+    // The meeting pill swiped away: that meeting is dismissed.
+    crate::meeting::swiped(id);
     let r = STATE.with(|s| s.borrow_mut().sys.at(now_s()).dismiss(id));
     apply_system(r);
 }
@@ -961,6 +976,11 @@ impl InputSink for Pointer {
             // Released on the part it went down on.
             if with_island(|i| i.banner_hit(p)).flatten() == Some(hit) {
                 match hit {
+                    // A meeting card: the body and the button join, the × dismisses the meeting.
+                    crate::banner::Hit::Open | crate::banner::Hit::Copy if crate::meeting::card_shown() => {
+                        action("calendar-join")
+                    }
+                    crate::banner::Hit::Close if crate::meeting::card_shown() => action("calendar-dismiss"),
                     crate::banner::Hit::Open => open_banner(),
                     crate::banner::Hit::Close => dismiss_banner(),
                     crate::banner::Hit::Copy => copy_code(),
@@ -1601,7 +1621,7 @@ fn set_default_output(id: u32) {
 /// `island-hide`, `island-show`.
 /// Debug builds add development aids (see [`dev_action`]).
 pub fn action(name: &str) {
-    if crate::backends::action(name) {
+    if crate::backends::action(name) || crate::meeting::action(name) {
         return;
     }
     match name {
@@ -1781,6 +1801,7 @@ fn dev_action(name: &str) -> bool {
             unread: 0,
             target: dyn_core::BannerTarget { window: 0, hint: "dev.otp".into() },
             otp: Some("482913".into()),
+            join: None,
         }));
         return true;
     }

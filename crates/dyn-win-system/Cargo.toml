@@ -10,10 +10,15 @@ description = "Windows system observers for 22nd Dynamic: audio, Bluetooth, powe
 dyn-core = { path = "../dyn-core" }
 # `#[implement]` expands to `::windows_core::...` paths, so it must be a direct dependency.
 windows-core = "0.62"
+# The appointment store (`calendar`): `IAsyncOperation::join`, `IVector` of property names.
+windows-future = "0.3"
+windows-collections = "0.3"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
+    "ApplicationModel",
+    "ApplicationModel_Appointments",
     "Devices_Power",
     "Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
@@ -29,6 +34,7 @@ features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_IO",

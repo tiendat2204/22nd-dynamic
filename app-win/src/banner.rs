@@ -376,6 +376,7 @@ mod tests {
             unread: 0,
             target: BannerTarget { window: 0, hint: app.into() },
             otp: None,
+            join: None,
         }
     }
 

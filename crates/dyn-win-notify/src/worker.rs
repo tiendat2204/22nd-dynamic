@@ -283,6 +283,7 @@ fn toast_banner(t: FreshToast, id: &mut u64) -> Banner {
     let otp = find_otp(&format!("{}\n{}", t.title, t.body));
     Banner {
         otp,
+        join: None,
         id: next(id),
         target: BannerTarget { window: 0, hint: app.clone() },
         app,
@@ -308,6 +309,7 @@ fn tab_banner(t: TabUnread, id: &mut u64) -> Banner {
         unread: t.count,
         target: BannerTarget { window: t.window, hint: t.brand.to_string() },
         otp: None,
+        join: None,
     }
 }
 

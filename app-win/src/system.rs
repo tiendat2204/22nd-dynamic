@@ -286,7 +286,9 @@ impl SystemState {
                 self.weather = Some(w.clone());
                 Reaction { refresh: changed, ..Default::default() }
             }
+            // The meeting pill / card go through `crate::meeting` (`push_meeting`, `offer_card`).
             Event::NowPlaying(_)
+            | Event::Calendar(_)
             | Event::Lyrics(_)
             | Event::Device(_)
             | Event::Spectrum(_)
@@ -419,6 +421,28 @@ impl SystemState {
             self.arrival = Some(p.id);
         }
         Reaction { refresh: true, rearm: true, ..Default::default() }
+    }
+
+    /// The next meeting's countdown pill (`crate::meeting`): pushed for
+    /// `secs` in place of the last one (no arrival after the first). Returns
+    /// its arbiter id.
+    pub fn push_meeting(&mut self, a: Activity, secs: f64) -> (Reaction, u64) {
+        let p = self.arbiter.push_for(Kind::Meeting, a, self.now, secs);
+        if p.arrival {
+            self.arrival = Some(p.id);
+        }
+        (Reaction { refresh: true, rearm: true, ..Default::default() }, p.id)
+    }
+
+    /// The meeting card, as a banner that stays `secs`: shown whatever
+    /// `notifications.enabled` says (the calendar has its own switch), not
+    /// while a fullscreen app hides the island.
+    pub fn offer_card(&mut self, b: Banner, secs: f64) -> Reaction {
+        if self.suppressed() {
+            return Reaction::default();
+        }
+        let ch = self.banners.offer(b, self.now, secs);
+        self.sync_banner(ch)
     }
 
     /// The one-shot fired: drop what is due at `now`. Returns whether anything went (refresh
@@ -1142,6 +1166,7 @@ mod tests {
             unread: 0,
             target: dyn_core::BannerTarget { window: 0, hint: app.into() },
             otp: None,
+            join: None,
         })
     }
 

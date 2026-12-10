@@ -72,6 +72,8 @@ mod lyric_area;
 #[cfg(windows)]
 mod marquee;
 #[cfg(windows)]
+mod meeting;
+#[cfg(windows)]
 mod menu;
 #[cfg(windows)]
 mod morph;

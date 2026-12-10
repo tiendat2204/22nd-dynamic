@@ -227,7 +227,9 @@ version = "0.1.0"
 dependencies = [
  "dyn-core",
  "windows",
+ "windows-collections",
  "windows-core",
+ "windows-future",
 ]
 
 [[package]]
