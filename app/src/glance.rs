@@ -57,6 +57,7 @@ pub fn peeks(i: PeekInput) -> bool {
 // ---------------------------------------------------------------- downloads
 
 use dyn_core::download::{DownloadEvent, DownloadState};
+use dyn_style::download;
 
 /// A progress ring in place of the activity's level bar (downloads): the
 /// ring's fraction (`None`: size unknown, the ring spins) and the text at the
@@ -156,39 +157,31 @@ impl DownloadBoard {
         }
         let it = self.items.last()?;
         let label = match it.progress {
-            Some(p) => percent_label(p),
-            None => bytes_label(it.bytes),
+            Some(p) => download::percent_label(p),
+            // Finder counts in powers of 1000.
+            None => download::bytes_label(it.bytes, download::Units::Decimal),
         };
         Some(DownloadShown { name: it.name.clone(), ring: Ring { progress: it.progress, label }, others: self.items.len() - 1 })
     }
 }
 
-/// `0.456` → `"46%"`.
-pub fn percent_label(p: f32) -> String {
-    format!("{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32)
-}
-
-/// Bytes so far, when the size is unknown: `"850 KB"`, `"12.3 MB"`, `"1.2 GB"`.
-pub fn bytes_label(b: u64) -> String {
-    const K: f64 = 1000.0;
-    let b = b as f64;
-    if b < K * K {
-        format!("{} KB", (b / K).round() as u64)
-    } else if b < K * K * K {
-        format!("{:.1} MB", b / (K * K))
-    } else {
-        format!("{:.1} GB", b / (K * K * K))
-    }
-}
-
-/// The pill's name: the file (+ how many more), or `fallback` while unnamed.
-pub fn download_title(shown: &DownloadShown, fallback: &str) -> String {
-    let name = if shown.name.is_empty() { fallback } else { &shown.name };
+/// The pill's name: the file (+ how many more), or `unnamed`
+/// (`download::UNNAMED_KEY`'s text) while it has none.
+pub fn download_title(shown: &DownloadShown, unnamed: &str) -> String {
+    let name = download::name(&shown.name, unnamed);
     if shown.others == 0 {
         name.to_string()
     } else {
         format!("{name} +{}", shown.others)
     }
+}
+
+/// The finished download's card (`download::DONE_CARD`, as on Windows):
+/// its title ("Downloaded") and subtitle (the file), `tr` looking the
+/// i18n keys up.
+pub fn download_done_text(name: &str, tr: impl Fn(&'static str) -> String) -> (String, String) {
+    let unnamed = tr(download::UNNAMED_KEY);
+    (tr(download::DONE_CARD.title_key), download::name(name, &unnamed).to_string())
 }
 
 /// The finished file to select in Finder: `dir/name` for a plain file name
@@ -627,13 +620,21 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_download_reads_as_on_windows() {
+        let tr = |k: &'static str| dyn_settings::i18n::t_in(dyn_settings::Language::En, k).to_string();
+        assert_eq!(download_done_text("report.pdf", tr), ("Downloaded".to_string(), "report.pdf".to_string()));
+        assert_eq!(download_done_text("", tr), ("Downloaded".to_string(), "Download".to_string()));
+        let vi = |k: &'static str| dyn_settings::i18n::t_in(dyn_settings::Language::Vi, k).to_string();
+        assert_eq!(download_done_text(" ", vi).1, "Tệp tải xuống");
+    }
+
+    #[test]
     fn labels_read_short() {
-        assert_eq!(percent_label(0.0), "0%");
-        assert_eq!(percent_label(0.996), "100%");
-        assert_eq!(percent_label(2.0), "100%");
-        assert_eq!(bytes_label(850_000), "850 KB");
-        assert_eq!(bytes_label(12_340_000), "12.3 MB");
-        assert_eq!(bytes_label(1_260_000_000), "1.3 GB");
+        let mut b = DownloadBoard::default();
+        b.apply(&ev("a.zip", DownloadState::Progress, Some(0.456), 456));
+        assert_eq!(b.shown().unwrap().ring.label, "46%");
+        b.apply(&ev("a.zip", DownloadState::Progress, None, 1_260_000_000));
+        assert_eq!(b.shown().unwrap().ring.label, "1.26 GB", "Finder's powers of 1000");
         assert_eq!(ring_rolls_up("45%", "46%"), Some(true));
         assert_eq!(ring_rolls_up("46%", "46%"), None);
         assert_eq!(ring_rolls_up("12.3 MB", "46%"), None);

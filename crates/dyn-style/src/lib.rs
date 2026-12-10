@@ -5,6 +5,7 @@
 //! on every host and both apps stay visually in step.
 
 pub mod alert;
+pub mod download;
 pub mod gesture;
 pub mod glass;
 pub mod layout;

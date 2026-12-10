@@ -69,11 +69,10 @@ pub fn peek_text(title: &str, artist: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- downloads
 
-/// The running download's glyph; the island lays an activity with it out as
-/// icon · name · bar · value ([`download_parts`]).
-pub const DOWNLOAD_ICON: &str = "arrow.down.circle";
-/// The download pill's tint (system blue).
-pub const DOWNLOAD_TINT: (f64, f64, f64) = (0.04, 0.52, 1.0);
+/// The running download's glyph (`dyn_style::download`, shared with macOS);
+/// the island lays an activity with it out as icon · name · bar · value
+/// ([`download_parts`]).
+pub const DOWNLOAD_ICON: &str = dyn_style::download::ICON;
 /// Separates the name from the size in a download without a known total.
 const SEP: &str = " \u{00B7} ";
 
@@ -102,28 +101,14 @@ pub fn download_rects(size: (f32, f32), has_level: bool) -> crate::layout::Activ
     }
 }
 
-/// "512 B", "38 KB", "12.3 MB", "1.24 GB".
+/// "512 B", "38 KB", "12.3 MB", "1.24 GB" (Explorer's powers of 1024).
 pub fn fmt_bytes(b: u64) -> String {
-    const K: f64 = 1024.0;
-    let f = b as f64;
-    if f < K {
-        format!("{b} B")
-    } else if f < K * K {
-        format!("{:.0} KB", f / K)
-    } else if f < K * K * K {
-        format!("{:.1} MB", f / (K * K))
-    } else {
-        format!("{:.2} GB", f / (K * K * K))
-    }
+    dyn_style::download::bytes_label(b, dyn_style::download::Units::Binary)
 }
 
 fn download_name(ev: &DownloadEvent, lang: Language) -> String {
-    let n = ev.name.trim();
-    if n.is_empty() {
-        t_in(lang, "island.download.unnamed").to_string()
-    } else {
-        crate::system::short(n, 40)
-    }
+    let unnamed = t_in(lang, dyn_style::download::UNNAMED_KEY);
+    crate::system::short(dyn_style::download::name(&ev.name, unnamed), 40)
 }
 
 /// The pill of a running download: the name with a level bar while the
@@ -139,14 +124,14 @@ pub fn download_activity(ev: &DownloadEvent, lang: Language) -> Option<Activity>
         None if ev.bytes > 0 => (format!("{name}{SEP}{}", fmt_bytes(ev.bytes)), None),
         None => (name, None),
     };
-    Some(Activity { icon: DOWNLOAD_ICON.into(), text, level, tint: DOWNLOAD_TINT, id: 0 })
+    Some(Activity { icon: DOWNLOAD_ICON.into(), text, level, tint: dyn_style::download::TINT, id: 0 })
 }
 
 /// The download pill's name and trailing value: "45%" with a level, the
 /// size without one ("12.3 MB"), or nothing yet.
 pub fn download_parts(a: &Activity) -> (String, String) {
     match a.level {
-        Some(l) => (a.text.clone(), format!("{}%", dyn_style::text::level_value(l))),
+        Some(l) => (a.text.clone(), dyn_style::download::percent_label(l)),
         None => match a.text.rsplit_once(SEP) {
             Some((name, size)) => (name.to_string(), size.to_string()),
             None => (a.text.clone(), String::new()),
@@ -154,14 +139,16 @@ pub fn download_parts(a: &Activity) -> (String, String) {
     }
 }
 
-/// The "Downloaded · report.pdf" card (`Status::Done`'s checkmark; a click
-/// shows the file in its folder).
+/// The "Downloaded · report.pdf" card (`dyn_style::download::DONE_CARD`:
+/// `Status::Done`'s checkmark; a click shows the file in its folder).
 pub fn download_done(ev: &DownloadEvent, lang: Language) -> Activity {
+    let card = dyn_style::download::DONE_CARD;
+    let (r, g, b, _) = card.status.tint();
     Activity {
-        icon: dyn_style::status::Status::Done.symbol().into(),
-        text: format!("{}{SEP}{}", t_in(lang, "island.download.finished"), download_name(ev, lang)),
+        icon: card.icon.into(),
+        text: format!("{}{SEP}{}", t_in(lang, card.title_key), download_name(ev, lang)),
         level: None,
-        tint: SYSTEM_GREEN,
+        tint: (r, g, b),
         id: 0,
     }
 }

@@ -666,13 +666,14 @@ fn show_download_progress(shown: Option<crate::glance::DownloadShown>) {
     if prev.as_ref().is_some_and(|(_, p)| *p == sh) {
         return;
     }
-    let tint = dyn_style::status::ATTENTION_BLUE;
+    // Rex vocabulary (`dyn_style::download`, as on Windows): working, in
+    // system blue (never the "needs you" attention blue).
     let id = show_activity_for(
         Kind::Device,
         Activity {
-            icon: "arrow.down".into(),
-            text: crate::glance::download_title(&sh, crate::settings::t("island.download")),
-            tint,
+            icon: dyn_style::download::RING_ICON.into(),
+            text: crate::glance::download_title(&sh, crate::settings::t(dyn_style::download::UNNAMED_KEY)),
+            tint: dyn_style::download::TINT,
             ring: Some(sh.ring.clone()),
             ..Default::default()
         },
@@ -684,15 +685,18 @@ fn show_download_progress(shown: Option<crate::glance::DownloadShown>) {
 fn show_download_done(name: String) {
     let path = dyn_mac_system::downloads_dir().and_then(|d| crate::glance::reveal_target(&d, &name));
     STATE.with(|s| s.borrow_mut().last_download = path);
-    let text = if name.is_empty() { crate::settings::t("island.download").to_owned() } else { name };
+    // The Done card, as on Windows: the checkmark, "Downloaded" over the file.
+    let (title, file) = crate::glance::download_done_text(&name, |k| crate::settings::t(k).to_owned());
+    let card = dyn_style::download::DONE_CARD;
+    let (r, g, b, _) = card.status.tint();
     show_activity_for(
         Kind::Notification,
         Activity {
-            icon: "arrow.down.circle.fill".into(),
-            text,
-            tint: dyn_style::look::SYSTEM_GREEN,
-            status: Some(dyn_style::status::Status::Done),
-            detail: Some(crate::settings::t("island.download.done").to_owned()),
+            icon: card.icon.into(),
+            text: title,
+            tint: (r, g, b),
+            status: Some(card.status),
+            detail: Some(file),
             click: Some("reveal-download".into()),
             ..Default::default()
         },

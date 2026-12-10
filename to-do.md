@@ -46,7 +46,7 @@ Details and full hand-check lists: `docs/HANDOFF.md`.
 - [ ] Windows: no YouTube search fallback for video id (only when the tab exposes it); Unison hits are sparse
 - [x] macOS: Keep Awake cup and weather glance only on the floating pill, not on notch displays — now in wings beside the notch (cup leads, weather trails; hand check pending)
 - [ ] macOS: bubble doesn't "materialize" yet (only HUD and alert)
-- [ ] Both: Rex status vocabulary not yet used for downloads on macOS
+- [x] Both: Rex status vocabulary not yet used for downloads on macOS — shared `dyn_style::download` (working in system blue, Done card "Downloaded" over the file); hand check pending
 - [ ] Deferred minors listed in HANDOFF (round 3, round 2, round 1)
 
 ## 4. Next features (not started)
