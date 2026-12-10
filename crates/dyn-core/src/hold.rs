@@ -41,33 +41,52 @@ pub fn after_hold(expanded: bool, keyboard: bool, foreground_ours: bool, pinned:
     }
 }
 
-/// Follows the foreground window while the Share sheet is up, to tell when it
-/// ends: the sheet takes the foreground (a window that is not the island's, in
-/// some process), then the foreground either comes back to the island (the
-/// sheet was dismissed) or moves to another process (a share target opened, or
-/// the user clicked elsewhere). Windows tells nothing else about the sheet.
+/// However the sheet behaves, the hold ends this long after it began (s): a
+/// missed end can never leave the island stuck open for good.
+pub const SHEET_MAX_S: f64 = 120.0;
+
+/// Follows the Share sheet's window, to tell when it ends. Windows says
+/// nothing about the sheet itself, and its host process may be a shared shell
+/// process (Explorer, which also owns the desktop and the taskbar), so the
+/// sheet is tracked by its *window*: the first window other than the island's
+/// to take the foreground. It ends when that window is hidden or destroyed,
+/// when the foreground comes back to the island, or when it moves to any
+/// window that is neither the sheet nor owned by it. Window ids are opaque
+/// (an `HWND`'s value).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SheetWatch {
-    /// The process of the window that took the foreground first: the sheet.
-    sheet: Option<u32>,
+    /// The sheet's window, once it took the foreground.
+    sheet: Option<isize>,
 }
 
 impl SheetWatch {
-    /// The foreground moved to a window: the island's own (`island`), or one
-    /// in process `pid`. True when the sheet is over.
-    pub fn foreground(&mut self, island: bool, pid: u32) -> bool {
+    /// The foreground moved to `window`, whose root owner is `root_owner`
+    /// (itself when unowned); `island`: it is the island's own window. True
+    /// when the sheet is over.
+    pub fn foreground(&mut self, island: bool, window: isize, root_owner: isize) -> bool {
         match (self.sheet, island) {
             // Our own activation before the sheet shows.
             (None, true) => false,
             (None, false) => {
-                self.sheet = Some(pid);
+                self.sheet = Some(window);
                 false
             }
             // Back on the island: the sheet was dismissed.
             (Some(_), true) => true,
-            // Another window of the sheet (a sub-page) keeps it; any other process ends it.
-            (Some(sheet), false) => sheet != pid,
+            // The sheet, or a dialog it owns, keeps it; anything else ends it
+            // (a share target, the desktop, the taskbar, another app).
+            (Some(sheet), false) => window != sheet && root_owner != sheet,
         }
+    }
+
+    /// The sheet's window, once known (to watch it being hidden or destroyed).
+    pub fn sheet(&self) -> Option<isize> {
+        self.sheet
+    }
+
+    /// `window` was hidden or destroyed: true when it is the sheet's.
+    pub fn gone(&self, window: isize) -> bool {
+        self.sheet == Some(window)
     }
 
     /// [`SHEET_APPEAR_S`] passed: true when the sheet never took the foreground.
@@ -111,26 +130,39 @@ mod tests {
     #[test]
     fn the_sheet_ends_when_the_island_gets_the_keyboard_back() {
         let mut w = SheetWatch::default();
-        assert!(!w.foreground(true, 10), "our own activation first");
-        assert!(!w.foreground(false, 42), "the sheet shows");
-        assert!(!w.foreground(false, 42), "another page of the sheet");
-        assert!(w.foreground(true, 10), "dismissed");
+        assert!(!w.foreground(true, 1, 1), "our own activation first");
+        assert!(!w.foreground(false, 42, 42), "the sheet shows");
+        assert_eq!(w.sheet(), Some(42));
+        assert!(!w.foreground(false, 42, 42), "the sheet again");
+        assert!(!w.foreground(false, 43, 42), "a dialog the sheet owns");
+        assert!(w.foreground(true, 1, 1), "dismissed");
     }
 
     #[test]
-    fn the_sheet_ends_when_another_app_takes_over() {
+    fn any_other_window_ends_it_even_in_the_sheets_process() {
+        // Desktop / taskbar live in Explorer, which may host the sheet too:
+        // windows, not processes, tell them apart.
         let mut w = SheetWatch::default();
-        assert!(!w.foreground(false, 42));
-        assert!(w.foreground(false, 77), "the share target (or a click elsewhere)");
+        assert!(!w.foreground(false, 42, 42));
+        assert!(w.foreground(false, 77, 77), "the desktop, the taskbar, a share target");
+    }
+
+    #[test]
+    fn the_sheet_ends_when_its_window_goes() {
+        let mut w = SheetWatch::default();
+        assert!(!w.gone(42), "nothing known yet");
+        w.foreground(false, 42, 42);
+        assert!(!w.gone(43), "some other window");
+        assert!(w.gone(42), "hidden or destroyed");
     }
 
     #[test]
     fn a_sheet_that_never_shows_times_out() {
         let mut w = SheetWatch::default();
         assert!(w.timed_out());
-        w.foreground(true, 10);
+        w.foreground(true, 1, 1);
         assert!(w.timed_out(), "only our own activation");
-        w.foreground(false, 42);
+        w.foreground(false, 42, 42);
         assert!(!w.timed_out());
     }
 }

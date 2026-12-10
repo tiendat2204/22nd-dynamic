@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use dyn_core::hold::{SheetWatch, SHEET_APPEAR_S};
+use dyn_core::hold::{SheetWatch, SHEET_APPEAR_S, SHEET_MAX_S};
 use dyn_settings::Language;
 use windows::core::{Interface, Ref, Result, HSTRING, PCWSTR};
 use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
@@ -18,7 +18,8 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{IDataTransferManagerInterop, SHOpenFolderAndSelectItems, SHParseDisplayName};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowThreadProcessId, SetForegroundWindow, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+    GetAncestor, GetWindowThreadProcessId, SetForegroundWindow, CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOTOWNER, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
 };
 use windows_collections::IIterable;
 
@@ -119,11 +120,15 @@ pub fn share(hwnd: HWND, paths: &[PathBuf], title: &str) -> Result<()> {
     r
 }
 
-/// The Share sheet's lifetime, as far as the foreground window tells it
-/// (`dyn_core::hold::SheetWatch`): a foreground WinEvent hook that lives only
-/// while the sheet is up.
+/// The Share sheet's lifetime, as far as Windows tells it
+/// (`dyn_core::hold::SheetWatch`): a foreground WinEvent hook, plus — once the
+/// sheet's window is known — a hide / destroy hook on that window's thread.
+/// Both live only while the sheet is up.
+#[derive(Clone, Copy)]
 struct Sheet {
     hook: HWINEVENTHOOK,
+    /// Hide / destroy events of the sheet's thread (once it showed).
+    gone_hook: Option<HWINEVENTHOOK>,
     /// The island's hit window (the sheet's owner).
     hit: HWND,
     watch: SheetWatch,
@@ -133,6 +138,16 @@ thread_local! {
     static SHEET: Cell<Option<Sheet>> = const { Cell::new(None) };
     /// Gives up on a sheet that never took the foreground.
     static SHEET_TIMEOUT: OneShot = const { OneShot::new() };
+    /// Ends the hold whatever happened (`SHEET_MAX_S`).
+    static SHEET_MAX: OneShot = const { OneShot::new() };
+}
+
+fn sheet() -> Option<Sheet> {
+    SHEET.with(Cell::get)
+}
+
+fn id(hwnd: HWND) -> isize {
+    hwnd.0 as isize
 }
 
 /// Hold the island while the sheet for `hit` is up (`crate::keys::hold`).
@@ -146,20 +161,9 @@ fn watch_sheet(hit: HWND) {
         return;
     }
     crate::keys::hold();
-    SHEET.with(|s| s.set(Some(Sheet { hook, hit, watch: SheetWatch::default() })));
-    SHEET_TIMEOUT.with(|t| {
-        t.schedule(SHEET_APPEAR_S, || {
-            let never = SHEET.with(|s| {
-                let sheet = s.take();
-                let never = sheet.as_ref().is_some_and(|x| x.watch.timed_out());
-                s.set(sheet);
-                never
-            });
-            if never {
-                end_sheet();
-            }
-        })
-    });
+    SHEET.with(|s| s.set(Some(Sheet { hook, gone_hook: None, hit, watch: SheetWatch::default() })));
+    SHEET_TIMEOUT.with(|t| t.schedule(SHEET_APPEAR_S, || if sheet().is_some_and(|x| x.watch.timed_out()) { end_sheet() }));
+    SHEET_MAX.with(|t| t.schedule(SHEET_MAX_S, end_sheet));
 }
 
 unsafe extern "system" fn on_foreground(
@@ -175,28 +179,71 @@ unsafe extern "system" fn on_foreground(
     if hwnd.is_invalid() {
         return;
     }
-    let mut pid = 0u32;
-    // SAFETY: a plain query with a valid out-parameter.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    let over = SHEET.with(|s| {
-        let mut sheet = s.take();
-        let over = sheet.as_mut().is_some_and(|x| x.watch.foreground(hwnd == x.hit, pid));
-        s.set(sheet);
-        over
-    });
+    let Some(mut x) = sheet() else { return };
+    let known = x.watch.sheet().is_some();
+    // SAFETY: a plain window query.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    let root = if root.is_invalid() { hwnd } else { root };
+    let over = x.watch.foreground(hwnd == x.hit, id(hwnd), id(root));
+    SHEET.with(|s| s.set(Some(x)));
     if over {
         // Not from inside the hook's own callback.
+        crate::ui::post(end_sheet);
+    } else if !known && x.watch.sheet().is_some() {
+        crate::ui::post(move || watch_gone(hwnd));
+    }
+}
+
+/// The sheet showed as `window`: also end when it is hidden or destroyed
+/// (dismissed without the foreground moving anywhere we would notice).
+fn watch_gone(window: HWND) {
+    let Some(mut x) = sheet() else { return };
+    if x.gone_hook.is_some() || x.watch.sheet() != Some(id(window)) {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: a plain query with a valid out-parameter; an out-of-context hook
+    // scoped to the sheet's own thread.
+    let hook = unsafe {
+        let thread = GetWindowThreadProcessId(window, Some(&mut pid));
+        SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(on_gone), pid, thread, WINEVENT_OUTOFCONTEXT)
+    };
+    if !hook.is_invalid() {
+        x.gone_hook = Some(hook);
+        SHEET.with(|s| s.set(Some(x)));
+    }
+}
+
+unsafe extern "system" fn on_gone(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // DESTROY..HIDE includes SHOW; only the window itself counts.
+    if event == EVENT_OBJECT_SHOW || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return;
+    }
+    if sheet().is_some_and(|x| x.watch.gone(id(hwnd))) {
         crate::ui::post(end_sheet);
     }
 }
 
-/// The sheet is gone (or never came): stop watching, release the hold.
+/// The sheet is gone (or never came, or `SHEET_MAX_S` passed): stop
+/// watching, release the hold.
 fn end_sheet() {
     SHEET_TIMEOUT.with(OneShot::cancel);
+    SHEET_MAX.with(OneShot::cancel);
     if let Some(sheet) = SHEET.with(Cell::take) {
-        // SAFETY: our own hook.
+        // SAFETY: our own hooks.
         unsafe {
             let _ = UnhookWinEvent(sheet.hook);
+            if let Some(h) = sheet.gone_hook {
+                let _ = UnhookWinEvent(h);
+            }
         }
         crate::keys::unhold();
     }

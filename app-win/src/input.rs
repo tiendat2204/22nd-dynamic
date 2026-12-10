@@ -578,8 +578,7 @@ mod win {
         let Some(hit) = hit.upgrade() else { return };
         // A drag may be nearing: reach past the island (`crate::dragnear`).
         let (by, hidden) = INPUT.with(|i| (i.borrow().drag_px, i.borrow().suppressed));
-        let r = crate::dragnear::reach(zone.hit, zone.reveal, hidden, by);
-        let corner = if r == zone.hit { zone.corner } else { zone.corner + by };
+        let (r, corner) = crate::dragnear::reach(zone.hit, zone.corner, zone.reveal, hidden, by);
         hit.set_rect(windows::Win32::Foundation::RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, corner);
         INPUT.with(|i| i.borrow_mut().zone = Some(zone));
     }
@@ -605,7 +604,7 @@ mod win {
 
     /// Client pixels of the hit window → panel-client pixels.
     fn client_origin(i: &Input, z: &Zone) -> (i32, i32) {
-        let r = crate::dragnear::reach(z.hit, z.reveal, i.suppressed, i.drag_px);
+        let (r, _) = crate::dragnear::reach(z.hit, z.corner, z.reveal, i.suppressed, i.drag_px);
         (r.left, r.top)
     }
 

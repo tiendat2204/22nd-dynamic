@@ -50,18 +50,20 @@ pub fn margin_px(k: f32) -> i32 {
     (DRAG_NEAR_PT as f32 * k).round() as i32
 }
 
-/// The hit window's rect with the drag zone `by` pixels out (0: no drag):
-/// grown from the island (`hit`), or from auto-hide's reveal `band` while
-/// the pill is tucked; never while `hidden` (fullscreen app, tray).
-pub fn reach(hit: PxRect, band: Option<PxRect>, hidden: bool, by: i32) -> PxRect {
+/// The hit window's rect and corner radius with the drag zone `by` pixels out
+/// (0: no drag): grown from the island (`hit`, whose radius is `corner`), or
+/// from auto-hide's reveal `band` (a plain rect, radius 0) while the pill is
+/// tucked; never while `hidden` (fullscreen app, tray). A grown rect's radius
+/// grows by `by` too, so the zone keeps an even margin round the corners.
+pub fn reach(hit: PxRect, corner: i32, band: Option<PxRect>, hidden: bool, by: i32) -> (PxRect, i32) {
     if by == 0 {
-        return hit;
+        return (hit, corner);
     }
     let band = band.filter(|b| !b.is_empty());
-    match near_base(!hit.is_empty(), band.is_some(), hidden) {
-        NearBase::Island => grow(hit, by),
-        NearBase::RevealBand => band.map_or(hit, |b| grow(b, by)),
-        NearBase::Nothing => hit,
+    match (near_base(!hit.is_empty(), band.is_some(), hidden), band) {
+        (NearBase::Island, _) => (grow(hit, by), corner + by),
+        (NearBase::RevealBand, Some(b)) => (grow(b, by), by),
+        _ => (hit, corner),
     }
 }
 
@@ -173,17 +175,17 @@ mod tests {
     fn a_tucked_island_reaches_out_from_the_reveal_band() {
         let band = PxRect { left: 80, top: 0, right: 370, bottom: 24 };
         let tucked = PxRect::default();
-        assert_eq!(reach(tucked, Some(band), false, 60), grow(band, 60));
-        assert_eq!(reach(tucked, Some(band), false, 0), tucked, "no drag: nothing");
-        assert_eq!(reach(tucked, Some(band), true, 60), tucked, "fullscreen app: no zone");
-        assert_eq!(reach(tucked, None, false, 60), tucked);
+        assert_eq!(reach(tucked, 17, Some(band), false, 60), (grow(band, 60), 60), "the band's own radius (0) grown");
+        assert_eq!(reach(tucked, 17, Some(band), false, 0), (tucked, 17), "no drag: nothing");
+        assert_eq!(reach(tucked, 17, Some(band), true, 60), (tucked, 17), "fullscreen app: no zone");
+        assert_eq!(reach(tucked, 17, None, false, 60), (tucked, 17));
     }
 
     #[test]
     fn a_shown_island_reaches_out_from_itself() {
         let hit = PxRect { left: 100, top: 0, right: 350, bottom: 34 };
         let band = PxRect { left: 80, top: 0, right: 370, bottom: 24 };
-        assert_eq!(reach(hit, Some(band), false, 60), grow(hit, 60));
-        assert_eq!(reach(hit, None, false, 0), hit);
+        assert_eq!(reach(hit, 17, Some(band), false, 60), (grow(hit, 60), 77));
+        assert_eq!(reach(hit, 17, None, false, 0), (hit, 17));
     }
 }

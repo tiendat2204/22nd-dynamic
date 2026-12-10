@@ -84,9 +84,13 @@ fn hold_ended() {
     let Some((expanded, pinned)) = with_island(|i| (i.mode() == Mode::Expanded, i.input_state().keep_expanded)) else {
         return;
     };
-    match after_hold(expanded, keys::active(), keys::has_foreground(), pinned, crate::input::pointer_over_hit()) {
-        AfterHold::Resume | AfterHold::Nothing => {}
-        AfterHold::Stay => keys::release(false),
+    let (keyboard, ours) = (keys::active(), keys::has_foreground());
+    // The keyboard went elsewhere meanwhile: stop listening whatever happens next.
+    if keyboard && !ours {
+        keys::release(false);
+    }
+    match after_hold(expanded, keyboard, ours, pinned, crate::input::pointer_over_hit()) {
+        AfterHold::Resume | AfterHold::Stay | AfterHold::Nothing => {}
         AfterHold::Close => close(false),
     }
 }
