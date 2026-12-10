@@ -2454,7 +2454,7 @@ impl Island {
         gear.setFrame(flip(tok_layout::gear_rect(), TAB_ROW));
         tabbar.addSubview(&gear);
         // Pin: a neutral capsule (like the selected tab's) lights up behind it while pinned.
-        let pin_capsule = layer_view(mtm, flip(tok_layout::pin_capsule_rect(), TAB_ROW));
+        let pin_capsule = layer_view(mtm, flip(tok_layout::pin_capsule_rect(false), TAB_ROW));
         {
             let l = layer(&pin_capsule);
             l.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, dyn_style::look::TAB_CAPSULE_WHITE).CGColor()));
@@ -2465,7 +2465,7 @@ impl Island {
         tabbar.addSubview(&pin_capsule);
         let pin = symbol_button(mtm, "pin", CGFloat::from(tok_layout::PIN_GLYPH_PT), &host, sel!(actionPin:));
         pin.setContentTintColor(Some(&ramp(Label::Tertiary)));
-        pin.setFrame(flip(tok_layout::pin_rect(), TAB_ROW));
+        pin.setFrame(flip(tok_layout::pin_rect(false), TAB_ROW));
         tabbar.addSubview(&pin);
         {
             use crate::accessibility::{label as ax, set_label};
@@ -5285,6 +5285,14 @@ impl Island {
     pub fn render_content(&self) {
         let d = self.display.borrow();
         self.extras.render(&d, self.media_page_h());
+        // The trailing buttons pack from the gear: the pin takes the output
+        // button's place when that is hidden (`layout::pin_rect`).
+        let output = self.extras.output_shown();
+        let pin = flip(tok_layout::pin_rect(output), TAB_ROW);
+        if self.pin.frame() != pin {
+            self.pin.setFrame(pin);
+            self.pin_capsule.setFrame(flip(tok_layout::pin_capsule_rect(output), TAB_ROW));
+        }
         {
             // The clock (and battery %) ticks roll digit by digit while shown.
             let text = idle_text(&d);

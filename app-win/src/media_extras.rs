@@ -553,7 +553,7 @@ fn accent_fill() -> Rgba {
 }
 
 /// The output button shows while media plays and there is a device to list.
-fn has_outputs(d: &Display) -> bool {
+pub(super) fn has_outputs(d: &Display) -> bool {
     d.has_media && !d.outputs.is_empty()
 }
 

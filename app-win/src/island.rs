@@ -1977,11 +1977,11 @@ impl Views {
             let (pin_capsule, _) = solid(c, &tabbar, (1.0, 1.0, 1.0, look::TAB_CAPSULE_WHITE as f32))?;
             pin_capsule.SetSize(Vector2 { X: cw, Y: ch })?;
             round_clip(c, &pin_capsule, (cw, ch), layout::TAB_CAPSULE_RADIUS)?;
-            let pc = layout::pin_capsule_rect();
+            let pc = layout::pin_capsule_rect(false);
             pin_capsule.SetOffset(Vector3 { X: pc.x, Y: pc.y, Z: 0.0 })?;
             pin_capsule.SetOpacity(0.0)?;
             let pin = button("pin", layout::PIN_GLYPH_PT, on, &tabbar)?;
-            pin.set_frame(layout::pin_rect())?;
+            pin.set_frame(layout::pin_rect(false))?;
             pin.label.visual().SetOpacity(reveal::pin_opacity(false, false, false))?;
 
             let media_root = container(c, &root)?;
@@ -3885,6 +3885,12 @@ impl Island {
             b.root.SetIsVisible(d.has_media)?;
         }
         v.extras.render(comp, &d, lang, self.media_page_h(), self.high_contrast.get())?;
+        // The trailing buttons pack from the gear: the pin takes the output
+        // button's place when that is hidden (`layout::pin_rect`).
+        let output = extras::has_outputs(&d);
+        e.pin.set_frame(layout::pin_rect(output))?;
+        let pc = layout::pin_capsule_rect(output);
+        e.pin_capsule.SetOffset(Vector3 { X: pc.x, Y: pc.y, Z: 0.0 })?;
         if self.shown_playing.replace(Some(d.playing)) != Some(d.playing) {
             let on_screen = self.mode() == Mode::Expanded && self.page.get() == Page::Media;
             let glyph = glyph_str(if d.playing { "pause.fill" } else { "play.fill" });
@@ -4447,7 +4453,7 @@ mod tests {
         // Clear of the expanded card's corner (Rex `left` = 28).
         assert_eq!(tab_glyph_rect(0).x, 30.0);
         let track = layout::tab_track::rect(4);
-        assert!(track.x + track.w < layout::pin_rect().x, "the track ends before the pin");
+        assert!(track.x + track.w < layout::pin_rect(true).x, "the track ends before the pin");
     }
 
     #[test]

@@ -566,16 +566,18 @@ pub fn output_rect() -> Rect {
     Rect::new(g.x - TAB_PITCH, g.y, TAB_TARGET, TAB_TARGET)
 }
 
-/// Keep-expanded (pin) button: left of the output button (itself left of the gear), one tab pitch each.
-pub fn pin_rect() -> Rect {
-    let o = output_rect();
+/// Keep-expanded (pin) button: the trailing buttons pack from the gear on one
+/// tab pitch (the tabs' own), so they sit evenly spaced with no hole — left
+/// of the output button while it `output` shows, else right beside the gear.
+pub fn pin_rect(output: bool) -> Rect {
+    let o = if output { output_rect() } else { gear_rect() };
     Rect::new(o.x - TAB_PITCH, o.y, TAB_TARGET, TAB_TARGET)
 }
 
 /// The neutral capsule behind the pin while pinned: the tab capsule's size,
 /// centred on the pin's target.
-pub fn pin_capsule_rect() -> Rect {
-    let t = pin_rect();
+pub fn pin_capsule_rect(output: bool) -> Rect {
+    let t = pin_rect(output);
     let (w, h) = TAB_CAPSULE;
     Rect::new(t.x + (t.w - w) / 2.0, t.y + (t.h - h) / 2.0, w, h)
 }
@@ -1170,7 +1172,7 @@ pub fn control_at_with(p: (f32, f32), pages: Rect, page: Page, chrome: &MediaChr
     if inside(gear_rect(), local) {
         return Some(Control::Gear);
     }
-    if inside(pin_rect(), local) {
+    if inside(pin_rect(chrome.output), local) {
         return Some(Control::Pin);
     }
     if page != Page::Media {
@@ -1394,8 +1396,8 @@ mod tests {
         assert_eq!(at(tab(2).0, tab(2).1, Page::Timer), Some(Control::Tab(Page::Timer)));
         assert_eq!(at(tab(3).0, tab(3).1, Page::Media), Some(Control::Tab(Page::System)));
         assert_eq!(at(gear_rect().x + 3.0, gear_rect().y + 3.0, Page::Shelf), Some(Control::Gear));
-        assert_eq!(at(pin_rect().x + 3.0, pin_rect().y + 3.0, Page::Shelf), Some(Control::Pin));
-        assert_eq!(at(pin_rect().x + 3.0, pin_rect().y + 3.0, Page::Media), Some(Control::Pin));
+        assert_eq!(at(pin_rect(false).x + 3.0, pin_rect(false).y + 3.0, Page::Shelf), Some(Control::Pin));
+        assert_eq!(at(pin_rect(false).x + 3.0, pin_rect(false).y + 3.0, Page::Media), Some(Control::Pin));
         // Media buttons, below the tab row.
         let mid = |r: Rect| (r.x + r.w / 2.0, TAB_ROW + r.y + r.h / 2.0);
         let (x, y) = mid(media::TOGGLE);
@@ -1444,7 +1446,8 @@ mod tests {
         let chrome = MediaChrome { output: true, ..Default::default() };
         assert_eq!(control_at_with(p, pages, Page::Media, &chrome), Some(Control::Output));
         assert_eq!(control_at_with(p, pages, Page::Shelf, &chrome), Some(Control::Output));
-        assert_eq!(control_at_with(p, pages, Page::Media, &MediaChrome::default()), None);
+        // No output button: the pin has its place (the trailing buttons pack).
+        assert_eq!(control_at_with(p, pages, Page::Media, &MediaChrome::default()), Some(Control::Pin));
     }
 
     #[test]
@@ -1959,17 +1962,23 @@ mod tests {
     }
 
     #[test]
-    fn pin_sits_left_of_the_output_button_clear_of_the_tabs() {
-        let pin = pin_rect();
+    fn trailing_buttons_pack_from_the_gear_on_the_tab_pitch() {
+        let pin = pin_rect(true);
         assert_eq!((pin.w, pin.h), (28.0, 28.0));
         assert_eq!(pin.right() + (TAB_PITCH - TAB_TARGET), output_rect().x);
         assert_eq!(output_rect().right() + (TAB_PITCH - TAB_TARGET), gear_rect().x);
-        assert!(pin.x >= tab_rect(3).right() + 4.0);
-        assert!(pin.bottom() <= TAB_ROW);
-        // The pinned capsule is the tab capsule's size, centred on the pin.
-        let c = pin_capsule_rect();
-        assert_eq!((c.w, c.h), TAB_CAPSULE);
-        assert_eq!((c.x + c.w / 2.0, c.y + c.h / 2.0), (pin.x + pin.w / 2.0, pin.y + pin.h / 2.0));
+        // No output button: no hole, the pin moves up beside the gear.
+        assert_eq!(pin_rect(false).right() + (TAB_PITCH - TAB_TARGET), gear_rect().x);
+        assert_eq!(pin_rect(false), output_rect());
+        for output in [false, true] {
+            let pin = pin_rect(output);
+            assert!(pin.x >= tab_rect(Page::ALL.len() - 1).right() + 4.0);
+            assert!(pin.bottom() <= TAB_ROW);
+            // The pinned capsule is the tab capsule's size, centred on the pin.
+            let c = pin_capsule_rect(output);
+            assert_eq!((c.w, c.h), TAB_CAPSULE);
+            assert_eq!((c.x + c.w / 2.0, c.y + c.h / 2.0), (pin.x + pin.w / 2.0, pin.y + pin.h / 2.0));
+        }
     }
 
     #[test]
@@ -2020,7 +2029,7 @@ mod tests {
             assert_eq!((t.y, t.h), (0.0, TAB_ROW));
         }
         assert_eq!(tt::capsule(3).right() + tt::INSET, track.right());
-        assert!(track.right() < pin_rect().x);
+        assert!(track.right() < pin_rect(true).x);
         assert_eq!(tt::rect(0), tt::rect(1));
     }
 

@@ -502,6 +502,11 @@ impl MediaExtras {
         set_label(&self.output, ax::t(ax::OUTPUT));
     }
 
+    /// The output button shows (media with a device to pick).
+    pub(super) fn output_shown(&self) -> bool {
+        !self.output.isHidden()
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.open.get()
     }
