@@ -4,11 +4,11 @@
 //!
 //! | setting | macOS | here |
 //! |---|---|---|
-//! | Fade | `kCATransitionFade` | cross-fade |
+//! | Fade | `kCATransitionFade` | out, then in: the old text fades over the first [`OUT_SHARE`] of the time, the new one over the rest (two titles are never legible at once) |
 //! | Slide | `kCATransitionPush`, next text in from below | old moves up and out, new comes up from below (clipped to the text box) |
 //! | Wipe | `kCATransitionMoveIn` from the right | new text moves in from the right *over* the old one, which stays fully visible underneath and is hidden when the move ends |
 //! | Instant | no animation | swap |
-//! | Karaoke | fade, then the accent fill | cross-fade (the fill is the island's `KaraokeFill`) |
+//! | Karaoke | fade, then the accent fill | as Fade (the fill is the island's `KaraokeFill`) |
 //!
 //! Duration `dyn_style::timing::text_transition(speed)` (0.32 s / speed, floored at 0.1), ease-in-out,
 //! as on macOS. The incoming text is always drawn above the outgoing one.
@@ -17,13 +17,20 @@
 use dyn_settings::Transition;
 
 /// How a leg's opacity goes from its first to its last value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OpacityCurve {
     /// Eased over the whole transition.
     Eased,
     /// Held at the first value, switched to the last one when the transition ends.
     AtEnd,
+    /// Held at the first value outside `(start, end)` (shares of the
+    /// transition, 0..1), eased in between.
+    Within(f32, f32),
 }
+
+/// Share of a Fade the outgoing text takes to go; the incoming one fades
+/// in over the rest (0.32 s at speed 1: ≈ 0.12 s out, then 0.2 s in).
+pub const OUT_SHARE: f32 = 0.38;
 
 /// One text's animation: opacity and offset (DIPs, relative to its box) from → to.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,9 +48,10 @@ pub fn legs(kind: Transition, w: f32, h: f32) -> Option<(Leg, Leg)> {
     let eased = |opacity, from, to| Leg { opacity, curve: OpacityCurve::Eased, from, to };
     match kind {
         Transition::Instant => None,
-        Transition::Fade | Transition::Karaoke => {
-            Some((eased((1.0, 0.0), still, still), eased((0.0, 1.0), still, still)))
-        }
+        Transition::Fade | Transition::Karaoke => Some((
+            Leg { opacity: (1.0, 0.0), curve: OpacityCurve::Within(0.0, OUT_SHARE), from: still, to: still },
+            Leg { opacity: (0.0, 1.0), curve: OpacityCurve::Within(OUT_SHARE, 1.0), from: still, to: still },
+        )),
         Transition::Slide => Some((eased((1.0, 1.0), still, (0.0, -h)), eased((1.0, 1.0), (0.0, h), still))),
         Transition::Wipe => Some((
             Leg { opacity: (1.0, 0.0), curve: OpacityCurve::AtEnd, from: still, to: still },
@@ -62,11 +70,18 @@ mod tests {
     }
 
     #[test]
-    fn fade_crosses_in_place() {
+    fn fade_goes_out_before_in() {
         let (out, inn) = legs(Transition::Fade, 200.0, 16.0).unwrap();
         assert_eq!(out.opacity, (1.0, 0.0));
         assert_eq!(inn.opacity, (0.0, 1.0));
-        assert_eq!((out.curve, inn.curve), (OpacityCurve::Eased, OpacityCurve::Eased));
+        let (OpacityCurve::Within(o0, o1), OpacityCurve::Within(i0, i1)) = (out.curve, inn.curve) else {
+            panic!("fade legs are windowed")
+        };
+        // The old title is gone before the new one starts: never two legible.
+        assert_eq!((o0, i1), (0.0, 1.0));
+        assert!(o1 <= i0);
+        // ≈ 0.12 s out at the default 0.32 s.
+        assert!(((o1 as f64) * 0.32 - 0.12).abs() < 0.01);
         assert_eq!((out.from, out.to, inn.from, inn.to), ((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)));
     }
 
