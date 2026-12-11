@@ -350,7 +350,9 @@ impl Layout {
             header: down(base.header),
             title: down(base.title),
             body: down(base.body),
-            close: Rect::new(icon.x - 4.0, icon.y - 4.0, CLOSE_SIDE, CLOSE_SIDE),
+            // 3 pt left of the icon (4 pt put its corner outside the 72 pt
+            // card's cap).
+            close: Rect::new(icon.x - 3.0, icon.y - 4.0, CLOSE_SIDE, CLOSE_SIDE),
             copy: Some(Rect::new(cx, (h - COPY_H) / 2.0, bw, COPY_H)),
         }
     }
