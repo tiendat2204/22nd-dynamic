@@ -41,7 +41,7 @@ jobs:
       #   MACOS_CERTIFICATE        base64 of the .p12 (certificate + key)
       #   MACOS_CERTIFICATE_PWD    password of that .p12
       #   MACOS_SIGNING_IDENTITY   the certificate's common name
-      # Without them the build is ad-hoc signed (a warning says so).
+      # Without them the release stops (local builds stay ad-hoc signed).
       - name: Import signing certificate
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
@@ -49,8 +49,8 @@ jobs:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
           if [[ -z "$MACOS_CERTIFICATE" || -z "$MACOS_SIGNING_IDENTITY" ]]; then
-            echo "::warning::no signing certificate: ad-hoc signed, so macOS asks for permissions again after each update."
-            exit 0
+            echo "::error::no signing certificate: an ad-hoc build would make macOS ask every user for its permissions again."
+            exit 1
           fi
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
           KEYCHAIN_PWD="$(uuidgen)"
