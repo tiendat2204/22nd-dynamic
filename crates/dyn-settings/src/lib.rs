@@ -15,6 +15,6 @@ pub mod search;
 
 pub use config::{
     format_clock, track_key, Accent, Align, Calendar, Config, Dock, Glass, GlassPreset, HudStyle, Island, Language,
-    Lyrics, Media, MotionSettings, MotionStyle, MultiActivity, PillWidth, Position, System, TempUnit, Transition,
+    Lyrics, Media, MotionSettings, MotionStyle, MultiActivity, IslandStyle, PillWidth, Position, System, TempUnit, Transition,
     VisualizerStyle, Weather,
 };

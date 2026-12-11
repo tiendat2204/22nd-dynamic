@@ -71,11 +71,16 @@ define_class!(
             KEYED.with(Cell::get)
         }
 
-        /// Never pushed below the menu bar: the island hangs from the screen's top
-        /// edge (in the notch, or in the menu bar on a display without one).
+        /// The notch island hangs from the screen's top edge (in the notch, or in
+        /// the menu bar on a display without one): never pushed below the menu
+        /// bar. The floating pill is, as any window (it docks below the menu bar).
         #[unsafe(method(constrainFrameRect:toScreen:))]
-        fn constrain_frame_rect(&self, frame: NSRect, _screen: Option<&AnyObject>) -> NSRect {
-            frame
+        fn constrain_frame_rect(&self, frame: NSRect, screen: Option<&AnyObject>) -> NSRect {
+            if HANGS_FROM_TOP.with(Cell::get) {
+                frame
+            } else {
+                unsafe { msg_send![super(self), constrainFrameRect: frame, toScreen: screen] }
+            }
         }
 
         /// Keys the island has no use for are swallowed (no beep).
@@ -102,6 +107,16 @@ define_class!(
         }
     }
 );
+
+thread_local! {
+    /// The panel hangs from the top edge over the menu bar (a notch island).
+    static HANGS_FROM_TOP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the panel may sit over the menu bar ([`IslandPanel`]'s constraint).
+pub fn set_hangs_from_top(on: bool) {
+    HANGS_FROM_TOP.with(|h| h.set(on));
+}
 
 /// The island's panel ([`IslandPanel`]) as a plain `NSPanel`.
 pub fn new_panel(mtm: MainThreadMarker, frame: NSRect, style: NSWindowStyleMask) -> Retained<NSPanel> {

@@ -117,7 +117,7 @@ define_class!(
             }
 
             screen::set_fake_notch_arg(args.iter().any(|a| a == "--fake-notch"));
-            let geo = screen::detect(mtm, fake_notch, cfg.island.menu_bar_island, cfg.position.monitor);
+            let geo = screen::detect(mtm, fake_notch, cfg.island.style, cfg.position.monitor);
             let island = Island::install(mtm, geo);
             *island.host().ivars().on_action.borrow_mut() = Some(Box::new(move |name: &str| match name {
                 "settings" => settings::open_studio(mtm),

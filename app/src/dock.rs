@@ -19,6 +19,7 @@ use crate::screen::{self, Geometry};
 /// at the top, as always.
 pub fn frame(geo: &Geometry, panel: NSSize) -> (NSRect, Anchor) {
     let sf = geo.frame;
+    crate::input::set_hangs_from_top(geo.has_notch());
     if geo.has_notch() {
         let origin = NSPoint::new(sf.origin.x + (sf.size.width - panel.width) / 2.0, sf.origin.y + sf.size.height - panel.height);
         return (NSRect::new(origin, panel), Anchor::default());

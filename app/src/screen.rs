@@ -3,6 +3,7 @@
 use objc2_app_kit::NSScreen;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use dyn_settings::IslandStyle;
 use objc2_foundation::{MainThreadMarker, NSRect, NSSize};
 
 /// Geometry of the display the island lives on.
@@ -39,8 +40,8 @@ pub fn set_fake_notch_arg(on: bool) {
 
 /// [`detect`] with the current settings and command line.
 pub fn detect_current(mtm: MainThreadMarker) -> Geometry {
-    let (fake, menu_bar, monitor) = crate::settings::read(|c| (c.island.fake_notch, c.island.menu_bar_island, c.position.monitor));
-    detect(mtm, fake || FAKE_NOTCH_ARG.load(Ordering::Relaxed), menu_bar, monitor)
+    let (fake, style, monitor) = crate::settings::read(|c| (c.island.fake_notch, c.island.style, c.position.monitor));
+    detect(mtm, fake || FAKE_NOTCH_ARG.load(Ordering::Relaxed), style, monitor)
 }
 
 /// Pick the screen to live on: the built-in display if it has a notch,
@@ -48,22 +49,30 @@ pub fn detect_current(mtm: MainThreadMarker) -> Geometry {
 /// it), else the primary display (the one with the menu bar, `screens[0]`).
 /// `NSScreen::mainScreen` is *not* used: it follows keyboard focus.
 ///
-/// A display without a notch gets one as tall as its menu bar when `menu_bar`
-/// is on (the menu bar island), so the resting island sits in the menu bar
-/// instead of over the top of app windows. No menu bar on that display (hidden
-/// automatically, or one menu bar for all displays): the floating pill.
-pub fn detect(mtm: MainThreadMarker, fake_notch: bool, menu_bar: bool, monitor: Option<[i32; 2]>) -> Geometry {
+/// `style` ([`IslandStyle`]): Auto keeps the notch island to a notch display
+/// and the floating pill elsewhere. Notch also gives a display without a notch
+/// one as tall as its menu bar (the menu bar island), so the resting island
+/// sits in the menu bar instead of over the top of app windows; no menu bar on
+/// that display (hidden automatically): the pill. Dynamic is the pill
+/// everywhere, a notch display included (below its menu bar).
+pub fn detect(mtm: MainThreadMarker, fake_notch: bool, style: IslandStyle, monitor: Option<[i32; 2]>) -> Geometry {
     let screens = NSScreen::screens(mtm);
-    for s in screens.iter() {
-        if let Some(n) = notch_of(&s) {
-            return Geometry { frame: s.frame(), notch: Some(n), menu_bar: false };
+    let named = monitor.and_then(|[x, y]| screens.iter().find(|s| contains(s.frame(), f64::from(x), f64::from(y))));
+    let notched = screens.iter().find_map(|s| notch_of(&s).map(|n| (s, n)));
+    if let Some((s, n)) = &notched {
+        if style != IslandStyle::Dynamic {
+            return Geometry { frame: s.frame(), notch: Some(*n), menu_bar: false };
         }
     }
-    let named = monitor.and_then(|[x, y]| screens.iter().find(|s| contains(s.frame(), f64::from(x), f64::from(y))));
-    let main = named.or_else(|| screens.firstObject()).or_else(|| NSScreen::mainScreen(mtm)).expect("no screen");
+    // The pill: the display the position names, else the notch display, else the primary.
+    let main = named
+        .or_else(|| notched.map(|(s, _)| s))
+        .or_else(|| screens.firstObject())
+        .or_else(|| NSScreen::mainScreen(mtm))
+        .expect("no screen");
     let (notch, menu_bar) = if fake_notch {
         (Some(FAKE_NOTCH), false)
-    } else if menu_bar {
+    } else if style == IslandStyle::Notch {
         let n = menu_bar_notch(main.frame(), main.visibleFrame());
         (n, n.is_some())
     } else {

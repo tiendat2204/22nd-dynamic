@@ -250,8 +250,11 @@ const STRINGS: &[(&str, &str, &str, &str)] = &[
     ("position.lock.desc", "Prevent moving the island by accident.", "Tránh vô tình kéo di chuyển đảo.", "防止误拖动灵动岛。"),
     ("position.magnetic_snap", "Magnetic snap", "Tự hút cạnh & giữa", "拖动磁吸对齐"),
     ("position.magnetic_snap.desc", "Snap to the top center, corners and edges while dragging.", "Tự bắt dính vào giữa trên, các góc & mép màn hình khi kéo.", "拖动时自动吸附至顶部居中、四角与屏幕边缘。"),
-    ("island.menu_bar_island", "Rest in the menu bar", "Nằm trong thanh menu", "停靠在菜单栏"),
-    ("island.menu_bar_island.desc", "Displays without a notch: the island sits in the menu bar like a notch and opens down over windows only when something happens.", "Màn hình không có tai thỏ: đảo nằm trong thanh menu như tai thỏ, chỉ bung xuống che cửa sổ khi có hoạt động.", "无刘海的显示器：岛像刘海一样停靠在菜单栏，有活动时才向下展开。"),
+    ("island.style", "Style", "Kiểu đảo", "样式"),
+    ("island.style.desc", "Auto: the notch on a notch display, the Dynamic Island elsewhere. Notch: on a display without one, the island sits in the menu bar like a notch.", "Tự động: tai thỏ trên màn có tai thỏ, Dynamic Island trên màn khác. Tai thỏ: màn không có tai thỏ thì đảo nằm trong thanh menu như tai thỏ.", "自动：有刘海的显示器用刘海，其他显示器用灵动岛。刘海：无刘海的显示器上，岛像刘海一样停靠在菜单栏。"),
+    ("island.style.auto", "Auto", "Tự động", "自动"),
+    ("island.style.notch", "Notch", "Tai thỏ", "刘海"),
+    ("island.style.dynamic", "Dynamic Island", "Dynamic Island", "灵动岛"),
     ("island.fake_notch", "Simulate notch", "Giả lập tai thỏ", "模拟刘海"),
     ("island.fake_notch.desc", "Draw a notch on displays that have none.", "Vẽ tai thỏ trên màn hình không có.", "在无刘海的显示器上绘制刘海。"),
     // ---- lyrics

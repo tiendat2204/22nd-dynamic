@@ -174,15 +174,43 @@ pub struct Island {
     pub ghost_mode: bool,
     /// Slide the floating pill off the top edge until the pointer touches it (no-notch displays).
     pub auto_hide_top_edge: bool,
-    /// Displays without a notch: the island rests in the menu bar as a notch
-    /// as tall as the menu bar, so it never covers the top of app windows
-    /// (Chrome's tab strip). Off, or with the menu bar hidden: the floating pill.
-    pub menu_bar_island: bool,
+    /// Notch or Dynamic Island look (macOS); see [`IslandStyle`].
+    pub style: IslandStyle,
     /// Draw a simulated notch on displays without one (development aid).
     pub fake_notch: bool,
     /// Two activities at once: side by side in one island (default) or the
     /// detached bubble.
     pub multi_activity: MultiActivity,
+}
+
+/// The island's look (macOS).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandStyle {
+    /// Follows the display: a notch display gets the notch island, any other
+    /// display the floating Dynamic Island pill.
+    #[default]
+    Auto,
+    /// The notch island everywhere: on a display without a notch it rests in
+    /// the menu bar as a notch as tall as the menu bar (never over the top of
+    /// app windows). No menu bar on that display: the pill.
+    Notch,
+    /// The floating Dynamic Island pill everywhere, below the menu bar (also
+    /// on a notch display).
+    Dynamic,
+}
+
+impl IslandStyle {
+    pub const ALL: [IslandStyle; 3] = [Self::Auto, Self::Notch, Self::Dynamic];
+
+    /// i18n key of the option's name.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "island.style.auto",
+            Self::Notch => "island.style.notch",
+            Self::Dynamic => "island.style.dynamic",
+        }
+    }
 }
 
 /// How the island shows a second activity (`dyn_core::pair`).
@@ -240,7 +268,7 @@ impl Default for Island {
             fullscreen_autohide: true,
             ghost_mode: false,
             auto_hide_top_edge: false,
-            menu_bar_island: true,
+            style: IslandStyle::Auto,
             fake_notch: false,
             multi_activity: MultiActivity::Pair,
         }
@@ -1302,6 +1330,13 @@ impl Config {
         if from_version < 3 {
             c.system.launch_at_login = true;
         }
+        // 0.3.6–0.3.7 had a "Rest in the menu bar" switch (on by default) in
+        // place of the style: keep what it showed.
+        if let Some(menu_bar) = value.pointer("/island/menu_bar_island").and_then(Value::as_bool) {
+            if value.pointer("/island/style").is_none() {
+                c.island.style = if menu_bar { IslandStyle::Notch } else { IslandStyle::Dynamic };
+            }
+        }
         c.clamp();
         c
     }
@@ -2082,6 +2117,16 @@ mod tests {
         for m in MultiActivity::ALL {
             assert!(crate::i18n::has_key(m.key()), "{m:?}");
         }
+    }
+
+    #[test]
+    fn the_menu_bar_switch_becomes_the_style() {
+        let style = |island: &str| Config::from_json(&format!(r#"{{"version": 3, "island": {island}}}"#)).island.style;
+        assert_eq!(style(r#"{"menu_bar_island": true}"#), IslandStyle::Notch);
+        assert_eq!(style(r#"{"menu_bar_island": false}"#), IslandStyle::Dynamic);
+        assert_eq!(style(r#"{}"#), IslandStyle::Auto);
+        assert_eq!(style(r#"{"menu_bar_island": true, "style": "dynamic"}"#), IslandStyle::Dynamic);
+        assert_eq!(Config::default().island.style, IslandStyle::Auto);
     }
 
     #[test]

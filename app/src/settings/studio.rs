@@ -49,7 +49,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CALayer};
 
 use super::config::{
-    Accent, Align, Config, Dock, GlassPreset, HudStyle, Language, MotionStyle, MultiActivity, PillWidth, Position, Transition,
+    Accent, Align, Config, Dock, GlassPreset, HudStyle, IslandStyle, Language, MotionStyle, MultiActivity, PillWidth, Position, Transition,
     VisualizerStyle,
 };
 use super::t;
@@ -1591,11 +1591,13 @@ fn island_page(p: &mut Page) {
     p.card(Some(t("island.group.visibility")));
     p.toggle(t("island.fullscreen_autohide"), None, |c| c.island.fullscreen_autohide, |c, v| c.island.fullscreen_autohide = v);
     p.toggle(t("island.ghost_mode"), Some(t("island.ghost_mode.desc")), |c| c.island.ghost_mode, |c, v| c.island.ghost_mode = v);
-    p.toggle(
-        t("island.menu_bar_island"),
-        Some(t("island.menu_bar_island.desc")),
-        |c| c.island.menu_bar_island,
-        |c, v| c.island.menu_bar_island = v,
+    let styles: Vec<&str> = IslandStyle::ALL.iter().map(|s| t(s.key())).collect();
+    p.popup(
+        t("island.style"),
+        Some(t("island.style.desc")),
+        &styles,
+        |c| IslandStyle::ALL.iter().position(|s| *s == c.island.style).unwrap_or(0),
+        |c, i| c.island.style = IslandStyle::ALL[i.min(IslandStyle::ALL.len() - 1)],
     );
     p.toggle(
         t("island.auto_hide_top_edge"),
