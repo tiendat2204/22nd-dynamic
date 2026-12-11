@@ -365,7 +365,7 @@ pub const ACTION_RIGHT: f32 = 18.0;
 /// Between the text column and the capsule.
 pub const ACTION_GAP: f32 = 10.0;
 /// The hover-only × on the tile's corner.
-pub const CLOSE_SIDE: f32 = 22.0;
+pub const CLOSE_SIDE: f32 = 20.0;
 /// The widest action card (a long update title; still sits under a notch).
 pub const ACTION_CARD_MAX_W: f32 = 540.0;
 /// Narrowest card with an action: it fits its text and capsule from here
@@ -571,7 +571,8 @@ mod tests {
         assert!(r.title.right() + ACTION_GAP <= a.x + 0.01);
         assert_eq!(r.subtitle.w, r.title.w);
         // A long title widens the card, never past the cap.
-        assert_eq!(action_rects(Some(72.0), 300.0, false).size.0, 82.0 + 300.0 + ACTION_GAP + 72.0 + ACTION_RIGHT);
+        let text_x = dyn_style::alert::rects().title.x;
+        assert_eq!(action_rects(Some(72.0), 300.0, false).size.0, text_x + 300.0 + ACTION_GAP + 72.0 + ACTION_RIGHT);
         assert_eq!(action_rects(Some(72.0), 2000.0, false).size.0, ACTION_CARD_MAX_W);
         // Label width clamps; no action: the text runs to the usual end.
         assert_eq!(action_rects(Some(999.0), 0.0, false).action.unwrap().w, ACTION_MAX_W);

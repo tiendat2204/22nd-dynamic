@@ -9,13 +9,13 @@
 
 use crate::layout::{concentric, Rect};
 
-/// Card size: ~380 × 84, a capsule (Apple: avoid heights between a capsule
-/// and the full card).
-pub const SIZE: (f32, f32) = (380.0, 84.0);
+/// Card size: ~380 × 72, a capsule (Apple: avoid heights between a capsule
+/// and the full card). 84 pt read as too tall, under a notch most of all.
+pub const SIZE: (f32, f32) = (380.0, 72.0);
 /// Fully round ends.
 pub const RADIUS: f32 = SIZE.1 / 2.0;
 /// Even margin of the leading tile from the card's edge.
-pub const INSET: f32 = 14.0;
+pub const INSET: f32 = 10.0;
 /// Leading glyph / artwork tile: the card's height less the margins, round
 /// (concentric with the card's cap).
 pub const TILE: f32 = SIZE.1 - 2.0 * INSET;
@@ -45,8 +45,9 @@ pub fn rects() -> AlertRects {
     AlertRects {
         tile: Rect::new(INSET, INSET, TILE, TILE),
         tile_radius: concentric(RADIUS, INSET),
-        title: Rect::new(x, 20.0, w, 22.0),
-        subtitle: Rect::new(x, 44.0, w, 18.0),
+        // Title and subtitle (22 + 2 + 18) centred on the card.
+        title: Rect::new(x, (SIZE.1 - 42.0) / 2.0, w, 22.0),
+        subtitle: Rect::new(x, (SIZE.1 - 42.0) / 2.0 + 24.0, w, 18.0),
     }
 }
 
@@ -55,8 +56,8 @@ pub fn rects() -> AlertRects {
 pub const SLOT: f32 = TILE;
 /// The two small capsules (Later over Mute) of a Rex card in the slot.
 pub const BUTTON_W: f32 = 64.0;
-pub const BUTTON_H: f32 = 24.0;
-pub const BUTTON_GAP: f32 = 6.0;
+pub const BUTTON_H: f32 = 20.0;
+pub const BUTTON_GAP: f32 = 4.0;
 
 /// The trailing slot's rect, `w` wide (a value's measured width, at most
 /// [`SLOT`] + 8; the buttons' [`BUTTON_W`]), right-aligned on the mirrored tile.
@@ -144,8 +145,8 @@ mod tests {
 
     #[test]
     fn card_is_a_short_capsule() {
-        assert_eq!(SIZE, (380.0, 84.0));
-        assert_eq!(RADIUS, 42.0);
+        assert_eq!(SIZE, (380.0, 72.0));
+        assert_eq!(RADIUS, 36.0);
         assert_eq!(DWELL, 3.5);
         // Shorter than the shortest expanded page (no in-between heights)…
         const { assert!(SIZE.1 < crate::layout::page_heights::NOT_PLAYING) };
@@ -158,8 +159,8 @@ mod tests {
     #[test]
     fn tile_is_concentric_and_text_clears_the_caps() {
         let r = rects();
-        assert_eq!(r.tile, Rect::new(14.0, 14.0, 56.0, 56.0));
-        assert_eq!(r.tile_radius, 28.0);
+        assert_eq!(r.tile, Rect::new(10.0, 10.0, 52.0, 52.0));
+        assert_eq!(r.tile_radius, 26.0);
         // Round tile sharing the leading cap's centre.
         assert_eq!((r.tile.x + r.tile.w / 2.0, r.tile.y + r.tile.h / 2.0), (RADIUS, RADIUS));
         assert_eq!(r.tile_radius * 2.0, r.tile.w);

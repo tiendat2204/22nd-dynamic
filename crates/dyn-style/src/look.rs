@@ -55,9 +55,9 @@ pub const SHADOW_THIN: ShadowSpec = ShadowSpec { radius: 6.0, offset_y: 2.0, opa
 /// Shadow of the cards (alert, expanded): bigger glass casts deeper.
 pub const SHADOW_THICK: ShadowSpec = ShadowSpec { radius: 24.0, offset_y: 10.0, opacity: 0.35, fade: SHADOW.fade };
 /// Heights between which the island goes from thin to thick: the tallest
-/// capsule (activity, 36) and the shortest card (the alert card, 84).
+/// capsule (activity, 36) and the shortest card (the alert card).
 pub const THIN_H: f32 = 36.0;
-pub const THICK_H: f32 = 84.0;
+pub const THICK_H: f32 = crate::alert::SIZE.1;
 /// Rim alphas are this much stronger on a card (the "thicker" edge).
 pub const RIM_THICK_GAIN: f64 = 1.10;
 
@@ -648,7 +648,7 @@ mod tests {
             assert_eq!(thickness(size), 0.0);
         }
         // Alert card and expanded: the thick one.
-        for size in [(380.0, 84.0), (420.0, 206.0), (420.0, 290.0)] {
+        for size in [crate::alert::SIZE, (420.0, 206.0), (420.0, 290.0)] {
             assert_eq!(shadow_for(size), SHADOW_THICK, "{size:?}");
             assert_eq!(thickness(size), 1.0);
         }
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!((SHADOW_THICK.radius, SHADOW_THICK.offset_y, SHADOW_THICK.opacity), (24.0, 10.0, 0.35));
         // Halfway up the height range: halfway along every value (linear, so it
         // can ride the shape's own spring).
-        let mid = shadow_for((300.0, 60.0));
+        let mid = shadow_for((300.0, (THIN_H + THICK_H) / 2.0));
         assert!((mid.radius - 15.0).abs() < 1e-9 && (mid.offset_y - 6.0).abs() < 1e-9, "{mid:?}");
         assert!((mid.opacity - 0.265).abs() < 1e-9, "{mid:?}");
         assert_eq!(mid.fade, SHADOW.fade);

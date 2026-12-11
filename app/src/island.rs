@@ -4330,13 +4330,14 @@ impl Island {
     /// The card's size: the ask card's (it grows with the command), or the alert card's.
     /// How far a card's content rises into the band under the notch: its own
     /// top margin sat below the notch's height, a tall empty black band
-    /// ("too long and big"). A plain or action card's tile is 14 pt from its
-    /// top: 10 pt of it overlaps, the content stays below the notch (and the
+    /// ("too long and big"). A plain or action card's tile is `INSET` from
+    /// its top: all but 4 pt of it overlaps, the content stays below the notch (and the
     /// menu bar, where clicks would not reach it). Command and agent cards
     /// already start close to their top: unchanged.
     fn notch_card_lift(&self) -> CGFloat {
         let plain = self.alert.borrow().as_ref().is_some_and(|c| c.cmd.is_none()) && self.ask_ref().is_none();
-        if plain { 10.0 } else { 0.0 }
+        // The tile keeps 4 pt below the band.
+        if plain { CGFloat::from(dyn_style::alert::INSET) - 4.0 } else { 0.0 }
     }
 
     /// Each wing of a notch activity: 78 pt, wider for a longer trailing text

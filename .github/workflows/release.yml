@@ -179,6 +179,7 @@ jobs:
           range="${prev:+$prev..}$GITHUB_REF_NAME"
           changes="$(git log --no-merges --pretty='%s' "$range" \
             | grep -E '^(feat|fix|perf)(\([^)]*\))?!?: ' \
+            | grep -vE '^[a-z]+\((release|packaging|ci)\)' \
             | sed -E 's/^[a-z]+(\([^)]*\))?!?: (.)/- \U\2/' | head -12 || true)"
           {
             echo "## What's new"
