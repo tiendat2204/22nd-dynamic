@@ -1812,6 +1812,9 @@ fn build_alert_view(mtm: MainThreadMarker, host: &HostView) -> AlertView {
     primary.setFont(Some(&NSFont::systemFontOfSize_weight(CGFloat::from(dyn_style::calendar::JOIN_PT), unsafe { NSFontWeightSemibold })));
     primary.setContentTintColor(Some(&ramp(Label::Primary)));
     primary.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+    // The glyph sits beside its label, the pair centred in the capsule (it
+    // was pinned to the capsule's leading edge, the label centred alone).
+    primary.setImageHugsTitle(true);
     {
         let l = layer(&primary);
         let (r, g, b) = dyn_style::look::SYSTEM_GREEN;
