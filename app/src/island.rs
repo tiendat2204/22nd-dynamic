@@ -659,7 +659,10 @@ define_class!(
                     i.set_track_hover(false)
                 } else if i.is_reveal_area(e) {
                     i.set_reveal(false)
-                } else {
+                } else if !i.pointer_in_hover_area() {
+                    // In the menu bar (menu bar island) AppKit sends an exit while
+                    // the pointer is still on the island: it cancelled the hover
+                    // open, and the island bulged and sprang back over and over.
                     i.hover(false)
                 }
             });
@@ -5677,6 +5680,14 @@ impl Island {
     /// position on its first pass, so a pointer that left in between gets no
     /// "exited" ever (the island stays expanded). Once AppKit has settled the
     /// new area, compare the real pointer with it and deliver the missed leave.
+    /// The pointer is inside the island's current hover area (screen check, not
+    /// AppKit's tracking state).
+    fn pointer_in_hover_area(&self) -> bool {
+        let Some(area) = self.tracking.borrow().as_ref().map(|a| a.rect()) else { return false };
+        let screen = self.panel.convertRectToScreen(self.host.convertRect_toView(area, None));
+        shape_hit(NSEvent::mouseLocation(), screen)
+    }
+
     fn recheck_hover_after_swap(&self, area: NSRect) {
         let (hover_gen, apply_gen) = (self.hover_gen.get(), self.apply_gen.get());
         dispatch_after(HOVER_RECHECK, move || {
