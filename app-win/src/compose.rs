@@ -990,7 +990,8 @@ mod tests {
 
     #[test]
     fn thickness_and_rim_gain_expressions_track_look() {
-        assert_eq!(thickness_expr(), "Clamp((isl.Size.Y - 36.000) / 48.000, 0, 1)");
+        let span = look::THICK_H - look::THIN_H;
+        assert_eq!(thickness_expr(), format!("Clamp((isl.Size.Y - 36.000) / {span:.3}, 0, 1)"));
         assert!(rim_gain_expr().starts_with("0.90909 + 0.09091 * Clamp("), "{}", rim_gain_expr());
         // The card alphas over the gain at a capsule give back `RIM`.
         for ((_, card), (_, base)) in rim_alphas().iter().zip(RIM.stops) {

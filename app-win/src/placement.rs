@@ -423,7 +423,7 @@ mod tests {
     fn design_space_shrinks_with_size() {
         assert_eq!(design_space(1.0), PANEL);
         let s = design_space(1.25);
-        assert!((s.0 - 512.0).abs() < 1e-3 && (s.1 - 264.0).abs() < 1e-3);
+        assert!((s.0 - PANEL.0 / 1.25).abs() < 1e-3 && (s.1 - PANEL.1 / 1.25).abs() < 1e-3);
         // Smaller island: more design space.
         assert!(design_space(0.85).0 > PANEL.0);
     }
