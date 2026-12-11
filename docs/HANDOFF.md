@@ -2883,3 +2883,36 @@ the macOS app shifts a little too — type-checked only:
   `CARD_FLOOR` 0.75), out-before-in Fade text transition, content held until the shape nearly settles
   (`app-win/src/morph.rs::content_hold`), the expanded equalizer trailing the title (`media::EQ`,
   `media::title_with_eq`), a dot under active shuffle / repeat, untitled media resting idle.
+
+## Releases 0.3.5–0.3.10 — 2026-12-11 (launch crash, island style, signing)
+
+- **0.3.5: launch crash fixed.** 0.3.3 and 0.3.4 died at launch (`Library not loaded:
+  @rpath/libswift_Concurrency.dylib`, no LC_RPATH): dyn-focus's `cargo:rustc-link-arg`
+  never reaches the app binary. `app/build.rs` adds `-rpath /usr/lib/swift`;
+  `packaging/bundle.sh` refuses any slice that loads `@rpath` libraries without an LC_RPATH.
+- **Island style** (Studio › Island › Style, `island.style`): Auto (notch on a notch
+  display, the pill elsewhere), Notch (a display without a notch gets the *menu bar
+  island*: a 185 pt notch as tall as its menu bar), Dynamic Island (the pill everywhere).
+  A 0.3.6–0.3.7 `menu_bar_island` switch migrates (on → Notch, off → Auto).
+- **Menu bar island fixes.** macOS gives clicks in the menu bar strip to the menu bar, and
+  sends a false `mouseExited` there: the expanded tab row sits below the menu bar
+  (`notch_top_pad`), an exit counts only when the pointer really left
+  (`pointer_in_hover_area`), no lyric row hangs below it. Only the notch island skips
+  AppKit's menu bar constraint (`input::set_hangs_from_top`).
+- **UI audit** (48 states × both styles, `--demo-*` captures): panel 360 pt tall (the
+  picker was cut), primary card buttons darken to 4.5:1 under a white label
+  (`look::white_label_fill`), notch cards rise 10 pt into the band, notch activity wings
+  grow with their text, floating text-only pills and action cards fit their content
+  (300–540 pt).
+- **Update card** shows "What's new": release notes now lead with feat/fix/perf subjects
+  (`release.yml`), `release::first_line` skips the Install section.
+- **0.3.10: stable code signature.** Ad-hoc builds made macOS ask for every permission
+  after each update. CI signs with the self-signed certificate "22nd Dynamic Self-Signed"
+  (secrets `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PWD`, `MACOS_SIGNING_IDENTITY`; source
+  in `~/.config/22nd-dynamic/codesign/` on the owner's Mac; never regenerate it). The
+  release stops without the secrets. Users grant permissions once more on 0.3.10, then
+  never again. Still not notarized.
+
+Hand checks still open: the move to 0.3.10 keeps permissions from 0.3.10 to the next
+release; mixer and volume drags, card buttons on the menu bar island; Dynamic Island on a
+notch MacBook; the Windows list above.
