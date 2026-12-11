@@ -162,14 +162,24 @@ impl Release {
     }
 }
 
+/// Notes sections that are not news: how to install, checksums, signatures.
+const SKIP_SECTIONS: [&str; 6] = ["install", "sha", "checksum", "verify", "download", "signature"];
+
 /// The notes' first line worth showing: headings, the version's own title,
 /// badges and empty lines skipped; Markdown emphasis, code and links reduced
 /// to their text; control characters dropped; at most [`NOTE_MAX`]
 /// characters (an ellipsis when cut).
 pub fn first_line(body: &str) -> String {
+    let mut skipping = false;
     for line in body.lines() {
         let l = line.trim();
-        if l.is_empty() || l.starts_with('#') || l.starts_with("![") || l.starts_with("<") || l.starts_with("---") {
+        // The install / checksum sections are not news (as in [`notes`]).
+        if let Some(h) = l.strip_prefix('#') {
+            let h = h.trim_start_matches('#').trim().to_ascii_lowercase();
+            skipping = SKIP_SECTIONS.iter().any(|k| h.contains(k));
+            continue;
+        }
+        if skipping || l.is_empty() || l.starts_with("![") || l.starts_with("<") || l.starts_with("---") {
             continue;
         }
         let l = l.trim_start_matches(['-', '*', '>', ' ']);
@@ -188,7 +198,6 @@ pub fn first_line(body: &str) -> String {
 /// line listing several changes with " · " ("**New:** a · b · c") gives one
 /// item each. At most [`NOTES_MAX`] items of [`NOTE_ITEM_MAX`] characters.
 pub fn notes(body: &str) -> Vec<String> {
-    const SKIP_SECTIONS: [&str; 6] = ["install", "sha", "checksum", "verify", "download", "signature"];
     let mut out: Vec<String> = Vec::new();
     let mut skipping = false;
     for line in body.lines() {
@@ -359,6 +368,13 @@ mod tests {
     fn foreign_pages_fall_back_to_the_releases_page() {
         let evil = SAMPLE.replace("https://github.com/tiendat2204/22nd-dynamic/releases/tag/v0.2.0", "https://evil.example/");
         assert_eq!(parse(&evil).unwrap().unwrap().page, crate::releases_page());
+    }
+
+    #[test]
+    fn the_card_line_skips_the_install_section() {
+        let body = "## Install\n**macOS** — `22nd-Dynamic-<version>.dmg`: universal build\n\n## What's new\n- Island style setting";
+        assert_eq!(first_line(body), "Island style setting");
+        assert_eq!(first_line("## What's new\n- Hover opens the menu bar island\n## Install\nmacOS"), "Hover opens the menu bar island");
     }
 
     #[test]

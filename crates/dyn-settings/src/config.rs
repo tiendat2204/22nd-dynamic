@@ -1331,10 +1331,11 @@ impl Config {
             c.system.launch_at_login = true;
         }
         // 0.3.6–0.3.7 had a "Rest in the menu bar" switch (on by default) in
-        // place of the style: keep what it showed.
+        // place of the style: keep what it showed. It only touched displays
+        // without a notch, so off is Auto (a notch display keeps its notch).
         if let Some(menu_bar) = value.pointer("/island/menu_bar_island").and_then(Value::as_bool) {
             if value.pointer("/island/style").is_none() {
-                c.island.style = if menu_bar { IslandStyle::Notch } else { IslandStyle::Dynamic };
+                c.island.style = if menu_bar { IslandStyle::Notch } else { IslandStyle::Auto };
             }
         }
         c.clamp();
@@ -2123,7 +2124,7 @@ mod tests {
     fn the_menu_bar_switch_becomes_the_style() {
         let style = |island: &str| Config::from_json(&format!(r#"{{"version": 3, "island": {island}}}"#)).island.style;
         assert_eq!(style(r#"{"menu_bar_island": true}"#), IslandStyle::Notch);
-        assert_eq!(style(r#"{"menu_bar_island": false}"#), IslandStyle::Dynamic);
+        assert_eq!(style(r#"{"menu_bar_island": false}"#), IslandStyle::Auto);
         assert_eq!(style(r#"{}"#), IslandStyle::Auto);
         assert_eq!(style(r#"{"menu_bar_island": true, "style": "dynamic"}"#), IslandStyle::Dynamic);
         assert_eq!(Config::default().island.style, IslandStyle::Auto);

@@ -146,6 +146,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: src
+          fetch-depth: 0
+
+      # The notes lead with the changes: the in-app update card shows their
+      # first line and What's New the list (crates/dyn-update/src/release.rs
+      # skips the Install section).
+      - name: Release notes
+        run: |
+          cd src
+          prev="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          range="${prev:+$prev..}$GITHUB_REF_NAME"
+          changes="$(git log --no-merges --pretty='%s' "$range" \
+            | grep -E '^(feat|fix|perf)(\([^)]*\))?!?: ' \
+            | sed -E 's/^[a-z]+(\([^)]*\))?!?: (.)/- \U\2/' | head -12 || true)"
+          {
+            echo "## What's new"
+            echo
+            echo "${changes:-- Fixes and improvements}"
+            echo
+            echo "## Install"
+            echo
+            echo '**macOS**: `22nd-Dynamic-<version>.dmg`, a universal build (Apple silicon + Intel),'
+            echo 'macOS 14 or later. Ad-hoc signed, not notarized. On first launch macOS will'
+            echo 'block it: right-click the app, then **Open**, or run'
+            echo '`xattr -dr com.apple.quarantine "/Applications/22nd Dynamic.app"`.'
+            echo
+            echo '**Windows (preview)**: `22nd-Dynamic-windows-x64-<version>.zip`, Windows 11 x64.'
+            echo 'Unzip anywhere and run `22nd Dynamic.exe`. Unsigned, so SmartScreen may warn:'
+            echo '**More info**, then **Run anyway**.'
+            echo
+            echo 'Each file has a matching `.sha256` checksum and a `.minisig` signature (used by the'
+            echo 'in-app updater; key in `crates/dyn-update/update-signing.pub`).'
+          } > "$GITHUB_WORKSPACE/notes.md"
+          cat "$GITHUB_WORKSPACE/notes.md"
 
       - name: Sign update files (.minisig)
         env:
@@ -168,17 +201,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: 22nd Dynamic ${{ github.ref_name }}
-          generate_release_notes: true
           files: artifacts/*
-          body: |
-            **macOS** — `22nd-Dynamic-<version>.dmg`: universal build (Apple silicon + Intel),
-            macOS 14 or later. Ad-hoc signed, not notarized. On first launch macOS will
-            block it: right-click the app → **Open**, or run
-            `xattr -dr com.apple.quarantine "/Applications/22nd Dynamic.app"`.
-
-            **Windows (preview)** — `22nd-Dynamic-windows-x64-<version>.zip`: Windows 11 x64.
-            Unzip anywhere and run `22nd Dynamic.exe`. Unsigned, so SmartScreen may warn:
-            **More info → Run anyway**.
-
-            Each file has a matching `.sha256` checksum and a `.minisig` signature (used by the
-            in-app updater; key in `crates/dyn-update/update-signing.pub`).
+          body_path: notes.md
