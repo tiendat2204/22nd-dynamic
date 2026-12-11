@@ -70,7 +70,8 @@ pub fn detect(mtm: MainThreadMarker, fake_notch: bool, style: IslandStyle, monit
         .or_else(|| screens.firstObject())
         .or_else(|| NSScreen::mainScreen(mtm))
         .expect("no screen");
-    let (notch, menu_bar) = if fake_notch {
+    // The simulated notch stands in for a notch display: Dynamic keeps the pill there too.
+    let (notch, menu_bar) = if fake_notch && style != IslandStyle::Dynamic {
         (Some(FAKE_NOTCH), false)
     } else if style == IslandStyle::Notch {
         let n = menu_bar_notch(main.frame(), main.visibleFrame());

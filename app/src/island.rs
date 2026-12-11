@@ -3166,7 +3166,10 @@ impl Island {
             }
             (None, Mode::Activity) if self.alert.borrow().is_some() => self.card_size(),
             (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
-            (Some(_), Mode::Expanded) => NSSize::new(NOTCH_EXPANDED_W, NOTCH_EXPANDED_PAD + TAB_ROW + self.page_h()),
+            (Some(_), Mode::Expanded) => {
+                let pad = self.notch_top_pad() + (NOTCH_EXPANDED_PAD - NOTCH_TOP_PAD);
+                NSSize::new(NOTCH_EXPANDED_W, pad + TAB_ROW + self.page_h())
+            }
             (None, Mode::Compact) => self.floating_compact_size(),
             (None, mode) => {
                 let (w, h) = tok_layout::size_for(tok_mode(mode), &self.size_input());
@@ -5537,6 +5540,17 @@ impl Island {
         self.update_text_fades();
     }
 
+    /// Space above the expanded notch island's tab row. The menu bar island
+    /// keeps the tab row below the menu bar: macOS gives clicks in the menu
+    /// bar strip to the menu bar, never to the island (the tabs did nothing).
+    fn notch_top_pad(&self) -> CGFloat {
+        let geo = self.geo.get();
+        match geo.notch {
+            Some(n) if geo.menu_bar => n.height + 4.0,
+            _ => NOTCH_TOP_PAD,
+        }
+    }
+
     fn layout_expanded(&self, size: NSSize) {
         // The pages keep their `EXPANDED` (420 × 178) coordinates, top
         // pinned under the tab row; the island shows the shown page's
@@ -5547,7 +5561,7 @@ impl Island {
             let d = self.display.borrow();
             (d.has_media, d.has_lyrics, d.has_translation)
         };
-        let top_pad = if self.geo.get().has_notch() { NOTCH_TOP_PAD } else { 4.0 };
+        let top_pad = if self.geo.get().has_notch() { self.notch_top_pad() } else { 4.0 };
         let f = expanded_frames(size, self.page_h(), top_pad);
         self.pages.setFrame(self.align(f.pages));
         self.tabbar.setFrame(self.align(f.tabbar));
