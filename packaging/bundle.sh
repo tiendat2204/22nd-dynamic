@@ -39,7 +39,9 @@ cp "$EXE" "$OUT/Contents/MacOS/$BIN"
 # dyld refuses to start a binary that loads @rpath libraries without an LC_RPATH
 # (0.3.3 and 0.3.4 shipped like that). Stop here instead of shipping one.
 # Check each slice of a universal binary on its own.
-for arch in $(lipo -archs "$OUT/Contents/MacOS/$BIN"); do
+archs="$(lipo -archs "$OUT/Contents/MacOS/$BIN")"
+[[ -n "$archs" ]] || { echo "lipo found no architectures in $BIN" >&2; exit 1; }
+for arch in $archs; do
   libs="$(otool -arch "$arch" -L "$OUT/Contents/MacOS/$BIN")"
   cmds="$(otool -arch "$arch" -l "$OUT/Contents/MacOS/$BIN")"
   if [[ "$libs" == *"@rpath/"* && "$cmds" != *LC_RPATH* ]]; then
