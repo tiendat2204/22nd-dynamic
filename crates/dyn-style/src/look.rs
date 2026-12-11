@@ -436,6 +436,28 @@ pub fn expanded_art_scale(has_media: bool, playing: bool) -> f64 {
 /// once on Windows).
 pub const ART_SCALE_SPRING: crate::Spring = crate::Spring::SNAPPY;
 
+/// WCAG relative luminance of an sRGB colour (0–1 channels).
+pub fn luminance((r, g, b): (f64, f64, f64)) -> f64 {
+    let lin = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+/// A filled button's colour under a white label: darkened (same hue) until
+/// the label reaches 4.5:1 contrast (WCAG AA; HIG asks for it on text). A
+/// pastel status tint (Blocked, a dev server) left white text near 2:1.
+pub fn white_label_fill(rgb: (f64, f64, f64)) -> (f64, f64, f64) {
+    // White on L reaches 4.5:1 at L <= 1.05 / 4.5 - 0.05.
+    const MAX_L: f64 = 1.05 / 4.5 - 0.05;
+    let mut c = rgb;
+    for _ in 0..40 {
+        if luminance(c) <= MAX_L {
+            break;
+        }
+        c = (c.0 * 0.95, c.1 * 0.95, c.2 * 0.95);
+    }
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +704,15 @@ mod tests {
     fn glint_peak_capped() {
         let peak = GLINT.peak;
         assert!(peak <= 0.6);
+    }
+
+    #[test]
+    fn a_white_label_always_reads_on_its_fill() {
+        let contrast = |c| 1.05 / (luminance(c) + 0.05);
+        for c in [(0.55, 0.72, 0.98), SYSTEM_GREEN, (0.04, 0.52, 1.0), (1.0, 0.8, 0.0), (0.2, 0.2, 0.2)] {
+            assert!(contrast(white_label_fill(c)) >= 4.5, "{c:?}");
+        }
+        // Already dark enough: unchanged.
+        assert_eq!(white_label_fill((0.2, 0.2, 0.2)), (0.2, 0.2, 0.2));
     }
 }

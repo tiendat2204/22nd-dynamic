@@ -4248,6 +4248,8 @@ impl Island {
                     (r, g, b)
                 })
             });
+            // The label is white: keep it readable on a pastel status tint.
+            let (cr, cg, cb) = dyn_style::look::white_label_fill((cr, cg, cb));
             layer(&v.primary).setBackgroundColor(Some(&color(cr, cg, cb, 0.9).CGColor()));
         }
         v.close.setFrame(flip(r.close, h));

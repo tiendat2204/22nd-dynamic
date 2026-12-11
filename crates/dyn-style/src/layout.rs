@@ -9,7 +9,7 @@ use dyn_settings::PillWidth;
 use crate::Spring;
 
 /// Panel (window) size in DIPs — the macOS `PANEL`.
-pub const PANEL: (f32, f32) = (640.0, 330.0);
+pub const PANEL: (f32, f32) = (640.0, 360.0);
 /// Height of the tab row on top of the expanded island.
 pub const TAB_ROW: f32 = 28.0;
 /// Extra height of the expanded island when a lyric row is shown (the
