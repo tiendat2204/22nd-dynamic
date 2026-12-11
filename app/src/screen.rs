@@ -12,6 +12,9 @@ pub struct Geometry {
     pub frame: NSRect,
     /// Hardware notch size, or a simulated one when `--fake-notch` is set.
     pub notch: Option<NSSize>,
+    /// `notch` is the menu bar island (a display without a notch): nothing
+    /// may rest below the menu bar.
+    pub menu_bar: bool,
 }
 
 impl Geometry {
@@ -53,19 +56,20 @@ pub fn detect(mtm: MainThreadMarker, fake_notch: bool, menu_bar: bool, monitor: 
     let screens = NSScreen::screens(mtm);
     for s in screens.iter() {
         if let Some(n) = notch_of(&s) {
-            return Geometry { frame: s.frame(), notch: Some(n) };
+            return Geometry { frame: s.frame(), notch: Some(n), menu_bar: false };
         }
     }
     let named = monitor.and_then(|[x, y]| screens.iter().find(|s| contains(s.frame(), f64::from(x), f64::from(y))));
     let main = named.or_else(|| screens.firstObject()).or_else(|| NSScreen::mainScreen(mtm)).expect("no screen");
-    let notch = if fake_notch {
-        Some(FAKE_NOTCH)
+    let (notch, menu_bar) = if fake_notch {
+        (Some(FAKE_NOTCH), false)
     } else if menu_bar {
-        menu_bar_notch(main.frame(), main.visibleFrame())
+        let n = menu_bar_notch(main.frame(), main.visibleFrame());
+        (n, n.is_some())
     } else {
-        None
+        (None, false)
     };
-    Geometry { frame: main.frame(), notch }
+    Geometry { frame: main.frame(), notch, menu_bar }
 }
 
 /// The menu bar island for a display: as tall as the menu bar (the strip

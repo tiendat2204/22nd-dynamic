@@ -3576,9 +3576,13 @@ impl Island {
     /// centre), so the lyric goes in a row below the notch.
     fn compact_lyric_visible(&self) -> bool {
         let notch = self.geo.get().has_notch();
+        // The menu bar island keeps the song in the menu bar: a lyric row under
+        // it would cover the top of app windows for the whole song. The peek
+        // (3–4 s) still shows.
+        let menu_bar = self.geo.get().menu_bar;
         // Kept for the whole song (no height jump at every instrumental break);
         // breaks show the title instead, as DynamicRust does.
-        let lyrics = notch && crate::settings::read(|c| c.lyrics.enabled) && {
+        let lyrics = notch && !menu_bar && crate::settings::read(|c| c.lyrics.enabled) && {
             let d = self.display.borrow();
             // Paired, media keeps its row whichever side it holds.
             (compact_media(&d) || d.pair.as_ref().is_some_and(|p| p.has_media())) && d.has_lyrics
