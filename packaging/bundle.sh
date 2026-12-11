@@ -36,6 +36,13 @@ HELPER="$(find target -path '*release/build/dyn-media*' -type d -name media-help
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 cp "$EXE" "$OUT/Contents/MacOS/$BIN"
+# dyld refuses to start a binary that loads @rpath libraries without an LC_RPATH
+# (0.3.3 and 0.3.4 shipped like that). Stop here instead of shipping one.
+if otool -L "$OUT/Contents/MacOS/$BIN" | grep -q '@rpath/' \
+  && ! otool -l "$OUT/Contents/MacOS/$BIN" | grep -q LC_RPATH; then
+  echo "$BIN loads @rpath libraries but has no LC_RPATH; it would not launch" >&2
+  exit 1
+fi
 # The AI-agent hook / script bridge; the Studio's Install Hooks points at this path.
 cp "$NOTIFY" "$OUT/Contents/MacOS/22nd-notify"
 ditto "$HELPER" "$OUT/Contents/Resources/media-helper"
