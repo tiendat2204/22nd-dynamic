@@ -10,7 +10,9 @@
 #   <out-dir>/LICENSE-mediaremote-adapter           (BSD-3-Clause, must ship)
 #
 # Env: ARCHS (default "arm64 x86_64"), MACOSX_DEPLOYMENT_TARGET (default 11.0),
-#      CC (default clang), CODESIGN_IDENTITY (default "-" = ad-hoc).
+#      CC (default clang). Always ad-hoc signed here: packaging/bundle.sh signs the
+#      shipped copy with the release identity (which may live in a keychain this
+#      build script cannot see).
 set -eu
 
 OUT=${1:?usage: build-helper.sh <out-dir>}
@@ -19,7 +21,7 @@ SRC="$HERE/../vendor/mediaremote-adapter"
 CC=${CC:-clang}
 ARCHS=${ARCHS:-"arm64 x86_64"}
 MIN=${MACOSX_DEPLOYMENT_TARGET:-11.0}
-IDENT=${CODESIGN_IDENTITY:--}
+IDENT=-
 
 ARCH_FLAGS=""
 for a in $ARCHS; do ARCH_FLAGS="$ARCH_FLAGS -arch $a"; done
