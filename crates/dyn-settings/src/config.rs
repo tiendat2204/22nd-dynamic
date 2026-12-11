@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Bumped only for migrations that cannot be expressed with `#[serde(default)]`.
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 
 // ------------------------------------------------------------------ glass
 
@@ -560,7 +560,7 @@ impl Default for System {
             notify_battery: true,
             notify_network: true,
             system_huds: true,
-            launch_at_login: false,
+            launch_at_login: true,
             language: Language::En,
             hud_style: HudStyle::Auto,
         }
@@ -1334,6 +1334,11 @@ pub fn default_path() -> Option<PathBuf> {
 /// Upgrade values saved by an older version. Only values still equal to the old
 /// defaults (serialised verbatim, so exact comparison is safe) are replaced.
 pub(crate) fn migrate(c: &mut Config, from_version: u32) {
+    // Version 3: launch at login became on by default; configs saved with the
+    // old default (off) turn it on once. Turning it off later sticks.
+    if from_version < 3 {
+        c.system.launch_at_login = true;
+    }
     if from_version < 2 {
         if c.glass.preset == GlassPreset::Liquid && c.glass.dim == 0.55 {
             c.glass.dim = GlassPreset::Liquid.default_dim();
@@ -1473,7 +1478,7 @@ mod tests {
         assert_eq!(c.lyrics.transition, Transition::Fade);
         assert!(c.media.web_browsing_mode);
         assert_eq!(c.system.language, Language::En);
-        assert!(!c.system.launch_at_login);
+        assert!(c.system.launch_at_login);
         // Defaults are already within range.
         let mut d = c.clone();
         d.clamp();
@@ -1687,7 +1692,7 @@ mod tests {
         let c = Config::from_json(r#"{"version":1,"glass":{"preset":"liquid","dim":0.55,"rim_intensity":0.7}}"#);
         assert_eq!(c.glass.dim, 0.40);
         assert_eq!(c.glass.rim_intensity, 0.6);
-        assert_eq!(c.version, 2);
+        assert_eq!(c.version, CONFIG_VERSION);
     }
 
     #[test]
@@ -2071,5 +2076,13 @@ mod tests {
         for m in MultiActivity::ALL {
             assert!(crate::i18n::has_key(m.key()), "{m:?}");
         }
+    }
+
+    #[test]
+    fn launch_at_login_turns_on_once_for_older_configs() {
+        let old = Config::from_json(r#"{"version":2,"system":{"launch_at_login":false}}"#);
+        assert!(old.system.launch_at_login, "the old default moves to the new one");
+        let chosen = Config::from_json(r#"{"version":3,"system":{"launch_at_login":false}}"#);
+        assert!(!chosen.system.launch_at_login, "a choice made since sticks");
     }
 }

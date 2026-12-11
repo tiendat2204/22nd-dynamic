@@ -141,6 +141,7 @@ define_class!(
             if !demo {
                 controller::start();
                 crate::update::start();
+                crate::settings::login::ensure_at_launch(cfg.system.launch_at_login);
             }
             // Studio settings: apply now and on every change.
             island.apply_settings(&cfg);

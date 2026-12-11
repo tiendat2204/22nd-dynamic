@@ -12,7 +12,7 @@
 
 #[cfg(test)]
 mod key_lint;
-mod login;
+pub(crate) mod login;
 mod studio;
 
 use std::cell::RefCell;

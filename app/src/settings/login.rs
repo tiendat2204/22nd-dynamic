@@ -53,3 +53,15 @@ pub fn set(enabled: bool) -> Result<Status, String> {
     };
     result.map(|_| status()).map_err(|e| e.localizedDescription().to_string())
 }
+
+/// At launch: the setting is on but the app is not registered yet (a first
+/// run, or a config moved to the new default): register it. A login item the
+/// user turned off in System Settings reports `RequiresApproval`, not
+/// `NotRegistered`, so it is left alone.
+pub fn ensure_at_launch(want: bool) {
+    if want && status() == Status::NotRegistered {
+        if let Err(e) = set(true) {
+            eprintln!("22nd Dynamic: launch at login: {e}");
+        }
+    }
+}
