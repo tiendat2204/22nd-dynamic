@@ -223,6 +223,14 @@ mod tests {
     }
 
     #[test]
+    fn an_old_import_never_turns_launch_at_login_back_on() {
+        let mut current = Config::default();
+        current.system.launch_at_login = false;
+        let got = import(&current, r#"{"version":2,"accent":"red"}"#).unwrap();
+        assert!(!got.config.system.launch_at_login);
+    }
+
+    #[test]
     fn an_export_leaves_out_this_machines_state_and_is_stamped() {
         let text = export_json(&custom());
         let v: Value = serde_json::from_str(&text).unwrap();

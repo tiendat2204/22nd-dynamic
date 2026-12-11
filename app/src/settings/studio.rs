@@ -2498,14 +2498,17 @@ fn confirm_reset(mtm: MainThreadMarker) -> bool {
     alert.runModal() == NSAlertFirstButtonReturn
 }
 
-/// Every setting back to its default except the language; a registered
-/// login item is removed with it (the setting's default is off).
+/// Every setting back to its default except the language; the login item
+/// follows the default (on): registered if missing, an approval the user
+/// still owes macOS left alone.
 fn reset_to_defaults() {
-    let was_registered = matches!(login::status(), login::Status::Enabled | login::Status::RequiresApproval);
     // Drops a pending write of the mixer levels too (it would bring them back).
     crate::backends::reset_mixer_levels();
     super::update(|c| *c = c.reset_keeping_language());
-    if was_registered {
+    let want = super::read(|c| c.system.launch_at_login);
+    if want {
+        login::ensure_at_launch(true);
+    } else if matches!(login::status(), login::Status::Enabled | login::Status::RequiresApproval) {
         apply_launch_at_login(false);
     }
 }

@@ -1291,6 +1291,12 @@ impl Config {
             .unwrap_or(1);
         let mut c: Config = lenient(&Config::default(), &value);
         migrate(&mut c, from_version);
+        // Version 3: launch at login became on by default; the live config
+        // saved with the old default (off) turns it on once. Only here, not
+        // in `migrate`: an imported settings file never turns it on.
+        if from_version < 3 {
+            c.system.launch_at_login = true;
+        }
         c.clamp();
         c
     }
@@ -1334,11 +1340,6 @@ pub fn default_path() -> Option<PathBuf> {
 /// Upgrade values saved by an older version. Only values still equal to the old
 /// defaults (serialised verbatim, so exact comparison is safe) are replaced.
 pub(crate) fn migrate(c: &mut Config, from_version: u32) {
-    // Version 3: launch at login became on by default; configs saved with the
-    // old default (off) turn it on once. Turning it off later sticks.
-    if from_version < 3 {
-        c.system.launch_at_login = true;
-    }
     if from_version < 2 {
         if c.glass.preset == GlassPreset::Liquid && c.glass.dim == 0.55 {
             c.glass.dim = GlassPreset::Liquid.default_dim();
