@@ -3,7 +3,7 @@
 #   packaging/make-dmg.sh               → universal build → target/22nd-Dynamic-<version>.dmg
 #   ARCH=native packaging/make-dmg.sh   → host arch only (faster, local testing)
 #   SKIP_BUILD=1 packaging/make-dmg.sh  → reuse an existing target/bundle/*.app
-# Env passed through to bundle.sh: ARCH, CODESIGN_IDENTITY.
+# Env passed through to bundle.sh: ARCH, CODESIGN_IDENTITY, CODESIGN_KEYCHAIN.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -26,7 +26,7 @@ hdiutil create -volname "$NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO \
 
 # Sign the DMG too when a real identity is given (ad-hoc signing a DMG is pointless).
 if [[ -n "${CODESIGN_IDENTITY:-}" && "${CODESIGN_IDENTITY}" != "-" ]]; then
-  codesign --force --sign "$CODESIGN_IDENTITY" "$DMG"
+  codesign --force ${CODESIGN_KEYCHAIN:+--keychain "$CODESIGN_KEYCHAIN"} --sign "$CODESIGN_IDENTITY" "$DMG"
 fi
 
 echo "built: $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '))"

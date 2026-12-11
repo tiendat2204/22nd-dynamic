@@ -32,28 +32,37 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      # --- Developer ID signing (optional) -------------------------------------
-      # Uncomment once the repo has these secrets:
-      #   MACOS_CERTIFICATE        base64 of the Developer ID Application .p12
+      # --- Code signing -----------------------------------------------------------
+      # A stable identity keeps macOS permissions (Accessibility, Screen & audio
+      # recording, Calendars, Automation) across updates: an ad-hoc signature is
+      # a new app to macOS on every build. The identity is a self-signed code
+      # signing certificate (no Gatekeeper trust, so the app is still not
+      # notarized); a Developer ID certificate works the same way.
+      #   MACOS_CERTIFICATE        base64 of the .p12 (certificate + key)
       #   MACOS_CERTIFICATE_PWD    password of that .p12
-      #   MACOS_SIGNING_IDENTITY   e.g. "Developer ID Application: Name (TEAMID)"
-      #
-      # - name: Import signing certificate
-      #   env:
-      #     MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-      #     MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
-      #   run: |
-      #     KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
-      #     KEYCHAIN_PWD="$(uuidgen)"
-      #     echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-      #     security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN"
-      #     security set-keychain-settings -lut 21600 "$KEYCHAIN"
-      #     security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN"
-      #     security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERTIFICATE_PWD" \
-      #       -A -t cert -f pkcs12 -k "$KEYCHAIN"
-      #     security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN"
-      #     security list-keychains -d user -s "$KEYCHAIN"
-      #     echo "CODESIGN_IDENTITY=${{ secrets.MACOS_SIGNING_IDENTITY }}" >> "$GITHUB_ENV"
+      #   MACOS_SIGNING_IDENTITY   the certificate's common name
+      # Without them the build is ad-hoc signed (a warning says so).
+      - name: Import signing certificate
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          if [[ -z "$MACOS_CERTIFICATE" || -z "$MACOS_SIGNING_IDENTITY" ]]; then
+            echo "::warning::no signing certificate: ad-hoc signed, so macOS asks for permissions again after each update."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PWD="$(uuidgen)"
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERTIFICATE_PWD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN" >/dev/null
+          rm -f "$RUNNER_TEMP/cert.p12"
+          echo "CODESIGN_IDENTITY=$MACOS_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          echo "CODESIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
       - name: Build app + DMG (universal)
         run: packaging/make-dmg.sh
@@ -167,7 +176,7 @@ jobs:
             echo "## Install"
             echo
             echo '**macOS**: `22nd-Dynamic-<version>.dmg`, a universal build (Apple silicon + Intel),'
-            echo 'macOS 14 or later. Ad-hoc signed, not notarized. On first launch macOS will'
+            echo 'macOS 14 or later. Signed with the project certificate (keeps permissions across updates), not notarized. On first launch macOS will'
             echo 'block it: right-click the app, then **Open**, or run'
             echo '`xattr -dr com.apple.quarantine "/Applications/22nd Dynamic.app"`.'
             echo

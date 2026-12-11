@@ -11,6 +11,10 @@ BIN="22nd-dynamic"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 OUT="target/bundle/$NAME.app"
 IDENTITY="${CODESIGN_IDENTITY:--}"
+# The keychain holding that identity when it is not on the search list (CI's
+# temporary keychain).
+KC=()
+[[ -n "${CODESIGN_KEYCHAIN:-}" ]] && KC=(--keychain "$CODESIGN_KEYCHAIN")
 
 if [[ "${ARCH:-universal}" == "native" ]]; then
   cargo build --release -p twentysecond-dynamic -p dyn-notify
@@ -140,17 +144,17 @@ fi
 # executables (signing the app with --deep would stamp the app's entitlements on them).
 H="$OUT/Contents/Resources/media-helper"
 find "$H" -name '*.framework' -type d -prune -print0 | while IFS= read -r -d '' fw; do
-  codesign --force --options runtime --sign "$IDENTITY" "$fw"
+  codesign --force "${KC[@]}" --options runtime --sign "$IDENTITY" "$fw"
 done
 find "$H" -type f -not -path '*.framework/*' -print0 | while IFS= read -r -d '' f; do
   if file -b "$f" | grep -q 'Mach-O'; then
-    codesign --force --options runtime --sign "$IDENTITY" "$f"
+    codesign --force "${KC[@]}" --options runtime --sign "$IDENTITY" "$f"
   fi
 done
 # The hook / script bridge beside the main executable: no entitlements either (it only
 # talks to the app's own socket).
-codesign --force --options runtime --sign "$IDENTITY" "$OUT/Contents/MacOS/22nd-notify"
+codesign --force "${KC[@]}" --options runtime --sign "$IDENTITY" "$OUT/Contents/MacOS/22nd-notify"
 # Then the app with the entitlements the hardened runtime needs (packaging/entitlements.plist:
 # audio input for the mixer, calendars, Apple Events for the browser / music-app scripts).
-codesign --force --options runtime --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$OUT"
+codesign --force "${KC[@]}" --options runtime --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$OUT"
 echo "built: $OUT"
