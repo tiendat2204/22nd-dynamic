@@ -252,7 +252,10 @@ mod tests {
         assert!(has_files(&data));
         let paths = dropped_paths(&data);
         assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].to_string_lossy().to_lowercase(), f.to_string_lossy().to_lowercase());
+        // The shell may hand back the long form of a short (8.3) temp path
+        // (CI runners' `RUNNER~1`): compare the resolved files.
+        let same = |p: &Path| std::fs::canonicalize(p).unwrap().to_string_lossy().to_lowercase();
+        assert_eq!(same(&paths[0]), same(&f));
         std::fs::remove_file(&f).unwrap();
     }
 

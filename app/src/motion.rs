@@ -1225,7 +1225,13 @@ mod tests {
         // Reverse: a new group from what is shown.
         content_out(&layer, &dyn_style::timing::CONTENT);
         assert_eq!(layer.opacity(), 0.0);
-        assert!(layer.filters().is_some_and(|f| f.count() == 1), "blur filter while in flight");
+        // The blur is part of the full transition only: a machine with Reduce
+        // Motion or Low Power Mode on (CI runners vary) gets the plain fade.
+        if fades() {
+            assert!(layer.filters().is_none_or(|f| f.count() == 0), "no blur on the fade path");
+        } else {
+            assert!(layer.filters().is_some_and(|f| f.count() == 1), "blur filter while in flight");
+        }
     }
 
     #[test]

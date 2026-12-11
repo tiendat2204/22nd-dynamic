@@ -1103,7 +1103,8 @@ mod tests {
         for (empty, page_h) in [(true, page_heights::SHELF_EMPTY), (false, page_heights::SHELF)] {
             let z = zone_rect(empty);
             let top = page - z.origin.y - z.size.height;
-            assert_eq!(top, ZONE_TOP, "zone starts under the header");
+            // Empty: the drop zone fills the page (no header); else it starts under the header.
+            assert_eq!(top, if empty { ZONE_BOTTOM } else { ZONE_TOP }, "zone top");
             assert_eq!(top + z.size.height + ZONE_BOTTOM, CGFloat::from(page_h), "zone ends ZONE_BOTTOM above the page bottom");
             // The empty-state block (second line, hint, glyph) is centred on the zone.
             let e = empty_rect(z);
