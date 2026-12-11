@@ -116,7 +116,8 @@ define_class!(
                 return;
             }
 
-            let geo = screen::detect(mtm, fake_notch, cfg.position.monitor);
+            screen::set_fake_notch_arg(args.iter().any(|a| a == "--fake-notch"));
+            let geo = screen::detect(mtm, fake_notch, cfg.island.menu_bar_island, cfg.position.monitor);
             let island = Island::install(mtm, geo);
             *island.host().ivars().on_action.borrow_mut() = Some(Box::new(move |name: &str| match name {
                 "settings" => settings::open_studio(mtm),
@@ -125,7 +126,7 @@ define_class!(
             // A file drag nearing the island opens the Shelf.
             crate::input::start_drag_watch();
             self.install_status_item(mtm);
-            observe_screen_changes(args.iter().any(|a| a == "--fake-notch"));
+            observe_screen_changes();
             // Reduce Motion / Reduce Transparency / Increase Contrast switched:
             // restyle and re-apply the current state.
             crate::accessibility::observe(|| {
@@ -616,7 +617,7 @@ thread_local! {
 }
 
 /// Re-detect the island's display when displays are added, removed or rearranged.
-fn observe_screen_changes(fake_notch_arg: bool) {
+fn observe_screen_changes() {
     let block = block2::RcBlock::new(move |_n: std::ptr::NonNull<NSNotification>| {
         // Displays change in bursts: settle first, then re-detect once.
         let gen = SCREEN_GEN.with(|g| {
@@ -628,8 +629,7 @@ fn observe_screen_changes(fake_notch_arg: bool) {
                 return;
             }
             let Some(mtm) = MainThreadMarker::new() else { return };
-            let fake = fake_notch_arg || settings::read(|c| c.island.fake_notch);
-            let geo = screen::detect(mtm, fake, settings::read(|c| c.position.monitor));
+            let geo = screen::detect_current(mtm);
             island::with(|i| i.set_geometry(geo));
         });
     });

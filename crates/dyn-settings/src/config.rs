@@ -174,6 +174,10 @@ pub struct Island {
     pub ghost_mode: bool,
     /// Slide the floating pill off the top edge until the pointer touches it (no-notch displays).
     pub auto_hide_top_edge: bool,
+    /// Displays without a notch: the island rests in the menu bar as a notch
+    /// as tall as the menu bar, so it never covers the top of app windows
+    /// (Chrome's tab strip). Off, or with the menu bar hidden: the floating pill.
+    pub menu_bar_island: bool,
     /// Draw a simulated notch on displays without one (development aid).
     pub fake_notch: bool,
     /// Two activities at once: side by side in one island (default) or the
@@ -236,6 +240,7 @@ impl Default for Island {
             fullscreen_autohide: true,
             ghost_mode: false,
             auto_hide_top_edge: false,
+            menu_bar_island: true,
             fake_notch: false,
             multi_activity: MultiActivity::Pair,
         }

@@ -1,6 +1,8 @@
 //! Screen + notch geometry.
 
 use objc2_app_kit::NSScreen;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use objc2_foundation::{MainThreadMarker, NSRect, NSSize};
 
 /// Geometry of the display the island lives on.
@@ -21,11 +23,33 @@ impl Geometry {
 /// Simulated notch of a 14" MacBook Pro, used for development on notch-less Macs.
 const FAKE_NOTCH: NSSize = NSSize { width: 185.0, height: 32.0 };
 
+/// Width of the menu bar island (the notch a notch-less display gets): the
+/// 14" MacBook Pro's, which the notch layouts are tuned for.
+const MENU_BAR_NOTCH_WIDTH: f64 = 185.0;
+
+/// `--fake-notch` was on the command line (kept for re-detection).
+static FAKE_NOTCH_ARG: AtomicBool = AtomicBool::new(false);
+
+pub fn set_fake_notch_arg(on: bool) {
+    FAKE_NOTCH_ARG.store(on, Ordering::Relaxed);
+}
+
+/// [`detect`] with the current settings and command line.
+pub fn detect_current(mtm: MainThreadMarker) -> Geometry {
+    let (fake, menu_bar, monitor) = crate::settings::read(|c| (c.island.fake_notch, c.island.menu_bar_island, c.position.monitor));
+    detect(mtm, fake || FAKE_NOTCH_ARG.load(Ordering::Relaxed), menu_bar, monitor)
+}
+
 /// Pick the screen to live on: the built-in display if it has a notch,
 /// otherwise the one the position setting names (`monitor`, a global point on
 /// it), else the primary display (the one with the menu bar, `screens[0]`).
 /// `NSScreen::mainScreen` is *not* used: it follows keyboard focus.
-pub fn detect(mtm: MainThreadMarker, fake_notch: bool, monitor: Option<[i32; 2]>) -> Geometry {
+///
+/// A display without a notch gets one as tall as its menu bar when `menu_bar`
+/// is on (the menu bar island), so the resting island sits in the menu bar
+/// instead of over the top of app windows. No menu bar on that display (hidden
+/// automatically, or one menu bar for all displays): the floating pill.
+pub fn detect(mtm: MainThreadMarker, fake_notch: bool, menu_bar: bool, monitor: Option<[i32; 2]>) -> Geometry {
     let screens = NSScreen::screens(mtm);
     for s in screens.iter() {
         if let Some(n) = notch_of(&s) {
@@ -34,10 +58,22 @@ pub fn detect(mtm: MainThreadMarker, fake_notch: bool, monitor: Option<[i32; 2]>
     }
     let named = monitor.and_then(|[x, y]| screens.iter().find(|s| contains(s.frame(), f64::from(x), f64::from(y))));
     let main = named.or_else(|| screens.firstObject()).or_else(|| NSScreen::mainScreen(mtm)).expect("no screen");
-    Geometry {
-        frame: main.frame(),
-        notch: fake_notch.then_some(FAKE_NOTCH),
-    }
+    let notch = if fake_notch {
+        Some(FAKE_NOTCH)
+    } else if menu_bar {
+        menu_bar_notch(main.frame(), main.visibleFrame())
+    } else {
+        None
+    };
+    Geometry { frame: main.frame(), notch }
+}
+
+/// The menu bar island for a display: as tall as the menu bar (the strip
+/// between the top of `frame` and the top of `visible`), or none without one.
+fn menu_bar_notch(frame: NSRect, visible: NSRect) -> Option<NSSize> {
+    let bar = (frame.origin.y + frame.size.height) - (visible.origin.y + visible.size.height);
+    // Below 16 pt is not a menu bar (rounding, or a sliver left by auto-hide).
+    (bar >= 16.0).then(|| NSSize::new(MENU_BAR_NOTCH_WIDTH.min(frame.size.width), bar.round()))
 }
 
 /// The frame of the screen under a global point, or of the nearest screen.
@@ -62,4 +98,27 @@ fn notch_of(s: &NSScreen) -> Option<NSSize> {
     }
     let w = s.frame().size.width - s.auxiliaryTopLeftArea().size.width - s.auxiliaryTopRightArea().size.width;
     (w > 0.0).then_some(NSSize::new(w, top))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::NSPoint;
+
+    fn rect(y: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(0.0, y), NSSize::new(1920.0, h))
+    }
+
+    #[test]
+    fn the_menu_bar_island_is_as_tall_as_the_menu_bar() {
+        // 1080 pt display, 24 pt menu bar, Dock at the bottom (70 pt).
+        let n = menu_bar_notch(rect(0.0, 1080.0), rect(70.0, 1080.0 - 70.0 - 24.0)).unwrap();
+        assert_eq!((n.width, n.height), (MENU_BAR_NOTCH_WIDTH, 24.0));
+    }
+
+    #[test]
+    fn no_menu_bar_no_menu_bar_island() {
+        assert!(menu_bar_notch(rect(0.0, 1080.0), rect(0.0, 1080.0)).is_none());
+        assert!(menu_bar_notch(rect(0.0, 1080.0), rect(0.0, 1076.0)).is_none());
+    }
 }

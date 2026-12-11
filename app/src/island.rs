@@ -2998,14 +2998,13 @@ impl Island {
     }
 
     /// Re-dock the panel where the position setting says (a notch screen keeps
-    /// it centred). The setting may name another screen: re-detect it.
+    /// it centred). The setting may name another screen, or the menu bar island
+    /// may have been switched: re-detect.
     fn redock(&self) {
         let mut geo = self.geo.get();
-        if !geo.has_notch() {
-            if let Some(mtm) = MainThreadMarker::new() {
-                geo = crate::screen::detect(mtm, false, crate::settings::read(|c| c.position.monitor));
-                self.geo.set(geo);
-            }
+        if let Some(mtm) = MainThreadMarker::new() {
+            geo = crate::screen::detect_current(mtm);
+            self.geo.set(geo);
         }
         let (frame, anchor) = crate::dock::frame(&geo, PANEL);
         self.anchor.set(anchor);

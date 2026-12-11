@@ -71,6 +71,13 @@ define_class!(
             KEYED.with(Cell::get)
         }
 
+        /// Never pushed below the menu bar: the island hangs from the screen's top
+        /// edge (in the notch, or in the menu bar on a display without one).
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect(&self, frame: NSRect, _screen: Option<&AnyObject>) -> NSRect {
+            frame
+        }
+
         /// Keys the island has no use for are swallowed (no beep).
         #[unsafe(method(keyDown:))]
         fn key_down(&self, e: &NSEvent) {

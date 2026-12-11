@@ -1592,6 +1592,12 @@ fn island_page(p: &mut Page) {
     p.toggle(t("island.fullscreen_autohide"), None, |c| c.island.fullscreen_autohide, |c, v| c.island.fullscreen_autohide = v);
     p.toggle(t("island.ghost_mode"), Some(t("island.ghost_mode.desc")), |c| c.island.ghost_mode, |c, v| c.island.ghost_mode = v);
     p.toggle(
+        t("island.menu_bar_island"),
+        Some(t("island.menu_bar_island.desc")),
+        |c| c.island.menu_bar_island,
+        |c, v| c.island.menu_bar_island = v,
+    );
+    p.toggle(
         t("island.auto_hide_top_edge"),
         Some(t("island.auto_hide_top_edge.desc")),
         |c| c.island.auto_hide_top_edge,
