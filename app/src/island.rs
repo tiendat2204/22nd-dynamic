@@ -3894,7 +3894,16 @@ impl Island {
         let v = &self.alert_view;
         v.title.setFont(Some(&alert_title_font(act.mono)));
         v.title.setStringValue(&NSString::from_str(&act.text));
-        let title_w = label_width(&v.title) as f32;
+        let mut title_w = label_width(&v.title) as f32;
+        // The subtitle may be the wider line ("312% CPU · 3 min").
+        let sub_text = alert_subtitle(act);
+        if !sub_text.is_empty() {
+            let old = v.subtitle.stringValue();
+            v.subtitle.setStringValue(&NSString::from_str(&sub_text));
+            // A long subtitle (release notes) truncates instead of widening the card.
+            title_w = title_w.max((label_width(&v.subtitle) as f32).min(200.0));
+            v.subtitle.setStringValue(&old);
+        }
         let capsule_w = b.primary.as_deref().map(|label| {
             self.dress_primary(label, b.glyph.as_deref());
             v.primary.fittingSize().width.ceil() as f32 + 2.0 * dyn_style::calendar::JOIN_PAD

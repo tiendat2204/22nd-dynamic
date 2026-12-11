@@ -368,6 +368,10 @@ pub const ACTION_GAP: f32 = 10.0;
 pub const CLOSE_SIDE: f32 = 22.0;
 /// The widest action card (a long update title; still sits under a notch).
 pub const ACTION_CARD_MAX_W: f32 = 540.0;
+/// Narrowest card with an action: it fits its text and capsule from here
+/// (the alert card's 380 left a short "node · 5.2 GB memory" card mostly
+/// empty, "too long").
+pub const ACTION_CARD_MIN_W: f32 = 300.0;
 
 /// An action card: the alert card (84 pt) with the action as a capsule at
 /// its trailing end and the × on the tile's top-left corner (hover only).
@@ -382,8 +386,10 @@ pub struct ActionRects {
 }
 
 /// The action card for a capsule `capsule_w` wide (its label plus padding;
-/// `None`: no action) and a title measured `title_w` wide: as wide as the
-/// title needs, from the alert card's width up to [`ACTION_CARD_MAX_W`];
+/// `None`: no action) and text measured `title_w` wide (the wider of the
+/// title and the subtitle): as wide as the text needs, from
+/// [`ACTION_CARD_MIN_W`] (the alert card's width without an action) up to
+/// [`ACTION_CARD_MAX_W`];
 /// the text column stops [`ACTION_GAP`] before the capsule.
 pub fn action_rects(capsule_w: Option<f32>, title_w: f32, one_line: bool) -> ActionRects {
     use dyn_style::alert;
@@ -392,7 +398,9 @@ pub fn action_rects(capsule_w: Option<f32>, title_w: f32, one_line: bool) -> Act
     let h = alert::SIZE.1;
     let cw = capsule_w.map(|w| w.clamp(ACTION_MIN_W, ACTION_MAX_W));
     let trail = cw.map_or(alert::TRAIL, |w| ACTION_GAP + w + ACTION_RIGHT);
-    let w = (base.title.x + title_w.ceil() + trail).clamp(alert::SIZE.0, ACTION_CARD_MAX_W);
+    // No action: the plain alert card's width, as before.
+    let min = if cw.is_some() { ACTION_CARD_MIN_W } else { alert::SIZE.0 };
+    let w = (base.title.x + title_w.ceil() + trail).clamp(min, ACTION_CARD_MAX_W);
     let action = cw.map(|cw| Rect::new(w - ACTION_RIGHT - cw, (h - ACTION_H) / 2.0, cw, ACTION_H));
     let tw = (w - trail - base.title.x).max(0.0);
     let ty = if one_line { (h - base.title.h) / 2.0 } else { base.title.y };
@@ -556,9 +564,9 @@ mod tests {
     fn an_action_is_a_trailing_capsule_and_the_close_sits_on_the_tile() {
         use dyn_style::alert::{RADIUS, SIZE};
         let r = action_rects(Some(72.0), 100.0, false);
-        assert_eq!(r.size, SIZE, "a short title keeps the alert card");
+        assert_eq!(r.size, (ACTION_CARD_MIN_W, SIZE.1), "a short title: the narrowest action card");
         let a = r.action.unwrap();
-        assert_eq!((a.w, a.h, a.right()), (72.0, ACTION_H, SIZE.0 - ACTION_RIGHT));
+        assert_eq!((a.w, a.h, a.right()), (72.0, ACTION_H, ACTION_CARD_MIN_W - ACTION_RIGHT));
         assert_eq!(a.y + a.h / 2.0, SIZE.1 / 2.0, "centred on the card");
         assert!(r.title.right() + ACTION_GAP <= a.x + 0.01);
         assert_eq!(r.subtitle.w, r.title.w);
