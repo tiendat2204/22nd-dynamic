@@ -1675,9 +1675,9 @@ mod tests {
         let row = find(&p, "Launch at login");
         let Desc::Live(text) = row.desc else { panic!("live description") };
         let mut c = Config::default();
-        assert_eq!(text(&c, Language::En), "Off.");
-        c.system.launch_at_login = true;
         assert_eq!(text(&c, Language::En), "On — opens when you log in.");
+        c.system.launch_at_login = false;
+        assert_eq!(text(&c, Language::En), "Off.");
     }
 
     #[test]
