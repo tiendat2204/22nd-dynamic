@@ -3162,15 +3162,23 @@ impl Island {
             (Some(n), Mode::Activity) if self.alert.borrow().is_some() => {
                 // Under the notch: the card hangs below the notch's own height.
                 let card = self.card_size();
-                NSSize::new(card.width.max(n.width + 2.0 * 78.0), n.height + card.height)
+                NSSize::new(card.width.max(n.width + 2.0 * 78.0), n.height + card.height - self.notch_card_lift())
             }
             (None, Mode::Activity) if self.alert.borrow().is_some() => self.card_size(),
-            (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * 78.0, n.height),
+            (Some(n), Mode::Activity) => NSSize::new(n.width + 2.0 * self.notch_activity_wing(), n.height),
             (Some(_), Mode::Expanded) => {
                 let pad = self.notch_top_pad() + (NOTCH_EXPANDED_PAD - NOTCH_TOP_PAD);
                 NSSize::new(NOTCH_EXPANDED_W, pad + TAB_ROW + self.page_h())
             }
             (None, Mode::Compact) => self.floating_compact_size(),
+            (None, Mode::Activity) if self.text_only_activity().is_some() => {
+                let t = &self.activity.text;
+                let old = t.stringValue();
+                t.setStringValue(&NSString::from_str(&self.text_only_activity().unwrap_or_default()));
+                let w = label_width(t);
+                t.setStringValue(&old);
+                NSSize::new(CGFloat::from(tok_layout::activity_text_width(w as f32)), CGFloat::from(tok_layout::ACTIVITY.1))
+            }
             (None, mode) => {
                 let (w, h) = tok_layout::size_for(tok_mode(mode), &self.size_input());
                 NSSize::new(CGFloat::from(w), CGFloat::from(h))
@@ -4308,6 +4316,48 @@ impl Island {
     }
 
     /// The card's size: the ask card's (it grows with the command), or the alert card's.
+    /// How far a card's content rises into the band under the notch: its own
+    /// top margin sat below the notch's height, a tall empty black band
+    /// ("too long and big"). A plain or action card's tile is 14 pt from its
+    /// top: 10 pt of it overlaps, the content stays below the notch (and the
+    /// menu bar, where clicks would not reach it). Command and agent cards
+    /// already start close to their top: unchanged.
+    fn notch_card_lift(&self) -> CGFloat {
+        let plain = self.alert.borrow().as_ref().is_some_and(|c| c.cmd.is_none()) && self.ask_ref().is_none();
+        if plain { 10.0 } else { 0.0 }
+    }
+
+    /// Each wing of a notch activity: 78 pt, wider for a longer trailing text
+    /// ("Camera · Zoom" was cut), at most 150 pt.
+    /// The current activity's label when it is text only (no level bar, no
+    /// ring): the floating pill then fits it.
+    fn text_only_activity(&self) -> Option<String> {
+        let d = self.display.borrow();
+        let a = d.activity.as_ref()?;
+        (a.level.is_none() && a.ring.is_none() && !a.text.is_empty()).then(|| a.text.clone())
+    }
+
+    fn notch_activity_wing(&self) -> CGFloat {
+        const WING: CGFloat = 78.0;
+        // What the right wing shows: a ring's label ("46%"), nothing beside a
+        // level bar, else the text.
+        let text = self.display.borrow().activity.as_ref().map_or(String::new(), |a| match (&a.ring, a.level) {
+            (Some(ring), _) => ring.label.clone(),
+            (None, Some(_)) => String::new(),
+            (None, None) => a.text.clone(),
+        });
+        if text.is_empty() {
+            return WING;
+        }
+        let t = &self.activity.text;
+        let old = t.stringValue();
+        t.setStringValue(&NSString::from_str(&text));
+        let w = label_width(t);
+        t.setStringValue(&old);
+        // The text runs from 14 pt inside the wing to 12 pt before its end.
+        (w + 26.0).clamp(WING, 150.0)
+    }
+
     fn card_size(&self) -> NSSize {
         let (cmd, action) = self.alert.borrow().as_ref().map_or((None, None), |c| (c.cmd, c.action));
         let (w, h) = match (self.ask_ref(), cmd) {
